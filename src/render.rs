@@ -66,6 +66,8 @@ pub fn cells(doc: &Document, grid: bool, labels: bool, border: f64) -> Buffer {
         labels,
         grid,
         ink: crate::ui::wire::ink(),
+        // A picture is of one layer, and what it refers to is on the others.
+        refs: &[],
     }
     .render(area, &mut buf);
     buf
@@ -305,23 +307,23 @@ mod tests {
 
     fn doc() -> Document {
         let mut d = Document::default();
-        let a = d.add(ShapeKind::ApplicationComponent, "Billing", 10.0, 6.0);
-        let b = d.add(ShapeKind::DataObject, "invoice", 40.0, 6.0);
-        d.connect(RelationKind::Access, a, b).unwrap();
+        let a = d.add(ShapeKind::Service, "Billing", 10.0, 6.0);
+        let b = d.add(ShapeKind::Topic, "invoice", 40.0, 6.0);
+        d.connect(RelationKind::Publishes, a, b).unwrap();
         d
     }
 
     #[test]
     fn the_cells_frame_the_whole_diagram_with_a_margin_and_no_chrome() {
         let buf = cells(&doc(), false, true, 2.0);
-        // 10..52 wide, 6..12 tall, plus two cells of margin either side.
-        assert_eq!((buf.area.width, buf.area.height), (46, 10));
+        // 10..56 wide, 6..11 tall, plus two cells of margin either side.
+        assert_eq!((buf.area.width, buf.area.height), (50, 9));
         let text: String = (0..buf.area.height)
             .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
             .map(|(x, y)| buf[(x, y)].symbol().to_string())
             .collect();
         assert!(text.contains("Billing") && text.contains("invoice"));
-        assert!(!text.contains("vim-shapes"), "no header, no footer");
+        assert!(!text.contains("shapes"), "no header, no footer");
     }
 
     #[test]

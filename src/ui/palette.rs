@@ -68,6 +68,11 @@ pub struct State {
     pub dir: Option<usize>,
     /// The compass has the keys: hjkl and yubn move the direction instead of typing.
     pub compass: bool,
+    /// Where each pickable row was last drawn, and which entry it is — written by the draw,
+    /// read by a click. The list scrolls and has headings between its rows, so only the
+    /// draw knows where a row is; keeping what it knew is the alternative to a second copy
+    /// of the layout that a click would have to keep in step.
+    pub drawn: std::cell::RefCell<Vec<(Rect, usize)>>,
 }
 
 /// A direction's key, arrow and name, by handle index.
@@ -99,7 +104,12 @@ pub enum Purpose {
 
 impl State {
     pub fn new(view: View) -> State {
-        State { sel: 0, filter: String::new(), view, purpose: Purpose::Add, dir: None, compass: false }
+        State { sel: 0, filter: String::new(), view, purpose: Purpose::Add, dir: None, compass: false, drawn: Default::default() }
+    }
+
+    /// The entry drawn at a screen cell, if a pickable row is there.
+    pub fn entry_at(&self, col: u16, row: u16) -> Option<usize> {
+        self.drawn.borrow().iter().find(|(r, _)| col >= r.x && col < r.right() && row == r.y).map(|(_, i)| *i)
     }
 
     pub fn relating(view: View, from: ShapeKind, dir: Option<usize>) -> State {
@@ -271,7 +281,12 @@ impl Widget for Palette<'_> {
                 Style::new().fg(theme::t().red),
             ));
         }
-        for row in all.iter().skip(off).take(view) {
+        let mut drawn = self.state.drawn.borrow_mut();
+        drawn.clear();
+        for (n, row) in all.iter().skip(off).take(view).enumerate() {
+            if let Row::Item(i, _) | Row::Line(i, ..) = row {
+                drawn.push((Rect { y: list.y + n as u16, height: 1, ..list }, *i));
+            }
             lines.push(match row {
                 Row::Section(s) => Line::styled(format!(" {s}"), Style::new().fg(theme::t().bright).bold()),
                 // The name only: the list column is too narrow for the tagline, and the
@@ -407,20 +422,21 @@ mod tests {
 
     #[test]
     fn the_palette_matches_on_what_a_kind_is_not_only_its_name() {
-        let mut s = State::new(View::Free);
+        let mut s = State::new(View::Infrastructure);
         s.retype(|f| f.push_str("server"));
         assert!(s.rows().contains(&ShapeKind::Node), "typing server finds Node");
-        s.filter = "database".into();
-        assert!(s.rows().contains(&ShapeKind::DataObject));
+        s.filter = "firewall".into();
+        assert_eq!(s.rows(), [ShapeKind::Gateway]);
     }
 
     #[test]
     fn a_view_narrows_what_the_palette_offers() {
-        let s = State::new(View::Technology);
+        let s = State::new(View::Infrastructure);
         let rows = s.rows();
-        assert!(rows.contains(&ShapeKind::Node));
-        assert!(!rows.contains(&ShapeKind::BusinessActor));
-        assert!(rows.contains(&ShapeKind::Grouping));
+        assert!(rows.contains(&ShapeKind::Node) && rows.contains(&ShapeKind::Network));
+        assert!(!rows.contains(&ShapeKind::Service), "another layer's kinds are not offered");
+        assert!(rows.contains(&ShapeKind::Note) && !rows.contains(&ShapeKind::Box), "a note is; the whiteboard is not");
+        assert_eq!(rows.len(), 8, "six kinds and two annotations: a palette to hold in the head");
     }
 
     #[test]
@@ -432,20 +448,21 @@ mod tests {
     }
 
     #[test]
-    fn relating_dims_the_kinds_that_can_only_be_associated_from_here() {
-        let s = State::relating(View::Free, ShapeKind::ApplicationComponent, None);
-        assert!(s.specific(ShapeKind::ApplicationService), "a component realizes a service");
-        assert!(!s.specific(ShapeKind::Stakeholder), "a component and a stakeholder can only be associated");
-        assert!(State::new(View::Free).specific(ShapeKind::Stakeholder), "adding dims nothing");
+    fn relating_dims_the_kinds_that_can_only_be_plainly_linked_from_here() {
+        let s = State::relating(View::Application, ShapeKind::Service, None);
+        assert!(s.specific(ShapeKind::Topic), "a service publishes to a topic");
+        assert!(!s.specific(ShapeKind::System), "a service and a system boundary can only be plainly linked");
+        assert!(!s.specific(ShapeKind::Note), "and so can a service and a note");
+        assert!(State::new(View::Application).specific(ShapeKind::System), "adding dims nothing");
     }
 
     #[test]
     fn an_object_type_opens_with_its_schema_on_top_and_every_kind_still_below() {
         let s = State::relating(View::Ontology, ShapeKind::ObjectType, None);
         let e = s.entries();
-        assert_eq!(e.first(), Some(&(Some(RelationKind::Realization), ShapeKind::BusinessObject)), "the twin first: structural leads");
+        assert_eq!(e.first(), Some(&(Some(RelationKind::LinkType), ShapeKind::ObjectType)), "the schema leads");
         assert!(e.contains(&(Some(RelationKind::Implements), ShapeKind::Interface)));
-        assert!(e.contains(&(Some(RelationKind::BackedBy), ShapeKind::Datasource)));
+        assert!(e.contains(&(Some(RelationKind::Uses), ShapeKind::ValueType)));
         let kinds: Vec<ShapeKind> = e.iter().filter(|(r, _)| r.is_none()).map(|(_, k)| *k).collect();
         assert_eq!(kinds, s.rows(), "every kind the view shows is still offered, after the lines");
         assert!(kinds.contains(&ShapeKind::ActionType), "including the ones no suggestion reaches");
@@ -472,7 +489,7 @@ mod tests {
 
     #[test]
     fn the_selection_wraps_and_survives_an_empty_filter() {
-        let mut s = State::new(View::Free);
+        let mut s = State::new(View::Business);
         s.move_by(-1);
         assert_eq!(s.sel, s.rows().len() - 1);
         s.retype(|f| f.push_str("zzzz"));

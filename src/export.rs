@@ -117,19 +117,24 @@ pub struct Options {
     /// The PNG's font, when not each shape's own; `None` is the first monospace font found.
     pub font: Option<String>,
     pub style: Style,
+    /// What the diagram's shapes refer to on the tab's other layers, looked up by whoever
+    /// holds the tab — an export is given one layer, and cannot ask. Only the ontology's
+    /// reference page uses it, for what backs each object type.
+    pub referred: Vec<crate::model::Referred>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { format: Format::Png, zoom: 100, transparent: false, appearance: Appearance::Dark, border: 2, grid: false, font: None, style: Style::Terminal }
+        Options { format: Format::Png, zoom: 100, transparent: false, appearance: Appearance::Dark, border: 2, grid: false, font: None, referred: Vec::new(), style: Style::Terminal }
     }
 }
 
 impl Options {
-    /// What `V` previews: the clean picture, on paper, with its grid — the look of a desktop
-    /// diagram tool, no questions asked.
+    /// What `V` previews: the clean picture, on paper — the look of a desktop diagram tool, no
+    /// questions asked. The grid is the diagram's own setting, off unless it was turned on.
     pub fn preview() -> Options {
-        Options { style: Style::Clean, appearance: Appearance::Light, grid: true, ..Options::default() }
+        // Twice the pixels: a screen shows two to the point, and small text set at one is a smear.
+        Options { style: Style::Clean, appearance: Appearance::Light, grid: false, zoom: 200, ..Options::default() }
     }
 }
 
@@ -272,7 +277,7 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
             items.push(Item::Dot { p: (px(p.0), py(p.1)), color });
         }
         for node in Node::ALL {
-            if let (Some(text), Some((cx, cy))) = (r.label_at(node), doc.label_point(r, node)) {
+            if let (Some(text), Some((cx, cy))) = (r.caption(node), doc.label_point(r, node)) {
                 let w = text.chars().count() as f64;
                 let t = &r.text;
                 let color = t.color.map(|c| c.on(light)).unwrap_or(color);
@@ -569,11 +574,11 @@ pub fn write(doc: &Document, title: &str, o: &Options, path: &Path) -> Result<St
             Ok(format!("{} elements, {} relations → {}", doc.elements.len(), doc.relations.len(), path.display()))
         }
         Format::Markdown => {
-            std::fs::write(path, crate::ontology::doc::markdown(doc)).map_err(|e| format!("{}: {e}", path.display()))?;
+            std::fs::write(path, crate::ontology::doc::markdown(doc, &o.referred)).map_err(|e| format!("{}: {e}", path.display()))?;
             Ok(format!("{} types documented → {}", doc.elements.iter().filter(|e| e.kind.layer() == Layer::Ontology).count(), path.display()))
         }
         Format::Definition => {
-            let text = serde_json::to_string_pretty(&crate::ontology::doc::definition(doc)).map_err(|e| e.to_string())?;
+            let text = serde_json::to_string_pretty(&crate::ontology::doc::definition(doc, &o.referred)).map_err(|e| e.to_string())?;
             std::fs::write(path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))?;
             Ok(format!("{} types defined → {}", doc.elements.iter().filter(|e| e.kind.layer() == Layer::Ontology).count(), path.display()))
         }
@@ -589,6 +594,23 @@ pub fn write(doc: &Document, title: &str, o: &Options, path: &Path) -> Result<St
             Ok(format!("{}x{} px → {}", p.width, p.height, path.display()))
         }
     }
+}
+
+/// Write a picture that is already built — the stack of planes is one — in the format the
+/// path's extension asks for, or as a PNG.
+pub fn write_picture(p: &Picture, title: &str, path: &Path) -> Result<String, String> {
+    match Format::of_path(path) {
+        Some(f @ (Format::Svg | Format::Html | Format::Pdf)) => {
+            let bytes = match f {
+                Format::Svg => svg(p).into_bytes(),
+                Format::Html => html(p, title).into_bytes(),
+                _ => pdf(p),
+            };
+            std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        _ => crate::clean::raster(p).save(path).map_err(|e| format!("{}: {e}", path.display()))?,
+    }
+    Ok(format!("{}x{} px → {}", p.width, p.height, path.display()))
 }
 
 /// Open a file with whatever the system opens it with — the preview's other half.
@@ -610,9 +632,9 @@ mod tests {
 
     fn doc() -> Document {
         let mut d = Document::default();
-        let a = d.add(ShapeKind::ApplicationComponent, "Billing", 10.0, 6.0);
-        let b = d.add(ShapeKind::DataObject, "invoice <v2>", 40.0, 6.0);
-        let r = d.connect(RelationKind::Access, a, b).unwrap();
+        let a = d.add(ShapeKind::Service, "Billing", 10.0, 6.0);
+        let b = d.add(ShapeKind::Topic, "invoice <v2>", 40.0, 6.0);
+        let r = d.connect(RelationKind::Publishes, a, b).unwrap();
         d.relation_mut(r).unwrap().label = Some("reads".into());
         d
     }
@@ -621,12 +643,12 @@ mod tests {
     fn the_picture_is_the_diagram_with_a_border_at_the_zoom_asked() {
         let o = Options::default();
         let p = picture(&doc(), &o);
-        // 10..52 across, 6..12 down, two cells of border: 46 × 10 cells.
-        assert_eq!((p.width, p.height), (460, 200));
+        // 10..56 across, 6..11 down, two cells of border: 50 × 9 cells.
+        assert_eq!((p.width, p.height), (500, 180));
         assert!(p.items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == "Billing")));
         assert!(p.items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == "reads")));
         let o2 = Options { zoom: 200, ..o };
-        assert_eq!(picture(&doc(), &o2).width, 920, "zoom scales the picture");
+        assert_eq!(picture(&doc(), &o2).width, 1000, "zoom scales the picture");
         let o3 = Options { transparent: true, ..Options::default() };
         assert!(picture(&doc(), &o3).ground.is_none());
     }
@@ -697,7 +719,7 @@ mod tests {
         let text = String::from_utf8_lossy(&bytes).to_string();
         assert!(text.starts_with("%PDF-1.4"));
         assert!(text.contains("(Billing) Tj"));
-        assert!(text.contains("(<v2>) Tj"), "parentheses are what needs escaping, not angle brackets");
+        assert!(text.contains("<v2>) Tj"), "parentheses are what needs escaping, not angle brackets");
         // Every xref offset points at "N 0 obj".
         let xref_at: usize = text.rsplit("startxref\n").next().unwrap().trim().lines().next().unwrap().parse().unwrap();
         let table = &text[xref_at..];
@@ -721,7 +743,7 @@ mod tests {
         let d = doc();
         for f in [Format::Svg, Format::Html, Format::Pdf, Format::Xml] {
             let mut path = std::env::temp_dir();
-            path.push(format!("vim-shapes-export-{}.{}", std::process::id(), f.extension()));
+            path.push(format!("shapes-export-{}.{}", std::process::id(), f.extension()));
             let o = Options { format: f, ..Options::default() };
             let said = write(&d, "t", &o, &path).expect("write");
             assert!(said.contains(&path.display().to_string()));

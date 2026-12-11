@@ -3,10 +3,10 @@
 //! Every diagramming tool lets you draw a box and a line. What makes a drawing an
 //! architecture model rather than a picture is that the boxes are *kinds of thing* and the
 //! lines are *kinds of relationship*, and that some pairings mean something while others are
-//! nonsense — a business process cannot be *composed of* a server. This module is where those
+//! nonsense — an entity cannot be *routed to* a business process. This module is where those
 //! facts live, and it is the only place they live: the palette lists it, the relation picker
 //! reads it, `:lint` checks against it, the manual is generated from it, and
-//! `vim-shapes --ontology` emits it for a model that has never seen the app.
+//! `shapes --ontology` emits it for a model that has never seen the app.
 //!
 //! ## The one rule this file exists to keep
 //!
@@ -15,21 +15,34 @@
 //! entry must have a layer, a shape, a tagline and a summary. Add a kind and forget its prose,
 //! and the build tells you.
 //!
-//! ## The layers
+//! ## The five layers
+//!
+//! An enterprise is looked at five ways, and each way is a layer with a small vocabulary of
+//! its own — its own kinds of thing, and its own kind of *line*:
+//!
+//! | layer | the things | the lines |
+//! | --- | --- | --- |
+//! | **data** | entities and their attributes | relationships, with a cardinality at each end |
+//! | **infrastructure** | nodes, databases, stores, gateways, networks | network links and routes, with a bandwidth |
+//! | **ontology** | object types, interfaces, action types | link types and their semantics |
+//! | **application** | services, microservices, micro UIs, APIs, topics | requests, events and streams |
+//! | **business** | processes, tasks, events, decisions | sequence and triggers |
+//!
+//! **The layers never connect.** A line joins two things on one layer, and a line from a
+//! service to an entity is refused — not because the two are unrelated, but because *how* they
+//! are related is not a line of either layer. What one layer says about another is a
+//! *reference*: two entities relate to each other, and both refer to the one database they are
+//! stored in. That is what makes the five a model with five dimensions rather than five
+//! pictures.
 //!
 //! | | |
 //! | --- | --- |
-//! | 1. **layers** | motivation, strategy, business, application, technology, implementation — and the composites that box them |
-//! | 2. **elements** | the kinds of thing in each layer, each with a category: active, behaviour, passive |
-//! | 3. **relations** | the eleven ways two elements can be joined, and what each one *means* |
-//! | 4. **rules** | which relation is allowed between which pair — [`allowed`], one function, walked by the tests |
+//! | 1. **layers** | the five, and the plain shapes beside them |
+//! | 2. **elements** | the kinds of thing on each layer |
+//! | 3. **relations** | each layer's lines, and what each one *means* |
+//! | 4. **rules** | which line is allowed between which pair — [`allowed`], one function, walked by the tests |
 //! | 5. **[idioms](idiom)** | shapes that are answers, not merely legal. **Built and linted by the tests.** |
-//! | 6. **views** | which layers a kind of diagram is about, so a palette offers possibilities rather than choices |
-//!
-//! The vocabulary follows the common enterprise-architecture modelling convention of layered
-//! structure/behaviour/passive elements, because that is what an architect already reads; the
-//! names are kept plain so a diagram made here is legible to someone who has never used the
-//! language it borrows from.
+//! | 6. **views** | which layer a diagram is looking at, so a palette offers possibilities rather than choices |
 
 pub mod doc;
 pub mod emit;
@@ -42,124 +55,123 @@ use serde::{Deserialize, Serialize};
 
 // ─── layers ─────────────────────────────────────────────────────────────────
 
-/// Which storey of the architecture an element sits on.
+/// Which of the five ways of looking at the enterprise an element belongs to.
 ///
-/// The core three — business, application, technology — are ordered: each is *realized* by
-/// the one below and *serves* the one above. Motivation and strategy sit over the top, saying
-/// why; implementation sits alongside, saying when; composites are boxes drawn around any of
-/// it.
+/// The order is the order they are listed and switched through: what is stored, what it runs
+/// on, what it means, what the software does with it, and what the business does with that.
+/// It is *not* a stack with a direction — no layer realizes or serves another by a line. A
+/// layer's elements are joined only to each other; across layers they refer ([`refers`]).
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Layer {
-    Motivation,
-    Strategy,
-    Business,
-    Application,
-    Technology,
-    Implementation,
+    /// What is stored: entities, their attributes and keys, and the relationships between
+    /// them — an entity-relationship diagram, in its usual syntax.
+    Data,
+    /// What it all runs on: compute, databases, storage, the networks between them and how
+    /// much they can carry.
+    Infrastructure,
     /// The types a data platform's ontology is built from — object types, link types, action
-    /// types, interfaces — the vocabulary of Palantir Foundry's Ontology, used unchanged. A
-    /// layer of the architecture: the digital twin sits beside the business it models and
-    /// the applications that read it.
+    /// types, interfaces — the vocabulary of Palantir Foundry's Ontology, used unchanged.
     Ontology,
-    Composite,
+    /// The software: services and microservices, the micro UIs people use them through, the
+    /// APIs they expose, the topics they publish to, and the requests and events between.
+    Application,
+    /// What the organisation does: processes, their tasks, and what triggers them.
+    Business,
     /// Plain shapes with no architectural meaning: a box, a circle, an arrow's worth of
-    /// diamond. For the parts of a picture the ontology has no word for.
+    /// diamond. What a freeform diagram is made of, and — as a note or a caption — the one
+    /// thing every layer shares.
     Sketch,
 }
 
 impl Layer {
-    /// The fill architects already read a layer in — the pastel every desktop tool uses —
-    /// for a shape whose fill is `auto`. A composite is a boundary and has none; a plain
-    /// shape is paper.
+    /// The fill a layer's shapes get when their fill is `auto`, so a diagram exported to
+    /// paper still says which layer it is: data orange, infrastructure green, ontology blue,
+    /// application plain paper and business purple — the legend's colours, in the pastels every
+    /// desktop diagram tool has for them. A plain shape is paper.
     pub fn pastel(self) -> Option<[u8; 3]> {
         match self {
-            Layer::Motivation => Some([204, 204, 255]),
-            Layer::Strategy => Some([245, 222, 170]),
-            Layer::Business => Some([255, 255, 181]),
-            Layer::Application => Some([181, 255, 255]),
-            Layer::Technology => Some([201, 231, 183]),
-            Layer::Implementation => Some([255, 224, 224]),
-            Layer::Ontology => Some([226, 238, 250]),
-            Layer::Composite => None,
+            Layer::Data => Some([255, 230, 204]),
+            Layer::Infrastructure => Some([213, 232, 212]),
+            Layer::Ontology => Some([218, 232, 252]),
+            Layer::Application => Some([255, 255, 255]),
+            Layer::Business => Some([225, 213, 231]),
             Layer::Sketch => Some([255, 255, 255]),
         }
     }
 
-    /// Palette and layout order: the *why* on top, the stack beneath it, the *when* under that,
-    /// and the plain shapes last.
-    pub const ALL: [Layer; 9] = [
-        Layer::Motivation,
-        Layer::Strategy,
-        Layer::Business,
-        Layer::Application,
-        Layer::Technology,
-        Layer::Implementation,
+    /// Palette and switching order: the five, then the plain shapes.
+    pub const ALL: [Layer; 6] = [
+        Layer::Data,
+        Layer::Infrastructure,
         Layer::Ontology,
-        Layer::Composite,
+        Layer::Application,
+        Layer::Business,
         Layer::Sketch,
+    ];
+
+    /// The five layers of the architecture — everything but the plain shapes.
+    pub const FIVE: [Layer; 5] = [
+        Layer::Data,
+        Layer::Infrastructure,
+        Layer::Ontology,
+        Layer::Application,
+        Layer::Business,
     ];
 
     pub fn name(self) -> &'static str {
         match self {
-            Layer::Motivation => "motivation",
-            Layer::Strategy => "strategy",
-            Layer::Business => "business",
-            Layer::Application => "application",
-            Layer::Technology => "technology",
-            Layer::Implementation => "implementation",
+            Layer::Data => "data",
+            Layer::Infrastructure => "infrastructure",
             Layer::Ontology => "ontology",
-            Layer::Composite => "composite",
+            Layer::Application => "application",
+            Layer::Business => "business",
             Layer::Sketch => "sketch",
         }
     }
 
     pub fn tagline(self) -> &'static str {
         match self {
-            Layer::Motivation => "why — who wants what, and the goals and requirements that follow",
-            Layer::Strategy => "what the enterprise can do, and how it means to get there",
-            Layer::Business => "the organisation: people, roles, processes, the services they offer",
-            Layer::Application => "the software: components, the services they expose, the data they hold",
-            Layer::Technology => "the infrastructure: nodes, devices, networks, what runs on them",
-            Layer::Implementation => "when — the work packages, deliverables and plateaus of getting there",
-            Layer::Ontology => "a data platform's ontology: object types with their properties, link types, interfaces, action types",
-            Layer::Composite => "boxes drawn around any of it: a grouping, a place",
+            Layer::Data => "what is stored: entities, their attributes and keys, and the relationships between them",
+            Layer::Infrastructure => "what it runs on: nodes, databases, storage, and the networks and bandwidth between them",
+            Layer::Ontology => "what it means: object types with their properties, link types, interfaces, action types",
+            Layer::Application => "the software: services, micro UIs, APIs and topics, and the requests and events between them",
+            Layer::Business => "what the organisation does: processes, their tasks, and what triggers them",
             Layer::Sketch => "plain shapes — a box, a circle, a note — for what the ontology has no word for",
         }
     }
 
-    /// Where in the core stack a layer sits. Business is *above* application, which is above
-    /// technology: a lower layer realizes the one over it, and serves it. `None` for the layers
-    /// that stand aside from the stack.
-    pub fn storey(self) -> Option<u8> {
+    /// What this layer's lines are, in the words a refusal uses to point someone back at
+    /// them. Every layer has its own kind of line, and this is the sentence that says which.
+    pub fn lines(self) -> &'static str {
         match self {
-            Layer::Business => Some(0),
-            Layer::Application => Some(1),
-            Layer::Technology => Some(2),
-            _ => None,
+            Layer::Data => "on the data layer the lines are relationships between entities — identifying or non-identifying, with a cardinality at each end",
+            Layer::Infrastructure => "on the infrastructure layer the lines are networking — a network link with its bandwidth, or a route for the traffic allowed across it",
+            Layer::Ontology => "on the ontology layer the lines are link types, implements, extends, uses, and an action's verbs",
+            Layer::Application => "on the application layer the lines are requests, publishing and subscribing to a topic, and streams",
+            Layer::Business => "on the business layer the lines are sequence, for the order of the work, and trigger, for what starts it",
+            Layer::Sketch => "plain shapes are joined by a plain link — give the shape a kind if the line is meant to say something",
         }
     }
 }
 
 /// What *sort* of thing an element is, across every layer.
 ///
-/// This is the axis the rules actually turn on. A layer says where an element lives; a category
-/// says what it is for — something that acts, something that happens, or something that is
-/// acted upon — and it is the pairing of categories that decides which relation makes sense.
+/// A layer says where an element lives; a category says what it is for — something that
+/// acts, something that happens, something that is acted upon, or a box around the rest. The
+/// rules turn on the kinds themselves, so this is description rather than grammar: it is what
+/// the palette prints beside a kind, and what lets a reader of the emitted ontology see that
+/// a task and an action type are the same sort of thing on different layers.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum Category {
-    /// Something that *acts*: an actor, a component, a node. Structure that does things.
+    /// Something that *acts*: a service, a node, a gateway. Structure that does things.
     Active,
-    /// Something that *happens*: a process, a function, a service, an event.
+    /// Something that *happens*: a process, a task, an event, an action type.
     Behaviour,
-    /// Something that is *acted upon*: an object, a data object, an artifact.
+    /// Something that is *acted upon*: an entity, an object type, a database, a topic.
     Passive,
-    /// A reason: a stakeholder, a goal, a requirement.
-    Motivation,
-    /// A piece of the plan: a work package, a deliverable, a plateau.
-    Implementation,
-    /// A box around other elements.
+    /// A box around other elements: a schema, a network, a system, a role's lane.
     Composite,
     /// A plain shape. It means whatever its label says, and the rules leave it alone.
     Shape,
@@ -171,14 +183,11 @@ impl Category {
             Category::Active => "active structure",
             Category::Behaviour => "behaviour",
             Category::Passive => "passive structure",
-            Category::Motivation => "motivation",
-            Category::Implementation => "implementation",
             Category::Composite => "composite",
             Category::Shape => "plain shape",
         }
     }
 }
-
 // ─── shapes ─────────────────────────────────────────────────────────────────
 
 /// The geometry a kind is drawn with. What `shapes.rs` turns into braille.
@@ -268,58 +277,32 @@ impl Shape {
 
 /// Every kind of element a diagram can hold.
 ///
-/// Serialized by its snake-case name, so a saved file reads `"kind": "business_process"` and can
-/// be edited by hand.
+/// Serialized by its snake-case name, so a saved file reads `"kind": "object_type"` and can
+/// be edited by hand. The palette is deliberately small: five layers, a handful of kinds
+/// each. A kind earns its place by being something the layer's *lines* can say something
+/// about — anything else is a label on one of these, or a note beside it.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum ShapeKind {
-    // motivation
-    Stakeholder,
-    Driver,
-    Assessment,
-    Goal,
-    Outcome,
-    Principle,
-    Requirement,
-    Constraint,
-    // strategy
-    Resource,
-    Capability,
-    ValueStream,
-    CourseOfAction,
-    // business
-    BusinessActor,
-    BusinessRole,
-    BusinessInterface,
-    BusinessProcess,
-    BusinessFunction,
-    BusinessEvent,
-    BusinessService,
-    BusinessObject,
-    // application
-    ApplicationComponent,
-    ApplicationInterface,
-    ApplicationFunction,
-    ApplicationProcess,
-    ApplicationEvent,
-    ApplicationService,
-    DataObject,
-    // technology
+    // ── the data layer: an entity-relationship diagram ──────────────────────────
+    /// A table, or the thing a table is about: its rows are its attributes, one or more of
+    /// them the primary key, some of them foreign keys.
+    Entity,
+    /// A namespace of entities — a database schema, a subject area: a box around them.
+    Schema,
+    // ── the infrastructure layer ────────────────────────────────────────────────
+    /// Something that computes: a server, a VM, a cluster, a container host.
     Node,
-    Device,
-    SystemSoftware,
-    TechnologyInterface,
-    CommunicationNetwork,
-    TechnologyFunction,
-    TechnologyProcess,
-    TechnologyService,
-    Artifact,
-    // implementation
-    WorkPackage,
-    Deliverable,
-    ImplementationEvent,
-    Plateau,
-    Gap,
+    /// A database server or managed instance — where entities are stored.
+    Database,
+    /// Object, file or block storage.
+    Storage,
+    /// What traffic passes through: a router, a firewall, a load balancer, a VPN endpoint.
+    Gateway,
+    /// A network that is not yours: the internet, a partner's network, a provider.
+    External,
+    /// A network of your own — a subnet, a VLAN, a VPC: a box around what is on it.
+    Network,
     // ── the ontology layer: a data platform's types ─────────────────────────────
     /// "The schema definition of a real-world entity or event": what an object is an instance
     /// of. Carries its properties, one of them the primary key and one the title.
@@ -338,15 +321,39 @@ pub enum ShapeKind {
     /// "Semantic wrappers around a field type comprised of metadata and constraints": an
     /// Email, a PercentOfCapacity.
     ValueType,
-    /// The dataset or model an object type is backed by.
-    Datasource,
     /// "A label that helps you categorize your object types": a box around the object types
     /// it groups.
     ObjectTypeGroup,
-    // composite
+    // ── the application layer ───────────────────────────────────────────────────
+    /// A deployable unit of software: an application, a back end, a job.
+    Service,
+    /// A small service that owns one capability and is deployed on its own.
+    Microservice,
+    /// A piece of the user interface that is built and deployed on its own — a micro
+    /// front end.
+    MicroUi,
+    /// What a service offers to callers: a REST API, a gRPC service, a GraphQL endpoint.
+    Api,
+    /// Where events and messages wait: a topic, a queue, a stream.
+    Topic,
+    /// Software that is not yours: a SaaS product, a partner's system.
+    ExternalSystem,
+    /// A boundary around the services that make up one system: a box around them.
+    System,
+    // ── the business layer ──────────────────────────────────────────────────────
+    /// Work with a beginning, an end and a result: order to cash, onboarding.
+    Process,
+    /// One step of a process — a unit of work somebody or something does.
+    Task,
+    /// Something that happens, which starts work or is raised by it.
+    Event,
+    /// A point where the work goes one way or another.
+    Decision,
+    /// Who does the work — a lane: the tasks drawn inside it are that role's.
+    Role,
+    // ── plain shapes ────────────────────────────────────────────────────────────
+    /// A box around plain shapes, on a freeform diagram.
     Grouping,
-    Location,
-    // sketch
     Box,
     RoundedBox,
     Circle,
@@ -384,77 +391,49 @@ pub enum ShapeKind {
 use ShapeKind::*;
 
 impl ShapeKind {
-    /// Palette order: by layer, and within a layer active → behaviour → passive.
-    pub const ALL: [ShapeKind; 83] = [
-        Stakeholder, Driver, Assessment, Goal, Outcome, Principle, Requirement, Constraint,
-        Resource, Capability, ValueStream, CourseOfAction,
-        BusinessActor, BusinessRole, BusinessInterface, BusinessProcess, BusinessFunction,
-        BusinessEvent, BusinessService, BusinessObject,
-        ApplicationComponent, ApplicationInterface, ApplicationFunction, ApplicationProcess,
-        ApplicationEvent, ApplicationService, DataObject,
-        Node, Device, SystemSoftware, TechnologyInterface, CommunicationNetwork,
-        TechnologyFunction, TechnologyProcess, TechnologyService, Artifact,
-        WorkPackage, Deliverable, ImplementationEvent, Plateau, Gap,
-        ObjectType, Interface, ActionType, Function, SharedProperty, ValueType, Datasource, ObjectTypeGroup,
-        Grouping, Location,
+    /// Palette order: layer by layer, and within a layer the thing the layer is named for
+    /// first and the box around things last.
+    pub const ALL: [ShapeKind; 60] = [
+        Entity, Schema,
+        Node, Database, Storage, Gateway, External, Network,
+        ObjectType, Interface, ActionType, Function, SharedProperty, ValueType, ObjectTypeGroup,
+        Service, Microservice, MicroUi, Api, Topic, ExternalSystem, System,
+        Process, Task, Event, Decision, Role,
+        Grouping,
         Box, RoundedBox, Circle, Diamond, Cylinder, Cloud, Parallelogram, Hexagon, Text,
         Square, Ellipse, Triangle, PredefinedProcess, Document, InternalStorage, Cube, Step, Trapezoid, Tape, Note, Card, Callout, StickFigure, DataStorage, Delay, Display, ManualInput, OffPage, BlockArrow, DoubleArrow, And, Or,
     ];
-
     /// The full name, as the palette and the manual print it.
     pub fn name(self) -> &'static str {
         match self {
-            Stakeholder => "Stakeholder",
-            Driver => "Driver",
-            Assessment => "Assessment",
-            Goal => "Goal",
-            Outcome => "Outcome",
-            Principle => "Principle",
-            Requirement => "Requirement",
-            Constraint => "Constraint",
-            Resource => "Resource",
-            Capability => "Capability",
-            ValueStream => "Value Stream",
-            CourseOfAction => "Course of Action",
-            BusinessActor => "Business Actor",
-            BusinessRole => "Business Role",
-            BusinessInterface => "Business Interface",
-            BusinessProcess => "Business Process",
-            BusinessFunction => "Business Function",
-            BusinessEvent => "Business Event",
-            BusinessService => "Business Service",
-            BusinessObject => "Business Object",
-            ApplicationComponent => "Application Component",
-            ApplicationInterface => "Application Interface",
-            ApplicationFunction => "Application Function",
-            ApplicationProcess => "Application Process",
-            ApplicationEvent => "Application Event",
-            ApplicationService => "Application Service",
-            DataObject => "Data Object",
+            Entity => "Entity",
+            Schema => "Schema",
             Node => "Node",
-            Device => "Device",
-            SystemSoftware => "System Software",
-            TechnologyInterface => "Technology Interface",
-            CommunicationNetwork => "Communication Network",
-            TechnologyFunction => "Technology Function",
-            TechnologyProcess => "Technology Process",
-            TechnologyService => "Technology Service",
-            Artifact => "Artifact",
-            WorkPackage => "Work Package",
-            Deliverable => "Deliverable",
-            ImplementationEvent => "Implementation Event",
-            Plateau => "Plateau",
-            Gap => "Gap",
+            Database => "Database",
+            Storage => "Storage",
+            Gateway => "Gateway",
+            External => "External Network",
+            Network => "Network",
             ObjectType => "Object Type",
             Interface => "Interface",
             ActionType => "Action Type",
             Function => "Function",
             SharedProperty => "Shared Property",
             ValueType => "Value Type",
-            Datasource => "Datasource",
             ObjectTypeGroup => "Object Type Group",
+            Service => "Service",
+            Microservice => "Microservice",
+            MicroUi => "Micro UI",
+            Api => "API",
+            Topic => "Topic",
+            ExternalSystem => "External System",
+            System => "System",
+            Process => "Process",
+            Task => "Task",
+            Event => "Event",
+            Decision => "Decision",
+            Role => "Role",
             Grouping => "Grouping",
-            Location => "Location",
             Box => "Box",
             RoundedBox => "Rounded Box",
             Circle => "Circle",
@@ -494,57 +473,34 @@ impl ShapeKind {
     /// and the thing `:add` matches on when you cannot remember the full name.
     pub fn short(self) -> &'static str {
         match self {
-            Stakeholder => "stakeholder",
-            Driver => "driver",
-            Assessment => "assessment",
-            Goal => "goal",
-            Outcome => "outcome",
-            Principle => "principle",
-            Requirement => "requirement",
-            Constraint => "constraint",
-            Resource => "resource",
-            Capability => "capability",
-            ValueStream => "value stream",
-            CourseOfAction => "course",
-            BusinessActor => "actor",
-            BusinessRole => "role",
-            BusinessInterface => "interface",
-            BusinessProcess => "process",
-            BusinessFunction => "function",
-            BusinessEvent => "event",
-            BusinessService => "service",
-            BusinessObject => "object",
-            ApplicationComponent => "component",
-            ApplicationInterface => "interface",
-            ApplicationFunction => "function",
-            ApplicationProcess => "process",
-            ApplicationEvent => "event",
-            ApplicationService => "service",
-            DataObject => "data",
+            Entity => "entity",
+            Schema => "schema",
             Node => "node",
-            Device => "device",
-            SystemSoftware => "sys sw",
-            TechnologyInterface => "interface",
-            CommunicationNetwork => "network",
-            TechnologyFunction => "function",
-            TechnologyProcess => "process",
-            TechnologyService => "service",
-            Artifact => "artifact",
-            WorkPackage => "work pkg",
-            Deliverable => "deliverable",
-            ImplementationEvent => "event",
-            Plateau => "plateau",
-            Gap => "gap",
+            Database => "database",
+            Storage => "storage",
+            Gateway => "gateway",
+            External => "external",
+            Network => "network",
             ObjectType => "object",
             Interface => "interface",
             ActionType => "action",
             Function => "function",
             SharedProperty => "shared",
             ValueType => "value type",
-            Datasource => "dataset",
             ObjectTypeGroup => "group",
+            Service => "service",
+            Microservice => "microservice",
+            MicroUi => "micro ui",
+            Api => "api",
+            Topic => "topic",
+            ExternalSystem => "external",
+            System => "system",
+            Process => "process",
+            Task => "task",
+            Event => "event",
+            Decision => "decision",
+            Role => "role",
             Grouping => "group",
-            Location => "location",
             Box => "box",
             RoundedBox => "rounded",
             Circle => "circle",
@@ -583,57 +539,34 @@ impl ShapeKind {
     /// The name a file, `:add` and the manual use — lowercase, hyphenated, unambiguous.
     pub fn slug(self) -> &'static str {
         match self {
-            Stakeholder => "stakeholder",
-            Driver => "driver",
-            Assessment => "assessment",
-            Goal => "goal",
-            Outcome => "outcome",
-            Principle => "principle",
-            Requirement => "requirement",
-            Constraint => "constraint",
-            Resource => "resource",
-            Capability => "capability",
-            ValueStream => "value-stream",
-            CourseOfAction => "course-of-action",
-            BusinessActor => "actor",
-            BusinessRole => "role",
-            BusinessInterface => "business-interface",
-            BusinessProcess => "process",
-            BusinessFunction => "business-function",
-            BusinessEvent => "business-event",
-            BusinessService => "business-service",
-            BusinessObject => "business-object",
-            ApplicationComponent => "component",
-            ApplicationInterface => "app-interface",
-            ApplicationFunction => "app-function",
-            ApplicationProcess => "app-process",
-            ApplicationEvent => "app-event",
-            ApplicationService => "app-service",
-            DataObject => "data-object",
+            Entity => "entity",
+            Schema => "schema",
             Node => "node",
-            Device => "device",
-            SystemSoftware => "system-software",
-            TechnologyInterface => "tech-interface",
-            CommunicationNetwork => "network",
-            TechnologyFunction => "tech-function",
-            TechnologyProcess => "tech-process",
-            TechnologyService => "tech-service",
-            Artifact => "artifact",
-            WorkPackage => "work-package",
-            Deliverable => "deliverable",
-            ImplementationEvent => "implementation-event",
-            Plateau => "plateau",
-            Gap => "gap",
+            Database => "database",
+            Storage => "storage",
+            Gateway => "gateway",
+            External => "external",
+            Network => "network",
             ObjectType => "object_type",
             Interface => "interface",
             ActionType => "action_type",
             Function => "function",
             SharedProperty => "shared_property",
             ValueType => "value_type",
-            Datasource => "datasource",
             ObjectTypeGroup => "object_type_group",
+            Service => "service",
+            Microservice => "microservice",
+            MicroUi => "micro-ui",
+            Api => "api",
+            Topic => "topic",
+            ExternalSystem => "external-system",
+            System => "system",
+            Process => "process",
+            Task => "task",
+            Event => "event",
+            Decision => "decision",
+            Role => "role",
             Grouping => "grouping",
-            Location => "location",
             Box => "box",
             RoundedBox => "rounded-box",
             Circle => "circle",
@@ -693,22 +626,12 @@ impl ShapeKind {
 
     pub fn layer(self) -> Layer {
         match self {
-            Stakeholder | Driver | Assessment | Goal | Outcome | Principle | Requirement
-            | Constraint => Layer::Motivation,
-            Resource | Capability | ValueStream | CourseOfAction => Layer::Strategy,
-            BusinessActor | BusinessRole | BusinessInterface | BusinessProcess
-            | BusinessFunction | BusinessEvent | BusinessService | BusinessObject => Layer::Business,
-            ApplicationComponent | ApplicationInterface | ApplicationFunction
-            | ApplicationProcess | ApplicationEvent | ApplicationService | DataObject => {
-                Layer::Application
-            }
-            Node | Device | SystemSoftware | TechnologyInterface | CommunicationNetwork
-            | TechnologyFunction | TechnologyProcess | TechnologyService | Artifact => {
-                Layer::Technology
-            }
-            WorkPackage | Deliverable | ImplementationEvent | Plateau | Gap => Layer::Implementation,
-            ObjectType | Interface | ActionType | Function | SharedProperty | ValueType | Datasource | ObjectTypeGroup => Layer::Ontology,
-            Grouping | Location => Layer::Composite,
+            Entity | Schema => Layer::Data,
+            Node | Database | Storage | Gateway | External | Network => Layer::Infrastructure,
+            ObjectType | Interface | ActionType | Function | SharedProperty | ValueType | ObjectTypeGroup => Layer::Ontology,
+            Service | Microservice | MicroUi | Api | Topic | ExternalSystem | System => Layer::Application,
+            Process | Task | Event | Decision | Role => Layer::Business,
+            Grouping => Layer::Sketch,
             Box | RoundedBox | Circle | Diamond | Cylinder | Cloud | Parallelogram | Hexagon | Text => Layer::Sketch,
             Square | Ellipse | Triangle | PredefinedProcess | Document | InternalStorage | Cube | Step | Trapezoid | Tape | Note | Card | Callout | StickFigure | DataStorage | Delay | Display | ManualInput | OffPage | BlockArrow | DoubleArrow | And | Or => Layer::Sketch,
         }
@@ -716,23 +639,10 @@ impl ShapeKind {
 
     pub fn category(self) -> Category {
         match self {
-            Stakeholder | Driver | Assessment | Goal | Outcome | Principle | Requirement
-            | Constraint => Category::Motivation,
-            Resource | BusinessActor | BusinessRole | BusinessInterface | ApplicationComponent
-            | ApplicationInterface | Node | Device | SystemSoftware | TechnologyInterface
-            | CommunicationNetwork => Category::Active,
-            Capability | ValueStream | CourseOfAction | BusinessProcess | BusinessFunction
-            | BusinessEvent | BusinessService | ApplicationFunction | ApplicationProcess
-            | ApplicationEvent | ApplicationService | TechnologyFunction | TechnologyProcess
-            | TechnologyService => Category::Behaviour,
-            BusinessObject | DataObject | Artifact => Category::Passive,
-            WorkPackage | Deliverable | ImplementationEvent | Plateau | Gap => {
-                Category::Implementation
-            }
-            ObjectType | Interface | SharedProperty | ValueType | Datasource => Category::Passive,
-            ActionType | Function => Category::Behaviour,
-            ObjectTypeGroup => Category::Composite,
-            Grouping | Location => Category::Composite,
+            Node | Gateway | External | Service | Microservice | MicroUi | ExternalSystem => Category::Active,
+            ActionType | Function | Process | Task | Event | Decision => Category::Behaviour,
+            Entity | Database | Storage | ObjectType | Interface | SharedProperty | ValueType | Api | Topic => Category::Passive,
+            Schema | Network | ObjectTypeGroup | System | Role | Grouping => Category::Composite,
             Box | RoundedBox | Circle | Diamond | Cylinder | Cloud | Parallelogram | Hexagon | Text => Category::Shape,
             Square | Ellipse | Triangle | PredefinedProcess | Document | InternalStorage | Cube | Step | Trapezoid | Tape | Note | Card | Callout | StickFigure | DataStorage | Delay | Display | ManualInput | OffPage | BlockArrow | DoubleArrow | And | Or => Category::Shape,
         }
@@ -740,43 +650,42 @@ impl ShapeKind {
 
     pub fn shape(self) -> Shape {
         match self {
-            // Motivation: the people are round, the intentions are boxes, the rules are
-            // slanted — a requirement leans on you.
-            Stakeholder | Driver => Shape::Ellipse,
-            Assessment | Goal | Outcome => Shape::RoundedRectangle,
-            Principle => Shape::Rectangle,
-            Requirement | Constraint => Shape::Parallelogram,
-            // Strategy: a capability is a hexagon (it has facets), a value stream leans the
-            // way it flows.
-            Resource => Shape::Rectangle,
-            Capability => Shape::Hexagon,
-            ValueStream => Shape::Parallelogram,
-            CourseOfAction => Shape::RoundedRectangle,
-            // The core stack: structure is square, behaviour is rounded, an actor is round, an
-            // event is a diamond, data is a cylinder, a network is a cloud.
-            BusinessActor => Shape::Ellipse,
-            BusinessRole | BusinessInterface | ApplicationInterface | TechnologyInterface => {
-                Shape::RoundedRectangle
-            }
-            BusinessProcess | BusinessFunction | BusinessService | ApplicationFunction
-            | ApplicationProcess | ApplicationService | TechnologyFunction | TechnologyProcess
-            | TechnologyService => Shape::RoundedRectangle,
-            BusinessEvent | ApplicationEvent | ImplementationEvent => Shape::Diamond,
-            BusinessObject | Artifact | Deliverable => Shape::Rectangle,
-            DataObject => Shape::Cylinder,
-            ApplicationComponent | Node | Device | SystemSoftware => Shape::Rectangle,
-            CommunicationNetwork => Shape::Cloud,
-            WorkPackage => Shape::RoundedRectangle,
-            Plateau => Shape::Rectangle,
-            Gap => Shape::Parallelogram,
+            // Data: an entity is the ruled box every entity-relationship diagram draws.
+            Entity => Shape::Rectangle,
+            // Infrastructure: the outline is the hardware. A node is a plain box — it is the
+            // commonest thing on the layer, and the one the others are told apart from — a
+            // database the cylinder everyone already reads as one, a gateway has facets
+            // because traffic comes at it from several sides, and somebody else's network is
+            // a cloud.
+            Node => Shape::Rectangle,
+            Database => Shape::Cylinder,
+            Storage => Shape::DataStorage,
+            Gateway => Shape::Hexagon,
+            External => Shape::Cloud,
+            // Ontology: types are boxes, an action is a step, the small definitions are cards.
             ObjectType | Interface => Shape::Rectangle,
             ActionType => Shape::Step,
             Function => Shape::RoundedRectangle,
             SharedProperty => Shape::Card,
             ValueType => Shape::Note,
-            Datasource => Shape::Cylinder,
-            ObjectTypeGroup => Shape::Dashed,
-            Grouping | Location => Shape::Dashed,
+            // Application: a service is square because it is structure, its API rounded
+            // because it is a promise; a topic leans the way its messages travel; software
+            // that is not yours has the double sides of "defined elsewhere".
+            Service => Shape::Rectangle,
+            // A microservice is the hexagon it is usually drawn as; a micro UI is a screen.
+            Microservice => Shape::Hexagon,
+            MicroUi => Shape::Display,
+            Api => Shape::RoundedRectangle,
+            Topic => Shape::Parallelogram,
+            ExternalSystem => Shape::PredefinedProcess,
+            // Business: a process is a chevron, as in every value chain; a task is rounded,
+            // an event round, a decision a diamond — the flowchart everyone can read.
+            Process => Shape::Step,
+            Task => Shape::RoundedRectangle,
+            Event => Shape::Ellipse,
+            Decision => Shape::Diamond,
+            // Every box around things is dashed and open, on every layer.
+            Schema | Network | ObjectTypeGroup | System | Role | Grouping => Shape::Dashed,
             // The plain shapes are their own outline, and nothing else.
             Box => Shape::Rectangle,
             RoundedBox => Shape::RoundedRectangle,
@@ -813,16 +722,21 @@ impl ShapeKind {
         }
     }
 
-    /// The size a fresh element is placed at, in cells. Groupings are big because they are
-    /// meant to have things inside them.
+    /// The size a fresh element is placed at, in cells. The boxes around things are big
+    /// because they are meant to have things inside them; a role is a lane, so it is wide.
     pub fn default_size(self) -> (f64, f64) {
         match self {
-            Grouping | Location => (30.0, 12.0),
-            ObjectType | Interface => (22.0, 6.0),
+            Grouping => (30.0, 12.0),
+            Schema | Network | ObjectTypeGroup | System => (36.0, 14.0),
+            Role => (60.0, 10.0),
+            Entity | ObjectType | Interface => (22.0, 6.0),
             ActionType => (20.0, 5.0),
             SharedProperty | ValueType => (16.0, 4.0),
-            Datasource => (14.0, 5.0),
-            ObjectTypeGroup => (36.0, 14.0),
+            Database | Storage => (14.0, 5.0),
+            Microservice => (18.0, 5.0),
+            External => (16.0, 7.0),
+            Event => (12.0, 5.0),
+            Decision => (14.0, 5.0),
             Circle => (12.0, 6.0),
             Cloud => (16.0, 7.0),
             Text => (14.0, 3.0),
@@ -841,20 +755,13 @@ impl ShapeKind {
             DoubleArrow => (18.0, 5.0),
             And => (12.0, 5.0),
             Or => (12.0, 5.0),
-
-            CommunicationNetwork => (16.0, 6.0),
-            DataObject => (12.0, 6.0),
-            BusinessEvent | ApplicationEvent | ImplementationEvent => (14.0, 5.0),
             _ => (16.0, 5.0),
         }
     }
 
-    pub fn is_service(self) -> bool {
-        matches!(self, BusinessService | ApplicationService | TechnologyService)
-    }
-
-    /// A box drawn around other elements — a grouping, a location, an object type group:
-    /// open, so what is inside stays legible, and moving it moves what is inside.
+    /// A box drawn around other elements — a schema, a network, a system, a role's lane, an
+    /// object type group: open, so what is inside stays legible, and moving it moves what is
+    /// inside.
     pub fn is_composite(self) -> bool {
         self.category() == Category::Composite
     }
@@ -865,68 +772,50 @@ impl ShapeKind {
         self.layer() == Layer::Sketch
     }
 
-    pub fn is_interface(self) -> bool {
-        matches!(
-            self,
-            BusinessInterface | ApplicationInterface | TechnologyInterface
-        )
+    /// The fill a shape of this kind gets when its fill is `auto`: its layer's pastel — and
+    /// nothing for a box around things, which is a boundary and must leave what is inside
+    /// it legible.
+    pub fn pastel(self) -> Option<[u8; 3]> {
+        if self.is_composite() { None } else { self.layer().pastel() }
     }
 
+    /// A note in the margin: the two plain shapes every layer offers, because a comment on a
+    /// model is not part of the model and is never out of place.
+    pub fn is_annotation(self) -> bool {
+        matches!(self, Note | Text)
+    }
     /// One line for the palette row, beside the name. What it *is*, not what it is called —
     /// typing `server` finds Node, because that is what you would have called it.
     pub fn tagline(self) -> &'static str {
         match self {
-            Stakeholder => "a person or group with an interest in the outcome",
-            Driver => "a condition that motivates change — a market, a regulation, a cost",
-            Assessment => "a finding about a driver: a SWOT line, an audit result",
-            Goal => "an intended end state, stated by a stakeholder",
-            Outcome => "a measurable result a goal has been turned into",
-            Principle => "a general rule the architecture should honour",
-            Requirement => "a statement of what must be realized",
-            Constraint => "a requirement that limits how, not what",
-            Resource => "an asset the enterprise owns — people, money, an installed base",
-            Capability => "an ability the enterprise possesses — what it can do",
-            ValueStream => "a sequence of stages that together produce value for someone",
-            CourseOfAction => "a strategy or tactic — a way of using capabilities",
-            BusinessActor => "an organisational entity that acts: a person, a department, a customer",
-            BusinessRole => "a responsibility an actor can take on",
-            BusinessInterface => "a channel through which a business service is reached",
-            BusinessProcess => "a sequence of activities that produces a business result",
-            BusinessFunction => "a grouping of behaviour by skill or resource, not by sequence",
-            BusinessEvent => "something that happens and influences business behaviour",
-            BusinessService => "a defined behaviour the organisation exposes to its environment",
-            BusinessObject => "a concept used in the business — an order, a claim, a contract",
-            ApplicationComponent => "a deployable unit of software — a system, a service, a module",
-            ApplicationInterface => "a point of access to an application: an API, a screen, a queue",
-            ApplicationFunction => "automated behaviour, grouped by what it does",
-            ApplicationProcess => "automated behaviour, in sequence",
-            ApplicationEvent => "an application state change worth reacting to",
-            ApplicationService => "automated behaviour exposed for others to use — an API's promise",
-            DataObject => "data an application holds — a table, a document, a message; a database",
-            Node => "a computing resource — a server, a virtual machine, a container host",
-            Device => "physical hardware — a laptop, a phone, a sensor",
-            SystemSoftware => "software a node runs — an OS, a runtime, a database engine",
-            TechnologyInterface => "a point of access to a node's services — a port, a protocol",
-            CommunicationNetwork => "a network linking nodes — a LAN, a VPC, the internet",
-            TechnologyFunction => "behaviour a node performs, grouped by what it does",
-            TechnologyProcess => "behaviour a node performs, in sequence — a job, a pipeline",
-            TechnologyService => "what a node offers to the layer above — storage, compute, messaging",
-            Artifact => "a physical piece of data — a binary, a file, a container image",
-            WorkPackage => "a unit of work — a project, a sprint, a migration step",
-            Deliverable => "a precisely defined result of a work package",
-            ImplementationEvent => "a milestone: a go-live, a decommission, a decision",
-            Plateau => "a stable state of the architecture at a point in time — as-is, to-be",
-            Gap => "the difference between two plateaus — what has to change",
+            Entity => "a table, or what a table is about — a customer, an order — its attributes and keys",
+            Schema => "a namespace of entities — a database schema, a subject area — a box around them",
+            Node => "a computing resource — a server, a virtual machine, a cluster, a container host",
+            Database => "a database server or managed instance — where entities are stored",
+            Storage => "object, file or block storage — a bucket, a share, a volume",
+            Gateway => "what traffic passes through — a router, a firewall, a load balancer, a VPN endpoint",
+            External => "a network that is not yours — the internet, a partner, a provider",
+            Network => "a network of your own — a subnet, a VLAN, a VPC — a box around what is on it",
             ObjectType => "the schema of an entity or event — an Airport, an Order — with its properties",
             Interface => "the shape object types share — abstract, implemented, extended",
             ActionType => "a set of edits made at once — parameters in, create / modify / delete rules out",
             Function => "code-based logic with inputs and an output — what a function-backed action calls",
             SharedProperty => "one property definition used on many object types",
             ValueType => "a field type with meaning and constraints — an Email, a PercentOfCapacity",
-            Datasource => "the dataset or model an object type is backed by",
             ObjectTypeGroup => "a label that groups object types — a box around them",
-            Grouping => "a box around related elements, of any kind — a domain, a system boundary",
-            Location => "a place — a data centre, a region, an office",
+            Service => "a deployable unit of software — an application, a back end, a job",
+            Microservice => "a small service that owns one capability and is deployed on its own",
+            MicroUi => "a piece of the user interface, built and deployed on its own — a micro front end",
+            Api => "what a service offers to callers — a REST API, a gRPC service, a GraphQL endpoint",
+            Topic => "where events and messages wait — a topic, a queue, a stream",
+            ExternalSystem => "software that is not yours — a SaaS product, a partner's system",
+            System => "a boundary around the services of one system — a box around them",
+            Process => "work with a beginning, an end and a result — order to cash, onboarding",
+            Task => "one step of a process — a unit of work somebody or something does",
+            Event => "something that happens, which starts work or is raised by it — an order arrives",
+            Decision => "a point where the work goes one way or another — approved, or not",
+            Role => "who does the work — a lane; the tasks drawn inside it are that role's",
+            Grouping => "a box around plain shapes — a region of a sketch, a theme on a whiteboard",
             Box => "a plain rectangle — a box that means whatever you write in it",
             RoundedBox => "a plain rounded rectangle",
             Circle => "a plain ellipse — a circle, a node in a sketch",
@@ -966,62 +855,39 @@ impl ShapeKind {
     /// make with it.
     pub fn summary(self) -> &'static str {
         match self {
-            Stakeholder => "Someone with a stake. Stakeholders have concerns, which become drivers; they do not have goals directly — the goal is what you write down once you know what they care about.",
-            Driver => "Why change is wanted at all. Internal (cost, quality) or external (a regulation, a competitor). Assess a driver to find out what it actually means for you.",
-            Assessment => "The result of looking at a driver: a strength, a weakness, an opportunity, a threat. An assessment influences goals; it does not become one.",
-            Goal => "A high-level statement of intent. \"Halve time-to-market.\" Goals are refined into outcomes, and realized by the rest of the architecture.",
-            Outcome => "A goal made measurable: \"releases ship weekly by Q3\". The thing you can point at afterwards and say whether it happened.",
-            Principle => "A rule that guides design without prescribing it: \"buy before build\". Principles are realized by requirements that make them concrete.",
-            Requirement => "What the architecture must do. Realized by any core element — a service, a component, a node — which is how you trace a box on a diagram back to the reason it exists.",
-            Constraint => "A requirement about the how: a budget, a mandated platform, a deadline. The same shape as a requirement, deliberately, because it is one.",
-            Resource => "What the enterprise has: staff, funding, an installed base, a brand. Resources are assigned to capabilities — they are what a capability is built from.",
-            Capability => "What the enterprise can do, regardless of how: \"customer onboarding\", \"fraud detection\". Realized by the business and application behaviour that actually does it. Capabilities compose into capability maps.",
-            ValueStream => "The stages by which value reaches a customer, in order. Each stage is served by capabilities. Not a process — coarser, and about value rather than activity.",
-            CourseOfAction => "A way of using capabilities to reach a goal: a strategy, a tactic. Realizes goals and outcomes; influences other courses of action.",
-            BusinessActor => "Who does the work: a person, a team, a partner organisation, a customer. An actor is assigned to the roles it plays.",
-            BusinessRole => "A responsibility, separate from whoever holds it today: \"approver\", \"account manager\". Roles are assigned to processes and functions, so the process does not change when the person does.",
-            BusinessInterface => "Where a business service is reached: a counter, a phone line, a web shop. Assigned to the roles that staff it; serves whoever comes through it.",
-            BusinessProcess => "Activities in sequence, producing a defined result. Processes are triggered by events, realize services, and access business objects. Roles are assigned to them.",
-            BusinessFunction => "Behaviour grouped by skill or resource rather than by sequence: \"claims handling\" as a department does it, not as a workflow. Composes processes.",
-            BusinessEvent => "Something that happens: an order arrives, a deadline passes. Events trigger processes and are triggered by them.",
-            BusinessService => "What the business offers, seen from outside: \"account opening\". Realized by a process; serves actors, roles and other processes. The unit of value the layer above sees.",
-            BusinessObject => "A thing the business talks about: an order, a policy, an invoice. Realized by a data object in the application layer. Accessed by processes.",
-            ApplicationComponent => "A unit of software that can be deployed and replaced as one: a system, a microservice, a library. Realizes application services, is assigned to functions, accesses data. This is the box most solution diagrams are made of.",
-            ApplicationInterface => "How a component is reached: a REST API, a screen, a message queue. Assigned to the component that exposes it; serves the components and processes that use it.",
-            ApplicationFunction => "What a component does, by kind: \"validate order\", \"render invoice\". Assigned to a component; realizes an application service.",
-            ApplicationProcess => "What a component does, in sequence: a batch job, a saga. Triggered by events; realizes a service.",
-            ApplicationEvent => "A state change in an application worth telling somebody about: \"order placed\". Triggers processes and functions. What an event bus carries.",
-            ApplicationService => "Behaviour a component exposes for others to use — an API's promise, not its endpoint. Realized by a component or function; serves business processes and other components. The seam between application and business.",
-            DataObject => "Data an application holds and other applications want: a table, a document, a message body. Realizes a business object; accessed by functions and processes. Draw a database as one of these.",
-            Node => "Something that computes: a physical server, a VM, a cluster, a container host. Nodes host system software and artifacts, and compose devices and networks into a technology landscape.",
-            Device => "Physical hardware: a laptop, a phone, a sensor, a rack. A device is a node you can touch. Assigned to the system software it runs.",
-            SystemSoftware => "Software that other software runs on: an operating system, a JVM, a database engine, a message broker. Assigned to a node; realizes application components.",
-            TechnologyInterface => "Where a node's services are reached: a port, a protocol endpoint. Assigned to the node; serves the nodes and components that use it.",
-            CommunicationNetwork => "The links between nodes: a LAN, a VPC, a VPN, the public internet. Associated with the nodes it connects.",
-            TechnologyFunction => "What a node does, by kind: \"store\", \"route\", \"encrypt\". Assigned to a node; realizes a technology service.",
-            TechnologyProcess => "What a node does, in sequence: a backup job, a deployment pipeline. Triggered by events; realizes a service.",
-            TechnologyService => "What infrastructure offers upward: storage, messaging, compute, identity. Realized by nodes and their functions; serves application components. The seam between technology and application.",
-            Artifact => "A file: a binary, a container image, a configuration, a data dump. Assigned to the node it is deployed on; realizes an application component or a data object.",
-            WorkPackage => "A unit of work with a start and an end: a project, an epic, a migration wave. Triggers other work packages; realizes deliverables. Roles and resources are assigned to it.",
-            Deliverable => "A precisely defined thing a work package produces: a document, a deployed system. Realizes plateaus and other core elements.",
-            ImplementationEvent => "A milestone: go-live, decommission, a decision point. Triggers work packages.",
-            Plateau => "The architecture at a moment: as-is, transition, to-be. A plateau aggregates the elements that exist in that state. Gaps sit between plateaus.",
-            Gap => "What differs between two plateaus — what has to be built, moved or retired. Associated with the plateaus on either side.",
-            ObjectType => "The schema definition of a real-world entity or event; an object is one instance, an object set many. Carries its properties — one the primary key, one the title — its API name and status. Joined to other object types by link types, implements interfaces, is edited by action types, is backed by a datasource.",
+            Entity => "The box of an entity-relationship diagram: a thing the enterprise keeps records of, and the table that keeps them. Its rows are its attributes — each with a type, one or more of them the primary key, some of them foreign keys. Entities are joined by relationships, whose ends say how many. An entity refers to the database or storage it lives in on the infrastructure layer; it is never joined to it by a line.",
+            Schema => "A namespace: a database schema, a subject area, a bounded context's tables. A dashed box — the entities inside it belong to it and move with it. It takes no lines of its own: a relationship joins two entities, wherever they are.",
+            Node => "Something that computes: a physical server, a VM, a cluster, a container host. Joined to the rest of the infrastructure by network links, which say how much can pass, and by routes, which say what traffic is allowed. Services on the application layer refer to the nodes they run on.",
+            Database => "A database server or a managed instance — the engine, not the tables. The entities stored in it are on the data layer and refer to it, which is how two entities that relate to each other can be seen to live in one place, or in two. Traffic is routed to a database; it does not start any.",
+            Storage => "Somewhere bytes are kept that is not a database: an object store, a file share, a block volume. Entities that are files or extracts refer to it. Like a database, it answers traffic rather than starting it.",
+            Gateway => "A device or service that traffic passes through and that decides what gets through: a router, a firewall, a load balancer, a VPN endpoint, a NAT. Draw one wherever two networks meet — a route that crosses a boundary without a gateway on it is a hole or an omission.",
+            External => "A network you do not run: the public internet, a partner's network, a cloud provider's backbone. A cloud, because what is inside it is not yours to draw. It is where routes from outside begin and where routes to third parties end.",
+            Network => "A network of your own — a subnet, a VLAN, a VPC, a site's LAN. A dashed box: what is drawn inside it is on that network and moves with it. Network links between two networks say how they are joined and how much the join can carry.",
+            ObjectType => "The schema definition of a real-world entity or event; an object is one instance, an object set many. Carries its properties — one the primary key, one the title — its API name and status. Joined to other object types by link types, implements interfaces, is edited by action types. It refers to the entity on the data layer that backs it.",
             Interface => "An Ontology type that describes the shape of an object type and its capabilities. Abstract: never backed by data, never instantiated directly. Object types implement it, mapping their properties to its; a child interface extends it. An action may act on everything that implements it.",
             ActionType => "The schema definition of a set of changes a user makes at once: parameters in, rules out — create, modify or delete objects, create or delete links, on an object type or on everything implementing an interface — with submission criteria and side effects. Drawn as a node of its own, joined by its verbs to the types it touches.",
             Function => "Code-based logic with input parameters and an output. A function rule lets an action's edits be computed rather than declared: the action calls the function.",
             SharedProperty => "A property defined once and used on many object types, so a field means the same thing everywhere it appears. An object type's property row marks it; draw the shape when the sharing itself is the point.",
             ValueType => "A semantic wrapper around a field type — its base type, plus constraints (a pattern, a range, allowed values) and meaning. A property adopts it and inherits its rules.",
-            Datasource => "The dataset or model that backs an object type — where its objects come from. Drawn when the picture is about lineage rather than shape.",
             ObjectTypeGroup => "A label that categorizes object types. A dashed box: the object types inside it belong to the group, and move with it.",
-            Grouping => "A boundary drawn around related elements, of any kind: a system boundary, a domain, a bounded context. Elements inside it move with it. Aggregates whatever it contains.",
-            Location => "A place: a data centre, a cloud region, an office. Aggregates the actors and nodes that are there.",
-            Box => "A rectangle and nothing more. Use it for the parts of a picture the ontology has no word for — a legend, a system you have not classified yet, a thing from another notation. The rules leave plain shapes alone: a line between two of them is an association, an arrow is a flow, and nothing is ever refused.",
+            Microservice => "A service small enough to own one capability and nothing else — orders, pricing, notifications — deployed, scaled and replaced on its own, with its own data. It does everything a service does: it makes requests, publishes and subscribes to topics, holds streams open; and it refers to the node it runs on, the database it uses, the entities it reads and writes. Drawn as a hexagon, the way microservices usually are, so a diagram shows at a glance which boxes are the small ones. If two of them cannot be deployed apart, they are one service.",
+            MicroUi => "A piece of the user interface that is built and deployed on its own and composed with others into what the person sees: a micro front end — the basket, the search box, an admin panel. It is where requests begin: it calls APIs and services, holds streams open for live updates, and loads other micro UIs; nothing calls it. It does not publish to a topic or read an entity itself — the service behind it does. It refers to the node or storage it is served from and to the object types and actions it uses, and on the business layer a task refers to the micro UI it is done in.",
+            Service => "A unit of software that is deployed, scaled and replaced as one: an application, a back end, a scheduled job. It makes requests, publishes and subscribes to topics, and holds streams open. A service refers to the node it runs on, the entities it reads and writes, and the object types it uses — none of which it is joined to by a line.",
+            Api => "The promise a service makes to its callers, separate from the service that keeps it: a REST API, a gRPC service, a GraphQL endpoint. Callers request the API; the API's own request to a service says which service is behind it. Draw one when the contract matters — when it is versioned, shared, or fronted by a gateway — and leave it out when a service simply calls another.",
+            Topic => "Where messages wait between the service that sends them and the services that want them: a topic, a queue, an event stream. Services publish to it and subscribe to it, and that indirection is the point — the publisher does not know who is listening. A request to a topic is a diagram that has drawn an event as a call.",
+            ExternalSystem => "Software you depend on and do not run: a SaaS product, a payment provider, a partner's system. It is requested like any service and may call back, but nothing inside it is yours to draw.",
+            System => "A boundary around the services, APIs and topics that together are one system — what the business calls by a single name. A dashed box: what is inside moves with it. It makes no calls itself; the services inside it do.",
+            Process => "Work that starts, ends and produces a result somebody wants: order to cash, employee onboarding. Drawn as a chevron so a row of them reads as a value chain. A process is started by an event or by another process, and its insides are tasks in sequence. It refers to the services that support it and the object types it is about.",
+            Task => "One step of a process: something a person or a system does, small enough to be done in one go. Tasks follow one another in sequence. A task refers to the service or API that supports it, or to the action type that carries it out — which is where the business layer meets the software, by reference rather than by line.",
+            Event => "Something that happens and matters: an order arrives, a payment fails, a deadline passes. An event triggers a process or a task, and work triggers an event when it raises one. It is not a step and takes no time — if it does, it is a task.",
+            Decision => "Where the work divides: approved or rejected, in stock or not. A diamond, with one sequence in and one out for each answer — label the outgoing lines with the answers. A decision that has only one way out is a task.",
+            Role => "Who does the work, separate from whoever holds the job today: an approver, an account manager, a system acting on its own. A lane: a dashed box, wide, and the tasks drawn inside it are that role's. It takes no lines — the lines join the work, and the lane says whose it is.",
+            Grouping => "A dashed box drawn around plain shapes on a freeform diagram. The shapes inside it move with it. On a layer of the architecture the box has a name of its own — a schema, a network, a system, a role — because there a boundary says what kind of boundary it is.",
+            Box => "A rectangle and nothing more. Use it for the parts of a picture the ontology has no word for — a legend, a system you have not classified yet, a thing from another notation. The rules leave plain shapes alone: a line between two of them is a plain link whose look is yours, and nothing is ever refused.",
             RoundedBox => "A rounded rectangle and nothing more. Softer than a box; means whatever its label says.",
             Circle => "An ellipse and nothing more. A node in a sketch, a state, a bubble.",
             Diamond => "A diamond and nothing more. A decision in a flowchart, a junction, a gate.",
-            Cylinder => "A cylinder and nothing more. The universal database glyph, without claiming it is a Data Object — use one of those when it is.",
+            Cylinder => "A cylinder and nothing more. The universal database glyph, without claiming it is a Database — use one of those, on the infrastructure layer, when it is.",
             Cloud => "A cloud and nothing more. The internet, a third party, somewhere off the diagram.",
             Parallelogram => "A parallelogram and nothing more. A flowchart's input or output.",
             Hexagon => "A hexagon and nothing more.",
@@ -1029,17 +895,17 @@ impl ShapeKind {
             Square => "A square: a rectangle that is as tall as it is wide, in cells that are twice as tall as they are wide, so it looks square.",
             Ellipse => "An ellipse. Circle is the same shape at the proportions of a circle.",
             Triangle => "A triangle, point up. A warning, a delta, a direction.",
-            PredefinedProcess => "The flowchart's predefined process: a rectangle with a second line down each side, meaning a step defined elsewhere. Not the architecture's Business Process, which has a kind and rules; this is a picture.",
+            PredefinedProcess => "The flowchart's predefined process: a rectangle with a second line down each side, meaning a step defined elsewhere. Not the business layer's Process, which has a kind and rules; this is a picture.",
             Document => "The flowchart's document: a page with a wavy foot.",
             InternalStorage => "The flowchart's internal storage: a rectangle with a line across the top and one down the left.",
             Cube => "A cube: a rectangle with its top and right faces showing. A server, a package, anything solid.",
-            Step => "A step: a rectangle with a point on the right and a notch on the left, so a row of them reads as a sequence.",
+            Step => "A step: a rectangle with a point on the right and a notch on the left, so a row of them reads as a sequence. A picture of one — the business layer has Process and Task for the real thing.",
             Trapezoid => "A trapezoid, narrower at the top. The flowchart's manual operation.",
             Tape => "The flowchart's tape: a rectangle with a wave along the top and the bottom.",
             Note => "A note: a rectangle with its top-right corner folded. A comment on the diagram, pointed at what it is about with a link.",
             Card => "A card: a rectangle with its top-left corner cut. The flowchart's punched card, a ticket, a record.",
             Callout => "A callout: a rectangle with a pointer at the bottom. What someone says about what it points at.",
-            StickFigure => "A stick figure: a head, arms and legs. A person, a user, a role — as a picture. The architecture's Business Actor is the typed kind.",
+            StickFigure => "A stick figure: a head, arms and legs. A person, a user, a role — as a picture. The business layer's Role is the typed kind.",
             DataStorage => "The flowchart's data storage: a rectangle whose left side curves in and whose right side curves out.",
             Delay => "The flowchart's delay: a rectangle rounded on the right. A wait.",
             Display => "The flowchart's display: pointed on the left, rounded on the right. A screen, an output someone sees.",
@@ -1056,19 +922,26 @@ impl ShapeKind {
 // ─── relations ──────────────────────────────────────────────────────────────
 
 /// Every way two elements can be joined.
+///
+/// Each layer has its own lines, and a line of one layer means nothing on another: a
+/// relationship has a cardinality, a network link a bandwidth, a request a protocol, and
+/// none of those is a property of the others. That is why the layers do not connect.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum RelationKind {
-    Composition,
-    Aggregation,
-    Assignment,
-    Realization,
-    Serving,
-    Access,
-    Influence,
-    Triggering,
-    Flow,
-    Specialization,
+    // ── the data layer: relationships ───────────────────────────────────────────
+    /// The child cannot be identified without the parent: the parent's key is part of the
+    /// child's own. Solid, as an entity-relationship diagram draws it.
+    Identifying,
+    /// The child carries the parent's key as a foreign key but has a key of its own. Dashed.
+    NonIdentifying,
+    // ── the infrastructure layer: networking ────────────────────────────────────
+    /// Two things are joined, and this much can pass: a cable, a peering, a VPN, a subnet's
+    /// attachment. It has no direction; it has a bandwidth.
+    NetworkLink,
+    /// Traffic is allowed from here to there, on this protocol and port — a firewall rule, a
+    /// listener, a path through a gateway.
+    Routes,
     // ── the ontology layer's relations ──────────────────────────────────────────
     /// "The schema definition of a relationship between two object types"; its ends carry
     /// the cardinality — a bar for one, a crow's foot for many.
@@ -1091,16 +964,26 @@ pub enum RelationKind {
     Calls,
     /// A type uses a shared property or a value type.
     Uses,
-    /// An object type is backed by a datasource.
-    BackedBy,
-    Association,
+    // ── the application layer: calls and events ─────────────────────────────────
+    /// A call that waits for its answer: HTTP, gRPC, a query.
+    Request,
+    /// A service puts a message on a topic and does not wait.
+    Publishes,
+    /// A service takes its messages from a topic.
+    Subscribes,
+    /// A connection held open, with data moving both ways: a websocket, a gRPC stream.
+    Stream,
+    // ── the business layer: process ─────────────────────────────────────────────
+    /// The order of the work: this, then that.
+    Sequence,
+    /// What starts the work: an event starts a process, a process raises an event.
+    Trigger,
     /// A plain link: a line whose look you choose, and which means nothing to the rules.
     /// What a freeform diagram joins its shapes with, and always allowed anywhere.
     Link,
 }
 
 use RelationKind::*;
-
 /// How a relation is drawn: the line, the two ends, how thick, and in what colour.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Notation {
@@ -1521,10 +1404,21 @@ pub enum End {
     Bar,
     /// A ring — "zero", optional.
     Circle,
+    // The four ends of crow's-foot notation, each two marks: how many at most, nearest the
+    // entity, and how few, behind it. An end *is* the cardinality — there is no separate
+    // field for it to disagree with.
+    /// Two bars — exactly one.
+    ExactlyOne,
+    /// A ring and a bar — zero or one.
+    ZeroOrOne,
+    /// A bar and a crow's foot — one or many.
+    OneOrMany,
+    /// A ring and a crow's foot — zero or many.
+    ZeroOrMany,
 }
 
 impl End {
-    pub const ALL: [End; 10] = [
+    pub const ALL: [End; 14] = [
         End::None,
         End::Arrow,
         End::Open,
@@ -1535,7 +1429,34 @@ impl End {
         End::Crow,
         End::Bar,
         End::Circle,
+        End::ExactlyOne,
+        End::ZeroOrOne,
+        End::OneOrMany,
+        End::ZeroOrMany,
     ];
+
+    /// A crow's-foot end taken apart: the mark at the tip, nearest the entity, and the mark
+    /// behind it. `None` for an end that is one mark. Every renderer draws a compound end by
+    /// drawing these two, so what "zero or many" looks like is decided here and nowhere else.
+    pub fn compound(self) -> Option<(End, End)> {
+        match self {
+            End::ExactlyOne => Some((End::Bar, End::Bar)),
+            End::ZeroOrOne => Some((End::Bar, End::Circle)),
+            End::OneOrMany => Some((End::Crow, End::Bar)),
+            End::ZeroOrMany => Some((End::Crow, End::Circle)),
+            _ => None,
+        }
+    }
+
+    /// Whether this end says "many" — a crow's foot, alone or with a minimum behind it.
+    pub fn is_many(self) -> bool {
+        matches!(self, End::Crow | End::OneOrMany | End::ZeroOrMany)
+    }
+
+    /// Every end by name, for the message that says what an end can be.
+    pub fn names() -> String {
+        End::ALL.iter().map(|e| e.name()).collect::<Vec<_>>().join(", ")
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -1549,6 +1470,10 @@ impl End {
             End::Crow => "crow",
             End::Bar => "bar",
             End::Circle => "circle",
+            End::ExactlyOne => "exactly-one",
+            End::ZeroOrOne => "zero-or-one",
+            End::OneOrMany => "one-or-many",
+            End::ZeroOrMany => "zero-or-many",
         }
     }
 
@@ -1565,6 +1490,10 @@ impl End {
             End::Crow => "a crow's foot (many)",
             End::Bar => "a bar (one)",
             End::Circle => "a ring (zero, optional)",
+            End::ExactlyOne => "two bars (exactly one)",
+            End::ZeroOrOne => "a ring and a bar (zero or one)",
+            End::OneOrMany => "a bar and a crow's foot (one or many)",
+            End::ZeroOrMany => "a ring and a crow's foot (zero or many)",
         }
     }
 
@@ -1584,66 +1513,71 @@ impl End {
 
 impl RelationKind {
     /// Picker order, family by family ([`Family::ALL`]'s order, which a test holds it to):
-    /// structural, dependency, dynamic, the ontology's schema and its action rules, and last
-    /// the others — specialization, then association, which says the least, and the plain
-    /// link, which says nothing at all. Association and link must stay last: the picker's
-    /// default is the first allowed row, and that has to be the most specific one.
-    pub const ALL: [RelationKind; 23] = [
-        Composition,
-        Aggregation,
-        Assignment,
-        Realization,
-        Serving,
-        Access,
-        Influence,
-        Triggering,
-        Flow,
+    /// each layer's lines in the order of the layers, and last the plain link, which says
+    /// nothing at all. The link must stay last: the picker's default is the first allowed
+    /// row, and that has to be the most specific one.
+    pub const ALL: [RelationKind; 21] = [
+        Identifying,
+        NonIdentifying,
+        NetworkLink,
+        Routes,
         LinkType,
         Implements,
         Extends,
         Uses,
-        BackedBy,
         Creates,
         Modifies,
         Deletes,
         Links,
         Unlinks,
         Calls,
-        Specialization,
-        Association,
+        Request,
+        Publishes,
+        Subscribes,
+        Stream,
+        Sequence,
+        Trigger,
         Link,
     ];
 
     /// Which family of relation this is — how the picker and the palette group them.
     pub fn family(self) -> Family {
         match self {
-            Composition | Aggregation | Assignment | Realization => Family::Structural,
-            Serving | Access | Influence => Family::Dependency,
-            Triggering | Flow => Family::Dynamic,
-            LinkType | Implements | Extends | Uses | BackedBy => Family::Schema,
+            Identifying | NonIdentifying => Family::Relationships,
+            NetworkLink | Routes => Family::Networking,
+            LinkType | Implements | Extends | Uses => Family::Schema,
             Creates | Modifies | Deletes | Links | Unlinks | Calls => Family::Rules,
-            Specialization | Association | Link => Family::Other,
+            Request | Publishes | Subscribes | Stream => Family::Messaging,
+            Sequence | Trigger => Family::Process,
+            Link => Family::Other,
         }
     }
 
-    /// Whether this relation says anything in particular. Association and the plain link
-    /// are allowed everywhere, which is exactly why neither is ever a suggestion.
+    /// The layer whose line this is. The plain link belongs to none, which is why it is
+    /// allowed on all of them.
+    pub fn layer(self) -> Option<Layer> {
+        match self.family() {
+            Family::Relationships => Some(Layer::Data),
+            Family::Networking => Some(Layer::Infrastructure),
+            Family::Schema | Family::Rules => Some(Layer::Ontology),
+            Family::Messaging => Some(Layer::Application),
+            Family::Process => Some(Layer::Business),
+            Family::Other => None,
+        }
+    }
+
+    /// Whether this relation says anything in particular. The plain link is allowed
+    /// everywhere, which is exactly why it is never a suggestion.
     pub fn is_specific(self) -> bool {
-        !matches!(self, Association | Link)
+        self != Link
     }
 
     pub fn name(self) -> &'static str {
         match self {
-            Composition => "composition",
-            Aggregation => "aggregation",
-            Assignment => "assignment",
-            Realization => "realization",
-            Serving => "serving",
-            Access => "access",
-            Influence => "influence",
-            Triggering => "triggering",
-            Flow => "flow",
-            Specialization => "specialization",
+            Identifying => "identifying",
+            NonIdentifying => "non-identifying",
+            NetworkLink => "network-link",
+            Routes => "route",
             LinkType => "link-type",
             Implements => "implements",
             Extends => "extends",
@@ -1654,30 +1588,23 @@ impl RelationKind {
             Unlinks => "unlinks",
             Calls => "calls",
             Uses => "uses",
-            BackedBy => "backed-by",
-            Association => "association",
+            Request => "request",
+            Publishes => "publishes",
+            Subscribes => "subscribes",
+            Stream => "stream",
+            Sequence => "sequence",
+            Trigger => "trigger",
             Link => "link",
         }
     }
 
-    /// The relations of the ontology layer, which mean nothing to the architecture.
-    pub fn is_ontology(self) -> bool {
-        matches!(self, LinkType | Implements | Extends | Creates | Modifies | Deletes | Links | Unlinks | Calls | Uses | BackedBy)
-    }
-
-    /// The verb, for reading a relation aloud: "A *is composed of* B".
+    /// The verb, for reading a relation aloud: "A *is the parent of* B".
     pub fn verb(self) -> &'static str {
         match self {
-            Composition => "is composed of",
-            Aggregation => "aggregates",
-            Assignment => "is assigned to",
-            Realization => "realizes",
-            Serving => "serves",
-            Access => "accesses",
-            Influence => "influences",
-            Triggering => "triggers",
-            Flow => "flows to",
-            Specialization => "specializes",
+            Identifying => "identifies",
+            NonIdentifying => "is referenced by",
+            NetworkLink => "is networked with",
+            Routes => "routes to",
             LinkType => "is linked to",
             Implements => "implements",
             Extends => "extends",
@@ -1688,8 +1615,12 @@ impl RelationKind {
             Unlinks => "unlinks",
             Calls => "calls",
             Uses => "uses",
-            BackedBy => "is backed by",
-            Association => "is associated with",
+            Request => "requests",
+            Publishes => "publishes to",
+            Subscribes => "subscribes to",
+            Stream => "streams with",
+            Sequence => "is followed by",
+            Trigger => "triggers",
             Link => "is linked to",
         }
     }
@@ -1709,16 +1640,10 @@ impl RelationKind {
 
     pub fn tagline(self) -> &'static str {
         match self {
-            Composition => "the whole owns the part — the part cannot exist without it",
-            Aggregation => "the whole groups the part — the part can exist on its own",
-            Assignment => "the structure that performs this behaviour, or hosts this thing",
-            Realization => "the concrete thing that makes an abstract one real",
-            Serving => "this provides something the other uses",
-            Access => "behaviour reading or writing a passive object",
-            Influence => "one motivation element affecting another, for better or worse",
-            Triggering => "this happening causes that to start",
-            Flow => "something — information, goods, money — passes from this to that",
-            Specialization => "this is a particular kind of that",
+            Identifying => "parent to child — the child's key includes the parent's",
+            NonIdentifying => "parent to child — the child holds the parent's key as a foreign key",
+            NetworkLink => "these two are joined, and this much can pass — no direction, a bandwidth",
+            Routes => "traffic is allowed from this to that, on a protocol and port",
             LinkType => "a link type between two object types — the ends say one or many",
             Implements => "this object type conforms to that interface",
             Extends => "a child interface inheriting its parent's properties",
@@ -1729,26 +1654,24 @@ impl RelationKind {
             Unlinks => "this action's rule deletes links on that type",
             Calls => "this action is backed by that function",
             Uses => "this type uses that shared property or value type",
-            BackedBy => "this object type's objects come from that datasource",
-            Association => "related, in a way none of the others says",
+            Request => "a call that waits for its answer — HTTP, gRPC, a query",
+            Publishes => "this service puts messages on that topic, and does not wait",
+            Subscribes => "this service takes its messages from that topic",
+            Stream => "a connection held open, both ways — a websocket, a gRPC stream",
+            Sequence => "the order of the work — this, then that",
+            Trigger => "what starts the work — an event starts a process, work raises an event",
             Link => "a plain line — its look is yours to set, and it means nothing to the rules",
         }
     }
 
     pub fn summary(self) -> &'static str {
         match self {
-            Composition => "Part-of, strongly: a process is composed of its sub-processes; a component of its modules. Delete the whole and the parts go with it. Both ends must be the same sort of thing on the same layer — a component is never composed of a process.",
-            Aggregation => "Part-of, loosely: a plateau aggregates the elements in that state; a grouping aggregates whatever is drawn inside it. The part outlives the whole. Same layer and category, except that a composite may aggregate anything.",
-            Assignment => "Who does it, or where it runs. An actor is assigned to a role, a role to a process, a component to a function, an artifact to the node it is deployed on. Drawn from the structure to the behaviour it performs — read it as \"is responsible for\".",
-            Realization => "How the abstract becomes concrete, and how a lower layer makes a higher one true. A process realizes a service; a component realizes an application service; system software realizes a component; a data object realizes a business object; any core element realizes a requirement. Points from the concrete to the abstract.",
-            Serving => "Use without ownership. A service serves the processes that call it; an interface serves whoever reaches it; the application layer serves the business layer. Points from the provider to the user.",
-            Access => "Behaviour touching data: a process accesses a business object, a function accesses a data object, a technology process accesses an artifact. Points from the behaviour to the object.",
-            Influence => "Between reasons: an assessment influences a goal, a driver influences a stakeholder's concern, one requirement makes another harder. Motivation only.",
-            Triggering => "Causation in time: an event triggers a process, one process triggers the next. Same layer, behaviour to behaviour. The arrow is the order things happen in.",
-            Flow => "Something transferred: an order flows from one process to the next, data flows from one component to another. Like triggering, but the point is what moves rather than what starts.",
-            Specialization => "Is-a: \"gold customer\" specializes \"customer\". Only between two elements of the same kind.",
+            Identifying => "A relationship in which the child cannot be told apart without its parent: an order line is line 3 *of order 1017*, so the order's key is part of the line's own. Drawn solid, from the parent to the child. The ends are the cardinality, in crow's-foot notation — the mark nearest the entity says how many at most, a bar for one and a crow's foot for many; the mark behind it says how few, a bar for one and a ring for none. Exactly one parent to zero or many children by default; change an end on the sheet (c) to change the answer. Between two entities.",
+            NonIdentifying => "A relationship in which the child has an identity of its own and merely points at the parent: an order has a customer, and is still order 1017 without one. The parent's key is a foreign key on the child, not part of its primary key. Drawn dashed, from the parent to the child, with the cardinality at each end — make the parent's end zero-or-one when the foreign key may be empty. Between two entities. If you are unsure which of the two a relationship is, it is this one.",
+            NetworkLink => "Connectivity: two pieces of infrastructure are joined and traffic can physically or logically pass — a cable, a peering, a VPN tunnel, an attachment to a subnet. It has no direction and no arrowhead. What it carries is a bandwidth, and a link without one says that two things are joined but not how much can pass — which is the question the layer is there to answer.",
+            Routes => "Permission and direction: traffic may go from this to that, on this protocol and port. A firewall rule, a load balancer's listener, a path through a gateway. Drawn dashed with an arrow, from where the traffic starts. A database or a storage service is routed to, never from — it answers. Where a network link says traffic *can* pass, a route says which traffic *may*.",
             LinkType => "The schema definition of a relationship between two object types; a link is one instance. The ends are the cardinality, the way an entity-relationship diagram says it: a bar is one, a crow's foot is many — one-to-many by default, crow to crow for many-to-many (one-to-one is not offered). The centre label is the link type's name; the tail and head labels are the API name on each side. Between object types, or an interface as a link constraint.",
-            Implements => "An object type conforms to an interface, mapping its properties to the interface's. Drawn from the object type to the interface, dashed, with a hollow head — realization's look, which is what it is.",
+            Implements => "An object type conforms to an interface, mapping its properties to the interface's. Drawn from the object type to the interface, dashed, with a hollow head.",
             Extends => "A child interface inherits its parent's properties and constraints. Interface to interface, solid, hollow head.",
             Creates => "An action type's create rule: the action makes objects of this type from its parameters. From the action to the type, dotted.",
             Modifies => "An action type's modify rule: the action changes property values on objects of this type. From the action to the type, dotted.",
@@ -1757,9 +1680,13 @@ impl RelationKind {
             Unlinks => "An action type's delete-link rule. Draw one to each end of the link type it removes.",
             Calls => "A function-backed action: its edits are computed by the function rather than declared as rules. From the action to the function.",
             Uses => "A type uses a shared property or a value type. An object type's property row already marks the sharing; draw the line when the shared definition itself is on the diagram and the sharing is the point.",
-            BackedBy => "An object type's objects come from a datasource — a dataset or a model. Drawn when the picture is about lineage.",
-            Association => "The relation for when none of the others is right. Always allowed, and therefore says the least — reach for it last.",
-            Link => "A line and nothing more, the way a general-purpose diagram tool draws one. What a freeform diagram joins its shapes with. Its look is configured on the link itself — the line solid, dashed or dotted, and either end nothing, an arrow, a triangle, a diamond, a dot, or an entity-relationship crow's foot, bar or ring. Always allowed, anywhere.",
+            Request => "A synchronous call: the caller asks and waits for the answer. HTTP, gRPC, a database-style query to another service. From the caller to what it calls — a service, an API, an external system. An API's own request to a service says which service stands behind it. Say the protocol, and the method and path where there is one. If the caller does not wait, it is not a request: publish to a topic.",
+            Publishes => "A service puts a message — an event, a command — on a topic and carries on. From the service to the topic, dashed. The publisher does not know who is listening, which is the whole reason for the topic: draw the consumers as subscribers of the topic, not as targets of the publisher.",
+            Subscribes => "A service takes its messages from a topic. From the service to the topic it listens to, dotted — the arrow is the dependency, not the direction the messages travel. Together with publishes it is the whole of eventing: who puts messages in, and who takes them out.",
+            Stream => "A connection that stays open with data moving in both directions: a websocket, a gRPC stream, a replication channel. Between two services, APIs or external systems, an arrowhead at both ends. Not a topic — nothing waits in the middle — and not a request, because nobody is waiting for one answer.",
+            Sequence => "The order work happens in: this task, then that one; this decision, then one of those. Between processes, tasks and decisions. Label a sequence leaving a decision with the answer it stands for. An event is not in sequence with anything — it triggers.",
+            Trigger => "What starts work, and what work sets off. An event triggers a process, a task or a decision; work that raises an event triggers it; and one process triggers the next when the end of the first is the start of the second. Dashed, to tell it from sequence: sequence is the path through a process, a trigger is how you get onto it.",
+            Link => "A line and nothing more, the way a general-purpose diagram tool draws one. What a freeform diagram joins its shapes with, and what joins a note to the thing it is about on any layer. Its look is configured on the link itself — the line solid, dashed or dotted, and either end nothing, an arrow, a triangle, a diamond, a dot, or any of the entity-relationship ends. Always allowed, anywhere.",
         }
     }
 
@@ -1767,96 +1694,144 @@ impl RelationKind {
         use LineStyle::*;
         let n = |line, tail, head| Notation { line, tail, head, width: 1, color: None, route: crate::ontology::Route::Straight, end_size: crate::ontology::EndSize::Normal, opacity: 100 };
         match self {
-            Composition => n(Solid, End::Diamond, End::None),
-            Aggregation => n(Solid, End::HollowDiamond, End::None),
-            Assignment => n(Solid, End::Dot, End::Arrow),
-            Realization => n(Dashed, End::None, End::Triangle),
-            Serving => n(Solid, End::None, End::Open),
-            Access => n(Dotted, End::None, End::Open),
-            Influence => n(Dashed, End::None, End::Open),
-            Triggering => n(Solid, End::None, End::Arrow),
-            Flow => n(Dashed, End::None, End::Arrow),
-            Specialization => n(Solid, End::None, End::Triangle),
+            Identifying => n(Solid, End::ExactlyOne, End::ZeroOrMany),
+            NonIdentifying => n(Dashed, End::ExactlyOne, End::ZeroOrMany),
+            NetworkLink => n(Solid, End::None, End::None),
+            Routes => n(Dashed, End::None, End::Arrow),
             LinkType => n(Solid, End::Bar, End::Crow),
             Implements => n(Dashed, End::None, End::Triangle),
             Extends => n(Solid, End::None, End::Triangle),
             Creates | Modifies | Deletes | Links | Unlinks => n(Dotted, End::None, End::Arrow),
             Calls => n(Dotted, End::None, End::Open),
             Uses => n(Dotted, End::None, End::None),
-            BackedBy => n(Solid, End::None, End::Dot),
-            Association => n(Solid, End::None, End::None),
+            Request => n(Solid, End::None, End::Arrow),
+            Publishes => n(Dashed, End::None, End::Open),
+            Subscribes => n(Dotted, End::None, End::Open),
+            Stream => n(Solid, End::Arrow, End::Arrow),
+            Sequence => n(Solid, End::None, End::Arrow),
+            Trigger => n(Dashed, End::None, End::Arrow),
             Link => n(Solid, End::None, End::Arrow),
+        }
+    }
+}
+
+/// Something a line carries beside its two ends: a network link's bandwidth, a request's
+/// protocol. A layer's lines are what the layer *is*, and this is the part of a line that a
+/// look cannot say — so it is data on the relation, declared here per kind, shown on the
+/// sheet, and printed along the line when the line has no label of its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Fact {
+    /// What the file and the sheet call it.
+    pub key: &'static str,
+    /// What it is, in a few words, for the sheet.
+    pub what: &'static str,
+    /// What one looks like.
+    pub example: &'static str,
+}
+
+impl RelationKind {
+    /// What a line of this kind carries, in the order it is read aloud. Empty for the kinds
+    /// whose ends already say everything — a relationship's cardinality is its ends.
+    pub fn facts(self) -> &'static [Fact] {
+        const BANDWIDTH: Fact = Fact { key: "bandwidth", what: "how much can pass", example: "10 Gbps" };
+        const MEDIUM: Fact = Fact { key: "medium", what: "what carries it", example: "fibre, VPN, peering" };
+        const PROTOCOL: Fact = Fact { key: "protocol", what: "what is spoken", example: "HTTPS, gRPC, TCP" };
+        const PORT: Fact = Fact { key: "port", what: "the port it is allowed on", example: "443" };
+        const METHOD: Fact = Fact { key: "method", what: "the verb, where there is one", example: "GET" };
+        const PATH: Fact = Fact { key: "path", what: "what is asked for", example: "/orders/{id}" };
+        const MESSAGE: Fact = Fact { key: "message", what: "the event or command carried", example: "order.placed" };
+        const SCHEMA: Fact = Fact { key: "schema", what: "the format it is written in", example: "Avro, JSON" };
+        const CONDITION: Fact = Fact { key: "condition", what: "when this way is taken", example: "approved" };
+        match self {
+            NetworkLink => &[BANDWIDTH, MEDIUM],
+            Routes => &[PROTOCOL, PORT],
+            Request => &[PROTOCOL, METHOD, PATH],
+            Publishes | Subscribes => &[MESSAGE, SCHEMA],
+            Stream => &[PROTOCOL],
+            Sequence => &[CONDITION],
+            Identifying | NonIdentifying | LinkType | Implements | Extends | Creates | Modifies | Deletes | Links | Unlinks | Calls | Uses | Trigger | Link => &[],
+        }
+    }
+
+    /// The fact a line of this kind is not finished without, if there is one: the question
+    /// its layer exists to answer. A network link that does not say how much it carries has
+    /// said two things are joined and stopped.
+    pub fn essential(self) -> Option<Fact> {
+        match self {
+            NetworkLink => self.facts().first().copied(),
+            _ => None,
         }
     }
 }
 
 /// The families relations come in — the picker's headings, and the palette's.
 ///
-/// The first three are the architecture's own grouping of its relationships: what a thing is
-/// made of and what makes it real, what uses what, and what happens in what order. The
-/// ontology layer's relations are two families of their own — how its types fit together, and
-/// what an action does when it runs. Everything else is `Other`, which is last because it
-/// holds the two lines that say the least.
+/// One family per layer, because a layer's lines are what the layer *is*: relationships on
+/// the data layer, networking on the infrastructure. The ontology has two — how its types
+/// fit together, and what an action does when it runs. `Other` is last because it holds the
+/// one line that says nothing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Family {
-    Structural,
-    Dependency,
-    Dynamic,
+    Relationships,
+    Networking,
     Schema,
     Rules,
+    Messaging,
+    Process,
     Other,
 }
 
 impl Family {
-    pub const ALL: [Family; 6] = [Family::Structural, Family::Dependency, Family::Dynamic, Family::Schema, Family::Rules, Family::Other];
+    pub const ALL: [Family; 7] = [Family::Relationships, Family::Networking, Family::Schema, Family::Rules, Family::Messaging, Family::Process, Family::Other];
 
     pub fn name(self) -> &'static str {
         match self {
-            Family::Structural => "structural",
-            Family::Dependency => "dependency",
-            Family::Dynamic => "dynamic",
+            Family::Relationships => "relationships",
+            Family::Networking => "networking",
             Family::Schema => "ontology schema",
             Family::Rules => "action rules",
+            Family::Messaging => "calls and events",
+            Family::Process => "process",
             Family::Other => "other",
         }
     }
 
     pub fn tagline(self) -> &'static str {
         match self {
-            Family::Structural => "what it is made of, who performs it, what makes it real",
-            Family::Dependency => "what serves, uses or reads what",
-            Family::Dynamic => "what starts what, and what moves between them",
+            Family::Relationships => "how entities relate, and how many of each",
+            Family::Networking => "what is joined to what, how much can pass, and what may",
             Family::Schema => "how the ontology's types fit together",
             Family::Rules => "what an action type does to objects when it runs",
-            Family::Other => "is-a, and the lines that say the least",
+            Family::Messaging => "who calls whom, and who publishes and listens",
+            Family::Process => "the order of the work, and what starts it",
+            Family::Other => "the line that says the least",
         }
     }
 }
 
 /// How many kinds a relation may reach from a shape and still be *suggested* from it.
 ///
-/// A relation that can go to only a handful of kinds from here is a specific claim —
-/// an object type implements an interface, an action calls a function, a component realizes
-/// its service — and those are the lines worth putting first. One that can go to a dozen
-/// kinds (serving, triggering) is still offered, just not first: suggesting it would suggest
-/// everything. Four keeps an object type's whole schema and a component's structure, and
-/// leaves out the relations that fan out across a layer.
+/// A relation that can go to only a handful of kinds from here is a specific claim — an
+/// object type implements an interface, an action calls a function, a service publishes to a
+/// topic — and those are the lines worth putting first. One that fans out across a whole
+/// layer is still offered, just not first: suggesting it would suggest everything. Four keeps
+/// an object type's whole schema and a service's calls.
 pub const SUGGEST_AT_MOST: usize = 4;
 
 /// The lines worth drawing first from a shape of kind `from`, on a diagram of `view`: each
 /// specific relation that may reach at most [`SUGGEST_AT_MOST`] of the kinds the view shows,
 /// paired with each of those kinds — in picker order, then palette order.
 ///
-/// Composites and plain shapes are left out as targets: a grouping takes any part, and a
-/// plain shape any line, so counting them would make every relation look like it fans out.
-/// A plain shape or a freeform tab has no suggestions at all; the rules have nothing to say.
+/// Composites and plain shapes are left out as targets: a box around things takes no lines,
+/// and a plain shape only the plain one. A plain shape or a freeform tab has no suggestions
+/// at all; the rules have nothing to say.
 pub fn suggestions(from: ShapeKind, view: View) -> Vec<(RelationKind, ShapeKind)> {
     if view == View::Freeform || from.layer() == Layer::Sketch {
         return Vec::new();
     }
     let targets: Vec<ShapeKind> = ShapeKind::ALL
         .into_iter()
-        .filter(|k| view.shows(*k) && !matches!(k.layer(), Layer::Sketch | Layer::Composite))
+        .filter(|k| view.shows(*k) && !k.is_sketch() && !k.is_composite())
         .collect();
     let mut out = Vec::new();
     for r in RelationKind::ALL.into_iter().filter(|r| r.is_specific()) {
@@ -1879,252 +1854,66 @@ pub fn suggestions(from: ShapeKind, view: View) -> Vec<(RelationKind, ShapeKind)
 /// relation picker offers the allowed kinds first with the rest dimmed and the reason beside
 /// them — which is how the rules teach rather than police.
 ///
+/// The order of the questions is the order of the model: is it a plain line (always fine);
+/// are both ends things with a kind; are they on one layer — *layers do not connect*; is the
+/// line one of that layer's own; and only then, does that layer's grammar allow the pair.
+///
 /// The reasons are `&'static str` so that the picker, the status line and `:lint` all print
 /// the same words for the same refusal.
 pub fn allowed(rel: RelationKind, src: ShapeKind, dst: ShapeKind) -> Result<(), &'static str> {
-    use Category as C;
-    let (sl, dl) = (src.layer(), dst.layer());
-    let (sc, dc) = (src.category(), dst.category());
-    let core = |l: Layer| l.storey().is_some();
-    // A plain shape means whatever its label says, so the rules have nothing to check: a line
-    // is an association, an arrow is a flow, part-of is part-of, and everything else has no
-    // meaning to attach to.
-    if rel == Link {
+    let Some(home) = rel.layer() else {
+        // The plain link belongs to no layer and says nothing, so there is nothing to refuse.
         return Ok(());
-    }
-    // The ontology layer has a grammar of its own, and the architecture's relations mean
-    // nothing there — nor its relations in the architecture.
-    if rel.is_ontology() || sl == Layer::Ontology || dl == Layer::Ontology {
-        return allowed_ontology(rel, src, dst);
-    }
+    };
+    // A plain shape means whatever its label says, so a line with a meaning has nothing to
+    // attach it to. A note is joined to what it is about by a plain link.
     if src.is_sketch() || dst.is_sketch() {
-        return match rel {
-            Association => Ok(()),
-            Triggering | Flow => Ok(()),
-            Specialization if src == dst => Ok(()),
-            Specialization => Err("specialization joins two elements of the same kind"),
-            Composition | Aggregation if src.is_sketch() && dst.is_sketch() => Ok(()),
-            Composition | Aggregation if sc == C::Composite => Ok(()),
-            _ => Err("a plain shape has no layer or category for this to mean anything — flow draws an arrow, association a line; give it a kind if it is one"),
-        };
+        return Err("a plain shape or a note has no kind for this line to mean anything — join it with a plain link, or give the shape a kind from this layer");
     }
-    match rel {
-        Association | Link => Ok(()),
-        Specialization => match src == dst {
-            true => Ok(()),
-            false => Err("specialization joins two elements of the same kind"),
-        },
-        Composition | Aggregation => {
-            // A composite may hold anything: that is what it is for.
-            if sc == C::Composite {
-                return Ok(());
-            }
-            if dc == C::Composite {
-                return Err("a grouping or location is the whole, never the part");
-            }
-            // A plateau is the composite of the implementation layer.
-            if src == Plateau && rel == Aggregation {
-                return Ok(());
-            }
-            if sl != dl {
-                return Err("a whole and its parts live on the same layer");
-            }
-            if sc != dc {
-                return Err("a whole and its parts are the same sort of thing — structure of structure, behaviour of behaviour");
-            }
-            if sc == C::Motivation && rel == Composition {
-                return Err("reasons aggregate; they are not composed — use aggregation");
-            }
-            Ok(())
-        }
-        Assignment => {
-            // Structure performing behaviour, on the same layer — but a service is never
-            // assigned: it is what the structure REALIZES, and the difference is the seam.
-            if sc == C::Active && dc == C::Behaviour && sl == dl && !dst.is_service() {
-                return Ok(());
-            }
-            if dst.is_service() {
-                return Err("a service is realized, not assigned — the component or process behind it realizes it");
-            }
-            // Hosting: an actor takes a role, a node runs software and holds files, a device
-            // is the hardware a node is.
-            match (src, dst) {
-                (BusinessActor, BusinessRole)
-                | (BusinessRole, BusinessInterface)
-                | (ApplicationComponent, ApplicationInterface)
-                | (Node, SystemSoftware)
-                | (Device, SystemSoftware)
-                | (Device, Node)
-                | (Node, Artifact)
-                | (Device, Artifact)
-                | (SystemSoftware, Artifact)
-                | (Node, TechnologyInterface)
-                | (Resource, Capability)
-                | (Resource, CourseOfAction)
-                | (BusinessActor, WorkPackage)
-                | (BusinessRole, WorkPackage)
-                | (Resource, WorkPackage) => return Ok(()),
-                _ => {}
-            }
-            if sc != C::Active {
-                return Err("assignment starts from structure — the actor, component or node that does it");
-            }
-            if sl != dl {
-                return Err("structure is assigned to behaviour on its own layer; across layers, use realization or serving");
-            }
-            Err("assignment joins structure to the behaviour it performs, or to what it hosts")
-        }
-        Realization => {
-            // Behaviour realizes a service on its own layer — and so does the structure that
-            // performs it: "component realizes application service" is the most-drawn line
-            // in any solution diagram, and it is the component's whole promise.
-            if dst.is_service() && matches!(sc, C::Behaviour | C::Active) && sl == dl && !src.is_service() {
-                return Ok(());
-            }
-            // A lower storey realizes the one above it.
-            if let (Some(s), Some(d)) = (sl.storey(), dl.storey())
-                && s == d + 1
-                && dc != C::Motivation
-            {
-                return Ok(());
-            }
-            // Anything concrete realizes a reason, a capability or a course of action.
-            if dc == C::Motivation && matches!(dst, Goal | Outcome | Principle | Requirement | Constraint) {
-                return match sc {
-                    C::Motivation => match (src, dst) {
-                        (Requirement | Constraint, Principle | Goal | Outcome) => Ok(()),
-                        (Outcome, Goal) => Ok(()),
-                        (CourseOfAction, _) => Ok(()),
-                        _ => Err("among reasons, a requirement realizes a principle or a goal, and an outcome realizes a goal"),
-                    },
-                    _ => Ok(()),
-                };
-            }
-            if matches!(dst, Capability | ValueStream) && (core(sl) || sl == Layer::Strategy) {
-                return Ok(());
-            }
-            // The implementation layer realizes the architecture.
-            if src == Deliverable && (core(dl) || dl == Layer::Strategy || dst == Plateau) {
-                return Ok(());
-            }
-            if src == WorkPackage && dst == Deliverable {
-                return Ok(());
-            }
-            if dc == C::Motivation {
-                return Err("only a goal, outcome, principle, requirement or constraint can be realized");
-            }
-            if sl == dl {
-                return Err("on one layer, only a service is realized — by the process, function or component behind it");
-            }
-            Err("realization points up the stack: technology realizes application, application realizes business, and anything realizes a requirement")
-        }
-        Serving => {
-            let provider = src.is_service() || src.is_interface();
-            if !provider && sc != C::Behaviour && sc != C::Active {
-                return Err("serving starts from something that provides — a service, an interface, or the behaviour and structure behind one");
-            }
-            if dc == C::Motivation || dc == C::Implementation || dc == C::Composite {
-                return Err("a service serves the elements that use it — structure or behaviour, not reasons, plans or boxes");
-            }
-            match (sl.storey(), dl.storey()) {
-                (Some(s), Some(d)) if d <= s => Ok(()),
-                (Some(_), Some(_)) => Err("a lower layer serves the one above it, never the other way — technology serves application serves business"),
-                (None, _) | (_, None) if sl == Layer::Strategy && dl == Layer::Strategy => Ok(()),
-                _ => Err("serving runs within the core stack — business, application, technology"),
-            }
-        }
-        Access => {
-            if dc != C::Passive {
-                return Err("access points at a passive object — a business object, a data object, an artifact");
-            }
-            if sc != C::Behaviour && sc != C::Active {
-                return Err("access starts from behaviour or the structure that performs it");
-            }
-            if sl == dl {
-                return Ok(());
-            }
-            Err("behaviour accesses the objects of its own layer; a data object realizes the business object it stands for")
-        }
-        Influence => {
-            if dc != C::Motivation {
-                return Err("influence lands on a reason — a driver, a goal, a requirement");
-            }
-            if sc == C::Motivation || sl == Layer::Strategy {
-                return Ok(());
-            }
-            Err("influence is between reasons, or from a course of action to one")
-        }
-        Triggering | Flow => {
-            let dynamic = |c: C| c == C::Behaviour || c == C::Active;
-            if sc == C::Implementation && dc == C::Implementation {
-                return match (src, dst) {
-                    (WorkPackage | ImplementationEvent, WorkPackage | ImplementationEvent) => Ok(()),
-                    _ => Err("in the plan, work packages and events trigger one another"),
-                };
-            }
-            if !dynamic(sc) || !dynamic(dc) {
-                return Err("triggering and flow join behaviour to behaviour — processes, functions, events, and the structure that performs them");
-            }
-            if sl != dl {
-                return Err("triggering and flow stay on one layer; across layers a service serves");
-            }
-            Ok(())
-        }
-        LinkType | Implements | Extends | Creates | Modifies | Deletes | Links | Unlinks | Calls | Uses | BackedBy => {
-            unreachable!("the ontology's relations were routed to their own rules above")
-        }
+    let (sl, dl) = (src.layer(), dst.layer());
+    if sl != dl {
+        return Err("layers do not connect: a line joins two things on one layer — to say that this depends on something on another layer, refer to it instead (:refer)");
+    }
+    if home != sl {
+        return Err(sl.lines());
+    }
+    match home {
+        Layer::Data => allowed_data(src, dst),
+        Layer::Infrastructure => allowed_infrastructure(rel, src),
+        Layer::Ontology => allowed_ontology(rel, src, dst),
+        Layer::Application => allowed_application(rel, src, dst),
+        Layer::Business => allowed_business(rel, src, dst),
+        Layer::Sketch => unreachable!("no relation has the sketch layer for a home"),
     }
 }
 
-/// The ontology layer's grammar: which of Foundry's relations may join which of its types —
-/// and where the ontology meets the rest of the architecture.
-fn allowed_ontology(rel: RelationKind, src: ShapeKind, dst: ShapeKind) -> Result<(), &'static str> {
-    use Category as C;
-    let typed = |k: ShapeKind| matches!(k, ObjectType | Interface);
-    let onto = |k: ShapeKind| k.layer() == Layer::Ontology;
-    let both_ontology = onto(src) && onto(dst);
-    // One side in the ontology, the other in the architecture: the bridges. An object type
-    // is the digital twin of a business object, so it realizes it; a datasource realizes the
-    // data object it holds; the application layer accesses object types the way it accesses
-    // data; an action or a function serves the business that invokes it.
-    if !both_ontology && !rel.is_ontology() && !src.is_sketch() && !dst.is_sketch() {
-        return match rel {
-            Association | Link => Ok(()),
-            Composition | Aggregation if src.category() == C::Composite => Ok(()),
-            Realization => match (src, dst) {
-                (ObjectType, BusinessObject) | (Datasource, DataObject) | (Datasource, Artifact) => Ok(()),
-                (ObjectType, _) => Err("an object type realizes the business object it is the twin of"),
-                (_, ObjectType) => Err("an object type is realized by nothing but its datasource — draw backed-by"),
-                _ => Err("across the seam, an object type realizes a business object and a datasource realizes a data object"),
-            },
-            Access => match (src.layer(), src.category(), dst) {
-                (Layer::Application, C::Active | C::Behaviour, ObjectType | Interface | Datasource) => Ok(()),
-                (_, _, ObjectType | Interface | Datasource) => Err("the application layer accesses object types — a component, a function, a process"),
-                _ => Err("access from the ontology points at nothing: an action modifies, a function calls"),
-            },
-            Serving => match (src, dst.layer(), dst.category()) {
-                (ActionType | Function, Layer::Business | Layer::Application, C::Active | C::Behaviour) => Ok(()),
-                (ActionType | Function, ..) => Err("an action or a function serves the business or application that invokes it"),
-                _ => Err("the ontology is served by nothing: the application accesses it"),
-            },
-            _ => Err("across the seam: an object type realizes a business object, the application accesses object types, an action serves a process"),
-        };
+/// The data layer's grammar: a relationship joins two entities, whichever of the two kinds
+/// of relationship it is. What differs between them is what the line *says*, not where it
+/// may go — so there is one rule, and the cardinality at each end does the rest.
+fn allowed_data(src: ShapeKind, dst: ShapeKind) -> Result<(), &'static str> {
+    match (src, dst) {
+        (Entity, Entity) => Ok(()),
+        _ => Err("a relationship joins two entities — a schema holds its entities by having them drawn inside it, and takes no lines of its own"),
     }
+}
+
+/// The infrastructure layer's grammar: anything can be linked to anything — that is what a
+/// network is — but traffic has a direction, and some things only answer.
+fn allowed_infrastructure(rel: RelationKind, src: ShapeKind) -> Result<(), &'static str> {
     match rel {
-        Association | Link => Ok(()),
-        // Foundry has no is-a between object types: an interface EXTENDS another, and an
-        // object type IMPLEMENTS one.
-        Specialization => Err("in an ontology, an interface extends another and an object type implements one — there is no specialization"),
-        Composition | Aggregation => {
-            if src.category() == C::Composite {
-                return Ok(());
-            }
-            Err("in an ontology, an object type group is the only whole — the types inside it belong to it")
-        }
-        // An architecture relation means nothing to these types, and an ontology relation
-        // means nothing to the architecture's.
-        _ if !rel.is_ontology() => Err("that is an architecture relation; in an ontology the lines are link types, implements, extends, and an action's verbs"),
-        _ if !both_ontology => Err("an ontology relation joins ontology types — object types, interfaces, action types; give the shape a kind from the ontology layer"),
+        NetworkLink => Ok(()),
+        Routes => match src {
+            Database | Storage => Err("a database or a storage service answers traffic, it does not start it — draw the route from the node or gateway that calls it"),
+            _ => Ok(()),
+        },
+        _ => unreachable!("only the infrastructure's relations are routed here"),
+    }
+}
+
+/// The ontology layer's grammar: which of Foundry's relations may join which of its types.
+fn allowed_ontology(rel: RelationKind, src: ShapeKind, dst: ShapeKind) -> Result<(), &'static str> {
+    let typed = |k: ShapeKind| matches!(k, ObjectType | Interface);
+    match rel {
         LinkType => match (typed(src), typed(dst)) {
             (true, true) => Ok(()),
             _ => Err("a link type joins two object types — or an interface, as a link constraint"),
@@ -2152,19 +1941,185 @@ fn allowed_ontology(rel: RelationKind, src: ShapeKind, dst: ShapeKind) -> Result
             (SharedProperty, ValueType) => Ok(()),
             _ => Err("uses runs from a type to a shared property or a value type"),
         },
-        BackedBy => match (src, dst) {
-            (ObjectType, Datasource) => Ok(()),
-            _ => Err("backed-by runs from an object type to its datasource"),
-        },
-        _ => unreachable!("every architecture relation was refused above, and every ontology one matched"),
+        _ => unreachable!("only the ontology's relations are routed here"),
     }
+}
+
+/// The application layer's grammar. The distinction it keeps is whether the caller waits: a
+/// request goes to something that answers, an event goes through a topic, and a stream is a
+/// connection between two things that both talk.
+fn allowed_application(rel: RelationKind, src: ShapeKind, dst: ShapeKind) -> Result<(), &'static str> {
+    if src == System || dst == System {
+        return Err("a system is a boundary — the services drawn inside it make the calls, so join those");
+    }
+    // A micro UI is where a person's requests begin. It calls and is not called — except
+    // by another micro UI, which loads it — and what it has to say to a topic, the service
+    // behind it says.
+    if dst == MicroUi && src != MicroUi {
+        return Err("a micro UI is what a person uses — it makes the calls, it is not called; draw the line from it, or from the micro UI that loads it");
+    }
+    if src == MicroUi && matches!(rel, Publishes | Subscribes) {
+        return Err("a micro UI talks to the back end by requests and streams — the service behind it is what publishes and subscribes");
+    }
+    match rel {
+        Request => match (src, dst) {
+            (Topic, _) => Err("a topic does not call anything — the services that want its messages subscribe to it"),
+            (_, Topic) => Err("a topic is published to, not requested — a request waits for an answer and a topic never gives one"),
+            _ => Ok(()),
+        },
+        Publishes => match (src, dst) {
+            (Topic, _) => Err("a topic is where messages wait — a service publishes to it"),
+            (_, Topic) => Ok(()),
+            _ => Err("publishing goes to a topic — draw the topic and let its consumers subscribe; a direct call is a request"),
+        },
+        Subscribes => match (src, dst) {
+            (Topic | Api, _) => Err("a service subscribes — from the service that wants the messages to the topic it listens to"),
+            (_, Topic) => Ok(()),
+            _ => Err("subscribing is to a topic — from the service that wants the messages to the topic they wait on"),
+        },
+        Stream => match (src, dst) {
+            (Topic, _) | (_, Topic) => Err("a topic is published and subscribed to — a stream is a connection held open between two services, with nothing waiting in the middle"),
+            _ => Ok(()),
+        },
+        _ => unreachable!("only the application's relations are routed here"),
+    }
+}
+
+/// The business layer's grammar. Sequence is the path through the work; a trigger is how you
+/// get onto the path — and an event is never on it.
+fn allowed_business(rel: RelationKind, src: ShapeKind, dst: ShapeKind) -> Result<(), &'static str> {
+    if src == Role || dst == Role {
+        return Err("a role is a lane — draw the task inside it; the lines join the work, and the lane says whose it is");
+    }
+    match rel {
+        Sequence => match (src, dst) {
+            (Event, _) | (_, Event) => Err("an event is not a step — it triggers work, or work triggers it; sequence is the order of the tasks"),
+            _ => Ok(()),
+        },
+        Trigger => match (src, dst) {
+            (Event, Event) => Err("an event does not cause an event by itself — draw the work in between that raises the second"),
+            (Event, _) | (_, Event) => Ok(()),
+            (Process, Process) => Ok(()),
+            _ => Err("inside a process the work is in sequence — a trigger starts work from an event, raises an event, or hands one process on to the next"),
+        },
+        _ => unreachable!("only the business layer's relations are routed here"),
+    }
+}
+
+// ─── references ─────────────────────────────────────────────────────────────
+
+/// Whether a `src` may *refer* to a `dst` on another layer — and what the reference says,
+/// or why not.
+///
+/// A line joins two things on one layer. A reference is how a thing on one layer says it
+/// depends on a thing on another: an entity is stored in a database, an object type is
+/// backed by an entity, a service runs on a node and applies an object type, a task realizes a service. It is
+/// not drawn as a line, because it is not a line of either layer — it has no cardinality,
+/// no bandwidth, no protocol. It is a fact about the model, and it is what makes the five
+/// layers one model: two entities relate to each other, and both refer to the one database.
+///
+/// Like [`allowed`] this is advisory and is the only place the pairing is decided: a
+/// reference the table refuses is kept and marked, and the reason says what the thing
+/// *does* refer to. `Ok` carries the verb — "A *is stored in* B".
+///
+/// References point at what a thing rests on, never back: the database does not refer to
+/// its entities. Ask the other way round — what refers to this — and the model answers.
+pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static str> {
+    if src.is_sketch() || src.is_composite() {
+        return Err("a note or a boundary refers to nothing — a reference is made by a thing with a kind");
+    }
+    if dst.is_sketch() || dst.is_composite() {
+        return Err("a reference is to a thing with a kind — not to a note, or to the box around things");
+    }
+    if src.layer() == dst.layer() {
+        return Err("that is on the same layer — two things on one layer are joined by a line; a reference is what crosses layers");
+    }
+    match (src, dst) {
+        (Entity, Database | Storage) => Ok("is stored in"),
+        (Entity, _) => Err("an entity refers to where it is stored — a database or a storage service on the infrastructure layer"),
+
+        (ObjectType, Entity) => Ok("is backed by"),
+        (ObjectType, _) => Err("an object type refers to the entity that backs it, on the data layer"),
+        (Interface | ActionType | Function | SharedProperty | ValueType, _) => {
+            Err("on the ontology layer it is the object type that refers — to the entity that backs it; the application and business layers refer to actions and functions")
+        }
+
+        (Service | Microservice | Topic, Node) => Ok("runs on"),
+        (Service | Microservice, Database | Storage) => Ok("uses"),
+        (Service | Microservice | Api, Entity) => Ok("reads and writes"),
+        (Service | Microservice | Api | MicroUi, ObjectType | ActionType | Function) => Ok("applies"),
+        (Service | Microservice, _) => Err("a service refers to the node it runs on, the database or storage it uses, the entities it reads and writes, and the object types and actions it uses"),
+        (MicroUi, Node | Storage) => Ok("is served from"),
+        (MicroUi, _) => Err("a micro UI refers to the node or storage it is served from, and to the object types and actions it uses — the data it shows, the service behind it reads"),
+        (Api, _) => Err("an API refers to the entities it reads and writes and the object types and actions it uses — the service behind it is what runs on a node"),
+        (Topic, _) => Err("a topic refers to the node it runs on — its broker"),
+        (ExternalSystem, _) => Err("an external system is not yours, so what it rests on is not yours to say — it refers to nothing"),
+
+        (Process | Task, Service | Microservice | MicroUi | Api | ExternalSystem) => Ok("realizes"),
+        (Task, ActionType) => Ok("is carried out by"),
+        (Process | Task, ObjectType) => Ok("concerns"),
+        (Process | Task, _) => Err("work refers to the software that supports it — a service, a micro UI, an API, an external system — to the action type that carries it out, or to the object type it concerns"),
+        (Event | Decision, _) => Err("an event or a decision refers to nothing — the task that handles it refers to what supports it"),
+
+        // The infrastructure is what everything else rests on.
+        (Node | Database | Storage | Gateway | External, _) => Err("the infrastructure refers to nothing — it is what the other layers rest on; make the reference from the service or the entity that uses it"),
+
+        _ => unreachable!("a plain shape or a boundary was refused above"),
+    }
+}
+
+/// A reference's verb, read from the other end: an entity *is stored in* a database, so the
+/// database *stores* the entity. Nothing is kept for this — a reference lives on the thing
+/// that makes it, and the thing it points at is asked "what refers to you?" — so the two
+/// readings cannot disagree. A test holds that every verb [`refers`] can say has one.
+pub fn read_back(verb: &str) -> Option<&'static str> {
+    Some(match verb {
+        "is stored in" => "stores",
+        "is backed by" => "backs",
+        "runs on" => "runs",
+        "uses" => "is used by",
+        "reads and writes" => "is read and written by",
+        "applies" => "is applied by",
+        "is served from" => "serves",
+        "realizes" => "is realized by",
+        "is carried out by" => "carries out",
+        "concerns" => "is the concern of",
+        // What is derived reads back too: the object type is embodied by the database.
+        "embodies" => "is embodied by",
+        _ => return None,
+    })
+}
+
+/// What two references in a row say together, of their two ends: an object type is backed by
+/// an entity, the entity is stored in a database — so the database *embodies* the object
+/// type. It is derived, never kept: there is no reference from the infrastructure, which
+/// refers to nothing, and so nothing that could say otherwise than the chain does. `first` is
+/// the verb of the reference made by the thing embodied, `second` of the one it leads to;
+/// the answer reads from the far end back — "the database embodies the object type".
+pub fn derived(first: &str, second: &str) -> Option<&'static str> {
+    match (first, second) {
+        ("is backed by", "is stored in") => Some("embodies"),
+        _ => None,
+    }
+}
+
+/// Why a kind refers to nothing at all, if it does not: the infrastructure, which is what
+/// the rest stands on; an external system, an event, a decision. Asked of the same table —
+/// it is the reason [`refers`] gives when no kind on any layer is one this may refer to —
+/// so the reference picker can say it once instead of beside every row.
+pub fn refers_to_nothing(src: ShapeKind) -> Option<&'static str> {
+    if ShapeKind::ALL.iter().any(|d| refers(src, *d).is_ok()) {
+        return None;
+    }
+    // Any thing with a kind on another layer will do: the answer is about `src`.
+    ShapeKind::ALL.iter().filter(|d| !d.is_sketch() && !d.is_composite() && d.layer() != src.layer()).find_map(|d| refers(src, *d).err())
 }
 
 /// The kinds a relation may take from `src` to `dst`, best first.
 ///
 /// "Best" is the picker order in [`RelationKind::ALL`], which puts the specific relations
-/// before the vague ones: association is always allowed and always last, so the default
-/// offered is the most meaningful line the rules permit.
+/// before the plain link: the link is always allowed and always last, so the default offered
+/// is the most meaningful line the rules permit.
 #[cfg(test)]
 pub fn allowed_kinds(src: ShapeKind, dst: ShapeKind) -> Vec<RelationKind> {
     RelationKind::ALL
@@ -2175,60 +2130,72 @@ pub fn allowed_kinds(src: ShapeKind, dst: ShapeKind) -> Vec<RelationKind> {
 
 // ─── views ──────────────────────────────────────────────────────────────────
 
-/// What kind of diagram this is — which decides which layers the palette offers.
+/// What a diagram is looking at — which decides what the palette offers.
 ///
-/// A palette that lists all forty-odd kinds on a technology diagram is a menu of *choices*;
-/// one that lists nodes, networks and the components they host is a menu of *possibilities*.
-/// A view is the app's way of knowing the difference. `free` is the default and offers
-/// everything.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+/// There are two kinds of diagram. A *freeform* one is a whiteboard: plain shapes, plain
+/// links, nothing refused. An *architecture* one is a layer of the five-layer model, and its
+/// view says which: the palette then offers that layer's handful of kinds and the picker that
+/// layer's lines — a menu of possibilities rather than of choices.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum View {
     /// Plain shapes only — a whiteboard, the way a general-purpose diagram tool works. The
     /// other kind of diagram entirely: nothing here has a layer, so the rules have nothing to
     /// say and never do.
     Freeform,
+    /// The default, because the architecture is what the tool is for and the data layer is
+    /// the first of the five.
     #[default]
-    Free,
-    Layered,
-    Motivation,
-    Business,
-    Application,
-    Technology,
-    Implementation,
-    /// The ontology layer, with the business it twins and the applications that read it.
+    Data,
+    Infrastructure,
     Ontology,
+    Application,
+    Business,
 }
 
 impl View {
-    pub const ALL: [View; 9] = [
+    pub const ALL: [View; 6] = [
         View::Freeform,
-        View::Free,
-        View::Layered,
-        View::Motivation,
-        View::Business,
-        View::Application,
-        View::Technology,
-        View::Implementation,
+        View::Data,
+        View::Infrastructure,
         View::Ontology,
+        View::Application,
+        View::Business,
     ];
 
+    /// The five views of an architecture diagram, in layer order.
+    pub const FIVE: [View; 5] = [View::Data, View::Infrastructure, View::Ontology, View::Application, View::Business];
+
+    /// The two kinds of tab, as a new one is offered them: architecture first, because it is
+    /// what the tool is for and so what enter-enter makes; freeform second, for the
+    /// whiteboard beside it. Each is named by the view a fresh tab of that kind opens on.
+    pub const KINDS: [View; 2] = [View::Data, View::Freeform];
+
+    /// Which of the two kinds of tab a diagram with this view belongs to.
+    pub fn kind(self) -> &'static str {
+        if self.is_architecture() { "architecture" } else { "freeform" }
+    }
+
+    /// What that kind of tab is, in a line — what the new-tab question says beside it.
+    pub fn kind_tagline(self) -> &'static str {
+        match self.is_architecture() {
+            true => "a model in five layers — data, infrastructure, ontology, application, business",
+            false => "plain shapes, like a whiteboard — for brainstorming; nothing refused",
+        }
+    }
+
     pub fn name(self) -> &'static str {
-        match self {
-            View::Freeform => "freeform",
-            View::Free => "free",
-            View::Layered => "layered",
-            View::Motivation => "motivation",
-            View::Business => "business",
-            View::Application => "application",
-            View::Technology => "technology",
-            View::Implementation => "implementation",
-            View::Ontology => "ontology",
+        match self.layer() {
+            Some(l) => l.name(),
+            None => "freeform",
         }
     }
 
     pub fn parse(s: &str) -> Option<View> {
         let want = s.trim().to_ascii_lowercase();
+        if want.is_empty() {
+            return None;
+        }
         View::ALL.into_iter().find(|v| v.name() == want).or_else(|| {
             let mut hits = View::ALL.into_iter().filter(|v| v.name().starts_with(&want));
             let first = hits.next()?;
@@ -2237,53 +2204,92 @@ impl View {
     }
 
     pub fn tagline(self) -> &'static str {
-        match self {
-            View::Freeform => "plain shapes, like a whiteboard — no ontology, nothing refused",
-            View::Free => "the architecture, every layer on offer",
-            View::Layered => "the core stack: business over application over technology",
-            View::Motivation => "stakeholders, drivers, goals and requirements — and the capabilities that answer them",
-            View::Business => "actors, roles, processes and the services they offer",
-            View::Application => "components, their services and data, and the business they serve",
-            View::Technology => "nodes, networks and software, and the components they realize",
-            View::Implementation => "work packages, plateaus and gaps against the architecture they change",
-            View::Ontology => "object types, links, interfaces and actions, with the business they twin and the apps that read them",
+        match self.layer() {
+            Some(l) => l.tagline(),
+            None => "plain shapes, like a whiteboard — no ontology, nothing refused",
         }
     }
 
-    /// The layers this view is about. Composite and sketch are always in: a box around things
-    /// is never out of place, and neither is a note.
+    /// The layer this view looks at; none for a freeform diagram.
+    pub fn layer(self) -> Option<Layer> {
+        match self {
+            View::Freeform => None,
+            View::Data => Some(Layer::Data),
+            View::Infrastructure => Some(Layer::Infrastructure),
+            View::Ontology => Some(Layer::Ontology),
+            View::Application => Some(Layer::Application),
+            View::Business => Some(Layer::Business),
+        }
+    }
+
+    /// The view of a layer of the architecture. The plain shapes have no view of their own
+    /// among the five: they are what a freeform diagram is.
+    pub fn of(layer: Layer) -> View {
+        match layer {
+            Layer::Data => View::Data,
+            Layer::Infrastructure => View::Infrastructure,
+            Layer::Ontology => View::Ontology,
+            Layer::Application => View::Application,
+            Layer::Business => View::Business,
+            Layer::Sketch => View::Freeform,
+        }
+    }
+
+    pub fn is_architecture(self) -> bool {
+        self != View::Freeform
+    }
+
+    /// The layers this view is about: its own. (A note is offered on every layer, but that
+    /// is a fact about notes — see [`View::shows`] — not about the view.)
     pub fn layers(self) -> &'static [Layer] {
         match self {
-            View::Freeform => &[Layer::Sketch, Layer::Composite],
-            View::Free => &Layer::ALL,
-            View::Layered => &[Layer::Business, Layer::Application, Layer::Technology, Layer::Composite, Layer::Sketch],
-            View::Motivation => &[Layer::Motivation, Layer::Strategy, Layer::Composite, Layer::Sketch],
-            View::Business => &[Layer::Business, Layer::Composite, Layer::Sketch],
-            View::Application => &[Layer::Application, Layer::Business, Layer::Composite, Layer::Sketch],
-            View::Technology => &[Layer::Technology, Layer::Application, Layer::Composite, Layer::Sketch],
-            View::Implementation => &[
-                Layer::Implementation,
-                Layer::Business,
-                Layer::Application,
-                Layer::Technology,
-                Layer::Composite,
-                Layer::Sketch,
-            ],
-            View::Ontology => &[Layer::Ontology, Layer::Business, Layer::Application, Layer::Composite, Layer::Sketch],
+            View::Freeform => &[Layer::Sketch],
+            View::Data => &[Layer::Data],
+            View::Infrastructure => &[Layer::Infrastructure],
+            View::Ontology => &[Layer::Ontology],
+            View::Application => &[Layer::Application],
+            View::Business => &[Layer::Business],
         }
     }
 
+    /// Whether the palette offers this kind here: the layer's own kinds, and — on a layer of
+    /// the architecture — the two annotations, because a note is never out of place. The
+    /// rest of the plain shapes are deliberately not offered there: the palette is limited so
+    /// that what is drawn is a model.
     pub fn shows(self, k: ShapeKind) -> bool {
-        self.layers().contains(&k.layer())
+        match self.layer() {
+            Some(l) => k.layer() == l || k.is_annotation(),
+            None => k.is_sketch(),
+        }
+    }
+
+    /// Whether the picker offers this line here: the layer's own lines, and the plain link,
+    /// which belongs to no layer and so to all of them. The other layers' lines are not
+    /// merely refused, they are not on the menu — on the data layer nobody is choosing
+    /// between a relationship and a firewall rule.
+    pub fn offers(self, r: RelationKind) -> bool {
+        r.layer().is_none_or(|l| Some(l) == self.layer())
+    }
+
+    /// The box-around-things of this view: what wrapping a selection makes. Every layer's
+    /// boundary has a name of its own, because there a boundary says what kind it is.
+    pub fn grouping(self) -> ShapeKind {
+        match self {
+            View::Freeform => Grouping,
+            View::Data => Schema,
+            View::Infrastructure => Network,
+            View::Ontology => ObjectTypeGroup,
+            View::Application => System,
+            View::Business => Role,
+        }
     }
 
     /// The badge the header wears: which of the two kinds of diagram this is, and — for the
-    /// architecture kind — which view narrows it.
+    /// architecture kind — which layer it is looking at.
     pub fn badge(self) -> String {
-        match self {
-            View::Freeform => "freeform".into(),
-            View::Free => "architecture".into(),
-            v => format!("architecture · {}", v.name()),
+        match self.layer() {
+            None => "freeform".into(),
+            Some(l) => format!("architecture · {}", l.name()),
         }
     }
 }
@@ -2296,47 +2302,50 @@ impl View {
 /// with the ontology and printed in the manual, and phrased as the symptom you would see,
 /// because the reader meets the symptom before the principle.
 pub static RULES: &[&str] = &[
-    "EVERY BOX IS A KIND. A rectangle labelled \"CRM\" is a picture; an application component \
-     labelled \"CRM\" is a claim about what sort of thing it is, and that claim is what lets the \
-     relations mean anything. Pick the kind before the label.",
-    "A SERVICE IS THE SEAM. The layer above never touches a component, a node or a process \
-     directly: it uses a SERVICE, which the component realizes. Draw business → application as \
-     'process ← serves ← application service ← realizes ← component', and the component can be \
-     replaced without the process noticing. A process served straight by a component is a \
-     diagram that has hard-wired an implementation into a requirement.",
-    "REALIZATION POINTS UP; SERVING POINTS UP. Technology realizes application realizes \
-     business, and each serves the one above it. A serving arrow pointing down the stack is \
-     almost always a realization drawn backwards.",
-    "ASSIGNMENT IS WHO, NOT WHAT. It joins an actor to a role, a role to a process, a component \
-     to a function, an artifact to the node it is deployed on. It never joins two behaviours \
-     — that is triggering — and never crosses a layer — that is realization.",
-    "ACCESS POINTS AT DATA. Only a business object, a data object or an artifact can be \
-     accessed, and only by the behaviour of its own layer. A component 'accessing' a business \
-     object is a data object missing from the diagram.",
-    "TRIGGERING IS TIME. An arrow between two processes means the first ends and the second \
-     starts. If what you mean is that data moves, it is FLOW; if what you mean is that one is \
-     part of the other, it is COMPOSITION; if what you mean is that one calls the other, it is \
-     SERVING. Four different facts are routinely drawn as one arrow.",
-    "ASSOCIATION IS THE LAST RESORT. It is always allowed, which is exactly why it says nothing. \
-     A diagram whose lines are all associations has been drawn, not modelled — every one of \
-     them is a decision deferred.",
-    "TRACE EVERY COMPONENT TO A REASON. A component that realizes no service, serves no \
-     process and realizes no requirement is a box nobody asked for. It may be right; it is more \
-     often the first thing to cut, and the diagram cannot tell you which until the line is \
-     drawn.",
-    "A GROUPING IS A BOUNDARY, NOT A LAYER. Put a system's components, data and interfaces \
-     inside one grouping and it reads as a system; put every component of a layer in one and \
-     it reads as a layer, which the layout already shows. Group what belongs together, not what \
-     is the same kind.",
-    "A PLAIN SHAPE IS A PICTURE, AND THAT IS ALLOWED. The sketch layer — box, circle, diamond, \
-     cylinder, cloud, text — is for what the ontology has no word for: a legend, a note, a thing \
-     from another notation, a system not yet classified. The rules leave it alone, which is the \
-     point and the cost: a cylinder labelled 'customers' says nothing a Data Object would, so \
-     reach for the typed kind once you know what the thing is.",
-    "ONE DIAGRAM, ONE QUESTION. A layered view answers 'how does the stack fit together'; a \
-     motivation view answers 'why'; an implementation view answers 'when'. A diagram that \
-     tries to answer all three has fifty boxes and answers none. Set the view kind (:kind) \
-     and let the palette narrow.",
+    "EVERY BOX IS A KIND. A rectangle labelled \"CRM\" is a picture; a service labelled \"CRM\" \
+     is a claim about what sort of thing it is, and that claim is what lets the lines mean \
+     anything. Pick the kind before the label.",
+    "FIVE LAYERS, FIVE QUESTIONS. Data: what is stored. Infrastructure: what it runs on. \
+     Ontology: what it means. Application: what the software does. Business: what the \
+     organisation does. A box belongs to the layer whose question it answers, and a diagram \
+     that puts a server next to a business process is answering two questions badly.",
+    "LAYERS DO NOT CONNECT. A line joins two things on one layer, in that layer's own terms: \
+     a relationship has a cardinality, a network link a bandwidth, a request a protocol. A \
+     line from a service to an entity would have to be one of those, and it is none of them. \
+     What a thing on one layer has to do with a thing on another is a REFERENCE: the service \
+     refers to the entities it reads, the entity refers to the database it is stored in.",
+    "TWO THINGS RELATE; BOTH REFER. Two entities are joined by a relationship, and both refer \
+     to the one database they live in. Two services call each other, and both refer to the \
+     node they run on. The reference is how you ask the questions that cross layers — what \
+     breaks if this database goes, which processes depend on this service — without drawing \
+     a line that means nothing.",
+    "AN ENTITY IS ITS ATTRIBUTES. On the data layer the box is the table: a primary key, and \
+     typed attributes. A relationship's ends are its cardinality — a bar for one, a crow's \
+     foot for many. If the child's key contains the parent's, the relationship is identifying \
+     and solid; otherwise it is non-identifying and dashed. An entity with no key is a \
+     picture of a table.",
+    "A LINK CAN CARRY; A ROUTE MAY. On the infrastructure layer a network link says two things \
+     are joined and how much can pass — give it a bandwidth. A route says which traffic is \
+     allowed, in which direction, on which port. A diagram with links and no routes shows a \
+     network with no rules; one with routes and no links shows rules with no network.",
+    "IF THE CALLER WAITS, IT IS A REQUEST. On the application layer a request goes to \
+     something that answers. If the caller does not wait, the message goes through a topic: \
+     the sender publishes, the receivers subscribe, and neither knows the other. An arrow \
+     from one service straight to another labelled with an event name is a topic missing \
+     from the diagram.",
+    "SEQUENCE IS THE PATH; A TRIGGER GETS YOU ONTO IT. On the business layer tasks follow one \
+     another in sequence. An event is not a step: it triggers a process, and work that \
+     raises one triggers it. If two arrows of the same kind join everything on the diagram, \
+     one of the two facts is being hidden.",
+    "A BOX AROUND THINGS IS A BOUNDARY, AND IT HAS A NAME. A schema, a network, a system, a \
+     role's lane, an object type group: each layer has one, and what is drawn inside it \
+     belongs to it. It takes no lines — the things inside it do. Group what belongs together, \
+     not what is the same kind.",
+    "A PLAIN SHAPE IS A PICTURE, AND THAT IS ALLOWED. A freeform diagram is a whiteboard — \
+     box, circle, diamond, cylinder, cloud, text — for brainstorming before anything has a \
+     kind. The rules leave it alone, which is the point and the cost: a cylinder labelled \
+     'customers' says nothing a Database or an Entity would. On a layer of the architecture \
+     only a note and a caption are offered, so that what is drawn there is a model.",
     "AN OBJECT TYPE IS ITS PROPERTIES. In an ontology the box is the schema: a primary key, a \
      title, and typed properties. A link type's ends are its cardinality — a bar for one, a \
      crow's foot for many — and the label on each end is the API name from that side. A \
@@ -2353,10 +2362,10 @@ mod quick {
     use super::*;
 
     #[test]
-    fn association_is_always_allowed_and_therefore_always_last() {
+    fn the_plain_link_is_always_allowed_and_therefore_always_last() {
         for a in ShapeKind::ALL {
             for b in ShapeKind::ALL {
-                assert_eq!(allowed(Association, a, b), Ok(()));
+                assert_eq!(allowed(Link, a, b), Ok(()));
                 assert_eq!(*allowed_kinds(a, b).last().unwrap(), Link, "the plain link is last of all");
             }
         }

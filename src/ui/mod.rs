@@ -10,6 +10,7 @@ pub mod canvas;
 pub mod chrome;
 pub mod cmdline;
 pub mod colour;
+pub mod ctxmenu;
 pub mod debug;
 pub mod excmd;
 pub mod exportdlg;
@@ -17,26 +18,29 @@ pub mod form;
 pub mod help;
 pub mod keymap;
 pub mod layers;
+pub mod legend;
 pub mod manual;
 pub mod palette;
 pub mod props;
+pub mod refpick;
 pub mod relpick;
 pub mod sheet;
 pub mod splash;
 pub mod start;
 pub mod tabpick;
+pub mod trace;
 pub mod theme;
 pub mod wildmenu;
 pub mod wire;
 
 use std::path::PathBuf;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
 
 use crate::layout;
-use crate::model::{Document, Element, ElementId, Node, Relation, RelationId, Tab, Workspace};
+use crate::model::{Ref, Referred, Document, Element, ElementId, Node, Relation, RelationId, Tab, Workspace};
 use crate::ontology::{idiom, Colour, RelationKind, ShapeKind, View};
 use crate::persistence;
 
@@ -83,6 +87,9 @@ enum Tone {
     Good,
     Bad,
     Note,
+    /// About a layer — turning to it, say — and so in that layer's own colour, which is
+    /// the colour of its bar in the legend and of its shapes on the diagram.
+    Layer(crate::ontology::Layer),
 }
 
 struct Insert {
@@ -116,16 +123,54 @@ const BIG_STEP: f64 = 4.0;
 /// How far one pan step moves the view: a few cells, square-ish on the screen.
 const PAN_X: f64 = 8.0;
 const PAN_Y: f64 = 4.0;
+/// How near a line or a bend the pointer has to be to take hold of it, in cells: a line is
+/// one cell thin, and nobody can be asked to hit it exactly.
+const GRAB: f64 = 1.5;
+/// How close together two presses must be to be a double click: the half second most
+/// desktops default to, since the terminal has no setting of its own to ask.
+const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
 const MIN_W: f64 = 4.0;
 const MIN_H: f64 = 2.0;
 
-/// A tab that is not the current one: its name, and everything about it that the app keeps
-/// per diagram, parked until you switch back. The current tab's state lives in `App`'s own
-/// fields, and its slot holds only the name — so every method that says `self.doc` keeps
-/// meaning "the diagram you are looking at", and switching is a swap.
+/// What the mouse has hold of, between the left button going down and coming up.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Drag {
+    /// A shape — whatever a move of the cursor's shape carries — and the place on the
+    /// diagram the pointer was at when it was last moved.
+    Shape { last: (f64, f64), moved: bool },
+    /// A line, by one of its grips.
+    Line { rel: RelationId, grip: Grip, moved: bool },
+    /// One of the arrows a hovered shape wears, on the side `dir` (a handle index). Let go
+    /// where it was pressed, it opens a new shape that way, already related; dragged, it
+    /// is a relation in hand, to be dropped on another shape.
+    Arrow { from: ElementId, dir: usize, moved: bool, to: (f64, f64) },
+    /// A corner of the cursor's shape, by its handle: dragging it resizes the shape, the
+    /// opposite corner staying where it is.
+    Corner { handle: usize, last: (f64, f64), moved: bool },
+    /// The empty canvas, by the screen cell the pointer was last at: dragging it moves the
+    /// view, the diagram staying under the pointer as if the page itself were held. Let go
+    /// without having moved, it was a click, and a click on the canvas deselects.
+    Canvas { last: (u16, u16), moved: bool },
+}
+
+/// Where on a line the mouse took hold of it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Grip {
+    /// One of its bends.
+    Bend(usize),
+    /// The middle leg of an orthogonal line with no bends: dragging it slides the leg
+    /// across, which is moving the line's elbow.
+    Elbow,
+    /// Somewhere along it that is neither: a bend is made there if the pointer moves.
+    At((f64, f64)),
+}
+
+/// A diagram that is not the one on screen: everything about it that the app keeps per
+/// diagram, parked until you switch back. The diagram on screen lives in `App`'s own fields
+/// and its place here holds nothing — so every method that says `self.doc` keeps meaning
+/// "the diagram you are looking at", and switching is a swap.
 #[derive(Default)]
-struct TabSlot {
-    name: String,
+struct Parked {
     doc: Document,
     cursor: Option<ElementId>,
     focus: usize,
@@ -136,6 +181,31 @@ struct TabSlot {
     forward: Vec<ElementId>,
 }
 
+/// A tab: its name, its diagrams, and which of them is showing. A freeform tab has one
+/// diagram; an architecture tab has five, one a layer, in `View::FIVE`'s order.
+///
+/// Each layer is parked whole, with its own cursor, camera and undo — switching layer is
+/// the same swap switching tab is, one level down. That is what keeps the layers apart
+/// without any code having to remember to: selection, grouping by position, layout and
+/// export all work on `self.doc`, and `self.doc` is one layer.
+struct TabSlot {
+    name: String,
+    layers: Vec<Parked>,
+    layer: usize,
+}
+
+impl TabSlot {
+    fn of(tab: Tab) -> TabSlot {
+        let layer = tab.layer.min(tab.layers.len().saturating_sub(1));
+        TabSlot { name: tab.name, layers: tab.layers.into_iter().map(|doc| Parked { doc, ..Default::default() }).collect(), layer }
+    }
+
+    /// The views of its diagrams, in order. Read off how many there are rather than off the
+    /// diagrams, because the one on screen is not in its slot.
+    fn views(&self) -> &'static [View] {
+        if self.layers.len() == View::FIVE.len() { &View::FIVE } else { &[View::Freeform] }
+    }
+}
 pub struct App {
     /// The tabs, the current one's slot holding only its name.
     tabs: Vec<TabSlot>,
@@ -181,7 +251,13 @@ pub struct App {
     help: Option<help::State>,
     manual: Option<manual::State>,
     relpick: Option<relpick::State>,
+    /// The reference picker: what the cursor's shape refers to on the other layers.
+    refpick: Option<refpick::State>,
+    /// Where each reference was followed from, newest last — tab, layer, cursor — so `gR`
+    /// can come back. Across layers, so it cannot live in a layer's own jump list.
+    trail: Vec<(usize, usize, Option<ElementId>)>,
     tabpick: Option<tabpick::State>,
+    trace: Option<trace::State>,
     sheet: Option<sheet::State>,
     layers: Option<layers::State>,
     /// The property browser, on an ontology type's rows, while one is up.
@@ -197,6 +273,36 @@ pub struct App {
     camera: (f64, f64),
     /// The body's size at the last draw, for the camera to keep the cursor inside.
     view_size: (u16, u16),
+    /// The legend of the tab's layers, bottom right of the diagram: open as a stack, or
+    /// folded to one chip. `gk` and a click on it switch between the two.
+    legend_open: bool,
+    /// Bending the focused relation: which of its bends is in hand, for hjkl to drag.
+    bending: Option<usize>,
+    /// The context menu a right-click on a shape or a line raised, while it is up.
+    ctx: Option<ctxmenu::State>,
+    /// Where the properties dialog was last drawn: a click outside it closes it.
+    sheet_area: Option<Rect>,
+    /// What the mouse is dragging, while the left button is down.
+    drag: Option<Drag>,
+    /// The shape the cursor was on when a click on the empty canvas took it off everything.
+    /// With the cursor off, nothing is highlighted and every shape is its own colour; the
+    /// next key puts it back here, because the keyboard has to be standing somewhere.
+    rested: Option<ElementId>,
+    /// The shape the pointer is over — or was, and has not strayed far from. It wears an
+    /// arrow on each side, to click for a connected shape or drag to another.
+    hover: Option<ElementId>,
+    /// When and where the left button last went down, to notice a double click.
+    last_click: Option<(std::time::Instant, u16, u16)>,
+    /// Where the legend was last drawn, so a click can be measured against it; `None` when
+    /// it was not — a freeform tab, a presentation.
+    legend_area: Option<Rect>,
+    /// Where on the screen the diagram was last drawn: the cell of its top-left corner. A
+    /// click arrives in screen cells, and this is what turns it into a place on the diagram.
+    view_origin: (u16, u16),
+    /// Where the shape the palette adds goes, when a right-click opened it: the place on
+    /// the diagram under the pointer. It belongs to that palette — taken when it adds,
+    /// dropped when it closes — and `:add <kind>` never reads it.
+    add_at: Option<(f64, f64)>,
     search: Option<String>,
     back: Vec<ElementId>,
     forward: Vec<ElementId>,
@@ -223,9 +329,12 @@ impl Default for App {
 
 impl App {
     pub fn new() -> App {
-        let doc = Document::default();
+        // A fresh app is a fresh workspace: one architecture tab, its first layer on screen
+        // and out of its slot.
+        let mut first = TabSlot::of(Tab::new("diagram 1", View::default()));
+        let doc = std::mem::take(&mut first.layers[0].doc);
         let mut app = App {
-            tabs: vec![TabSlot { name: "diagram 1".into(), ..Default::default() }],
+            tabs: vec![first],
             tab: 0,
             doc,
             saved: String::new(),
@@ -256,7 +365,10 @@ impl App {
             help: None,
             manual: None,
             relpick: None,
+            refpick: None,
+            trail: Vec::new(),
             tabpick: None,
+            trace: None,
             sheet: None,
             layers: None,
             props: None,
@@ -271,6 +383,17 @@ impl App {
             status: None,
             camera: (0.0, 0.0),
             view_size: (80, 22),
+            legend_open: true,
+            bending: None,
+            last_click: None,
+            ctx: None,
+            sheet_area: None,
+            drag: None,
+            rested: None,
+            hover: None,
+            legend_area: None,
+            view_origin: (0, 1),
+            add_at: None,
             search: None,
             back: Vec::new(),
             forward: Vec::new(),
@@ -283,8 +406,8 @@ impl App {
 
     // ─── the workspace, and its tabs ────────────────────────────────────────
 
-    /// The whole workspace as the file would hold it: every parked tab, and the current one
-    /// assembled from the app's own fields.
+    /// The whole workspace as the file would hold it: every parked diagram, and the one on
+    /// screen put back in its place from the app's own fields.
     fn workspace(&self) -> Workspace {
         let tabs = self
             .tabs
@@ -292,7 +415,13 @@ impl App {
             .enumerate()
             .map(|(i, t)| Tab {
                 name: t.name.clone(),
-                diagram: if i == self.tab { self.doc.clone() } else { t.doc.clone() },
+                layers: t
+                    .layers
+                    .iter()
+                    .enumerate()
+                    .map(|(j, p)| if i == self.tab && j == t.layer { self.doc.clone() } else { p.doc.clone() })
+                    .collect(),
+                layer: t.layer,
             })
             .collect();
         Workspace { version: crate::model::WORKSPACE_VERSION, grid: true, current: self.tab, tabs }
@@ -304,33 +433,28 @@ impl App {
 
     /// Replace everything with a workspace — what opening a file and `:new` both do.
     fn load_workspace(&mut self, ws: Workspace) {
-        self.tabs = ws
-            .tabs
-            .into_iter()
-            .map(|t| TabSlot { name: t.name, doc: t.diagram, ..Default::default() })
-            .collect();
-        // An older file kept one grid switch for the whole workspace: honour it on every tab.
+        self.tabs = ws.tabs.into_iter().map(TabSlot::of).collect();
+        // An older file kept one grid switch for the whole workspace: honour it everywhere.
         if !ws.grid {
-            for t in &mut self.tabs {
-                t.doc.metadata.page.grid = false;
+            for p in self.tabs.iter_mut().flat_map(|t| &mut t.layers) {
+                p.doc.metadata.page.grid = false;
             }
         }
         self.holding = None;
         self.visual = false;
         self.selection.clear();
         self.insert = None;
+        self.trail.clear();
         // Park nothing: the app's fields are about to be filled from the slot we switch to.
         self.tab = usize::MAX;
         self.switch_tab(ws.current.min(self.tabs.len() - 1));
     }
 
-    /// Park the current tab's state in its slot, and take the other's out.
-    fn switch_tab(&mut self, to: usize) {
-        if to >= self.tabs.len() {
-            return;
-        }
-        if self.tab < self.tabs.len() {
-            let slot = &mut self.tabs[self.tab];
+    /// Put the diagram on screen away in its slot. Leaving a diagram drops whatever was half
+    /// done in it: a relation in hand, a selection.
+    fn park(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.tab) {
+            let slot = &mut tab.layers[tab.layer];
             slot.doc = std::mem::take(&mut self.doc);
             slot.cursor = self.cursor.take();
             slot.focus = std::mem::take(&mut self.focus);
@@ -340,12 +464,15 @@ impl App {
             slot.back = std::mem::take(&mut self.back);
             slot.forward = std::mem::take(&mut self.forward);
         }
-        // Leaving a tab drops whatever was half done in it: a relation in hand, a selection.
         self.holding = None;
         self.visual = false;
         self.selection.clear();
-        self.tab = to;
-        let slot = &mut self.tabs[to];
+    }
+
+    /// Take the showing diagram of the current tab out of its slot and onto the screen.
+    fn unpark(&mut self) {
+        let tab = &mut self.tabs[self.tab];
+        let slot = &mut tab.layers[tab.layer];
         self.doc = std::mem::take(&mut slot.doc);
         self.cursor = slot.cursor.take();
         self.focus = std::mem::take(&mut slot.focus);
@@ -358,16 +485,290 @@ impl App {
         self.follow_camera();
     }
 
+    /// Park the current tab's diagram, and take the other tab's out.
+    fn switch_tab(&mut self, to: usize) {
+        if to >= self.tabs.len() {
+            return;
+        }
+        self.park();
+        self.tab = to;
+        self.unpark();
+    }
+
+    /// Look at another layer of this tab: park this one, take that one out. Each keeps its
+    /// own cursor, camera and undo, so coming back is coming back to where you were.
+    fn switch_layer(&mut self, to: usize) {
+        let tab = &self.tabs[self.tab];
+        if to >= tab.layers.len() || to == tab.layer {
+            return;
+        }
+        self.park();
+        self.tabs[self.tab].layer = to;
+        self.unpark();
+    }
+
+    /// The layers of the current tab, in order — one view for a freeform tab, five for an
+    /// architecture one — and which is showing.
+    pub fn layers(&self) -> (&'static [View], usize) {
+        let tab = &self.tabs[self.tab];
+        (tab.views(), tab.layer)
+    }
+
+    // ─── references ─────────────────────────────────────────────────────────
+
+    /// The current tab's diagrams in order, the one on screen in its place: what a reference
+    /// is looked up in.
+    fn layer_docs(&self) -> Vec<&Document> {
+        let tab = &self.tabs[self.tab];
+        tab.layers.iter().enumerate().map(|(i, p)| if i == tab.layer { &self.doc } else { &p.doc }).collect()
+    }
+
+    /// What the shapes on screen refer to on the other layers, looked up and judged.
+    fn referred(&self) -> Vec<Referred> {
+        self.doc.referred(&self.layer_docs())
+    }
+
+    /// The same, as the canvas writes them under each shape.
+    fn chips(&self) -> Vec<canvas::Chip> {
+        self.referred()
+            .into_iter()
+            .map(|r| canvas::Chip { on: r.from, layer: r.to.layer, text: r.name.unwrap_or_else(|| "(gone)".into()), broken: r.says.is_err() })
+            .collect()
+    }
+
+    /// Everything the rules refuse on the whole tab: on every layer, the lines they refuse
+    /// and the references they refuse or that point at nothing. What the header counts — a
+    /// model is not clean because the layer you happen to be looking at is.
+    fn problems(&self) -> usize {
+        let docs = self.layer_docs();
+        docs.iter().map(|d| d.lint().len() + d.referred(&docs).iter().filter(|r| r.says.is_err()).count()).sum()
+    }
+
+    /// `R`: the reference picker, on the cursor's shape.
+    fn open_refpick(&mut self) {
+        let Some(e) = self.cursor_element() else {
+            self.say("put the cursor on a shape — a shape refers to things on the other layers", Tone::Bad);
+            return;
+        };
+        if self.layers().0.len() == 1 {
+            self.say("a freeform tab has no other layers to refer to — references belong to an architecture tab", Tone::Bad);
+            return;
+        }
+        self.refpick = Some(refpick::State::new(e, &self.doc, &self.layer_docs()));
+    }
+
+    fn refpick_key(&mut self, k: KeyEvent) {
+        if k.code == KeyCode::Char(':') {
+            self.refpick = None;
+            self.cmdline = Some(cmdline::State::new(':'));
+            return;
+        }
+        let Some(p) = &mut self.refpick else { return };
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('R') => self.refpick = None,
+            KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => p.move_by(1),
+            KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => p.move_by(-1),
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let (from, Some((to, name, says))) = (p.from, p.picked().map(|r| (r.to, r.name.clone(), r.says))) else { return };
+                self.checkpoint();
+                let now = self.doc.toggle_ref(from, to);
+                let who = self.doc.element(from).map(|e| e.display()).unwrap_or_default();
+                // The list stays up — a service refers to several things — rebuilt, with
+                // the selection where it was.
+                if let Some(e) = self.doc.element(from) {
+                    self.refpick = Some(refpick::State::new(e, &self.doc, &self.layer_docs()).keep(Some(to)));
+                }
+                match (now, says) {
+                    (true, Ok(verb)) => self.say(format!("{who} {verb} {name}"), Tone::Good),
+                    (true, Err(why)) => self.say(format!("kept, and marked — {why}"), Tone::Bad),
+                    (false, _) => self.say(format!("{who} no longer refers to {name}"), Tone::Note),
+                }
+            }
+            KeyCode::Char('g') => {
+                if let Some(to) = p.picked().map(|r| r.to) {
+                    self.refpick = None;
+                    self.follow_ref(to);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `gs`: the cursor's shape, traced through the stack.
+    fn open_trace(&mut self) {
+        let Some(layer) = self.doc.metadata.view.layer() else {
+            self.say("a freeform tab has no other layers to trace through — the stack belongs to an architecture tab", Tone::Bad);
+            return;
+        };
+        let Some(id) = self.cursor_element().map(|e| e.id) else {
+            self.say("put the cursor on a shape — the trace is of one thing", Tone::Bad);
+            return;
+        };
+        let state = trace::State::new(&crate::planes::compose(&self.layer_docs()), layer, id);
+        if state.rows.is_empty() {
+            // An empty panel would be a question with no answer in it; say the answer.
+            self.say(format!("{} rests on nothing, and nothing rests on it — R makes a reference", state.name), Tone::Note);
+            return;
+        }
+        self.trace = Some(state);
+    }
+
+    fn trace_key(&mut self, k: KeyEvent) {
+        if k.code == KeyCode::Char(':') {
+            self.trace = None;
+            self.cmdline = Some(cmdline::State::new(':'));
+            return;
+        }
+        let Some(t) = &mut self.trace else { return };
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.trace = None,
+            KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => t.move_by(1),
+            KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => t.move_by(-1),
+            KeyCode::Enter => {
+                let to = t.picked().map(|r| r.end);
+                self.trace = None;
+                if let Some(to) = to {
+                    self.follow_ref(to);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The tab's layers stood one over another, drawn — `None` on a freeform tab, which has
+    /// none to stand.
+    fn planes_picture(&self) -> Option<crate::export::Picture> {
+        let docs = self.layer_docs();
+        let stack = crate::planes::compose(&docs);
+        (!stack.planes.is_empty()).then(|| crate::planes::picture(&stack, &docs, &crate::export::Options::preview()))
+    }
+
+    /// `gV`: the planes as a PNG, in a scratch file, opened with whatever opens pictures
+    /// here — `V`, for the whole stack. A terminal's cells cannot lean a sheet legibly, so
+    /// the stack is a picture; the trace (`gs`) is its reading in the terminal.
+    fn planes_preview(&mut self) {
+        let Some(p) = self.planes_picture() else {
+            self.say("a freeform tab has no layers to stand over one another — V previews it as it is", Tone::Bad);
+            return;
+        };
+        let mut path = std::env::temp_dir();
+        path.push(format!("shapes-planes-{}.png", exportdlg_slug(self.tab_name())));
+        match crate::export::write_picture(&p, self.tab_name(), &path) {
+            Ok(said) => match crate::export::open_with_system(&path) {
+                Ok(()) => self.say(format!("planes {said}"), Tone::Good),
+                Err(e) => self.say(format!("rendered {said} — but {e}"), Tone::Bad),
+            },
+            Err(e) => self.say(e, Tone::Bad),
+        }
+    }
+
+    /// Go to what a reference points at: turn to its layer and put the cursor on it. Where
+    /// you came from is kept, so `gR` comes back — it is another layer, and that layer's
+    /// own jump list knows nothing of this one.
+    fn follow_ref(&mut self, to: Ref) {
+        let (views, showing) = self.layers();
+        let at = views.iter().position(|v| *v == View::of(to.layer));
+        let name = at.and_then(|i| self.layer_docs()[i].element(to.id).map(|e| e.display()));
+        let (Some(at), Some(name)) = (at, name) else {
+            self.say(crate::model::REFERENCE_GONE, Tone::Bad);
+            return;
+        };
+        self.trail.push((self.tab, showing, self.cursor));
+        self.switch_layer(at);
+        self.set_cursor(to.id);
+        self.follow_camera();
+        self.say(format!("{name} — on the {} layer; gR goes back", to.layer.name()), Tone::Good);
+    }
+
+    /// `gr`: follow the cursor's shape's `nth` reference, counting from one.
+    fn follow_nth_ref(&mut self, nth: usize) {
+        let refs = self.cursor_element().map(|e| e.refs.clone()).unwrap_or_default();
+        match refs.get(nth.saturating_sub(1)) {
+            Some(to) => self.follow_ref(*to),
+            None if refs.is_empty() => self.say("this refers to nothing — R makes a reference", Tone::Bad),
+            None => self.say(format!("it refers to {} thing{} — gr, or a count up to that", refs.len(), if refs.len() == 1 { "" } else { "s" }), Tone::Bad),
+        }
+    }
+
+    /// `gR`: back to where the last reference was followed from.
+    fn back_along_trail(&mut self) {
+        let Some((tab, layer, cursor)) = self.trail.pop() else {
+            self.say("nowhere to go back to — gr follows a reference first", Tone::Bad);
+            return;
+        };
+        if tab != self.tab {
+            self.switch_tab(tab);
+        }
+        self.switch_layer(layer);
+        if let Some(id) = cursor.filter(|id| self.doc.element(*id).is_some()) {
+            self.set_cursor(id);
+        }
+        self.follow_camera();
+    }
+
+    /// Where a thing is on the screen, as the box it occupies — a shape's own box, the cell
+    /// a relation's node is at — clipped to the diagram's area. `None` for the diagram
+    /// itself and for a picked set, which have no one place, and for anything out of view.
+    fn on_screen(&self, target: Option<Target>, body: Rect) -> Option<Rect> {
+        let (x, y, w, h) = match target? {
+            Target::Element(id) => {
+                let e = self.doc.element(id)?;
+                (e.x, e.y, e.w + 1.0, e.h + 1.0)
+            }
+            Target::Relation(id, node) => {
+                let (x, y) = self.doc.label_point(self.doc.relation(id)?, node)?;
+                (x.round(), y.round(), 1.0, 1.0)
+            }
+            Target::Diagram | Target::Picked => return None,
+        };
+        let (left, top) = (x - self.camera.0 + body.x as f64, y - self.camera.1 + body.y as f64);
+        let (l, t) = (left.max(body.x as f64), top.max(body.y as f64));
+        let (r, b) = ((left + w).min(body.right() as f64), (top + h).min(body.bottom() as f64));
+        (r > l && b > t).then_some(Rect { x: l as u16, y: t as u16, width: (r - l) as u16, height: (b - t) as u16 })
+    }
+
+    /// The tab's layers in their own order, each with how many shapes are drawn on it: what
+    /// the legend shows. Empty for a freeform tab, which has none.
+    fn legend_layers(&self) -> Vec<(crate::ontology::Layer, usize)> {
+        self.layer_docs().iter().filter_map(|d| d.metadata.view.layer().map(|l| (l, d.elements.len()))).collect()
+    }
+
+    /// `gk`: fold the legend to its chip, or open it again.
+    fn toggle_legend(&mut self) {
+        if self.layers().0.len() == 1 {
+            self.say("a freeform tab has no layers, and so no legend of them", Tone::Bad);
+            return;
+        }
+        self.legend_open = !self.legend_open;
+    }
+
+    /// Go and look at `view`, and say what is there — or say why not: a tab is freeform or
+    /// architecture from the moment it is made, and a whiteboard has no layers to turn to.
+    fn look_at(&mut self, view: View) {
+        let (views, showing) = self.layers();
+        match views.iter().position(|v| *v == view) {
+            // What a layer is, said in the layer's own colour: the one its bar in the legend
+            // and its shapes on the diagram are in.
+            Some(at) if at == showing => self.say(format!("already on {} — {}", view.name(), view.tagline()), view.layer().map_or(Tone::Note, Tone::Layer)),
+            Some(at) => {
+                self.switch_layer(at);
+                let n = self.doc.elements.len();
+                let drawn = if n == 0 { String::new() } else { format!(" · {n} element{}", if n == 1 { "" } else { "s" }) };
+                self.say(format!("{} — {}{drawn}", view.name(), view.tagline()), view.layer().map_or(Tone::Good, Tone::Layer));
+            }
+            None if views.len() == 1 => self.say("a freeform tab has no layers — :tabnew architecture starts a model beside it", Tone::Bad),
+            None => self.say("an architecture tab is its five layers — :tabnew freeform opens a whiteboard beside it", Tone::Bad),
+        }
+    }
     pub fn tab_name(&self) -> &str {
         &self.tabs[self.tab].name
     }
 
-    /// A new tab of the given kind, named after its number, and switched to.
+    /// A new tab looking at `view` — freeform, or architecture on that layer — named after
+    /// its number, and switched to.
     fn new_tab(&mut self, view: View) {
         let n = self.tabs.len() + 1;
-        let mut doc = Document::default();
-        doc.metadata.view = view;
-        self.tabs.push(TabSlot { name: format!("diagram {n}"), doc, ..Default::default() });
+        self.tabs.push(TabSlot::of(Tab::new(format!("diagram {n}"), view)));
         self.switch_tab(self.tabs.len() - 1);
     }
 
@@ -379,6 +780,8 @@ impl App {
         }
         let closing = self.tab;
         let name = self.tab_name().to_string();
+        // The trail names tabs by their place, and the places are about to shift.
+        self.trail.clear();
         self.switch_tab(if closing == 0 { 1 } else { closing - 1 });
         self.tabs.remove(closing);
         if closing < self.tab {
@@ -391,11 +794,15 @@ impl App {
 
     /// Open a file, replacing whatever is here. The caller has already decided that is fine.
     pub fn open_path(&mut self, path: PathBuf) -> Result<(), String> {
-        let ws = persistence::load(&path).map_err(|e| e.to_string())?;
+        let (ws, converted) = persistence::load_noting(&path).map_err(|e| e.to_string())?;
         self.load_workspace(ws);
         self.saved = self.serialized();
         self.path = Some(path.clone());
-        self.say(format!("opened {}", path.display()), Tone::Good);
+        match converted {
+            0 => self.say(format!("opened {}", path.display()), Tone::Good),
+            // Said once, at the moment it happened: the file on disk is untouched until :w.
+            n => self.say(format!("opened {} — drawn before the five layers: {n} shapes and lines are now plain ones, the picture kept; :help layers", path.display()), Tone::Note),
+        }
         Ok(())
     }
 
@@ -436,6 +843,7 @@ impl App {
     fn after_document_change(&mut self) {
         self.holding = None;
         self.reshape = None;
+        self.bending = None;
         // A pick of something an undo took away is no pick.
         self.selection.retain(|id| self.doc.element(*id).is_some());
         // The sheet reads the document; after an undo it must read it again.
@@ -630,6 +1038,8 @@ impl App {
             Mode::Text
         } else if self.viewing {
             Mode::View
+        } else if self.bend_in_hand().is_some() {
+            Mode::Bend
         } else if self.reshape.is_some() {
             Mode::Reshape
         } else if self.visual {
@@ -663,6 +1073,9 @@ impl App {
             elements: self.doc.elements.len(),
             dirty: self.dirty(),
             tabs: self.tabs.len(),
+            layers: self.tabs[self.tab].layers.len(),
+            refs: self.cursor_element().map_or(0, |e| e.refs.len()),
+            trail: !self.trail.is_empty(),
             plain_keys: !self.enhanced_keys,
             in_group: self.cursor.is_some_and(|id| self.parent_group(id).is_some()),
             held: self.reshape.is_some_and(|r| r.held),
@@ -896,9 +1309,15 @@ impl App {
         (sx, sy)
     }
 
-    fn add_kind(&mut self, kind: ShapeKind) {
+    /// Add a shape of `kind` — `at` a place on the diagram, if a right-click chose one, and
+    /// otherwise wherever there is room by the cursor.
+    fn add_kind(&mut self, kind: ShapeKind, at: Option<(f64, f64)>) {
         let (w, h) = kind.default_size();
-        let (x, y) = self.free_spot(w, h);
+        // Centred on the place clicked: the pointer is where the shape's middle goes.
+        let (x, y) = match at {
+            Some((px, py)) => ((px - w / 2.0).round(), (py - h / 2.0).round()),
+            None => self.free_spot(w, h),
+        };
         self.checkpoint();
         let id = self.doc.add(kind, "", x, y);
         self.set_cursor(id);
@@ -1127,10 +1546,9 @@ impl App {
         let y = es.iter().map(|e| e.y).fold(f64::INFINITY, f64::min) - 2.0;
         let r = es.iter().map(|e| e.right()).fold(f64::NEG_INFINITY, f64::max) + 2.0;
         let b = es.iter().map(|e| e.bottom()).fold(f64::NEG_INFINITY, f64::max) + 1.0;
-        // In an ontology, a box around object types is an object type group; elsewhere it is
-        // the architecture's own grouping.
-        let ontology = es.iter().all(|e| e.kind.layer() == crate::ontology::Layer::Ontology);
-        let kind = if ontology { ShapeKind::ObjectTypeGroup } else { ShapeKind::Grouping };
+        // Every layer's box has a name of its own — a schema, a network, a system, a lane —
+        // and the view says which; on a freeform diagram it is a plain grouping.
+        let kind = self.doc.metadata.view.grouping();
         self.checkpoint();
         let id = self.doc.add(kind, "", x, y);
         if let Some(g) = self.doc.element_mut(id) {
@@ -1186,12 +1604,20 @@ impl App {
             return;
         }
         self.checkpoint();
+        self.shift(&ids, dx, dy);
+    }
+
+    /// Move these shapes, and the bends of the lines that lie wholly among them. No
+    /// checkpoint: the caller decides what one undo step is — a keypress, or a whole drag.
+    fn shift(&mut self, ids: &[ElementId], dx: f64, dy: f64) {
         for id in ids {
-            if let Some(e) = self.doc.element_mut(id) {
+            if let Some(e) = self.doc.element_mut(*id) {
                 e.x += dx;
                 e.y += dy;
             }
         }
+        // A line whose two ends both moved takes its bends with it.
+        self.doc.shift_bends(ids, dx, dy);
     }
 
     fn resize(&mut self, dw: f64, dh: f64) {
@@ -1290,7 +1716,10 @@ impl App {
         for r in &relations {
             if let (Some(f), Some(t)) = (new(r.from), new(r.to)) {
                 let id = self.doc.alloc_relation_id();
-                self.doc.relations.push(Relation { id, from: f, to: t, ..r.clone() });
+                // Its bends are places on the page, so they come along by as much as the
+                // shapes did.
+                let bends = r.bends.iter().map(|b| (b.0 - bx + x, b.1 - by + y)).collect();
+                self.doc.relations.push(Relation { id, from: f, to: t, bends, ..r.clone() });
             }
         }
         if let Some((_, id)) = map.first() {
@@ -1308,6 +1737,11 @@ impl App {
                 e.y = y;
             }
         }
+        // A bend was a way round where things used to be. Everything has just been put
+        // somewhere else, so every line starts again from its own route.
+        for r in &mut self.doc.relations {
+            r.bends.clear();
+        }
         self.camera = (0.0, 0.0);
         self.follow_camera();
     }
@@ -1316,6 +1750,30 @@ impl App {
         let problems = self.doc.lint();
         let outside = self.doc.out_of_view().len();
         if problems.is_empty() {
+            // Then what this layer refers to on the others: a reference the rules refuse,
+            // or one whose target has been deleted.
+            if let Some(bad) = self.referred().into_iter().find(|r| r.says.is_err()) {
+                self.push_jump();
+                self.set_cursor(bad.from);
+                self.follow_camera();
+                let who = self.doc.element(bad.from).map(|e| e.display()).unwrap_or_default();
+                let why = bad.says.err().unwrap_or_default();
+                self.say(format!("{who} → {} ({}): {why}", bad.name.as_deref().unwrap_or("?"), bad.to.layer.name()), Tone::Bad);
+                return;
+            }
+            // Then the other layers. A model is five diagrams, and the one on screen being
+            // clean says nothing of the rest: turn to the first that is not, and say what
+            // is wrong there. That layer now has something refused, so this ends.
+            let elsewhere = {
+                let docs = self.layer_docs();
+                let showing = self.tabs[self.tab].layer;
+                docs.iter().enumerate().position(|(i, d)| i != showing && (!d.lint().is_empty() || d.referred(&docs).iter().any(|r| r.says.is_err())))
+            };
+            if let Some(at) = elsewhere {
+                self.switch_layer(at);
+                self.lint();
+                return;
+            }
             // An ontology has more to get right than its lines: the schema's own checks.
             let schema = crate::ontology::doc::check(&self.doc);
             if let Some(first) = schema.first() {
@@ -1339,6 +1797,141 @@ impl App {
         }
         let n = problems.len();
         self.say(format!("{n} refused — {}", first.why), Tone::Bad);
+    }
+
+    // ─── bending a line ─────────────────────────────────────────────────────
+
+    /// The relation being bent and which of its bends is in hand — `None` unless the cursor
+    /// is on a relation that still has that bend. The mode is read off this, so a bend that
+    /// an undo or a delete took away ends the mode by not being there.
+    fn bend_in_hand(&self) -> Option<(RelationId, usize)> {
+        let at = self.bending?;
+        let id = self.focused_relation()?;
+        (at < self.doc.relation(id)?.bends.len()).then_some((id, at))
+    }
+
+    /// `b` on a relation: take hold of a bend in it. A line with none gets one, where the
+    /// cursor is on it — at the node it is on — and that is the break the line now turns at.
+    /// A line that already has some gives up the one nearest the cursor; `b` again, with
+    /// one in hand, adds the next.
+    fn start_bend(&mut self) {
+        let Some(id) = self.focused_relation() else { return };
+        if self.doc.relation_locked(id) {
+            self.say(form::LOCKED, Tone::Bad);
+            return;
+        }
+        let Some(here) = self.doc.relation(id).and_then(|r| self.doc.label_point(r, self.node)) else { return };
+        let bends = self.doc.relation(id).map(|r| r.bends.clone()).unwrap_or_default();
+        if bends.is_empty() {
+            self.checkpoint();
+            self.bending = self.doc.add_bend(id, (here.0.round(), here.1.round()));
+            self.say("a bend — hjkl drag it, b adds another, tab the next, x takes it out, 0 straightens the line, esc done", Tone::Note);
+        } else {
+            // Nearest in what the eye sees: a cell is twice as tall as it is wide.
+            let far = |b: &(f64, f64)| (b.0 - here.0).powi(2) + ((b.1 - here.1) * 2.0).powi(2);
+            self.bending = bends.iter().enumerate().min_by(|a, b| far(a.1).partial_cmp(&far(b.1)).unwrap_or(std::cmp::Ordering::Equal)).map(|(i, _)| i);
+            self.say(format!("bend {} of {} — hjkl drag it, b adds another, tab the next, x takes it out, 0 straightens the line, esc done", self.bending.map_or(1, |i| i + 1), bends.len()), Tone::Note);
+        }
+    }
+
+    /// The keys while a bend is in hand.
+    fn bend_key(&mut self, k: KeyEvent, count: usize) {
+        let Some((id, at)) = self.bend_in_hand() else { return };
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let n = count as f64;
+        let drag = |app: &mut App, dx: f64, dy: f64| {
+            app.checkpoint();
+            if let Some(b) = app.doc.relation_mut(id).and_then(|r| r.bends.get_mut(at)) {
+                *b = (b.0 + dx, b.1 + dy);
+            }
+        };
+        match k.code {
+            KeyCode::Esc | KeyCode::Enter => self.bending = None,
+            KeyCode::Char(':') => {
+                self.bending = None;
+                self.cmdline = Some(cmdline::State::new(':'));
+            }
+            KeyCode::Char('?') => self.help = Some(help::State::new()),
+            KeyCode::Tab | KeyCode::BackTab => {
+                let total = self.doc.relation(id).map_or(1, |r| r.bends.len());
+                let step = if k.code == KeyCode::Tab { 1 } else { total - 1 };
+                self.bending = Some((at + step) % total);
+            }
+            // Another bend, half way from this one to the next point of the line.
+            KeyCode::Char('b') => {
+                let Some(r) = self.doc.relation(id) else { return };
+                let Some((_, end)) = self.doc.end_points(r) else { return };
+                let (here, next) = (r.bends[at], r.bends.get(at + 1).copied().unwrap_or(end));
+                let mid = (((here.0 + next.0) / 2.0).round(), ((here.1 + next.1) / 2.0).round());
+                self.checkpoint();
+                if let Some(r) = self.doc.relation_mut(id) {
+                    r.bends.insert(at + 1, mid);
+                }
+                self.bending = Some(at + 1);
+            }
+            KeyCode::Char('x') => {
+                self.checkpoint();
+                let left = self.doc.relation_mut(id).map_or(0, |r| {
+                    r.bends.remove(at);
+                    r.bends.len()
+                });
+                // The one before it is in hand next; with none left the line is its own
+                // route again, and the bending is over.
+                self.bending = (left > 0).then(|| at.min(left - 1));
+            }
+            KeyCode::Char('0') => {
+                self.checkpoint();
+                if let Some(r) = self.doc.relation_mut(id) {
+                    r.bends.clear();
+                }
+                self.bending = None;
+                self.say("straightened — the line takes its own route again", Tone::Note);
+            }
+            KeyCode::Left => drag(self, -n, 0.0),
+            KeyCode::Right => drag(self, n, 0.0),
+            KeyCode::Up => drag(self, 0.0, -n),
+            KeyCode::Down => drag(self, 0.0, n),
+            KeyCode::Backspace => drag(self, -BIG_STEP * n, 0.0),
+            KeyCode::Char(c) => {
+                let s = if ctrl || c.is_ascii_uppercase() { BIG_STEP } else { 1.0 } * n;
+                match c.to_ascii_lowercase() {
+                    'h' => drag(self, -s, 0.0),
+                    'l' => drag(self, s, 0.0),
+                    'k' => drag(self, 0.0, -s),
+                    'j' => drag(self, 0.0, s),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `s` on a relation: the next shape of line — straight, orthogonal, curved. It is the
+    /// sheet's `route` field, set the way the sheet sets it.
+    fn cycle_route(&mut self) {
+        let Some(id) = self.focused_relation() else { return };
+        let Some(r) = self.doc.relation(id) else { return };
+        let all = crate::ontology::Route::ALL;
+        let now = r.notation().route;
+        let next = all[(all.iter().position(|x| *x == now).unwrap_or(0) + 1) % all.len()];
+        let bent = !r.bends.is_empty();
+        self.checkpoint();
+        match form::apply(&mut self.doc, Target::Relation(id, self.node), "route", next.name()) {
+            Ok(()) => {
+                let what = match next {
+                    crate::ontology::Route::Straight => "straight — end to end",
+                    crate::ontology::Route::Orthogonal => "orthogonal — right angles; elbow, on the sheet's arrange tab, says where it turns",
+                    crate::ontology::Route::Curved => "curved",
+                };
+                // A line with bends goes where they lead, whatever its route.
+                let led = if bent { " (its bends lead it for now: b, then 0, straightens)" } else { "" };
+                self.say(format!("{what}{led}"), Tone::Note);
+            }
+            Err(why) => {
+                self.undo.pop();
+                self.say(why, Tone::Bad);
+            }
+        }
     }
 
     // ─── reshaping ──────────────────────────────────────────────────────────
@@ -1512,7 +2105,622 @@ impl App {
 
     // ─── keys ───────────────────────────────────────────────────────────────
 
+    /// What the start dialog decided, carried out — whether a key decided it or a click.
+    fn start_decided(&mut self, outcome: start::Outcome) {
+        match outcome {
+            start::Outcome::Nothing => {}
+            start::Outcome::Dismiss => self.start = None,
+            start::Outcome::New { path, view } => {
+                self.start = None;
+                // One tab of the kind picked, named after the file: freeform, or
+                // architecture with its five layers and the first of them showing.
+                let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "diagram 1".into());
+                self.load_workspace(Workspace::single(stem, Document::on(view)));
+                self.saved = self.serialized();
+                self.path = Some(path.clone());
+                self.say(format!("a new {} diagram — :w saves it to {}", view.kind(), path.display()), Tone::Good);
+            }
+            start::Outcome::Open(path) => {
+                self.start = None;
+                if let Err(e) = self.open_path(path) {
+                    self.say(e, Tone::Bad);
+                }
+            }
+        }
+    }
+
+    // ─── the mouse ──────────────────────────────────────────────────────────
+
+    /// Whether something other than the diagram has the keyboard — a picker, the palette,
+    /// the `:` line, a browser — and so the mouse too: a click then is not for the diagram.
+    fn modal(&self) -> bool {
+        self.loading
+            || self.start.is_some()
+            || self.cmdline.is_some()
+            || self.palette.is_some()
+            || self.help.is_some()
+            || self.relpick.is_some()
+            || self.refpick.is_some()
+            || self.ctx.is_some()
+            || self.tabpick.is_some()
+            || self.trace.is_some()
+            || self.layers.is_some()
+            || self.props.is_some()
+            || self.colour.is_some()
+            || self.export.is_some()
+    }
+
+    /// The place on the diagram under a screen cell, if the cell is on the diagram at all.
+    fn world_at(&self, col: u16, row: u16) -> Option<(f64, f64)> {
+        let (ox, oy) = self.view_origin;
+        let (w, h) = self.view_size;
+        (col >= ox && col < ox + w && row >= oy && row < oy + h).then(|| (self.camera.0 + (col - ox) as f64, self.camera.1 + (row - oy) as f64))
+    }
+
+    /// The shape under a place on the diagram: the one drawn last, and a shape before the
+    /// box around it — clicking a service inside a system means the service.
+    fn element_at(&self, (x, y): (f64, f64)) -> Option<ElementId> {
+        let mut under: Vec<&Element> =
+            self.doc.elements_in_order().into_iter().filter(|e| self.doc.element_visible(e.id) && x >= e.x && x <= e.right() && y >= e.y && y <= e.bottom()).collect();
+        under.reverse();
+        under.iter().find(|e| !e.kind.is_composite()).or(under.first()).map(|e| e.id)
+    }
+
+    /// The arrows a hovered shape wears, one off the middle of each side: which handle
+    /// each stands for, the cell it is drawn in, and its glyph. Clear of the outline by a
+    /// cell, and of the row under the shape where its references are written.
+    fn hover_arrows(&self, id: ElementId) -> Vec<(usize, (f64, f64), &'static str)> {
+        let Some(e) = self.doc.element(id) else { return Vec::new() };
+        let (cx, cy) = (e.x + (e.w / 2.0).floor(), e.y + (e.h / 2.0).floor());
+        let below = if e.refs.is_empty() { 1.0 } else { 2.0 };
+        vec![(1, (cx, e.y - 1.0), "▲"), (3, (e.right() + 2.0, cy), "▶"), (5, (cx, e.bottom() + below), "▼"), (7, (e.x - 2.0, cy), "◀")]
+    }
+
+    /// The hovered shape's arrow at a place on the diagram — the cell it is in, or the one
+    /// either side of it: an arrow is one cell, and a pointer is not that exact.
+    fn arrow_at(&self, at: (f64, f64)) -> Option<(ElementId, usize)> {
+        let id = self.hover?;
+        self.hover_arrows(id).into_iter().find(|(_, c, _)| (c.0 - at.0).abs() <= 1.0 && c.1 == at.1).map(|(dir, ..)| (id, dir))
+    }
+
+    /// The pointer moved with no button down: which shape it is over. A shape stays hovered
+    /// while the pointer is within reach of its arrows, or there would be no getting to
+    /// them — they are outside it. A box around things is never hovered: it takes no lines.
+    fn hovered(&mut self, at: Option<(f64, f64)>) {
+        let Some(at) = at else {
+            self.hover = None;
+            return;
+        };
+        let within_reach = |id: &ElementId| {
+            self.doc.element(*id).is_some_and(|e| at.0 >= e.x - 3.0 && at.0 <= e.right() + 3.0 && at.1 >= e.y - 2.0 && at.1 <= e.bottom() + 3.0)
+        };
+        let over = self.element_at(at).filter(|id| self.doc.element(*id).is_some_and(|e| !e.kind.is_composite()));
+        self.hover = over.or(self.hover.filter(within_reach));
+    }
+
+    /// The left button came up: whatever the mouse had hold of is let go.
+    fn released(&mut self, at: Option<(f64, f64)>) {
+        let (from, dir, moved) = match self.drag.take() {
+            Some(Drag::Arrow { from, dir, moved, .. }) => (from, dir, moved),
+            // The canvas, pressed and let go without moving: a click on nothing. The
+            // cursor comes off everything, and every shape is its own colour again; where
+            // it was is kept for the keyboard to come back to.
+            Some(Drag::Canvas { moved: false, .. }) => {
+                if let Some(was) = self.cursor.take() {
+                    self.rested = Some(was);
+                    self.focus = 0;
+                }
+                return;
+            }
+            _ => return,
+        };
+        if !moved {
+            // Pressed and let go on the arrow: a new shape that way, already related. It is
+            // `o` out of that side, and is refused where `o` is.
+            match keymap::COMMANDS.iter().find(|c| c.keys == "o").map(|c| (c.avail)(&self.whereami())) {
+                Some(Avail::No(why)) => self.say(why, Tone::Bad),
+                _ => self.open_off(Some(dir)),
+            }
+            return;
+        }
+        // Dragged: dropped on another shape it is a relation between the two — the same
+        // drop `enter` makes, so the picker asks which kind. Dropped anywhere else, let go.
+        let onto = at.and_then(|at| self.element_at(at)).filter(|id| *id != from && self.cursor == Some(*id));
+        match onto {
+            Some(_) => self.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            None => {
+                self.holding = None;
+                self.set_cursor(from);
+            }
+        }
+    }
+
+    /// Raise the context menu for whatever the cursor is on — a shape, or a line — at a
+    /// screen cell. What it lists is a few commands from the command table, each with
+    /// whether the table allows it here; the menu itself decides nothing.
+    fn open_ctx(&mut self, at: (u16, u16)) {
+        let w = self.whereami();
+        let on_line = self.focused_relation().and_then(|id| self.doc.relation(id));
+        let (title, accent, wanted): (String, Color, Vec<(String, &str)>) = match (on_line, self.cursor_element()) {
+            (Some(r), _) => (
+                r.kind.name().to_string(),
+                theme::t().structure,
+                vec![
+                    ("Properties…".into(), "c"),
+                    ("Label".into(), "t"),
+                    ("Change its kind…".into(), "r"),
+                    ("Bend it".into(), "b"),
+                    ("Straight / right-angled / curved".into(), "s"),
+                    ("Remove".into(), "x"),
+                ],
+            ),
+            (None, Some(e)) => {
+                let mut v: Vec<(String, &str)> = vec![("Properties…".into(), "c"), ("Edit label".into(), "t"), ("New connected shape…".into(), "o")];
+                if self.layers().0.len() > 1 {
+                    v.push(("Refers to…".into(), "R"));
+                }
+                if e.takes_rows() {
+                    let rows = e.rows_word();
+                    v.push((format!("{}{}…", rows[..1].to_uppercase(), &rows[1..]), "P"));
+                }
+                v.extend([("Handles: resize, connect".into(), "i"), ("Copy".into(), "y"), ("Delete".into(), "d")]);
+                (e.display(), theme::layer_color(e.kind.layer()), v)
+            }
+            (None, None) => return,
+        };
+        let entries = wanted
+            .into_iter()
+            .filter_map(|(label, keys)| {
+                // A key can be several commands, one for each place it means something: the
+                // one that is allowed here, or failing that the first, for its reason.
+                let mut named = keymap::COMMANDS.iter().filter(|c| c.keys == keys && c.prefix.is_none());
+                let first = named.next()?;
+                let cmd = std::iter::once(first).chain(named).find(|c| (c.avail)(&w).ok()).unwrap_or(first);
+                Some(ctxmenu::Entry { label, cmd, avail: (cmd.avail)(&w) })
+            })
+            .collect();
+        self.ctx = Some(ctxmenu::State::new(title, accent, at, entries));
+    }
+
+    /// Do what the menu's entry `at` says: the menu goes, and the entry's command is run
+    /// the way `?` runs one — by its own keys, through the dispatcher.
+    fn run_ctx(&mut self, at: usize) {
+        let Some(menu) = self.ctx.take() else { return };
+        if let Some(e) = menu.entries.get(at) {
+            self.run_cmd(e.cmd, e.avail);
+        }
+    }
+
+    fn ctx_key(&mut self, k: KeyEvent) {
+        let Some(menu) = &mut self.ctx else { return };
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.ctx = None,
+            KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => menu.move_by(1),
+            KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => menu.move_by(-1),
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let at = menu.sel;
+                self.run_ctx(at);
+            }
+            // An entry's own key does it too: the menu shows the keys so they can be used.
+            _ => {
+                if let Some(at) = menu.entries.iter().position(|e| e.cmd.on.iter().any(|s| s.matches(&k))) {
+                    self.run_ctx(at);
+                }
+            }
+        }
+    }
+
+    /// The corner of a shape at a place on the diagram, as its handle — the corner cell
+    /// itself, or the one beside it along the top or bottom edge.
+    fn corner_at(&self, id: ElementId, at: (f64, f64)) -> Option<usize> {
+        let e = self.doc.element(id)?;
+        let hs = e.handles();
+        [0usize, 2, 4, 6].into_iter().find(|h| (hs[*h].0 - at.0).abs() <= 1.0 && hs[*h].1 == at.1)
+    }
+
+    /// The line under a place on the diagram, and which of its legs: the nearest within a
+    /// cell or so, measured in what the eye sees — a cell is twice as tall as it is wide.
+    fn relation_at(&self, (x, y): (f64, f64)) -> Option<(RelationId, usize)> {
+        let off = |a: (f64, f64), b: (f64, f64)| {
+            let (ax, ay, bx, by, px, py) = (a.0, a.1 * 2.0, b.0, b.1 * 2.0, x, y * 2.0);
+            let (dx, dy) = (bx - ax, by - ay);
+            let len2 = dx * dx + dy * dy;
+            let t = if len2 < f64::EPSILON { 0.0 } else { (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0) };
+            ((px - ax - dx * t).powi(2) + (py - ay - dy * t).powi(2)).sqrt()
+        };
+        let mut best: Option<(f64, RelationId, usize)> = None;
+        for r in self.doc.relations.iter().filter(|r| self.doc.relation_visible(r.id)) {
+            let Some(route) = self.doc.route(r) else { continue };
+            for (leg, w) in route.windows(2).enumerate() {
+                let d = off(w[0], w[1]);
+                if d <= GRAB && best.is_none_or(|(b, ..)| d < b) {
+                    best = Some((d, r.id, leg));
+                }
+            }
+        }
+        best.map(|(_, id, leg)| (id, leg))
+    }
+
+    /// The left button went down on a line: stand on it, and take hold of it by whatever
+    /// is under the pointer — a bend, the middle leg of a right-angled line, or the line
+    /// itself, where a bend will be made if the pointer then moves.
+    fn grab_line(&mut self, rel: RelationId, leg: usize, at: (f64, f64)) {
+        let Some(r) = self.doc.relation(rel).cloned() else { return };
+        if self.cursor != Some(r.from) {
+            self.push_jump();
+        }
+        self.set_cursor(r.from);
+        self.focus = self.doc.incident(r.from).iter().position(|&x| x == rel).map_or(0, |i| i + 1);
+        let near = |b: &(f64, f64)| (b.0 - at.0).abs() <= GRAB && (b.1 - at.1).abs() <= GRAB;
+        let orthogonal = r.notation().route == crate::ontology::Route::Orthogonal;
+        let legs = self.doc.route(&r).map_or(0, |p| p.len().saturating_sub(1));
+        let grip = match r.bends.iter().position(near) {
+            Some(i) => Grip::Bend(i),
+            None if orthogonal && r.bends.is_empty() && legs == 3 && leg == 1 => Grip::Elbow,
+            None => Grip::At((at.0.round(), at.1.round())),
+        };
+        self.drag = Some(Drag::Line { rel, grip, moved: false });
+    }
+
+    /// The pointer moved with the left button down. A whole drag — press to release — is
+    /// one undo step, taken when the pointer first moves, so a click that goes nowhere
+    /// changes nothing and leaves nothing to undo.
+    fn dragged(&mut self, to: (f64, f64)) {
+        match self.drag {
+            Some(Drag::Shape { last, moved }) => {
+                let (dx, dy) = ((to.0 - last.0).round(), (to.1 - last.1).round());
+                if dx == 0.0 && dy == 0.0 {
+                    return;
+                }
+                let ids: Vec<ElementId> = self.movable().into_iter().filter(|id| !self.doc.element_locked(*id)).collect();
+                // The shape under the pointer is what is being dragged: if it is locked,
+                // nothing goes — not even what is inside it.
+                if ids.is_empty() || self.cursor.is_some_and(|id| self.doc.element_locked(id)) {
+                    self.say(form::LOCKED, Tone::Bad);
+                    self.drag = None;
+                    return;
+                }
+                if !moved {
+                    self.checkpoint();
+                }
+                self.shift(&ids, dx, dy);
+                self.drag = Some(Drag::Shape { last: (last.0 + dx, last.1 + dy), moved: true });
+            }
+            // An arrow pulled off its shape is a relation in hand: it follows the pointer
+            // from shape to shape, as it follows the cursor when `enter` took hold of it.
+            Some(Drag::Arrow { from, dir, .. }) => {
+                self.holding = Some(from);
+                self.hover = None;
+                let over = self.element_at(to).filter(|id| self.doc.element(*id).is_some_and(|e| !e.kind.is_composite()));
+                self.set_cursor(over.unwrap_or(from));
+                self.drag = Some(Drag::Arrow { from, dir, moved: true, to });
+            }
+            // A corner follows the pointer; the opposite corner stays. `drag_handle` is the
+            // one place a handle is moved, from the keyboard or from here, and is where a
+            // locked shape is refused and a shape stops shrinking at its smallest.
+            Some(Drag::Corner { handle, last, moved }) => {
+                let (dx, dy) = ((to.0 - last.0).round(), (to.1 - last.1).round());
+                if dx == 0.0 && dy == 0.0 {
+                    return;
+                }
+                if self.cursor.is_some_and(|id| self.doc.element_locked(id)) {
+                    self.say(form::LOCKED, Tone::Bad);
+                    self.drag = None;
+                    return;
+                }
+                if !moved {
+                    self.checkpoint();
+                }
+                self.drag_handle(handle, dx, dy);
+                self.drag = Some(Drag::Corner { handle, last: (last.0 + dx, last.1 + dy), moved: true });
+            }
+            // The canvas is moved by `on_mouse` itself, in screen cells.
+            Some(Drag::Canvas { .. }) => {}
+            Some(Drag::Line { rel, grip, moved }) => {
+                if self.doc.relation_locked(rel) {
+                    self.say(form::LOCKED, Tone::Bad);
+                    self.drag = None;
+                    return;
+                }
+                let to = (to.0.round(), to.1.round());
+                if !moved {
+                    if matches!(grip, Grip::At(from) if from == to) {
+                        return;
+                    }
+                    self.checkpoint();
+                }
+                let grip = match grip {
+                    // The line itself: a bend where it was pressed, and that is what is
+                    // dragged from here on.
+                    Grip::At(from) => match self.doc.add_bend(rel, from) {
+                        Some(i) => Grip::Bend(i),
+                        None => return,
+                    },
+                    g => g,
+                };
+                match grip {
+                    Grip::Bend(i) => {
+                        if let Some(b) = self.doc.relation_mut(rel).and_then(|r| r.bends.get_mut(i)) {
+                            *b = to;
+                        }
+                    }
+                    // Slide the middle leg to the pointer: the elbow is how far along the
+                    // first leg the line turns, counted from its tail.
+                    Grip::Elbow => {
+                        if let Some(route) = self.doc.relation(rel).and_then(|r| self.doc.route(r))
+                            && route.len() == 4
+                        {
+                            let (tail, head) = (route[0], route[3]);
+                            let upright = (route[1].0 - route[2].0).abs() < 0.5;
+                            let cells = if upright { (to.0 - tail.0) * (head.0 - tail.0).signum() } else { (to.1 - tail.1) * (head.1 - tail.1).signum() };
+                            let _ = form::apply(&mut self.doc, Target::Relation(rel, Node::Centre), "elbow", &format!("{}", cells.round().max(1.0) as i64));
+                        }
+                    }
+                    Grip::At(_) => {}
+                }
+                self.drag = Some(Drag::Line { rel, grip, moved: true });
+            }
+            None => {}
+        }
+    }
+
+    /// Whether this press of the left button is the second of a double click: the same
+    /// cell, or the one beside it, within [`DOUBLE_CLICK`] of the last. The terminal reports
+    /// presses and nothing more, so a double click is something the app has to notice.
+    fn double_click(&mut self, m: &MouseEvent) -> bool {
+        let now = std::time::Instant::now();
+        let double = self.last_click.is_some_and(|(at, col, row)| now.duration_since(at) <= DOUBLE_CLICK && row == m.row && col.abs_diff(m.column) <= 1);
+        // A third press is the first of a new pair, not a second double.
+        self.last_click = if double { None } else { Some((now, m.column, m.row)) };
+        double
+    }
+
+    /// A click or a turn of the wheel. The app is a keyboard's, and the mouse is a courtesy:
+    /// it does what a hand on a mouse expects and nothing a key does not already do.
+    ///
+    /// On the diagram a left click stands on the shape under it and a double click types
+    /// its label (`t`); a right click adds a shape there — it is `a`, with the place chosen —
+    /// and the wheel pans. While a label is being typed, a click anywhere off that shape
+    /// finishes the typing, as `esc` does — so a shape just added can be left unnamed by
+    /// clicking away. In the palette the wheel moves through the list, a click picks a row
+    /// and a double click adds it, as `enter` does. In the start dialog a click picks a
+    /// kind of diagram and a double click submits the form.
+    ///
+    /// Whatever a click does that a key does, it does by that key's own path: gated by the
+    /// command table where the key is, and refused with the same reason.
+    pub fn on_mouse(&mut self, m: MouseEvent) {
+        let left = m.kind == MouseEventKind::Down(MouseButton::Left);
+        let double = left && self.double_click(&m);
+        // The button coming up lets go, wherever and whenever.
+        if m.kind == MouseEventKind::Up(MouseButton::Left) {
+            let at = self.world_at(m.column, m.row);
+            self.released(at);
+            return;
+        }
+        if self.loading {
+            return;
+        }
+        if let Some(st) = &mut self.start {
+            if left {
+                let outcome = st.click(m.column, m.row, double);
+                self.start_decided(outcome);
+            }
+            return;
+        }
+        if let Some(p) = &mut self.palette {
+            match m.kind {
+                MouseEventKind::ScrollDown => p.move_by(1),
+                MouseEventKind::ScrollUp => p.move_by(-1),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(entry) = p.entry_at(m.column, m.row) {
+                        p.sel = entry;
+                        if double {
+                            self.palette_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        // The context menu has the mouse while it is up: the pointer moving over it moves
+        // the selection, a click on an entry does it, and a click anywhere else closes it.
+        if let Some(menu) = &mut self.ctx {
+            match m.kind {
+                MouseEventKind::Moved => {
+                    if let Some(i) = menu.entry_at(m.column, m.row) {
+                        menu.sel = i;
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Left) => match menu.entry_at(m.column, m.row) {
+                    Some(i) => self.run_ctx(i),
+                    None if !menu.contains(m.column, m.row) => self.ctx = None,
+                    None => {}
+                },
+                MouseEventKind::Down(MouseButton::Right) => self.ctx = None,
+                _ => {}
+            }
+            return;
+        }
+        // The properties dialog has the mouse while it is up. The wheel moves through the
+        // fields; a click on a tab turns to it, on a field stands on it, and a double click
+        // steps into the field as enter does; a click outside the dialog closes it. A value
+        // half typed is finished first, as it is when a key moves off it.
+        if self.sheet.is_some() && self.colour.is_none() {
+            let editing = self.sheet.as_ref().is_some_and(|s| s.editing.is_some());
+            match m.kind {
+                MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if !editing => {
+                    if let Some(sh) = &mut self.sheet {
+                        sh.move_by(if m.kind == MouseEventKind::ScrollDown { 1 } else { -1 });
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if editing {
+                        self.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                    }
+                    let inside = self.sheet_area.is_some_and(|a| m.column >= a.x && m.column < a.right() && m.row >= a.y && m.row < a.bottom());
+                    match self.sheet.as_ref().and_then(|s| s.hit(m.column, m.row)) {
+                        Some(sheet::Hit::Tab(t)) => {
+                            if let Some(sh) = &mut self.sheet {
+                                sh.go_tab(t);
+                            }
+                        }
+                        Some(sheet::Hit::Field(i)) => {
+                            if let Some(sh) = &mut self.sheet {
+                                sh.go_field(i);
+                            }
+                            if double {
+                                self.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                            }
+                        }
+                        None if !inside => self.sheet = None,
+                        None => {}
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        // A label being typed: a click off its shape is done with it, and then is a click.
+        if left && let Some(Target::Element(id)) = self.insert.as_ref().map(|i| i.target) {
+            let on_it = self.world_at(m.column, m.row).and_then(|at| self.element_at(at)) == Some(id);
+            if on_it {
+                return;
+            }
+            self.commit_insert();
+        }
+        if self.modal() || self.mode() != Mode::Normal {
+            self.hover = None;
+            return;
+        }
+        match m.kind {
+            MouseEventKind::Moved => {
+                let at = self.world_at(m.column, m.row);
+                self.hovered(at);
+            }
+            MouseEventKind::ScrollDown => self.pan(0.0, PAN_Y),
+            MouseEventKind::ScrollUp => self.pan(0.0, -PAN_Y),
+            MouseEventKind::ScrollRight => self.pan(PAN_X, 0.0),
+            MouseEventKind::ScrollLeft => self.pan(-PAN_X, 0.0),
+            MouseEventKind::Drag(MouseButton::Left) => {
+                // The canvas is dragged in screen cells: the place under the pointer is
+                // the one thing that does not change while the view moves.
+                if let Some(Drag::Canvas { last, .. }) = self.drag {
+                    let (dx, dy) = (m.column as f64 - last.0 as f64, m.row as f64 - last.1 as f64);
+                    if dx != 0.0 || dy != 0.0 {
+                        self.pan(-dx, -dy);
+                        self.drag = Some(Drag::Canvas { last: (m.column, m.row), moved: true });
+                    }
+                } else if let Some(to) = self.world_at(m.column, m.row) {
+                    self.dragged(to);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.drag = None;
+                // The legend first: it sits over the diagram, so a click on it is for it.
+                let stack = self.legend_layers();
+                let legend = legend::Legend { layers: &stack, showing: self.tabs[self.tab].layer, open: self.legend_open };
+                match self.legend_area.and_then(|area| legend.hit(area, m.column, m.row)) {
+                    Some(legend::Hit::Toggle) => return self.toggle_legend(),
+                    Some(legend::Hit::Layer(at)) => return self.look_at(self.layers().0[at]),
+                    None => {}
+                }
+                let Some(at) = self.world_at(m.column, m.row) else { return };
+                // One of the hovered shape's arrows: stand on the shape, and hold the
+                // arrow — to open a shape that way on release, or to be pulled to another.
+                if let Some((id, dir)) = self.arrow_at(at) {
+                    if self.cursor != Some(id) || self.focus != 0 {
+                        self.push_jump();
+                        self.set_cursor(id);
+                    }
+                    self.drag = Some(Drag::Arrow { from: id, dir, moved: false, to: at });
+                    return;
+                }
+                let Some(id) = self.element_at(at) else {
+                    // Not a shape: a line, perhaps — stood on, and held by where it was
+                    // pressed, to be dragged.
+                    if let Some((rel, leg)) = self.relation_at(at) {
+                        self.grab_line(rel, leg, at);
+                    } else {
+                        // The empty canvas: held, to be dragged about — or, let go where
+                        // it was pressed, clicked.
+                        self.drag = Some(Drag::Canvas { last: (m.column, m.row), moved: false });
+                    }
+                    return;
+                };
+                if self.cursor != Some(id) || self.focus != 0 {
+                    self.push_jump();
+                    self.set_cursor(id);
+                }
+                // Held, to be dragged — by a corner, which resizes it, or anywhere else,
+                // which moves it — unless this is the second click of a double.
+                if !double {
+                    self.drag = Some(match self.corner_at(id, at) {
+                        Some(handle) => Drag::Corner { handle, last: at, moved: false },
+                        None => Drag::Shape { last: at, moved: false },
+                    });
+                }
+                // A double click on a shape types its label: it is `t`, and is refused
+                // where `t` is — on a locked shape, say — with the same reason.
+                if double {
+                    self.focus = 0;
+                    match keymap::COMMANDS.iter().find(|c| c.keys == "t").map(|c| (c.avail)(&self.whereami())) {
+                        Some(Avail::No(why)) => self.say(why, Tone::Bad),
+                        _ => self.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE)),
+                    }
+                }
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                let Some(at) = self.world_at(m.column, m.row) else { return };
+                // On a shape, or on a line: stand on it, and the menu of what can be done
+                // to it. On the empty canvas there is nothing to act on, so it adds.
+                if let Some(id) = self.element_at(at) {
+                    if self.cursor != Some(id) || self.focus != 0 {
+                        self.push_jump();
+                        self.set_cursor(id);
+                    }
+                    self.hover = None;
+                    return self.open_ctx((m.column, m.row));
+                }
+                if let Some((rel, leg)) = self.relation_at(at) {
+                    self.grab_line(rel, leg, at);
+                    self.drag = None;
+                    return self.open_ctx((m.column, m.row));
+                }
+                let add = keymap::COMMANDS.iter().find(|c| c.keys == "a").map(|c| (c.avail)(&self.whereami()));
+                match add {
+                    Some(Avail::No(why)) => self.say(why, Tone::Bad),
+                    _ => {
+                        self.palette = Some(palette::State::new(self.doc.metadata.view));
+                        self.add_at = Some(at);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn on_key(&mut self, k: KeyEvent) {
+        // A key is the keyboard taking over: the arrows the pointer left on a shape go.
+        self.hover = None;
+        // And if a click on the canvas took the cursor off everything, the keyboard has to
+        // be standing somewhere to do anything: back where it was — or, if that has gone,
+        // on the first shape. For a motion that is the whole of the move; any other key
+        // then does what it does.
+        if self.cursor.is_none() && !self.doc.elements.is_empty() && !self.modal() && self.mode() == Mode::Normal {
+            self.cursor = self.rested.take().filter(|id| self.doc.element(*id).is_some());
+            self.ensure_cursor();
+            let motion = matches!(k.code, KeyCode::Char('h' | 'j' | 'k' | 'l') | KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down) && k.modifiers.is_empty();
+            if motion {
+                self.follow_camera();
+                return;
+            }
+        }
+        // A place chosen by a right-click is for the palette that click opened, and for
+        // nothing after it.
+        if self.palette.is_none() {
+            self.add_at = None;
+        }
         // With the kitty protocol, shift+ctrl+h arrives as `h` with both modifiers; the
         // table spells it `^H`. One spelling, whatever the terminal.
         let k = match k.code {
@@ -1541,26 +2749,8 @@ impl App {
                 self.cmdline = Some(cmdline::State::new(':'));
                 return;
             }
-            match st.key(k) {
-                start::Outcome::Nothing => {}
-                start::Outcome::Dismiss => self.start = None,
-                start::Outcome::New { path, view } => {
-                    self.start = None;
-                    self.new_document();
-                    self.doc.metadata.view = view;
-                    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "diagram 1".into());
-                    self.tabs[self.tab].name = stem;
-                    self.saved = self.serialized();
-                    self.path = Some(path.clone());
-                    self.say(format!("a new {} diagram — :w saves it to {}", view.badge(), path.display()), Tone::Good);
-                }
-                start::Outcome::Open(path) => {
-                    self.start = None;
-                    if let Err(e) = self.open_path(path) {
-                        self.say(e, Tone::Bad);
-                    }
-                }
-            }
+            let outcome = st.key(k);
+            self.start_decided(outcome);
             return;
         }
 
@@ -1585,6 +2775,18 @@ impl App {
         }
         if self.relpick.is_some() {
             self.relpick_key(k);
+            return;
+        }
+        if self.refpick.is_some() {
+            self.refpick_key(k);
+            return;
+        }
+        if self.trace.is_some() {
+            self.trace_key(k);
+            return;
+        }
+        if self.ctx.is_some() {
+            self.ctx_key(k);
             return;
         }
         if self.tabpick.is_some() {
@@ -1709,6 +2911,10 @@ impl App {
             self.view_key(k, count);
             return;
         }
+        if self.bend_in_hand().is_some() {
+            self.bend_key(k, count);
+            return;
+        }
         if let Some(rs) = self.reshape {
             if k.code == KeyCode::Char(':') {
                 self.reshape = None;
@@ -1755,9 +2961,33 @@ impl App {
             (Some(Prefix::G), KeyCode::Char('u')) => self.dissolve_group(),
             (_, KeyCode::Char('g')) if self.visual => self.group_picked(),
             // A bare `g` outside visual mode is the prefix: gg, gd, gp, gu, gt, gT.
-            (None, KeyCode::Char('g')) => self.pending_prefix = Some(Prefix::G),
+            (None, KeyCode::Char('g')) => {
+                self.pending_prefix = Some(Prefix::G);
+                // A count typed before the prefix is for the chord: 3gl is the third layer.
+                self.count = given;
+            }
             (Some(Prefix::G), KeyCode::Char('t')) => self.switch_tab((self.tab + 1) % self.tabs.len()),
             (Some(Prefix::G), KeyCode::Char('T')) => self.switch_tab((self.tab + self.tabs.len() - 1) % self.tabs.len()),
+            // References: gr follows one to its layer, gR comes back, R picks them. Before
+            // the bare `r` below, which would otherwise take gr for itself.
+            (Some(Prefix::G), KeyCode::Char('r')) => self.follow_nth_ref(given.unwrap_or(1)),
+            (Some(Prefix::G), KeyCode::Char('R')) => self.back_along_trail(),
+            (None, KeyCode::Char('R')) => self.open_refpick(),
+            // The stack: gs traces one shape through it, gV stands the whole of it up.
+            (Some(Prefix::G), KeyCode::Char('s')) => self.open_trace(),
+            (Some(Prefix::G), KeyCode::Char('V')) => self.planes_preview(),
+            (Some(Prefix::G), KeyCode::Char('k')) => self.toggle_legend(),
+            // A count names the layer, as it names the tab in vim: 3gl is the third.
+            (Some(Prefix::G), KeyCode::Char('l')) | (Some(Prefix::G), KeyCode::Char('L')) => {
+                let (views, showing) = self.layers();
+                let n = views.len();
+                let to = match (given, k.code) {
+                    (Some(c), _) => c.clamp(1, n) - 1,
+                    (None, KeyCode::Char('l')) => (showing + 1) % n,
+                    _ => (showing + n - 1) % n,
+                };
+                self.look_at(views[to]);
+            }
             (_, KeyCode::Char('t')) if ctrl => self.tabpick = Some(tabpick::State::new()),
             (Some(Prefix::Z), KeyCode::Char('Z')) => self.run_excmd("wq".into()),
             (Some(Prefix::Z), KeyCode::Char('Q')) => self.run_excmd("q!".into()),
@@ -1833,6 +3063,9 @@ impl App {
                     self.relpick = Some(relpick::State::new(&self.doc, rel.from, rel.to, Some(r)));
                 }
             }
+            // Bare: ^b is a linked shape at a corner, and comes later.
+            (_, KeyCode::Char('b')) if !ctrl => self.start_bend(),
+            (_, KeyCode::Char('s')) if !ctrl => self.cycle_route(),
             (_, KeyCode::Char('x')) => {
                 if let Some(r) = self.focused_relation() {
                     self.checkpoint();
@@ -2027,6 +3260,11 @@ impl App {
                 st.editing = Some((props::Typing::Name, name));
             }
             KeyCode::Char('T') => st.editing = Some((props::Typing::Type, String::new())),
+            // A key that belongs to the other layer's rows says so, before anything opens.
+            KeyCode::Char(c @ ('v' | 'a')) if self.doc.element(target).and_then(|e| props::refuses(e, c)).is_some() => {
+                let why = self.doc.element(target).and_then(|e| props::refuses(e, c)).unwrap_or_default();
+                self.say(why, Tone::Bad);
+            }
             KeyCode::Char('v') => {
                 let vt = self.doc.element(target).and_then(|e| e.properties.get(st.sel)).and_then(|p| p.value_type.clone()).unwrap_or_default();
                 st.editing = Some((props::Typing::ValueType, vt));
@@ -2054,7 +3292,7 @@ impl App {
                     st.sel = to;
                 }
             }
-            KeyCode::Char(c @ ('p' | 'l' | 's' | '[' | '*' | 't' | 'd')) => {
+            KeyCode::Char(c @ ('p' | 'f' | 'u' | 'l' | 's' | '[' | '*' | 't' | 'd')) => {
                 let sel = st.sel;
                 self.checkpoint();
                 let Some(e) = self.doc.element_mut(target) else { return };
@@ -2262,10 +3500,10 @@ impl App {
             return;
         }
         match k.code {
-            KeyCode::Esc => sh.focused = false,
-            KeyCode::Char('q') => self.sheet = None,
+            // A dialog is asked for, used and gone.
+            KeyCode::Esc | KeyCode::Char('q') => self.sheet = None,
             KeyCode::Char(':') => {
-                sh.focused = false;
+                self.sheet = None;
                 self.cmdline = Some(cmdline::State::new(':'));
             }
             KeyCode::Char('?') => self.help = Some(help::State::new()),
@@ -2510,6 +3748,7 @@ impl App {
             KeyCode::Esc => {
                 self.palette = None;
                 self.pending_port = None;
+                self.add_at = None;
             }
             KeyCode::Down | KeyCode::Tab => p.move_by(1),
             KeyCode::Up | KeyCode::BackTab => p.move_by(-1),
@@ -2522,7 +3761,10 @@ impl App {
                 let purpose = p.purpose;
                 self.palette = None;
                 match (picked, purpose) {
-                    (Some(kind), palette::Purpose::Add) => self.add_kind(kind),
+                    (Some(kind), palette::Purpose::Add) => {
+                        let at = self.add_at.take();
+                        self.add_kind(kind, at);
+                    }
                     (Some(kind), palette::Purpose::Relate(_)) => {
                         if let Some(from) = self.cursor {
                             self.open_off_finish(from, kind, via);
@@ -2689,30 +3931,66 @@ impl App {
                     self.palette = Some(palette::State::new(self.doc.metadata.view));
                 } else {
                     match ShapeKind::parse(&arg) {
-                        Some(kind) => self.add_kind(kind),
+                        Some(kind) => self.add_kind(kind, None),
                         None => self.say(format!("no such kind: {arg} — tab completes them, :help layers lists them"), Tone::Bad),
                     }
                 }
             }
             excmd::Op::Idiom => {
+                let view = self.doc.metadata.view;
                 if arg.is_empty() {
-                    let names: Vec<&str> = idiom::IDIOMS.iter().map(|i| i.name).collect();
-                    self.say(format!("idioms: {} — :idiom <name>, or :help idioms", names.join(", ")), Tone::Note);
+                    // An idiom is drawn in a layer's lines, so the list is this layer's.
+                    let names: Vec<&str> = idiom::IDIOMS.iter().filter(|i| i.view == view).map(|i| i.name).collect();
+                    if names.is_empty() {
+                        self.say(format!("no idioms on a {} diagram — they are worked shapes of the architecture's layers; :help idioms", view.name()), Tone::Note);
+                    } else {
+                        self.say(format!("idioms on the {} layer: {} — :idiom <name>, or :help idioms", view.name(), names.join(", ")), Tone::Note);
+                    }
                     return;
                 }
                 match idiom::find(&arg) {
+                    // An idiom is its layer's lines, so it is stamped on its layer: asking for
+                    // one from another layer goes there first. A whiteboard has no layers to
+                    // go to.
+                    Some(i) if !self.layers().0.contains(&i.view) => {
+                        self.say(format!("{} is drawn on the {} layer of an architecture tab — :tabnew architecture", i.name, i.view.name()), Tone::Bad);
+                    }
                     Some(i) => {
-                        let origin = match self.doc.bounds() {
-                            Some((bx, _, _, bb)) => (bx, bb + layout::GUT_Y * 2.0),
-                            None => (2.0, 2.0),
-                        };
-                        self.checkpoint();
-                        let ids = idiom::stamp(&mut self.doc, i, origin);
-                        if let Some(first) = ids.first() {
-                            self.set_cursor(*first);
+                        // Each layer the idiom draws on gets its part, as one undo step on
+                        // that layer; then, with everything in place, the references
+                        // between them — part of the same step on the layer that makes them.
+                        let views = self.layers().0;
+                        let index = |l: crate::ontology::Layer| views.iter().position(|v| *v == View::of(l));
+                        let mut placed = Vec::new();
+                        for layer in i.layers() {
+                            let Some(at) = index(layer) else { continue };
+                            self.switch_layer(at);
+                            let origin = match self.doc.bounds() {
+                                Some((bx, _, _, bb)) => (bx, bb + layout::GUT_Y * 2.0),
+                                None => (2.0, 2.0),
+                            };
+                            self.checkpoint();
+                            placed.extend(idiom::stamp(&mut self.doc, i, origin));
+                        }
+                        for layer in i.layers() {
+                            let Some(at) = index(layer) else { continue };
+                            self.switch_layer(at);
+                            idiom::refer(&mut self.doc, i, &placed);
+                        }
+                        // And end on the layer the idiom is named for, on its first shape.
+                        if let Some(at) = self.layers().0.iter().position(|v| *v == i.view) {
+                            self.switch_layer(at);
+                        }
+                        let here = self.doc.metadata.view.layer();
+                        if let Some((_, first)) = placed.iter().find(|(_, r)| Some(r.layer) == here) {
+                            self.set_cursor(first.id);
                         }
                         self.follow_camera();
-                        self.say(format!("stamped {} — {}", i.name, i.tagline), Tone::Good);
+                        let across = match i.layers().len() {
+                            1 => String::new(),
+                            n => format!(" — on {n} layers; gl turns through them"),
+                        };
+                        self.say(format!("stamped {} — {}{across}", i.name, i.tagline), Tone::Good);
                     }
                     None => self.say(format!("no such idiom: {arg} — :idiom lists them"), Tone::Bad),
                 }
@@ -2723,38 +4001,41 @@ impl App {
                     return;
                 }
                 match arg.as_str() {
-                    "" | "layers" => {
-                        let pos = layout::layers(&self.doc);
-                        self.apply_layout(pos);
-                        self.say("arranged by layer", Tone::Good);
-                    }
-                    "flow" => {
+                    "" | "flow" => {
                         let pos = layout::flow(&self.doc);
                         self.apply_layout(pos);
                         self.say("arranged by flow", Tone::Good);
                     }
-                    other => self.say(format!("unknown layout: {other} — layers or flow"), Tone::Bad),
+                    "kinds" => {
+                        let pos = layout::kinds(&self.doc);
+                        self.apply_layout(pos);
+                        self.say("arranged by kind", Tone::Good);
+                    }
+                    other => self.say(format!("unknown layout: {other} — flow or kinds"), Tone::Bad),
                 }
             }
             excmd::Op::Lint => self.lint(),
-            excmd::Op::Kind => {
+            excmd::Op::Refer => self.open_refpick(),
+            excmd::Op::Trace => self.open_trace(),
+            excmd::Op::Planes => self.planes_preview(),
+            excmd::Op::Legend => self.toggle_legend(),
+            excmd::Op::Layer => {
+                let (views, showing) = self.layers();
                 if arg.is_empty() {
-                    let v = self.doc.metadata.view;
-                    self.say(format!("this is a {} view — {}", v.name(), v.tagline()), Tone::Note);
+                    let v = views[showing];
+                    let rest: Vec<&str> = views.iter().filter(|o| **o != v).map(|o| o.name()).collect();
+                    self.say(
+                        match rest.is_empty() {
+                            true => format!("a {} tab — {}", v.name(), v.tagline()),
+                            false => format!("on {} — {}; :view {}", v.name(), v.tagline(), rest.join(" / ")),
+                        },
+                        Tone::Note,
+                    );
                     return;
                 }
                 match View::parse(&arg) {
-                    Some(v) => {
-                        self.checkpoint();
-                        self.doc.metadata.view = v;
-                        let outside = self.doc.out_of_view().len();
-                        let msg = match outside {
-                            0 => format!("a {} view — {}", v.name(), v.tagline()),
-                            n => format!("a {} view — {n} element{} now outside it (:lint)", v.name(), if n == 1 { "" } else { "s" }),
-                        };
-                        self.say(msg, Tone::Good);
-                    }
-                    None => self.say(format!("no such view: {arg} — {}", View::ALL.iter().map(|v| v.name()).collect::<Vec<_>>().join(", ")), Tone::Bad),
+                    Some(v) => self.look_at(v),
+                    None => self.say(format!("no such layer: {arg} — {}", View::FIVE.iter().map(|v| v.name()).collect::<Vec<_>>().join(", ")), Tone::Bad),
                 }
             }
             excmd::Op::Title => {
@@ -2788,7 +4069,7 @@ impl App {
                         return;
                     }
                     "freeform" | "f" => View::Freeform,
-                    "architecture" | "a" | "arch" => View::Free,
+                    "architecture" | "a" | "arch" => View::Data,
                     other => {
                         self.say(format!("a tab is freeform or architecture, not {other:?}"), Tone::Bad);
                         return;
@@ -2798,7 +4079,7 @@ impl App {
                 if !name.is_empty() {
                     self.tabs[self.tab].name = name.to_string();
                 }
-                self.say(format!("new {} tab: {}", view.badge(), self.tab_name()), Tone::Good);
+                self.say(format!("new {} tab: {}", view.kind(), self.tab_name()), Tone::Good);
             }
             excmd::Op::TabRename => {
                 if arg.is_empty() {
@@ -2856,7 +4137,7 @@ impl App {
                 Some(_) => {}
                 None => self.open_props(),
             },
-            excmd::Op::Layers => {
+            excmd::Op::Stack => {
                 self.layers = match self.layers.take() {
                     Some(_) => None,
                     None => Some(layers::State::new(&self.doc)),
@@ -2922,6 +4203,8 @@ impl App {
 
     fn export_now(&mut self, o: &crate::export::Options, path: &std::path::Path) {
         let title = self.doc.metadata.title.clone().unwrap_or_else(|| self.tab_name().to_string());
+        // An export is of one layer; what it refers to is on the others, so it is told.
+        let o = &crate::export::Options { referred: self.referred(), ..o.clone() };
         match crate::export::write(&self.doc, &title, o, path) {
             Ok(said) => self.say(format!("exported {said}"), Tone::Good),
             Err(e) => self.say(e, Tone::Bad),
@@ -2932,8 +4215,8 @@ impl App {
     /// The diagram sets the size, each shape its font; nothing is asked.
     fn preview(&mut self) {
         let mut path = std::env::temp_dir();
-        path.push(format!("vim-shapes-preview-{}.png", exportdlg_slug(self.tab_name())));
-        let o = crate::export::Options::preview();
+        path.push(format!("shapes-preview-{}.png", exportdlg_slug(self.tab_name())));
+        let o = crate::export::Options { referred: self.referred(), ..crate::export::Options::preview() };
         match crate::export::write(&self.doc, self.tab_name(), &o, &path) {
             Ok(said) => match crate::export::open_with_system(&path) {
                 Ok(()) => self.say(format!("preview {said}"), Tone::Good),
@@ -3019,6 +4302,7 @@ impl App {
             // The diagram alone: no header, no footer, no grid, no cursor — the picture as
             // `:render` writes it, at the terminal's own size.
             let refused: Vec<RelationId> = self.doc.lint().into_iter().map(|p| p.relation).collect();
+            let chips = self.chips();
             f.render_widget(
                 canvas::Scene {
                     doc: &self.doc,
@@ -3035,6 +4319,7 @@ impl App {
                     labels: true,
                     grid: false,
                     ink: wire::ink(),
+                    refs: &chips,
                 },
                 f.area(),
             );
@@ -3050,11 +4335,12 @@ impl App {
             sh.pinned = false;
             sh.retarget(&self.doc, target, &self.selection);
         }
-        // The sheet and the layer browser dock on the right when there is room, the browser
-        // above the sheet when both are up; on a narrow terminal they float over the diagram,
-        // the sheet only while it has the keyboard.
-        let docked = (self.sheet.is_some() || self.layers.is_some() || self.props.is_some()) && full.width >= sheet::DOCK_MIN;
-        let body = if docked { Rect { width: full.width - sheet::WIDTH, ..full } } else { full };
+        // The two browsers — the drawing layers, a shape's rows — dock on the right when
+        // there is room, one above the other; on a narrow terminal they float over the
+        // diagram. The properties are a dialog, and take no room from it.
+        let docked = (self.layers.is_some() || self.props.is_some()) && full.width >= sheet::DOCK_MIN;
+        let body = if docked { Rect { width: full.width - sheet::DOCK_WIDTH, ..full } } else { full };
+        self.view_origin = (body.x, body.y);
         if self.view_size != (body.width, body.height) {
             self.view_size = (body.width, body.height);
             self.follow_camera();
@@ -3069,6 +4355,7 @@ impl App {
         }
 
         let refused: Vec<RelationId> = self.doc.lint().into_iter().map(|p| p.relation).collect();
+        let chips = self.chips();
         let letters = if self.pending_prefix == Some(Prefix::F) { Some(self.letters()) } else { None };
         let insert = self.insert.as_ref().map(|i| (i.target, i.buf.as_str()));
         f.render_widget(
@@ -3087,25 +4374,68 @@ impl App {
                 labels: true,
                 grid: self.doc.metadata.page.grid,
                 ink: wire::ink(),
+                refs: &chips,
             },
             body,
         );
+        // The shape under the pointer wears an arrow off each side: click one for a new
+        // shape that way, already related, or pull it to another shape to join the two.
+        if let Some(id) = self.hover.filter(|_| self.mode() == Mode::Normal && !self.modal() && !matches!(self.drag, Some(Drag::Arrow { moved: true, .. }))) {
+            for (_, at, glyph) in self.hover_arrows(id) {
+                let (col, row) = (at.0 - self.camera.0 + body.x as f64, at.1 - self.camera.1 + body.y as f64);
+                if col >= body.x as f64 && row >= body.y as f64 && col < body.right() as f64 && row < body.bottom() as f64 {
+                    f.buffer_mut().set_string(col as u16, row as u16, glyph, Style::new().fg(theme::t().aqua).bold());
+                }
+            }
+        }
+        // A relation being pulled out of a shape by the mouse: a dotted line from the shape
+        // to the pointer, so there is something in the hand the whole way across. Over
+        // another shape the canvas draws the held relation itself, to that shape.
+        if let Some(Drag::Arrow { from, moved: true, to, .. }) = self.drag
+            && self.cursor == Some(from)
+            && let Some(e) = self.doc.element(from)
+        {
+            let start = crate::shapes::edge_point(e.x, e.y, e.w, e.h, to);
+            let steps = ((to.0 - start.0).abs().max((to.1 - start.1).abs())).ceil().max(1.0) as usize;
+            for i in 1..=steps {
+                let t = i as f64 / steps as f64;
+                let (wx, wy) = (start.0 + (to.0 - start.0) * t, start.1 + (to.1 - start.1) * t);
+                let (col, row) = ((wx - self.camera.0).round() + body.x as f64, (wy - self.camera.1).round() + body.y as f64);
+                if col >= body.x as f64 && row >= body.y as f64 && col < body.right() as f64 && row < body.bottom() as f64 {
+                    f.buffer_mut().set_string(col as u16, row as u16, if i == steps { "◆" } else { "·" }, Style::new().fg(theme::t().yellow).bold());
+                }
+            }
+        }
+        // The focused line's bends, marked where they are: rings, and the one in hand
+        // solid — so a line that turns shows what it turns at, and what hjkl is dragging.
+        if let Some(r) = self.focused_relation().and_then(|id| self.doc.relation(id)) {
+            let in_hand = self.bend_in_hand().map(|(_, at)| at);
+            for (i, b) in r.bends.iter().enumerate() {
+                let (col, row) = (b.0 - self.camera.0 + body.x as f64, b.1 - self.camera.1 + body.y as f64);
+                if col < body.x as f64 || row < body.y as f64 || col >= body.right() as f64 || row >= body.bottom() as f64 {
+                    continue;
+                }
+                let (mark, style) = match in_hand == Some(i) {
+                    true => ("●", Style::new().fg(theme::t().yellow).bold()),
+                    false => ("○", Style::new().fg(theme::t().bright)),
+                };
+                f.buffer_mut().set_string(col as u16, row as u16, mark, style);
+            }
+        }
+        // The legend, over the diagram's bottom-right corner and under every panel.
+        let stack = self.legend_layers();
+        let legend = legend::Legend { layers: &stack, showing: self.tabs[self.tab].layer, open: self.legend_open };
+        self.legend_area = legend.area(body);
+        if let Some(area) = self.legend_area {
+            legend.draw(area, f.buffer_mut());
+        }
         if let Some(p) = &self.tabpick {
             let area = chrome::centered(body, tabpick::WIDTH, tabpick::HEIGHT);
             f.render_widget(tabpick::Picker { state: p }, area);
         }
         let layers_h = self.layers.as_ref().map_or(0, |_| (self.doc.layers.len() as u16 + 6).min(full.height));
         let props_h = self.props.as_ref().map_or(0, |p| props::height(self.doc.element(p.target).map_or(0, |e| e.properties.len()), full.height.saturating_sub(layers_h)));
-        let browser_h = layers_h + props_h;
-        if let Some(sh) = &self.sheet {
-            if docked {
-                let area = Rect { x: body.right(), y: full.y + browser_h, width: sheet::WIDTH, height: full.height.saturating_sub(browser_h) };
-                f.render_widget(sheet::Sheet { state: sh, doc: &self.doc }, area);
-            } else if sh.focused {
-                let area = chrome::centered(body, sheet::WIDTH.max(48), body.height.saturating_sub(2));
-                f.render_widget(sheet::Sheet { state: sh, doc: &self.doc }, area);
-            }
-        }
+
         if let Some(st) = &self.layers {
             let cursor_layer = match self.target() {
                 Some(Target::Relation(r, _)) => self.doc.relation(r).map(|r| r.layer),
@@ -3113,7 +4443,7 @@ impl App {
                 Some(Target::Diagram) | Some(Target::Picked) | None => None,
             };
             let area = if docked {
-                Rect { x: body.right(), y: full.y, width: sheet::WIDTH, height: layers_h }
+                Rect { x: body.right(), y: full.y, width: sheet::DOCK_WIDTH, height: layers_h }
             } else {
                 chrome::centered(body, layers::WIDTH.max(48), layers_h)
             };
@@ -3121,11 +4451,20 @@ impl App {
         }
         if let Some(st) = &self.props {
             let area = if docked {
-                Rect { x: body.right(), y: full.y + layers_h, width: sheet::WIDTH, height: props_h }
+                Rect { x: body.right(), y: full.y + layers_h, width: sheet::DOCK_WIDTH, height: props_h }
             } else {
                 chrome::centered(body, props::WIDTH.max(48), props_h)
             };
             f.render_widget(props::Browser { state: st, doc: &self.doc }, area);
+        }
+        if let Some(menu) = &self.ctx {
+            f.render_widget(ctxmenu::Menu { state: menu }, full);
+        }
+        // The properties dialog, right beside what it is about.
+        if let Some(sh) = &self.sheet {
+            let area = sheet::place(full, self.on_screen(sh.target, body), sheet::WIDTH, sheet::height(sh, full.height));
+            self.sheet_area = Some(area);
+            f.render_widget(sheet::Sheet { state: sh, doc: &self.doc }, area);
         }
         if let Some(pk) = &self.colour {
             let area = chrome::centered(body, colour::WIDTH, colour::height());
@@ -3155,6 +4494,14 @@ impl App {
         if let Some(p) = &self.relpick {
             let area = chrome::centered(body, relpick::WIDTH, relpick::height(p, body.height));
             f.render_widget(relpick::Picker { state: p, doc: &self.doc }, area);
+        }
+        if let Some(p) = &self.refpick {
+            let area = chrome::centered(body, refpick::WIDTH, refpick::height(p, body.height));
+            f.render_widget(refpick::Picker { state: p, doc: &self.doc }, area);
+        }
+        if let Some(t) = &self.trace {
+            let area = chrome::centered(body, trace::WIDTH, trace::height(t, body.height));
+            f.render_widget(trace::Panel { state: t }, area);
         }
         if let Some(h) = &self.help {
             let w = self.whereami();
@@ -3197,6 +4544,9 @@ impl App {
         let panels: Vec<&str> = [
             (self.palette.is_some(), "palette"),
             (self.relpick.is_some(), "relpick"),
+            (self.refpick.is_some(), "refpick"),
+            (self.trace.is_some(), "trace"),
+            (self.ctx.is_some(), "menu"),
             (self.sheet.is_some(), "sheet"),
             (self.layers.is_some(), "layers"),
             (self.props.is_some(), "props"),
@@ -3241,7 +4591,7 @@ impl App {
 
     fn draw_header(&self, f: &mut Frame, area: Rect) {
         let badge = |text: String, bg: Color| Span::styled(text, Style::new().fg(theme::t().inverse).bg(bg).bold());
-        let mut left: Vec<Span> = vec![badge(" vim-shapes ".into(), theme::t().aqua), Span::raw(" ")];
+        let mut left: Vec<Span> = vec![badge(" shapes ".into(), theme::t().aqua), Span::raw(" ")];
         let name = match (&self.doc.metadata.title, &self.path) {
             (Some(t), _) => t.clone(),
             (None, Some(p)) => p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
@@ -3260,9 +4610,8 @@ impl App {
             });
         }
         left.push(Span::raw(" "));
-        left.push(badge(format!(" {} ", self.doc.metadata.view.badge()), theme::t().yellow));
         let mut right: Vec<Span> = Vec::new();
-        let problems = self.doc.lint().len();
+        let problems = self.problems();
         if problems > 0 {
             right.push(badge(format!(" ⚠ {problems} "), theme::t().red));
             right.push(Span::raw(" "));
@@ -3277,6 +4626,11 @@ impl App {
             right.push(badge(format!(" {} ", e.kind.layer().name()), theme::layer_color(e.kind.layer())));
         }
         let right_w: u16 = right.iter().map(|s| s.width() as u16).sum();
+        // Which layer this is is the legend's to say, bottom right — the header was too
+        // full with it. A freeform tab has no legend, so it says what it is here, in a word.
+        if !self.doc.metadata.view.is_architecture() {
+            left.push(Span::styled(" freeform ", Style::new().fg(theme::t().inverse).bg(theme::t().sand).bold()));
+        }
         f.render_widget(Paragraph::new(Line::from(left)), area);
         if right_w < area.width {
             let r = Rect { x: area.x + area.width - right_w, width: right_w, ..area };
@@ -3320,6 +4674,7 @@ impl App {
                 Tone::Good => strip(format!(" {msg} "), theme::t().green),
                 Tone::Bad => strip(format!(" {msg} "), theme::t().red),
                 Tone::Note => Line::styled(format!(" {msg} "), Style::new().fg(theme::t().bright)),
+                Tone::Layer(l) => strip(format!(" {msg} "), theme::layer_color(*l)),
             }
         } else if let Some(r) = self.reshape {
             if r.moving.is_some() {
@@ -3367,10 +4722,21 @@ mod tests {
     use crate::ontology::{End, LineStyle};
     use keymap::Stroke;
 
+    /// An app on the application layer — where `two`'s service and API belong, so the
+    /// palette and the picker offer what the tests go on to pick.
     fn app() -> App {
         let mut a = App::new();
         a.loading = false;
+        on_layer(&mut a, View::Application);
+        // Still a fresh, clean diagram: the layer it starts on is not unsaved work.
+        a.saved = a.serialized();
         a
+    }
+
+    /// Turn to a layer of the tab without the status line saying so.
+    fn on_layer(a: &mut App, view: View) {
+        let at = a.layers().0.iter().position(|v| *v == view).expect("the tab has that layer");
+        a.switch_layer(at);
     }
 
     fn press(a: &mut App, keys: &str) {
@@ -3384,8 +4750,8 @@ mod tests {
     }
 
     fn two(a: &mut App) -> (ElementId, ElementId) {
-        let x = a.doc.add(ApplicationComponent, "CRM", 2.0, 2.0);
-        let y = a.doc.add(ApplicationService, "Contacts API", 30.0, 2.0);
+        let x = a.doc.add(Service, "CRM", 2.0, 2.0);
+        let y = a.doc.add(Api, "Contacts API", 30.0, 2.0);
         a.set_cursor(x);
         (x, y)
     }
@@ -3430,7 +4796,7 @@ mod tests {
         press(&mut a, "l");
         assert_eq!(a.export.as_ref().unwrap().options.format, crate::export::Format::Svg);
         let mut path = std::env::temp_dir();
-        path.push(format!("vim-shapes-dlg-{}.svg", std::process::id()));
+        path.push(format!("shapes-dlg-{}.svg", std::process::id()));
         press(&mut a, "jji");
         for _ in 0..40 {
             key(&mut a, KeyCode::Backspace);
@@ -3444,7 +4810,7 @@ mod tests {
         std::fs::remove_file(&path).ok();
         // A path names its format outright.
         let mut p2 = std::env::temp_dir();
-        p2.push(format!("vim-shapes-dlg-{}.html", std::process::id()));
+        p2.push(format!("shapes-dlg-{}.html", std::process::id()));
         a.run_excmd(format!("export {}", p2.display()));
         assert!(std::fs::read_to_string(&p2).unwrap().starts_with("<!doctype html>"));
         std::fs::remove_file(&p2).ok();
@@ -3456,7 +4822,7 @@ mod tests {
     fn the_command_line_is_reachable_from_every_mode_and_panel() {
         let mut a = app();
         let (x, y) = two(&mut a);
-        a.doc.connect(RelationKind::Realization, x, y).unwrap();
+        a.doc.connect(RelationKind::Request, x, y).unwrap();
         let line_open = |a: &App| a.cmdline.as_ref().is_some_and(|c| c.prompt == ':');
         // visual
         press(&mut a, "v:");
@@ -3473,7 +4839,7 @@ mod tests {
         key(&mut a, KeyCode::Esc);
         // the config panel, the relation picker, the tab picker, the manual
         press(&mut a, "c:");
-        assert!(line_open(&a) && a.sheet.as_ref().is_some_and(|s| !s.focused), "from the sheet, which stays up");
+        assert!(line_open(&a) && a.sheet.is_none(), "from the properties dialog, which closes for it");
         key(&mut a, KeyCode::Esc);
         a.sheet = None;
         press(&mut a, ":");
@@ -3508,13 +4874,14 @@ mod tests {
         let dir = std::env::temp_dir();
         a.start.as_mut().unwrap().dir = dir.clone();
         key(&mut a, KeyCode::Tab);
-        press(&mut a, "vim-shapes-start-app");
+        press(&mut a, "shapes-start-app");
         key(&mut a, KeyCode::Tab);
         a.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
         assert!(a.start.is_none());
-        assert_eq!(a.path, Some(dir.join("vim-shapes-start-app.json")));
-        assert_eq!(a.tab_name(), "vim-shapes-start-app");
-        assert_eq!(a.doc.metadata.view, View::Freeform, "the first kind offered");
+        assert_eq!(a.path, Some(dir.join("shapes-start-app.json")));
+        assert_eq!(a.tab_name(), "shapes-start-app");
+        assert_eq!(a.doc.metadata.view, View::Data, "the first kind offered is architecture, and it opens on its first layer");
+        assert_eq!(a.layers().0, View::FIVE, "with all five of them there");
         assert!(!a.dirty(), "nothing typed yet, nothing to save");
         assert!(!a.path.as_ref().unwrap().exists(), "not written until :w");
     }
@@ -3548,7 +4915,7 @@ mod tests {
         assert!(a.relpick.is_some(), "dropping asks which kind");
         key(&mut a, KeyCode::Enter);
         assert_eq!(a.doc.relations.len(), 1);
-        assert_eq!(a.doc.relations[0].kind, RelationKind::Realization);
+        assert_eq!(a.doc.relations[0].kind, RelationKind::Request);
         assert_eq!(a.doc.relations[0].from, x);
         assert_eq!(a.doc.relations[0].to, y);
         assert!(a.holding.is_none());
@@ -3563,10 +4930,8 @@ mod tests {
         key(&mut a, KeyCode::Enter);
         press(&mut a, "l");
         key(&mut a, KeyCode::Enter);
-        // Walk to the last row: association is always last, and before it come the refused.
-        for _ in 0..(RelationKind::ALL.len() - 2) {
-            press(&mut a, "j");
-        }
+        // Up from the first row wraps to the last, and the refused are last.
+        press(&mut a, "k");
         let (kind, verdict) = a.relpick.as_ref().unwrap().picked().unwrap();
         assert!(verdict.is_err(), "{kind:?} should be a refused row");
         key(&mut a, KeyCode::Enter);
@@ -3590,7 +4955,7 @@ mod tests {
     fn tab_walks_relations_and_x_removes_the_focused_one() {
         let mut a = app();
         let (x, y) = two(&mut a);
-        a.doc.connect(RelationKind::Realization, x, y).unwrap();
+        a.doc.connect(RelationKind::Request, x, y).unwrap();
         key(&mut a, KeyCode::Tab);
         assert!(a.focused_relation().is_some());
         press(&mut a, "x");
@@ -3604,7 +4969,7 @@ mod tests {
     fn gd_follows_a_relation_and_ctrl_o_comes_back() {
         let mut a = app();
         let (x, y) = two(&mut a);
-        a.doc.connect(RelationKind::Realization, x, y).unwrap();
+        a.doc.connect(RelationKind::Request, x, y).unwrap();
         key(&mut a, KeyCode::Tab);
         press(&mut a, "gd");
         assert_eq!(a.cursor, Some(y));
@@ -3643,6 +5008,7 @@ mod tests {
     #[test]
     fn the_palette_is_a_search_and_enter_adds_what_it_found() {
         let mut a = app();
+        a.run_excmd("view infrastructure".into());
         press(&mut a, ":");
         press(&mut a, "add");
         key(&mut a, KeyCode::Enter);
@@ -3674,7 +5040,7 @@ mod tests {
     fn dirtiness_is_a_comparison_so_undo_makes_it_clean_again() {
         let mut a = app();
         assert!(!a.dirty());
-        a.run_excmd("add actor".into());
+        a.run_excmd("add service".into());
         key(&mut a, KeyCode::Esc);
         assert!(a.dirty());
         press(&mut a, "u");
@@ -3686,7 +5052,7 @@ mod tests {
         let mut a = app();
         two(&mut a);
         let mut path = std::env::temp_dir();
-        path.push(format!("vim-shapes-app-{}.json", std::process::id()));
+        path.push(format!("shapes-app-{}.json", std::process::id()));
         a.run_excmd(format!("w {}", path.display()));
         assert!(!a.dirty());
         assert!(matches!(a.status, Some((ref m, Tone::Good)) if m.starts_with("saved")));
@@ -3701,7 +5067,7 @@ mod tests {
     fn delete_asks_on_the_footer_and_y_answers() {
         let mut a = app();
         let (x, y) = two(&mut a);
-        a.doc.connect(RelationKind::Realization, x, y).unwrap();
+        a.doc.connect(RelationKind::Request, x, y).unwrap();
         press(&mut a, "d");
         assert!(matches!(a.confirm, Some(Confirm::DeleteElement(id)) if id == x));
         press(&mut a, "y");
@@ -3746,7 +5112,7 @@ mod tests {
     fn a_grouping_moves_with_what_is_inside_it() {
         let mut a = app();
         let g = a.doc.add(Grouping, "CRM", 0.0, 0.0);
-        let inside = a.doc.add(ApplicationComponent, "", 2.0, 2.0);
+        let inside = a.doc.add(Service, "", 2.0, 2.0);
         a.set_cursor(g);
         press(&mut a, "J");
         assert_eq!(a.doc.element(inside).unwrap().y, 3.0);
@@ -3768,9 +5134,9 @@ mod tests {
     #[test]
     fn lint_jumps_to_the_first_refused_relation() {
         let mut a = app();
-        let p = a.doc.add(BusinessProcess, "Pay", 0.0, 0.0);
+        let p = a.doc.add(Task, "Pay", 0.0, 0.0);
         let n = a.doc.add(Node, "db", 40.0, 0.0);
-        let bad = a.doc.connect(RelationKind::Composition, p, n).unwrap();
+        let bad = a.doc.connect(RelationKind::Sequence, p, n).unwrap();
         a.set_cursor(n);
         a.run_excmd("lint".into());
         assert_eq!(a.cursor, Some(p));
@@ -3781,8 +5147,8 @@ mod tests {
     #[test]
     fn layout_and_idiom_are_one_undo_step_each() {
         let mut a = app();
-        a.run_excmd("idiom service".into());
-        assert_eq!(a.doc.elements.len(), 3);
+        a.run_excmd("idiom request".into());
+        assert_eq!(a.doc.elements.len(), 4);
         assert_eq!(a.undo.len(), 1);
         a.run_excmd("layout flow".into());
         assert_eq!(a.undo.len(), 2);
@@ -3804,8 +5170,8 @@ mod tests {
     #[test]
     fn the_manual_opens_at_a_topic_and_q_closes_it() {
         let mut a = app();
-        a.run_excmd("help component".into());
-        assert_eq!(a.manual.as_ref().unwrap().page_name(), "component");
+        a.run_excmd("help service".into());
+        assert_eq!(a.manual.as_ref().unwrap().page_name(), "service");
         press(&mut a, "q");
         assert!(a.manual.is_none());
         a.run_excmd("help nonsense-topic".into());
@@ -3814,18 +5180,23 @@ mod tests {
 
     #[test]
     fn o_opens_a_related_shape_off_the_cursor_on_an_architecture_tab() {
+        // On the infrastructure layer, where no line is specific enough to be suggested from
+        // a node — a link or a route reaches everything — so picking a kind asks which line.
         let mut a = app();
-        let (x, _) = two(&mut a);
+        on_layer(&mut a, View::Infrastructure);
+        let x = a.doc.add(Node, "web", 2.0, 2.0);
+        a.doc.add(Gateway, "edge", 30.0, 2.0);
+        a.set_cursor(x);
         press(&mut a, "o");
-        assert!(matches!(a.palette.as_ref().map(|p| p.purpose), Some(palette::Purpose::Relate(ShapeKind::ApplicationComponent))));
-        press(&mut a, "app-service");
+        assert!(matches!(a.palette.as_ref().map(|p| p.purpose), Some(palette::Purpose::Relate(ShapeKind::Node))));
+        press(&mut a, "database");
         key(&mut a, KeyCode::Enter);
         assert_eq!(a.doc.elements.len(), 3);
         assert!(a.relpick.is_some(), "an architecture tab asks the kind of relation");
         key(&mut a, KeyCode::Enter);
         let new = a.doc.elements[2].id;
         let r = a.doc.relations.iter().find(|r| r.from == x && r.to == new).expect("related from the cursor's shape");
-        assert_eq!(r.kind, RelationKind::Realization);
+        assert_eq!(r.kind, RelationKind::NetworkLink, "the first of the layer's lines the rules allow");
         assert_eq!(a.cursor, Some(new));
         assert!(a.insert.is_some(), "and the label is the next thing typed");
         press(&mut a, "Contacts v2");
@@ -3836,14 +5207,14 @@ mod tests {
     #[test]
     fn a_suggested_line_off_an_object_type_is_drawn_without_the_picker() {
         let mut a = app();
-        a.run_excmd("kind ontology".into());
+        a.run_excmd("view ontology".into());
         a.run_excmd("add object_type".into());
         press(&mut a, "Truck");
         key(&mut a, KeyCode::Esc);
         let truck = a.cursor.unwrap();
         press(&mut a, "o");
         let p = a.palette.as_ref().unwrap();
-        assert_eq!(p.via(), Some(RelationKind::Realization), "the palette opens on the first suggested line");
+        assert_eq!(p.via(), Some(RelationKind::LinkType), "the palette opens on the first suggested line");
         press(&mut a, "implements");
         key(&mut a, KeyCode::Enter);
         assert!(a.relpick.is_none(), "the line was the answer: no picker");
@@ -3893,7 +5264,7 @@ mod tests {
     fn a_link_has_three_nodes_each_with_its_own_label() {
         let mut a = app();
         let (x, y) = two(&mut a);
-        let r = a.doc.connect(RelationKind::Association, x, y).unwrap();
+        let r = a.doc.connect(RelationKind::Link, x, y).unwrap();
         // The walk lands on the relation between the two shapes, then tab walks its nodes.
         press(&mut a, "l");
         assert_eq!(a.focused_relation(), Some(r), "l from the left shape reaches the link before the right shape");
@@ -3963,10 +5334,9 @@ mod tests {
         key(&mut a, KeyCode::Esc);
         press(&mut a, "u");
         assert_eq!(a.doc.metadata.page.background, None, "one undo step");
-        term.draw(|f| a.draw(f)).unwrap();
-        assert!(!a.sheet.as_ref().unwrap().pinned, "esc lets the sheet follow the cursor again");
-        assert_eq!(a.sheet.as_ref().unwrap().target, Some(Target::Element(x)));
+        assert!(a.sheet.is_none(), "esc closes the dialog");
         press(&mut a, "c");
+        assert_eq!(a.sheet.as_ref().unwrap().target, Some(Target::Element(x)), "and c opens it on the shape under the cursor");
         press(&mut a, "jjj");
         assert_eq!(a.sheet.as_ref().unwrap().field().unwrap().name, "colour");
         key(&mut a, KeyCode::Enter);
@@ -3983,7 +5353,7 @@ mod tests {
         let mut a = app();
         a.enhanced_keys = true;
         let (x, y) = two(&mut a);
-        let r = a.doc.connect(RelationKind::Realization, x, y).unwrap();
+        let r = a.doc.connect(RelationKind::Request, x, y).unwrap();
         a.doc.relation_mut(r).unwrap().from_port = Some(5);
         let before = a.doc.element(x).unwrap().clone();
         let ends = a.doc.end_points(a.doc.relation(r).unwrap()).unwrap();
@@ -4028,7 +5398,7 @@ mod tests {
         press(&mut a, "a");
         assert!(a.palette.is_some(), "on an empty diagram too");
         assert_eq!(a.palette.as_ref().unwrap().dir, None, "unconnected: no direction");
-        press(&mut a, "data-object");
+        press(&mut a, "topic");
         key(&mut a, KeyCode::Enter);
         assert_eq!(a.doc.elements.len(), 1);
         assert!(a.doc.relations.is_empty());
@@ -4088,7 +5458,7 @@ mod tests {
         assert!(a.present);
         term.draw(|f| a.draw(f)).unwrap();
         let out: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
-        assert!(out.contains("CRM") && !out.contains("vim-shapes") && !out.contains("·"), "no chrome, no grid");
+        assert!(out.contains("CRM") && !out.contains("shapes") && !out.contains("·"), "no chrome, no grid");
         press(&mut a, "l");
         assert!(a.present, "editing keys are refused while presenting");
         key(&mut a, KeyCode::Esc);
@@ -4100,7 +5470,7 @@ mod tests {
         let mut a = app();
         two(&mut a);
         let mut path = std::env::temp_dir();
-        path.push(format!("vim-shapes-render-{}.png", std::process::id()));
+        path.push(format!("shapes-render-{}.png", std::process::id()));
         a.run_excmd(format!("render {} 12", path.display()));
         match &a.status {
             Some((m, Tone::Good)) => {
@@ -4147,35 +5517,41 @@ mod tests {
         press(&mut a, "kkk");
         assert_eq!(a.sheet.as_ref().unwrap().field().unwrap().name, "kind");
         press(&mut a, "l");
-        assert_eq!(a.doc.element(x).unwrap().kind, ShapeKind::ApplicationInterface);
+        assert_eq!(a.doc.element(x).unwrap().kind, ShapeKind::Microservice, "the next kind along from a service");
         // t is the text key here too: the text tab, on the label.
         press(&mut a, "t");
         assert_eq!(a.sheet.as_ref().unwrap().tab, form::Tab::Text);
         press(&mut a, " v2");
         key(&mut a, KeyCode::Esc);
         assert_eq!(a.doc.element(x).unwrap().label, "CRM v2");
-        // esc gives the keyboard back; the sheet stays and follows the cursor.
+        // esc closes it: a dialog is asked for, used and gone.
         key(&mut a, KeyCode::Esc);
-        assert!(a.sheet.as_ref().is_some_and(|s| !s.focused));
+        assert!(a.sheet.is_none());
         assert_eq!(a.whereami().mode, Mode::Normal);
+        // On the next shape it is the same dialog, in the middle, with a tab for each sort
+        // of property — and it takes no columns from the diagram.
         press(&mut a, "l");
+        press(&mut a, "c");
         use ratatui::{backend::TestBackend, Terminal};
         let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
         term.draw(|f| a.draw(f)).unwrap();
         let sh = a.sheet.as_ref().unwrap();
-        assert_eq!(sh.target, Some(Target::Element(1)), "followed the cursor to the second shape");
-        assert_eq!(sh.tab, form::Tab::Text, "…keeping the tab");
+        assert_eq!(sh.target, Some(Target::Element(1)), "on the shape the cursor moved to");
         let out: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
-        assert!(out.contains("Contacts API") && out.contains("arrange"), "docked, with its tabs: {out}");
-        assert_eq!(a.view_size.0, 120 - sheet::WIDTH, "the diagram gave the sheet its columns");
-        // c re-enters; q closes.
-        press(&mut a, "c");
-        assert!(a.sheet.as_ref().is_some_and(|s| s.focused));
+        assert!(out.contains(" style ") && out.contains(" text ") && out.contains(" arrange "), "with its tabs: {out}");
+        assert_eq!(a.view_size.0, 120, "the diagram keeps its columns");
+        // Right beside the shape it is about: level with its top, a gap to its right.
+        let (area, e) = (a.sheet_area.unwrap(), a.doc.element(1).unwrap().clone());
+        assert_eq!((area.x, area.y, area.width), (e.right() as u16 + 3, e.y as u16 + 1, sheet::WIDTH), "{area:?}");
+        let title: String = (area.x..area.right()).map(|x| term.backend().buffer()[(x, area.y)].symbol().to_string()).collect();
+        assert!(title.trim_start().starts_with("Contacts API"), "named for the shape, and nothing more: {title:?}");
+        assert!(area.height <= 12, "and no taller than its fields: {area:?}");
+        assert_eq!(a.whereami().mode, Mode::Sheet, "and it has the keyboard");
         press(&mut a, "q");
         assert!(a.sheet.is_none());
         press(&mut a, "uuu");
         let e = a.doc.element(x).unwrap();
-        assert_eq!((e.w, e.kind, e.label.as_str()), (16.0, ShapeKind::ApplicationComponent, "CRM"), "one undo step per field");
+        assert_eq!((e.w, e.kind, e.label.as_str()), (16.0, ShapeKind::Service, "CRM"), "one undo step per field");
     }
 
     #[test]
@@ -4206,6 +5582,12 @@ mod tests {
         assert_eq!(a.doc.element(x).unwrap().w, w + 2.0, "each step is one undo — the refused one left none");
         // H/L: ten at a time, one undo, and a big step stops at the limit rather than short of it.
         press(&mut a, "c");
+        while a.sheet.as_ref().unwrap().tab != form::Tab::Arrange {
+            key(&mut a, KeyCode::Tab);
+        }
+        while a.sheet.as_ref().unwrap().field().unwrap().name != "width" {
+            press(&mut a, "j");
+        }
         press(&mut a, "L");
         assert_eq!(a.doc.element(x).unwrap().w, w + 12.0);
         a.doc.element_mut(x).unwrap().w = 7.0;
@@ -4217,6 +5599,9 @@ mod tests {
         assert_eq!(a.doc.element(x).unwrap().w, 7.0, "the whole big step is one undo");
         // On a choice, H/L are h/l: one along.
         press(&mut a, "c");
+        while a.sheet.as_ref().unwrap().tab != form::Tab::Arrange {
+            key(&mut a, KeyCode::Tab);
+        }
         while a.sheet.as_ref().unwrap().field().unwrap().name != "kind" {
             press(&mut a, "k");
         }
@@ -4230,7 +5615,7 @@ mod tests {
     fn the_layer_browser_makes_hides_locks_and_moves_between_layers() {
         let mut a = app();
         let (x, y) = two(&mut a);
-        a.run_excmd("layers".into());
+        a.run_excmd("stack".into());
         assert!(a.layers.is_some());
         // A new layer, named; it becomes current, and the next shape lands on it.
         press(&mut a, "n");
@@ -4246,7 +5631,7 @@ mod tests {
         let t = a.cursor.unwrap();
         assert_eq!(a.doc.element(t).unwrap().layer, notes);
         // Move the cursor's shape down to layer 1 with m on that row.
-        a.run_excmd("layers".into());
+        a.run_excmd("stack".into());
         press(&mut a, "j");
         assert_eq!(a.layers.as_ref().unwrap().selected(&a.doc), Some(0));
         press(&mut a, "m");
@@ -4269,7 +5654,7 @@ mod tests {
         assert!(matches!(a.status, Some((ref m, Tone::Bad)) if m.starts_with("locked")));
         let _ = y;
         // Rename, reorder, delete — on layer 1, the bottom row.
-        a.run_excmd("layers".into());
+        a.run_excmd("stack".into());
         press(&mut a, "j");
         press(&mut a, "r");
         for _ in 0..8 {
@@ -4331,7 +5716,7 @@ mod tests {
     fn a_relation_is_configured_the_same_way_and_reversed_from_its_arrange_tab() {
         let mut a = app();
         let (x, y) = two(&mut a);
-        let r = a.doc.connect(RelationKind::Realization, x, y).unwrap();
+        let r = a.doc.connect(RelationKind::Request, x, y).unwrap();
         key(&mut a, KeyCode::Tab);
         press(&mut a, "c");
         let sh = a.sheet.as_ref().unwrap();
@@ -4339,7 +5724,7 @@ mod tests {
         key(&mut a, KeyCode::BackTab);
         assert_eq!(a.sheet.as_ref().unwrap().field().unwrap().name, "kind");
         press(&mut a, "l");
-        assert_eq!(a.doc.relation(r).unwrap().kind, RelationKind::Serving);
+        assert_eq!(a.doc.relation(r).unwrap().kind, RelationKind::Publishes);
         press(&mut a, "t");
         press(&mut a, "uses");
         key(&mut a, KeyCode::Enter);
@@ -4362,12 +5747,14 @@ mod tests {
     #[test]
     fn inside_a_shape_a_ctrl_direction_opens_a_linked_shape_that_way_anchored_at_the_ports() {
         let mut a = app();
-        let x = a.doc.add(ApplicationComponent, "CRM", 20.0, 20.0);
+        on_layer(&mut a, View::Infrastructure);
+        // A gateway and a database are the same height, so "level" is exact.
+        let x = a.doc.add(Gateway, "edge", 20.0, 20.0);
         a.set_cursor(x);
         press(&mut a, "i");
         a.on_key(Stroke::ctrl('l').event());
         assert!(matches!(a.palette.as_ref().map(|p| p.purpose), Some(palette::Purpose::Relate(_))), "the add dialog, relating");
-        press(&mut a, "app-service");
+        press(&mut a, "database");
         key(&mut a, KeyCode::Enter);
         key(&mut a, KeyCode::Enter); // the best kind of relation
         let new = a.doc.elements[1].clone();
@@ -4382,7 +5769,7 @@ mod tests {
         a.set_cursor(x);
         press(&mut a, "i");
         a.on_key(Stroke::ctrl('n').event());
-        press(&mut a, "data-object");
+        press(&mut a, "storage");
         key(&mut a, KeyCode::Enter);
         key(&mut a, KeyCode::Enter);
         let corner = a.doc.elements[2].clone();
@@ -4395,7 +5782,7 @@ mod tests {
         press(&mut a, "kh");
         assert_eq!(a.reshape.unwrap().handle, 1, "the top handle");
         press(&mut a, "o");
-        press(&mut a, "business-event");
+        press(&mut a, "node");
         key(&mut a, KeyCode::Enter);
         key(&mut a, KeyCode::Enter);
         let above = a.doc.elements[3].clone();
@@ -4406,7 +5793,7 @@ mod tests {
     #[test]
     fn the_direction_can_change_in_the_dialog_before_the_shape_is_added() {
         let mut a = app();
-        let x = a.doc.add(ApplicationComponent, "CRM", 20.0, 20.0);
+        let x = a.doc.add(Service, "CRM", 20.0, 20.0);
         a.set_cursor(x);
         press(&mut a, "i");
         a.on_key(Stroke::ctrl('l').event());
@@ -4421,7 +5808,7 @@ mod tests {
         assert_eq!(a.palette.as_ref().unwrap().dir, Some(4));
         assert_eq!(a.palette.as_ref().unwrap().filter, "", "the compass took the key, not the search");
         key(&mut a, KeyCode::Tab);
-        press(&mut a, "app-service");
+        press(&mut a, "api");
         key(&mut a, KeyCode::Enter);
         key(&mut a, KeyCode::Enter);
         let from = a.doc.element(x).unwrap().clone();
@@ -4434,12 +5821,13 @@ mod tests {
     fn from_the_diagram_a_ctrl_direction_opens_a_linked_shape_without_stepping_in() {
         let mut a = app();
         a.enhanced_keys = true;
-        let x = a.doc.add(ApplicationComponent, "CRM", 20.0, 20.0);
+        on_layer(&mut a, View::Infrastructure);
+        let x = a.doc.add(Node, "web", 20.0, 20.0);
         a.set_cursor(x);
         a.on_key(Stroke::ctrl('j').event());
         assert!(a.palette.is_some(), "the add dialog, from nav mode");
         assert_eq!(a.palette.as_ref().unwrap().dir, Some(5), "below");
-        press(&mut a, "data-object");
+        press(&mut a, "database");
         key(&mut a, KeyCode::Enter);
         key(&mut a, KeyCode::Enter);
         let from = a.doc.element(x).unwrap().clone();
@@ -4462,7 +5850,7 @@ mod tests {
     fn a_patched_handle_can_be_disconnected_or_its_end_picked_up_and_moved() {
         let mut a = app();
         let (x, y) = two(&mut a);
-        let r = a.doc.connect(RelationKind::Realization, x, y).unwrap();
+        let r = a.doc.connect(RelationKind::Request, x, y).unwrap();
         press(&mut a, "i");
         assert_eq!(a.reshape.unwrap().handle, 3, "the right handle, where the relation leaves");
         assert!(a.whereami().patched);
@@ -4567,6 +5955,1302 @@ mod tests {
     }
 
     #[test]
+    fn an_architecture_tab_is_five_layers_and_gl_turns_to_the_next() {
+        let mut a = App::new();
+        a.loading = false;
+        assert_eq!(a.layers(), (&View::FIVE[..], 0), "a new diagram is architecture, on its first layer");
+        assert_eq!(a.doc.metadata.view, View::Data);
+        press(&mut a, "gl");
+        assert_eq!(a.doc.metadata.view, View::Infrastructure);
+        assert!(matches!(&a.status, Some((m, Tone::Layer(crate::ontology::Layer::Infrastructure))) if m.starts_with("infrastructure — what it runs on")), "what the layer is, in the layer's colour: {:?}", a.status);
+        press(&mut a, "gL");
+        assert_eq!(a.doc.metadata.view, View::Data);
+        press(&mut a, "gL");
+        assert_eq!(a.doc.metadata.view, View::Business, "and round the other way");
+        press(&mut a, "3gl");
+        assert_eq!(a.doc.metadata.view, View::Ontology, "a count names the layer");
+        a.run_excmd("view app".into());
+        assert_eq!(a.doc.metadata.view, View::Application, ":view by name, or a prefix of it");
+        a.run_excmd("layer business".into());
+        assert_eq!(a.doc.metadata.view, View::Business, ":layer is the same command");
+        a.run_excmd("view".into());
+        assert!(matches!(&a.status, Some((m, Tone::Note)) if m.starts_with("on business") && m.contains("data / infrastructure")), "{:?}", a.status);
+        a.run_excmd("view nowhere".into());
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("no such layer")));
+        assert_eq!(a.doc.metadata.view, View::Business, "a refusal changes nothing");
+    }
+
+    #[test]
+    fn each_layer_keeps_its_own_shapes_cursor_camera_and_undo() {
+        let mut a = App::new();
+        a.loading = false;
+        a.run_excmd("add entity".into());
+        press(&mut a, "customer");
+        key(&mut a, KeyCode::Esc);
+        a.run_excmd("add entity".into());
+        press(&mut a, "order");
+        key(&mut a, KeyCode::Esc);
+        let (order, depth, camera) = (a.cursor, a.undo.len(), a.camera);
+        press(&mut a, "gl");
+        assert!(a.doc.elements.is_empty(), "the infrastructure layer is its own diagram");
+        assert!(a.cursor.is_none() && a.undo.is_empty(), "with nothing to stand on and nothing to undo");
+        a.run_excmd("add database".into());
+        press(&mut a, "orders-pg");
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.doc.elements.len(), 1);
+        // u here undoes this layer's edits and stops: it cannot reach into the data layer.
+        press(&mut a, "uuuuuu");
+        assert!(a.doc.elements.is_empty());
+        a.camera = (300.0, 200.0);
+        press(&mut a, "gL");
+        assert_eq!(a.doc.elements.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["customer", "order"], "the entities were never touched");
+        assert_eq!((a.cursor, a.undo.len(), a.camera), (order, depth, camera), "and you are back where you were, looking where you were");
+        // A selection or a relation in hand does not come along to another layer.
+        press(&mut a, "v");
+        key(&mut a, KeyCode::Esc);
+        key(&mut a, KeyCode::Enter);
+        assert!(a.holding.is_some());
+        a.run_excmd("view business".into());
+        assert!(a.holding.is_none() && a.selection.is_empty());
+    }
+
+    #[test]
+    fn a_layer_offers_its_own_kinds_and_lines_and_marks_a_stranger() {
+        let mut a = App::new();
+        a.loading = false;
+        a.run_excmd("view business".into());
+        a.run_excmd("add".into());
+        let rows = a.palette.as_ref().unwrap().rows();
+        assert_eq!(rows.len(), 7, "five kinds and two annotations: {rows:?}");
+        assert!(rows.contains(&Task) && !rows.contains(&Service) && !rows.contains(&ShapeKind::Box));
+        key(&mut a, KeyCode::Esc);
+        // Asked for by name, a kind of another layer is still added — and listed.
+        a.run_excmd("add service".into());
+        assert!(matches!(&a.status, Some((m, _)) if m.contains("outside")), "{:?}", a.status);
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.doc.out_of_view().len(), 1);
+    }
+
+    #[test]
+    fn a_freeform_tab_has_no_layers_and_says_why() {
+        let mut a = app();
+        a.run_excmd("tabnew freeform notes".into());
+        assert_eq!(a.layers(), (&[View::Freeform][..], 0));
+        let w = a.whereami();
+        let gl = keymap::COMMANDS.iter().find(|c| c.keys == "gl / gL").expect("gl is in the table");
+        assert!(matches!((gl.avail)(&w), keymap::Avail::No(why) if why.contains("freeform")), "refused by the table, with the reason");
+        press(&mut a, "gl");
+        assert_eq!(a.doc.metadata.view, View::Freeform);
+        a.run_excmd("view data".into());
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("no layers") && m.contains(":tabnew architecture")), "{:?}", a.status);
+        // And the other way: an architecture tab does not turn into a whiteboard.
+        press(&mut a, "gT");
+        a.run_excmd("view freeform".into());
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("five layers")), "{:?}", a.status);
+        assert_eq!(a.doc.metadata.view, View::Application);
+    }
+
+    #[test]
+    fn every_layer_round_trips_through_the_file_and_it_opens_on_the_one_that_was_showing() {
+        let mut a = App::new();
+        a.loading = false;
+        for (view, kind) in [("data", "entity"), ("infrastructure", "node"), ("ontology", "object_type"), ("application", "service"), ("business", "task")] {
+            a.run_excmd(format!("view {view}"));
+            a.run_excmd(format!("add {kind}"));
+            press(&mut a, view);
+            key(&mut a, KeyCode::Esc);
+        }
+        a.run_excmd("view ontology".into());
+        let mut path = std::env::temp_dir();
+        path.push(format!("shapes-layers-{}.json", std::process::id()));
+        a.run_excmd(format!("w {}", path.display()));
+        assert!(!a.dirty());
+        let mut b = App::new();
+        b.loading = false;
+        b.run_excmd(format!("o {}", path.display()));
+        std::fs::remove_file(&path).ok();
+        assert_eq!(b.doc.metadata.view, View::Ontology, "the layer that was showing");
+        assert_eq!(b.workspace(), a.workspace(), "and every other layer with it");
+        for view in View::FIVE {
+            b.run_excmd(format!("view {}", view.name()));
+            assert_eq!(b.doc.elements.len(), 1, "{}", view.name());
+            assert_eq!(b.doc.elements[0].label, view.name());
+            assert!(b.doc.out_of_view().is_empty(), "each shape is on its own layer");
+        }
+    }
+
+    #[test]
+    fn a_file_from_before_layers_opens_with_its_diagram_on_the_layer_it_was() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("shapes-v3-{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{ "version": 3, "current": 1, "tabs": [
+                { "name": "types", "diagram": { "version": 2, "metadata": { "view": "ontology" }, "elements": [
+                    { "id": 0, "kind": "object_type", "label": "Airport", "x": 2.0, "y": 2.0, "w": 22.0, "h": 6.0 } ] } },
+                { "name": "old stack", "diagram": { "version": 2, "metadata": { "view": "layered" }, "elements": [
+                    { "id": 0, "kind": "application_component", "label": "CRM", "x": 2.0, "y": 2.0, "w": 16.0, "h": 5.0 },
+                    { "id": 1, "kind": "node", "label": "db01", "x": 2.0, "y": 20.0, "w": 16.0, "h": 5.0 } ],
+                  "relations": [ { "id": 0, "kind": "serving", "from": 1, "to": 0 } ] } } ] }"#,
+        )
+        .unwrap();
+        let mut a = App::new();
+        a.loading = false;
+        let opened = a.open_path(path.clone());
+        std::fs::remove_file(&path).ok();
+        opened.expect("an older file still opens");
+        assert!(matches!(&a.status, Some((m, Tone::Note)) if m.contains("3 shapes and lines")), "said once, on opening: {:?}", a.status);
+        // The old architecture tab is a sketch now: the same picture, nothing refused.
+        assert_eq!((a.tab_name(), a.layers().0), ("old stack", &[View::Freeform][..]));
+        assert_eq!(a.doc.elements.iter().map(|e| e.kind).collect::<Vec<_>>(), [ShapeKind::Box, ShapeKind::Box]);
+        assert!(a.doc.lint().is_empty());
+        // The ontology tab is an architecture tab, its types on the ontology layer.
+        press(&mut a, "gT");
+        assert_eq!((a.tab_name(), a.layers()), ("types", (&View::FIVE[..], 2)));
+        assert_eq!(a.doc.elements[0].kind, ObjectType);
+        press(&mut a, "gL");
+        assert!(a.doc.elements.is_empty(), "and the other layers there, empty, to be drawn on");
+    }
+
+    #[test]
+    fn the_legend_says_which_layer_this_is_and_the_header_no_longer_does() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = App::new();
+        a.loading = false;
+        a.run_excmd("add entity".into());
+        key(&mut a, KeyCode::Esc);
+        a.run_excmd("view application".into());
+        let screen = |a: &mut App, w: u16, h: u16| {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>()
+        };
+        let rows = screen(&mut a, 120, 30);
+        for name in ["data", "infrastructure", "ontology", "application", "business"] {
+            assert!(!rows[0].contains(name), "the header is the file, the tabs and the counts: {}", rows[0]);
+        }
+        // Bottom right, over the diagram: the stack, business on top, this layer marked.
+        let area = a.legend_area.expect("an architecture tab has a legend");
+        assert_eq!((area.right(), area.bottom()), (119, 29), "in the corner, above the footer");
+        let stack: Vec<String> = rows[area.y as usize..area.bottom() as usize].iter().map(|r| r.chars().skip(area.x as usize).collect::<String>().trim().to_string()).collect();
+        assert!(stack[0].starts_with(legend::TITLE), "{stack:?}");
+        assert!(stack[1].contains("business") && stack[5].contains("data") && stack[5].ends_with('1'), "{stack:?}");
+        assert!(stack[2].starts_with('▸') && stack[2].contains("application"), "{stack:?}");
+        // gk folds it to a chip that still says where you are; gk again opens it.
+        press(&mut a, "gk");
+        let rows = screen(&mut a, 120, 30);
+        assert!(rows[28].trim_end().ends_with("▸ application"), "{:?}", rows[28]);
+        assert!(!rows.iter().any(|r| r.contains(legend::TITLE)));
+        press(&mut a, "gl");
+        assert!(screen(&mut a, 120, 30)[28].trim_end().ends_with("▸ business"), "and follows the layer");
+        a.run_excmd("legend".into());
+        assert!(screen(&mut a, 120, 30).iter().any(|r| r.contains(legend::TITLE)), ":legend is the same switch");
+        // A click on a bar turns to its layer; a click on the title folds it.
+        let area = a.legend_area.unwrap();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), area.x + 6, area.y + 5);
+        assert_eq!(a.doc.metadata.view, View::Data, "the bottom bar is data");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), area.x + 6, area.y);
+        assert!(!a.legend_open);
+        screen(&mut a, 120, 30);
+        let chip = a.legend_area.unwrap();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), chip.x + 2, chip.y);
+        assert!(a.legend_open, "and a click on the chip opens it");
+        // A freeform tab has no layers: no legend, the word in the header, and gk says why.
+        a.run_excmd("tabnew freeform".into());
+        let rows = screen(&mut a, 120, 30);
+        assert!(a.legend_area.is_none() && rows[0].contains(" freeform "), "{}", rows[0]);
+        press(&mut a, "gk");
+        assert!(a.legend_open, "refused by the table, so nothing changed");
+    }
+
+    #[test]
+    fn an_idiom_is_stamped_on_its_own_layer_wherever_you_ask_for_it() {
+        let mut a = App::new();
+        a.loading = false;
+        a.run_excmd("idiom".into());
+        assert!(matches!(&a.status, Some((m, _)) if m.contains("erd") && !m.contains("network")), "bare lists this layer's: {:?}", a.status);
+        a.run_excmd("idiom events".into());
+        assert_eq!(a.doc.metadata.view, View::Application, "it went to the application layer to draw it");
+        assert_eq!(a.doc.elements.len(), 4);
+        assert!(a.doc.lint().is_empty() && a.doc.out_of_view().is_empty());
+        press(&mut a, "u");
+        assert!(a.doc.elements.is_empty(), "one undo step, on that layer");
+        a.run_excmd("tabnew freeform".into());
+        a.run_excmd("idiom erd".into());
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("architecture")), "{:?}", a.status);
+        assert!(a.doc.elements.is_empty());
+    }
+
+    #[test]
+    fn the_drawing_layers_are_reached_by_stack_and_layers_now_means_the_five() {
+        let mut a = app();
+        a.run_excmd("stack".into());
+        assert!(a.layers.is_some(), "the drawing-layer browser");
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(excmd::resolve("layers").map(|c| c.op), None, "no command is called :layers any more");
+        assert_eq!(excmd::resolve("layer").map(|c| c.op), Some(excmd::Op::Layer));
+    }
+
+    /// A model to refer across: a database and a node on the infrastructure layer, and two
+    /// related entities on the data layer, where it leaves you, on `order`.
+    fn modelled() -> (App, ElementId, ElementId) {
+        let mut a = App::new();
+        a.loading = false;
+        a.run_excmd("view infrastructure".into());
+        for (kind, name) in [("database", "orders-pg"), ("node", "k8s")] {
+            a.run_excmd(format!("add {kind}"));
+            press(&mut a, name);
+            key(&mut a, KeyCode::Esc);
+        }
+        a.run_excmd("view data".into());
+        for name in ["customer", "order"] {
+            a.run_excmd("add entity".into());
+            press(&mut a, name);
+            key(&mut a, KeyCode::Esc);
+        }
+        let (customer, order) = (a.doc.elements[0].id, a.doc.elements[1].id);
+        a.doc.connect(RelationKind::NonIdentifying, customer, order).unwrap();
+        a.set_cursor(order);
+        a.saved = a.serialized();
+        (a, customer, order)
+    }
+
+    #[test]
+    fn two_entities_relate_to_each_other_and_both_refer_to_the_one_database() {
+        let (mut a, customer, order) = modelled();
+        let db = Ref { layer: crate::ontology::Layer::Infrastructure, id: 0 };
+        press(&mut a, "R");
+        let p = a.refpick.as_ref().expect("R opens the reference picker");
+        assert_eq!(p.picked().map(|r| (r.name.as_str(), r.says)), Some(("orders-pg", Ok("is stored in"))), "what it may refer to comes first");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.doc.element(order).unwrap().refs, [db]);
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m == "order is stored in orders-pg"), "{:?}", a.status);
+        assert!(a.refpick.as_ref().is_some_and(|p| p.picked().is_some_and(|r| r.on)), "the list stays up, the row now ticked");
+        key(&mut a, KeyCode::Esc);
+        a.set_cursor(customer);
+        press(&mut a, "R");
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.doc.element(customer).unwrap().refs, [db], "the same database");
+        // One relationship between them, on their layer; nothing drawn to the database.
+        assert_eq!(a.doc.relations.len(), 1);
+        assert_eq!(a.problems(), 0);
+        assert!(a.dirty(), "a reference is part of the model, and of the file");
+        // On the canvas each wears it underneath, and the database knows who refers to it.
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let out: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert_eq!(out.matches("⇢ orders-pg").count(), 2, "{out}");
+        // gr follows it to the other layer; gR comes back to where it was pressed.
+        press(&mut a, "gr");
+        assert_eq!(a.doc.metadata.view, View::Infrastructure);
+        assert_eq!(a.cursor_element().map(|e| e.label.as_str()), Some("orders-pg"));
+        assert!(matches!(&a.status, Some((m, _)) if m.contains("gR goes back")), "{:?}", a.status);
+        press(&mut a, "R");
+        let by: Vec<&str> = a.refpick.as_ref().unwrap().by.iter().map(|(_, n, _)| n.as_str()).collect();
+        assert_eq!(by, ["customer", "order"], "seen from the database: what refers to it");
+        key(&mut a, KeyCode::Esc);
+        press(&mut a, "gR");
+        assert_eq!((a.doc.metadata.view, a.cursor), (View::Data, Some(customer)));
+        // Enter again takes a reference away, and each change is one undo step.
+        press(&mut a, "R");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.doc.element(customer).unwrap().refs.is_empty());
+        assert!(matches!(&a.status, Some((m, Tone::Note)) if m.contains("no longer refers")), "{:?}", a.status);
+        key(&mut a, KeyCode::Esc);
+        press(&mut a, "u");
+        assert_eq!(a.doc.element(customer).unwrap().refs, [db]);
+    }
+
+    /// The cross-layer idiom in an app, the cursor on the thing called `label` on `layer`.
+    fn stacked(layer: &str, label: &str) -> App {
+        let mut a = App::new();
+        a.loading = false;
+        a.run_excmd("tabnew architecture".into());
+        key(&mut a, KeyCode::Esc);
+        a.run_excmd("idiom stack".into());
+        a.run_excmd(format!("view {layer}"));
+        let id = a.doc.elements.iter().find(|e| e.label == label).unwrap_or_else(|| panic!("no {label} on {layer}")).id;
+        a.set_cursor(id);
+        a.saved = a.serialized();
+        a
+    }
+
+    #[test]
+    fn gs_traces_a_shape_through_the_stack_and_enter_goes_to_the_other_end_and_gr_comes_back() {
+        let mut a = stacked("infrastructure", "orders-pg");
+        press(&mut a, "gs");
+        let t = a.trace.as_ref().expect("gs opens the trace");
+        let said: Vec<(&str, &str, bool, bool)> = t.rows.iter().map(|r| (r.says.unwrap(), r.name.as_str(), r.derived, r.down)).collect();
+        // The database refers to nothing, and still: it embodies what its entities back, and
+        // it stores them — both read off the references the other layers make.
+        assert!(said.contains(&("embodies", "Customer", true, true)) && said.contains(&("embodies", "Order", true, true)), "{said:?}");
+        assert!(said.contains(&("stores", "customer", false, false)) && said.contains(&("stores", "order", false, false)), "{said:?}");
+        assert!(a.doc.elements.iter().all(|e| e.refs.is_empty()), "and the infrastructure still refers to nothing");
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let out: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(out.contains("it rests on") && out.contains("resting on it") && out.contains("embodies") && out.contains("derived"), "{out}");
+        // Down to the row for the Customer object type, and go there.
+        while a.trace.as_ref().unwrap().picked().map(|r| r.name.as_str()) != Some("Customer") {
+            press(&mut a, "j");
+        }
+        key(&mut a, KeyCode::Enter);
+        assert!(a.trace.is_none());
+        assert_eq!(a.doc.metadata.view, View::Ontology);
+        assert_eq!(a.cursor_element().map(|e| e.label.as_str()), Some("Customer"));
+        // From the object type the same riser reads the other way.
+        press(&mut a, "gs");
+        let back: Vec<(&str, &str)> = a.trace.as_ref().unwrap().rows.iter().map(|r| (r.says.unwrap(), r.name.as_str())).collect();
+        assert!(back.contains(&("is backed by", "customer")) && back.contains(&("is embodied by", "orders-pg")), "{back:?}");
+        key(&mut a, KeyCode::Esc);
+        press(&mut a, "gR");
+        assert_eq!(a.doc.metadata.view, View::Infrastructure);
+        assert_eq!(a.cursor_element().map(|e| e.label.as_str()), Some("orders-pg"));
+        assert!(!a.dirty(), "a trace is a reading: nothing was changed by any of it");
+    }
+
+    #[test]
+    fn a_shape_with_nothing_under_or_over_it_says_so_and_a_freeform_tab_has_no_stack() {
+        let mut a = stacked("business", "Order received");
+        press(&mut a, "gs");
+        assert!(a.trace.is_none(), "no empty panel");
+        assert!(matches!(&a.status, Some((m, Tone::Note)) if m.contains("rests on nothing")), "{:?}", a.status);
+        a.run_excmd("trace".into());
+        assert!(a.trace.is_none(), ":trace is the same");
+        // On a freeform tab the table refuses the key, so the dispatcher does nothing.
+        let mut f = App::new();
+        f.loading = false;
+        f.run_excmd("tabnew freeform notes".into());
+        f.run_excmd("add box".into());
+        key(&mut f, KeyCode::Esc);
+        press(&mut f, "gs");
+        assert!(f.trace.is_none());
+        assert!(f.planes_picture().is_none(), "and has no planes to stand");
+    }
+
+    #[test]
+    fn the_planes_are_every_layer_s_own_picture_on_a_sheet_and_a_riser_for_every_reference() {
+        use crate::export::Item;
+        let a = stacked("data", "customer");
+        let p = a.planes_picture().expect("an architecture tab has planes");
+        let texts: Vec<&str> = p.items.iter().filter_map(|i| match i { Item::Text { text, .. } => Some(text.as_str()), _ => None }).collect();
+        for layer in crate::ontology::Layer::FIVE {
+            assert!(texts.contains(&layer.name()), "no sheet named {}", layer.name());
+        }
+        for name in ["customer", "orders-pg", "Customer", "Orders API", "Fulfil order"] {
+            assert!(texts.contains(&name), "{name} is on no sheet");
+        }
+        // A caption a riser: the references the idiom makes, and the two derived from them.
+        let docs = a.layer_docs();
+        let stack = crate::planes::compose(&docs);
+        let verbs = |v: &str| texts.iter().filter(|t| **t == v).count();
+        assert_eq!(verbs("is stored in"), 2);
+        assert_eq!(verbs("embodies"), 2);
+        assert_eq!(texts.iter().filter(|t| stack.risers.iter().any(|r| r.says == Ok(**t))).count(), stack.risers.len(), "one caption a riser, no more");
+        // The derived ones are dashed, and no other riser is.
+        let dashed = p.items.iter().filter(|i| matches!(i, Item::Polyline { pts, dash: Some(_), .. } if pts.len() == 2)).count();
+        assert!(dashed >= 2, "{dashed}");
+        // The whole thing is on the page.
+        let on_page = |q: &(f64, f64)| q.0 >= 0.0 && q.1 >= 0.0 && q.0 <= p.width as f64 && q.1 <= p.height as f64;
+        assert!(p.items.iter().all(|i| match i { Item::Polygon { pts, .. } | Item::Polyline { pts, .. } => pts.iter().all(on_page), _ => true }), "something is drawn off the page");
+    }
+
+    #[test]
+    fn a_reference_the_rules_refuse_is_kept_and_marked_and_lint_goes_to_it_from_any_layer() {
+        let (mut a, _, order) = modelled();
+        press(&mut a, "R");
+        // An entity is stored in a database, not on a node: that row is refused, and dimmed.
+        while a.refpick.as_ref().unwrap().picked().map(|r| r.name.as_str()) != Some("k8s") {
+            press(&mut a, "j");
+        }
+        assert!(a.refpick.as_ref().unwrap().picked().unwrap().says.is_err());
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.doc.element(order).unwrap().refs.len(), 1, "kept: the rules advise");
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("kept, and marked") && m.contains("database")), "{:?}", a.status);
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.problems(), 1, "and counted");
+        assert!(a.chips().iter().any(|c| c.on == order && c.broken));
+        // The header's count is the whole tab's: it is there on a layer that has nothing wrong.
+        a.run_excmd("view business".into());
+        assert!(a.doc.lint().is_empty() && a.doc.elements.is_empty());
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut term = Terminal::new(TestBackend::new(140, 20)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let top: String = (0..140).map(|x| term.backend().buffer()[(x, 0)].symbol().to_string()).collect();
+        assert!(top.contains("⚠ 1"), "{top}");
+        // And :lint, from here, turns to the layer that has the problem and stands on it.
+        a.run_excmd("lint".into());
+        assert_eq!((a.doc.metadata.view, a.cursor), (View::Data, Some(order)));
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.starts_with("order → k8s (infrastructure)") && m.contains("database")), "{:?}", a.status);
+    }
+
+    #[test]
+    fn deleting_what_is_referred_to_leaves_a_marked_reference_and_undo_mends_it() {
+        let (mut a, _, order) = modelled();
+        press(&mut a, "R");
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.problems(), 0);
+        // On the other layer, delete the database. That layer knows nothing of who refers to it.
+        press(&mut a, "gr");
+        press(&mut a, "vd");
+        press(&mut a, "y");
+        assert!(!a.doc.elements.iter().any(|e| e.label == "orders-pg"));
+        assert_eq!(a.problems(), 1, "the reference is still there, pointing at nothing");
+        a.run_excmd("lint".into());
+        assert_eq!((a.doc.metadata.view, a.cursor), (View::Data, Some(order)), "lint finds it on the layer that made it");
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("no longer there")), "{:?}", a.status);
+        assert!(a.chips().iter().any(|c| c.text == "(gone)" && c.broken));
+        // gr on it says so rather than going nowhere.
+        press(&mut a, "gr");
+        assert_eq!(a.doc.metadata.view, View::Data);
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("no longer there")));
+        // Undo, on the layer where the deletion was, and the model is whole again.
+        a.run_excmd("view infrastructure".into());
+        press(&mut a, "u");
+        assert_eq!(a.problems(), 0);
+        a.run_excmd("lint".into());
+        assert!(matches!(&a.status, Some((_, Tone::Good))), "{:?}", a.status);
+    }
+
+    #[test]
+    fn references_belong_to_an_architecture_tab_and_to_a_shape_and_the_table_says_so() {
+        let mut a = app();
+        let cmd = |keys: &str| keymap::COMMANDS.iter().find(|c| c.keys == keys).unwrap_or_else(|| panic!("{keys} is in the table"));
+        // Nothing under the cursor, nothing to follow, nowhere to go back to.
+        let w = a.whereami();
+        assert!(matches!((cmd("R").avail)(&w), keymap::Avail::No(why) if why.contains("shape")));
+        assert!(matches!((cmd("gr").avail)(&w), keymap::Avail::No(why) if why.contains("refers to nothing")));
+        assert!(matches!((cmd("gR").avail)(&w), keymap::Avail::No(why) if why.contains("nowhere")));
+        press(&mut a, "R");
+        assert!(a.refpick.is_none(), "the table refused it, so the dispatcher did nothing");
+        two(&mut a);
+        assert!((cmd("R").avail)(&a.whereami()).ok());
+        a.run_excmd("refer".into());
+        assert!(a.refpick.is_some(), ":refer is the same picker");
+        key(&mut a, KeyCode::Esc);
+        // A whiteboard has no other layers.
+        a.run_excmd("tabnew freeform".into());
+        a.run_excmd("add box".into());
+        key(&mut a, KeyCode::Esc);
+        assert!(matches!((cmd("R").avail)(&a.whereami()), keymap::Avail::No(why) if why.contains("freeform")));
+        a.run_excmd("refer".into());
+        assert!(a.refpick.is_none());
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("freeform")), "{:?}", a.status);
+    }
+
+    #[test]
+    fn references_are_in_the_file_and_come_back_with_it() {
+        let (mut a, _, order) = modelled();
+        press(&mut a, "R");
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Esc);
+        let mut path = std::env::temp_dir();
+        path.push(format!("shapes-refs-{}.json", std::process::id()));
+        a.run_excmd(format!("w {}", path.display()));
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut b = App::new();
+        b.loading = false;
+        b.run_excmd(format!("o {}", path.display()));
+        std::fs::remove_file(&path).ok();
+        assert!(text.contains("\"refs\"") && text.contains("\"layer\": \"infrastructure\""), "a reference names its layer: {text}");
+        assert_eq!(b.workspace(), a.workspace());
+        assert_eq!(b.doc.element(order).unwrap().refs.len(), 1);
+        assert_eq!(b.referred()[0].says, Ok("is stored in"));
+        assert_eq!(b.problems(), 0);
+    }
+
+    #[test]
+    fn the_stack_idiom_draws_on_every_layer_and_its_references_all_hold() {
+        let mut a = App::new();
+        a.loading = false;
+        a.run_excmd("idiom stack".into());
+        assert_eq!(a.doc.metadata.view, View::Business, "it ends on the layer it is named for");
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.contains("on 5 layers")), "{:?}", a.status);
+        assert!(a.cursor.is_some());
+        assert_eq!(a.problems(), 0, "nothing refused, on any layer");
+        for view in View::FIVE {
+            a.run_excmd(format!("view {}", view.name()));
+            assert_eq!(a.doc.elements.len(), 2, "{}", view.name());
+            assert_eq!(a.doc.relations.len(), 1, "{}", view.name());
+            assert_eq!(a.undo.len(), 1, "one undo step on each layer it drew on: {}", view.name());
+        }
+        // From the task, by reference, down to the database: business → application →
+        // ontology → data → infrastructure, and never a line between two of them.
+        a.run_excmd("view business".into());
+        let task = a.doc.elements.iter().find(|e| e.kind == Task).unwrap().id;
+        a.set_cursor(task);
+        press(&mut a, "gr");
+        assert_eq!(a.cursor_element().map(|e| e.kind), Some(Api));
+        press(&mut a, "gr");
+        assert_eq!(a.cursor_element().map(|e| e.kind), Some(ObjectType));
+        press(&mut a, "gr");
+        assert_eq!(a.cursor_element().map(|e| e.kind), Some(Entity));
+        press(&mut a, "gr");
+        assert_eq!(a.cursor_element().map(|e| (e.kind, e.label.as_str())), Some((Database, "orders-pg")));
+        press(&mut a, "gRgRgRgR");
+        assert_eq!((a.doc.metadata.view, a.cursor), (View::Business, Some(task)), "and all the way back");
+    }
+
+    /// A mouse event at a screen cell.
+    fn mouse(a: &mut App, kind: MouseEventKind, col: u16, row: u16) {
+        a.on_mouse(MouseEvent { kind, column: col, row, modifiers: KeyModifiers::NONE });
+    }
+
+    #[test]
+    fn a_right_click_adds_a_shape_where_it_was_clicked() {
+        let mut a = app();
+        let (x, _) = two(&mut a);
+        a.camera = (10.0, 4.0);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), 60, 16);
+        assert!(a.palette.is_some(), "a right-click is `a`: the palette");
+        assert_eq!(a.cursor, Some(x), "and nothing has moved yet");
+        press(&mut a, "topic");
+        key(&mut a, KeyCode::Enter);
+        let new = a.doc.elements.last().unwrap().clone();
+        assert_eq!(new.kind, Topic);
+        // The cell clicked is column 60, and row 16 less the header's one: on a view whose
+        // corner is at (10, 4) that is (70, 19) on the diagram, and the shape is centred on it.
+        assert_eq!((new.x + new.w / 2.0, (new.y + new.h / 2.0).floor()), (70.0, 19.0), "{:?}", (new.x, new.y, new.w, new.h));
+        assert!(a.doc.relations.is_empty(), "on its own, as `a` adds it");
+        assert!(a.insert.is_some(), "and its label is the next thing typed");
+        key(&mut a, KeyCode::Esc);
+        press(&mut a, "u");
+        assert_eq!(a.doc.elements.len(), 2, "one undo step");
+    }
+
+    #[test]
+    fn a_right_click_is_gated_by_the_command_table_as_the_a_key_is() {
+        let mut a = app();
+        two(&mut a);
+        key(&mut a, KeyCode::Enter);
+        assert!(a.holding.is_some());
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), 60, 16);
+        assert!(a.palette.is_none(), "refused where `a` is refused");
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("put the relation down first")), "with the same reason: {:?}", a.status);
+        key(&mut a, KeyCode::Esc);
+        // Off the diagram — on the header — it is not a place to add anything.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), 60, 0);
+        assert!(a.palette.is_none());
+        // And a place chosen by a click is for the palette that click opened, nothing after.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), 70, 18);
+        key(&mut a, KeyCode::Esc);
+        assert!(a.palette.is_none());
+        a.run_excmd("add topic".into());
+        key(&mut a, KeyCode::Esc);
+        let e = a.doc.elements.last().unwrap();
+        assert_ne!((e.x + e.w / 2.0, (e.y + e.h / 2.0).floor()), (a.camera.0 + 70.0, a.camera.1 + 17.0), "a later :add goes where it always did");
+    }
+
+    #[test]
+    fn a_left_click_stands_on_the_shape_under_it_and_the_wheel_pans() {
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        // `y` is at (30, 2), sixteen by five; the view starts a row below the header.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 36, 5);
+        assert_eq!(a.cursor, Some(y));
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 70, 18);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 70, 18);
+        assert_eq!(a.cursor, None, "a click on the empty canvas takes the cursor off everything");
+        press(&mut a, "l");
+        assert_eq!(a.cursor, Some(y), "and a key puts it back where it was");
+        // A shape inside a box is the shape, not the box around it.
+        a.selection = vec![x, y];
+        press(&mut a, "v");
+        a.selection = vec![x, y];
+        press(&mut a, "g");
+        key(&mut a, KeyCode::Esc);
+        let g = a.cursor.unwrap();
+        assert!(a.doc.element(g).unwrap().kind.is_composite());
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 6, 5);
+        assert_eq!(a.cursor, Some(x));
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 24, 5);
+        assert_eq!(a.cursor, Some(g), "between them, only the box is under the pointer");
+        press(&mut a, "");
+        a.on_key(Stroke::ctrl('o').event());
+        assert_eq!(a.cursor, Some(x), "a click is a jump, so ^o goes back");
+        let before = a.camera;
+        mouse(&mut a, MouseEventKind::ScrollDown, 10, 10);
+        assert_eq!(a.camera, (before.0, before.1 + PAN_Y));
+        mouse(&mut a, MouseEventKind::ScrollUp, 10, 10);
+        assert_eq!(a.camera, before);
+        // While something else has the keyboard, the mouse is not the diagram's either.
+        a.run_excmd("add".into());
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 36, 5);
+        mouse(&mut a, MouseEventKind::ScrollDown, 10, 10);
+        assert_eq!((a.cursor, a.camera), (Some(x), before));
+    }
+
+    /// Draw the app once, so that whatever is on screen knows where it was drawn.
+    fn shown(a: &mut App) {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+    }
+
+    fn click(a: &mut App, col: u16, row: u16) {
+        mouse(a, MouseEventKind::Down(MouseButton::Left), col, row);
+        mouse(a, MouseEventKind::Up(MouseButton::Left), col, row);
+    }
+
+    #[test]
+    fn a_double_click_on_a_kind_submits_the_new_diagram_form_once_it_has_a_name() {
+        let mut a = App::new();
+        press(&mut a, " ");
+        let dir = std::env::temp_dir();
+        a.start.as_mut().unwrap().dir = dir.clone();
+        shown(&mut a);
+        let kinds = a.start.as_ref().unwrap().drawn.borrow().clone();
+        assert_eq!(kinds.len(), 2, "both kinds are on screen");
+        let (freeform, _) = kinds[1];
+        // No name yet: the double click is the submit, and the submit says what is missing.
+        click(&mut a, freeform.x + 3, freeform.y + 2);
+        assert_eq!(a.start.as_ref().map(|s| s.kind), Some(1), "one click picks the kind");
+        click(&mut a, freeform.x + 3, freeform.y + 2);
+        assert!(a.start.as_ref().is_some_and(|s| s.error.as_deref().is_some_and(|e| e.contains("file name"))), "still up, asking for a name");
+        // With a name, it is the form's submit.
+        key(&mut a, KeyCode::BackTab);
+        for c in "shapes-dblclick".chars() {
+            a.start.as_mut().unwrap().name.push(c);
+        }
+        a.last_click = None;
+        let (architecture, _) = kinds[0];
+        click(&mut a, architecture.x + 3, architecture.y + 2);
+        assert!(a.start.is_some(), "a single click only picks");
+        click(&mut a, architecture.x + 3, architecture.y + 2);
+        assert!(a.start.is_none(), "the second submits");
+        assert_eq!(a.path, Some(dir.join("shapes-dblclick.json")));
+        assert_eq!(a.layers().0, View::FIVE, "of the kind double-clicked");
+    }
+
+    #[test]
+    fn the_palette_scrolls_with_the_wheel_picks_on_a_click_and_adds_on_a_double_click() {
+        let mut a = app();
+        a.run_excmd("add".into());
+        shown(&mut a);
+        assert_eq!(a.palette.as_ref().unwrap().sel, 0);
+        mouse(&mut a, MouseEventKind::ScrollDown, 60, 20);
+        mouse(&mut a, MouseEventKind::ScrollDown, 60, 20);
+        assert_eq!(a.palette.as_ref().unwrap().sel, 2, "the wheel moves through the list");
+        mouse(&mut a, MouseEventKind::ScrollUp, 60, 20);
+        assert_eq!(a.palette.as_ref().unwrap().sel, 1);
+        assert_eq!(a.camera, (0.0, 0.0), "and the diagram behind stays where it is");
+        // A click picks the row under it; where the rows are is what the draw last knew.
+        shown(&mut a);
+        let rows = a.palette.as_ref().unwrap().drawn.borrow().clone();
+        let (at, entry) = *rows.iter().find(|(_, i)| a.palette.as_ref().unwrap().rows().get(*i) == Some(&Topic)).expect("topic is listed");
+        click(&mut a, at.x + 4, at.y);
+        assert_eq!(a.palette.as_ref().unwrap().sel, entry);
+        assert!(a.doc.elements.is_empty(), "a single click adds nothing");
+        click(&mut a, at.x + 4, at.y);
+        assert!(a.palette.is_none(), "a double click is enter");
+        assert_eq!(a.doc.elements.iter().map(|e| e.kind).collect::<Vec<_>>(), [Topic]);
+        // A click beside the list — on the description, on a heading — is not a pick.
+        key(&mut a, KeyCode::Esc);
+        a.run_excmd("add".into());
+        shown(&mut a);
+        click(&mut a, 1, 1);
+        assert_eq!(a.palette.as_ref().map(|p| p.sel), Some(0));
+    }
+
+    #[test]
+    fn a_new_shape_asks_for_its_label_and_a_click_elsewhere_leaves_it_without_one() {
+        let mut a = app();
+        a.run_excmd("add service".into());
+        let id = a.cursor.unwrap();
+        assert!(a.insert.is_some(), "added, and asking for its label");
+        press(&mut a, "Or");
+        // A click on the shape itself is not a click away: the typing goes on.
+        let (x, y) = (a.doc.element(id).unwrap().x as u16 + 3, a.doc.element(id).unwrap().y as u16 + 1 + 2);
+        click(&mut a, x, y);
+        assert!(a.insert.is_some());
+        key(&mut a, KeyCode::Backspace);
+        key(&mut a, KeyCode::Backspace);
+        // A click off it is done with the label — none, here — and the shape stays.
+        a.last_click = None;
+        click(&mut a, 70, 20);
+        assert!(a.insert.is_none(), "no longer asking");
+        assert_eq!(a.doc.element(id).map(|e| e.label.as_str()), Some(""), "added, unnamed");
+        assert_eq!(a.cursor, None, "and, the click being on the empty canvas, no longer selected");
+        // And a click off it onto another shape finishes the label and stands on that one.
+        let (other, _) = two(&mut a);
+        a.set_cursor(id);
+        press(&mut a, "t");
+        press(&mut a, "Orders");
+        click(&mut a, 6, 5);
+        assert_eq!(a.doc.element(id).map(|e| e.label.as_str()), Some("Orders"), "what was typed is kept");
+        assert_eq!(a.cursor, Some(other));
+    }
+
+    #[test]
+    fn a_double_click_on_a_shape_types_its_label() {
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        click(&mut a, 36, 5);
+        assert!(a.insert.is_none() && a.cursor == Some(y), "one click stands on it");
+        click(&mut a, 36, 5);
+        assert!(matches!(a.insert.as_ref().map(|i| (i.target, i.buf.as_str())), Some((Target::Element(id), "Contacts API")) if id == y), "the second types its label, starting from what it says");
+        press(&mut a, " v2");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.doc.element(y).unwrap().label, "Contacts API v2");
+        // Two clicks on two different shapes are two clicks.
+        a.last_click = None;
+        click(&mut a, 6, 5);
+        click(&mut a, 36, 5);
+        assert!(a.insert.is_none());
+        assert_eq!(a.cursor, Some(y));
+        let _ = x;
+    }
+
+    #[test]
+    fn b_bends_a_line_and_hjkl_drag_the_bend() {
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        let r = a.doc.connect(RelationKind::Request, x, y).unwrap();
+        key(&mut a, KeyCode::Tab);
+        assert_eq!(a.focused_relation(), Some(r));
+        let straight = a.doc.route(a.doc.relation(r).unwrap()).unwrap();
+        assert_eq!(straight.len(), 2, "end to end");
+        press(&mut a, "b");
+        assert_eq!(a.whereami().mode, Mode::Bend);
+        assert_eq!(a.doc.relation(r).unwrap().bends.len(), 1, "a break, where the cursor was on the line");
+        let was = a.doc.relation(r).unwrap().bends[0];
+        press(&mut a, "jjj");
+        press(&mut a, "L");
+        assert_eq!(a.doc.relation(r).unwrap().bends[0], (was.0 + BIG_STEP, was.1 + 3.0), "hjkl a cell, HJKL four");
+        let route = a.doc.route(a.doc.relation(r).unwrap()).unwrap();
+        assert_eq!((route.len(), route[1]), (3, (was.0 + BIG_STEP, was.1 + 3.0)), "the line now runs through it");
+        // The ends leave their shapes toward the bend, not toward each other.
+        assert_ne!(route[0], straight[0]);
+        // b again: another, half way on to the head; tab walks them; x takes one out.
+        press(&mut a, "b");
+        assert_eq!((a.doc.relation(r).unwrap().bends.len(), a.bending), (2, Some(1)));
+        key(&mut a, KeyCode::Tab);
+        assert_eq!(a.bending, Some(0), "round to the first");
+        press(&mut a, "x");
+        assert_eq!((a.doc.relation(r).unwrap().bends.len(), a.bending), (1, Some(0)));
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.whereami().mode, Mode::Normal);
+        assert_eq!(a.focused_relation(), Some(r), "still on the line");
+        // b on a line that has a bend picks that one up rather than adding another.
+        press(&mut a, "b");
+        assert_eq!((a.doc.relation(r).unwrap().bends.len(), a.bending), (1, Some(0)));
+        press(&mut a, "0");
+        assert!(a.doc.relation(r).unwrap().bends.is_empty(), "0 straightens");
+        assert_eq!(a.whereami().mode, Mode::Normal);
+        assert_eq!(a.doc.route(a.doc.relation(r).unwrap()).unwrap(), straight);
+        press(&mut a, "u");
+        assert_eq!(a.doc.relation(r).unwrap().bends.len(), 1, "each change is an undo step");
+    }
+
+    #[test]
+    fn a_bend_is_marked_on_the_line_and_moves_with_it_when_both_ends_move() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        let r = a.doc.connect(RelationKind::Request, x, y).unwrap();
+        key(&mut a, KeyCode::Tab);
+        press(&mut a, "bjjj");
+        let bend = a.doc.relation(r).unwrap().bends[0];
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let cell = &term.backend().buffer()[(bend.0 as u16, bend.1 as u16 + 1)];
+        assert_eq!((cell.symbol(), cell.fg), ("●", theme::t().yellow), "the bend in hand, solid, where it is");
+        key(&mut a, KeyCode::Esc);
+        term.draw(|f| a.draw(f)).unwrap();
+        assert_eq!(term.backend().buffer()[(bend.0 as u16, bend.1 as u16 + 1)].symbol(), "○", "let go, a ring — while the cursor is on the line");
+        key(&mut a, KeyCode::Esc);
+        // One end moved: the bend is a place on the page, and stays.
+        press(&mut a, "J");
+        assert_eq!(a.doc.relation(r).unwrap().bends[0], bend);
+        // Both moved together: it goes with them.
+        press(&mut a, "v");
+        a.selection = vec![x, y];
+        press(&mut a, "JJ");
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.doc.relation(r).unwrap().bends[0], (bend.0, bend.1 + 2.0));
+        // Reversed, the bends turn round with the ends; arranged, the line starts again.
+        a.doc.relation_mut(r).unwrap().bends.push((90.0, 9.0));
+        form::apply(&mut a.doc, Target::Relation(r, LinkNode::Centre), "reverse", "").unwrap();
+        assert_eq!(a.doc.relation(r).unwrap().bends[0], (90.0, 9.0));
+        let json = serde_json::to_string(&a.doc).unwrap();
+        assert!(json.contains("\"bends\":[[90.0,9.0],"), "{json}");
+        assert_eq!(serde_json::from_str::<crate::model::Document>(&json).unwrap(), a.doc);
+        a.run_excmd("layout".into());
+        assert!(a.doc.relation(r).unwrap().bends.is_empty());
+        assert!(!serde_json::to_string(&a.doc).unwrap().contains("bends"), "nothing written for a line with none");
+    }
+
+    #[test]
+    fn s_turns_a_line_straight_orthogonal_curved_and_round_again() {
+        use crate::ontology::Route;
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        a.doc.element_mut(y).unwrap().y = 20.0;
+        let r = a.doc.connect(RelationKind::Request, x, y).unwrap();
+        key(&mut a, KeyCode::Tab);
+        let route = |a: &App| a.doc.relation(r).unwrap().notation().route;
+        assert_eq!(route(&a), Route::Straight);
+        press(&mut a, "s");
+        assert_eq!(route(&a), Route::Orthogonal);
+        assert!(matches!(&a.status, Some((m, _)) if m.starts_with("orthogonal")), "{:?}", a.status);
+        assert_eq!(a.doc.route(a.doc.relation(r).unwrap()).unwrap().len(), 4, "three legs at right angles");
+        press(&mut a, "s");
+        assert_eq!(route(&a), Route::Curved);
+        press(&mut a, "s");
+        assert_eq!(route(&a), Route::Straight);
+        press(&mut a, "uuu");
+        assert_eq!(a.doc.relation(r).unwrap().style, None, "three undo steps back to the kind's own look");
+        // Off a line, the table says where the key belongs.
+        key(&mut a, KeyCode::Esc);
+        let s = keymap::COMMANDS.iter().find(|c| c.keys == "s").unwrap();
+        assert!(matches!((s.avail)(&a.whereami()), keymap::Avail::No(_)));
+    }
+
+    /// The screen cell a place on the diagram is drawn at.
+    fn cell(a: &App, at: (f64, f64)) -> (u16, u16) {
+        ((at.0 - a.camera.0) as u16 + a.view_origin.0, (at.1 - a.camera.1) as u16 + a.view_origin.1)
+    }
+
+    /// Press the left button at one place on the diagram, drag to another, let go.
+    fn drag(a: &mut App, from: (f64, f64), to: (f64, f64)) {
+        let (c, r) = cell(a, from);
+        mouse(a, MouseEventKind::Down(MouseButton::Left), c, r);
+        let (c, r) = cell(a, to);
+        mouse(a, MouseEventKind::Drag(MouseButton::Left), c, r);
+        mouse(a, MouseEventKind::Up(MouseButton::Left), c, r);
+        a.last_click = None;
+    }
+
+    /// Whether every leg of a line runs straight across or straight up and down.
+    fn square(route: &[(f64, f64)]) -> bool {
+        route.windows(2).all(|w| w[0].0 == w[1].0 || w[0].1 == w[1].1)
+    }
+
+    /// Two shapes a long way apart, down and across, joined by a right-angled line.
+    fn right_angled() -> (App, RelationId) {
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        let e = a.doc.element_mut(y).unwrap();
+        (e.x, e.y) = (60.0, 16.0);
+        let r = a.doc.connect(RelationKind::Request, x, y).unwrap();
+        key(&mut a, KeyCode::Tab);
+        press(&mut a, "s");
+        key(&mut a, KeyCode::Esc);
+        a.camera = (0.0, 0.0);
+        a.undo.clear();
+        (a, r)
+    }
+
+    #[test]
+    fn the_middle_leg_of_a_right_angled_line_is_dragged_across_and_the_angles_stay_square() {
+        let (mut a, r) = right_angled();
+        let route = a.doc.route(a.doc.relation(r).unwrap()).unwrap();
+        assert!(route.len() == 4 && square(&route), "three legs at right angles: {route:?}");
+        let mid = ((route[1].0 + route[2].0) / 2.0, (route[1].1 + route[2].1) / 2.0);
+        drag(&mut a, mid, (mid.0 + 9.0, mid.1));
+        let after = a.doc.route(a.doc.relation(r).unwrap()).unwrap();
+        assert_eq!(after[1].0, mid.0 + 9.0, "the leg is where it was dragged to: {after:?}");
+        assert!(after.len() == 4 && square(&after), "and still three legs, still square");
+        assert_eq!((after[0], after[3]), (route[0], route[3]), "the ends have not moved");
+        assert!(a.doc.relation(r).unwrap().bends.is_empty(), "no bend was needed: it is the line's own elbow");
+        assert_eq!(a.focused_relation(), Some(r), "and the cursor is on the line");
+        assert_eq!(a.undo.len(), 1, "the whole drag is one undo step");
+        press(&mut a, "u");
+        assert_eq!(a.doc.route(a.doc.relation(r).unwrap()).unwrap(), route);
+    }
+
+    #[test]
+    fn dragging_a_line_anywhere_else_breaks_it_there_and_a_right_angled_one_stays_right_angled() {
+        let (mut a, r) = right_angled();
+        let route = a.doc.route(a.doc.relation(r).unwrap()).unwrap();
+        // Take hold of the first leg, part of the way along, and pull it down.
+        let at = (((route[0].0 + route[1].0) / 2.0).round(), route[0].1.round());
+        drag(&mut a, at, (at.0, at.1 + 6.0));
+        let rel = a.doc.relation(r).unwrap();
+        assert_eq!(rel.bends, [(at.0, at.1 + 6.0)], "a bend, made where it was pressed and left where it was dragged");
+        let after = a.doc.route(rel).unwrap();
+        assert!(square(&after), "every leg still across or up and down: {after:?}");
+        assert!(after.contains(&(at.0, at.1 + 6.0)), "and the line passes through the bend");
+        assert_eq!(a.undo.len(), 1);
+        // Take the bend itself and move it: it is the same bend, not another.
+        drag(&mut a, (at.0, at.1 + 6.0), (at.0 + 5.0, at.1 + 8.0));
+        assert_eq!(a.doc.relation(r).unwrap().bends, [(at.0 + 5.0, at.1 + 8.0)]);
+        assert!(square(&a.doc.route(a.doc.relation(r).unwrap()).unwrap()));
+        // A click on a line that goes nowhere only stands on it.
+        let depth = a.undo.len();
+        let p = a.doc.route(a.doc.relation(r).unwrap()).unwrap();
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.focused_relation(), None);
+        drag(&mut a, p[1], p[1]);
+        assert_eq!((a.focused_relation(), a.undo.len(), a.doc.relation(r).unwrap().bends.len()), (Some(r), depth, 1));
+        // A straight line dragged is led through the place it was dragged to, straight.
+        press(&mut a, "ss");
+        key(&mut a, KeyCode::Tab);
+        assert_eq!(a.doc.route(a.doc.relation(r).unwrap()).unwrap().len(), 3, "end, bend, end");
+    }
+
+    #[test]
+    fn a_shape_is_dragged_with_the_mouse_and_takes_what_is_inside_it() {
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        let from = (a.doc.element(y).unwrap().x + 4.0, a.doc.element(y).unwrap().y + 2.0);
+        drag(&mut a, from, (from.0 + 10.0, from.1 + 4.0));
+        let e = a.doc.element(y).unwrap();
+        assert_eq!((e.x, e.y), (40.0, 6.0), "by as far as the pointer went");
+        assert_eq!((a.cursor, a.undo.len()), (Some(y), 1), "stood on, and one undo step for the whole drag");
+        press(&mut a, "u");
+        assert_eq!(a.doc.element(y).unwrap().x, 30.0);
+        // A click that does not move is a click: nothing to undo.
+        drag(&mut a, from, from);
+        assert!(a.undo.is_empty());
+        // A box around things carries them.
+        press(&mut a, "v");
+        a.selection = vec![x, y];
+        press(&mut a, "g");
+        key(&mut a, KeyCode::Esc);
+        let g = a.cursor.unwrap();
+        let corner = (a.doc.element(g).unwrap().x, a.doc.element(g).unwrap().y);
+        drag(&mut a, (corner.0 + 20.0, corner.1), (corner.0 + 20.0, corner.1 + 5.0));
+        assert_eq!(a.doc.element(g).unwrap().y, corner.1 + 5.0);
+        assert_eq!(a.doc.element(x).unwrap().y, 7.0, "what is inside goes with it");
+        // A locked shape stays, and says why.
+        a.doc.element_mut(g).unwrap().locked = true;
+        drag(&mut a, (corner.0 + 20.0, corner.1 + 5.0), (corner.0 + 20.0, corner.1 + 9.0));
+        assert_eq!(a.doc.element(g).unwrap().y, corner.1 + 5.0);
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("locked")), "{:?}", a.status);
+    }
+
+    #[test]
+    fn a_hovered_shape_wears_an_arrow_on_each_side_and_a_click_on_one_opens_a_connected_shape() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = app();
+        let (x, _) = two(&mut a);
+        let glyph = |a: &mut App, col: u16, row: u16| {
+            let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            term.backend().buffer()[(col, row)].symbol().to_string()
+        };
+        assert_ne!(glyph(&mut a, 20, 5), "▶", "nothing, until the pointer is over it");
+        // `x` is at (2, 2), sixteen by five: the pointer over it, a row below the header.
+        mouse(&mut a, MouseEventKind::Moved, 6, 5);
+        assert_eq!(a.hover, Some(x));
+        assert_eq!((glyph(&mut a, 20, 5), glyph(&mut a, 0, 5), glyph(&mut a, 10, 2), glyph(&mut a, 10, 9)), ("▶".into(), "◀".into(), "▲".into(), "▼".into()), "one off each side");
+        // The arrows are outside the shape, so it stays hovered on the way to one.
+        mouse(&mut a, MouseEventKind::Moved, 20, 5);
+        assert_eq!(a.hover, Some(x));
+        // A click on the right arrow: a new shape to the right, already related.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 20, 5);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 20, 5);
+        let p = a.palette.as_ref().expect("the palette, to pick what kind of shape");
+        assert!(matches!(p.purpose, palette::Purpose::Relate(Service)));
+        assert_eq!(p.dir, Some(3), "opening to the right");
+        press(&mut a, "topic");
+        key(&mut a, KeyCode::Enter);
+        let new = a.doc.elements.last().unwrap().clone();
+        assert_eq!(new.kind, Topic);
+        let r = a.doc.relations.iter().find(|r| r.from == x && r.to == new.id).expect("related from the shape hovered");
+        assert_eq!((r.kind, r.from_port), (RelationKind::Publishes, Some(3)), "out of its right side");
+        assert!(a.doc.lint().is_empty());
+        key(&mut a, KeyCode::Esc);
+        // A key is the keyboard taking over: the arrows go until the pointer moves again.
+        mouse(&mut a, MouseEventKind::Moved, 6, 5);
+        assert!(a.hover.is_some());
+        press(&mut a, "j");
+        assert_eq!(a.hover, None);
+        // Far from any shape, nothing is hovered; and a box around things never is.
+        mouse(&mut a, MouseEventKind::Moved, 6, 5);
+        mouse(&mut a, MouseEventKind::Moved, 90, 25);
+        assert_eq!(a.hover, None);
+        let g = a.doc.add(System, "", 60.0, 14.0);
+        a.last_click = None;
+        let (c, r) = cell(&a, (62.0, 14.0));
+        mouse(&mut a, MouseEventKind::Moved, c, r);
+        assert_eq!(a.hover, None, "it takes no lines, so it offers none: {g}");
+    }
+
+    #[test]
+    fn an_arrow_dragged_to_another_shape_is_a_line_in_hand_that_joins_the_two() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        a.doc.element_mut(y).unwrap().x = 60.0;
+        mouse(&mut a, MouseEventKind::Moved, 6, 5);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 20, 5);
+        // Pulled out over nothing: a relation in hand, drawn from the shape to the pointer.
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 40, 12);
+        assert_eq!((a.holding, a.cursor), (Some(x), Some(x)));
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        assert_eq!((buf[(40, 12)].symbol(), buf[(40, 12)].fg), ("◆", theme::t().yellow), "the end of the line is under the pointer");
+        assert!((19..40).any(|c| (5..13).any(|r| buf[(c, r)].symbol() == "·" && buf[(c, r)].fg == theme::t().yellow)), "and a dotted line leads back to the shape");
+        // Over the other shape, and let go: the same drop enter makes — which kind of line?
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 66, 5);
+        assert_eq!(a.cursor, Some(y), "the line follows the pointer onto it");
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 66, 5);
+        let p = a.relpick.as_ref().expect("dropped: the picker asks which kind");
+        assert_eq!((p.from, p.to), (x, y));
+        key(&mut a, KeyCode::Enter);
+        assert!(a.holding.is_none());
+        assert_eq!(a.doc.relations.iter().map(|r| (r.kind, r.from, r.to)).collect::<Vec<_>>(), [(RelationKind::Request, x, y)]);
+        // Pulled out and let go over nothing: nothing is drawn, and nothing is left in hand.
+        a.last_click = None;
+        a.set_cursor(x);
+        mouse(&mut a, MouseEventKind::Moved, 6, 5);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 20, 5);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 40, 20);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 40, 20);
+        assert!(a.holding.is_none() && a.relpick.is_none() && a.palette.is_none());
+        assert_eq!((a.doc.relations.len(), a.cursor), (1, Some(x)));
+    }
+
+    #[test]
+    fn turning_to_a_layer_says_what_it_is_in_that_layer_s_colour() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = App::new();
+        a.loading = false;
+        a.run_excmd("add entity".into());
+        key(&mut a, KeyCode::Esc);
+        for layer in [crate::ontology::Layer::Ontology, crate::ontology::Layer::Business, crate::ontology::Layer::Data] {
+            a.run_excmd(format!("view {}", layer.name()));
+            assert!(matches!(&a.status, Some((m, Tone::Layer(l))) if *l == layer && m.contains(layer.tagline())), "{:?}", a.status);
+            let mut term = Terminal::new(TestBackend::new(140, 20)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            let buf = term.backend().buffer();
+            let foot: String = (0..140).map(|x| buf[(x, 19)].symbol().to_string()).collect();
+            assert!(foot.contains(layer.tagline()), "{foot}");
+            // In either mode: the mode is one global, and the tests that switch it run beside this
+            // one — reading it again here raced them, and failed one run in a few.
+            assert!(theme::layer_colors(layer).contains(&buf[(3, 19)].bg), "the description is on the layer's own colour: {:?}", buf[(3, 19)].bg);
+        }
+        assert!(matches!(&a.status, Some((m, _)) if m.ends_with("· 1 element")), "and says what is drawn there: {:?}", a.status);
+    }
+
+    #[test]
+    fn a_click_on_the_empty_canvas_deselects_and_the_shape_is_its_own_colour_again() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        let colours = |a: &mut App| {
+            let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            let buf = term.backend().buffer();
+            // The top-left corner of `x`'s outline, and every cell inside it.
+            (buf[(2, 3)].fg, (3..18).flat_map(|c| (4..8).map(move |r| (c, r))).map(|at| buf[at].bg).collect::<Vec<_>>())
+        };
+        let (outline, label) = colours(&mut a);
+        assert_eq!(outline, theme::t().yellow, "selected: the cursor's yellow");
+        assert!(label.contains(&theme::t().yellow), "and its label on the cursor's block");
+        // Well clear of the shapes — and of the legend, bottom right, which is not canvas.
+        click(&mut a, 50, 15);
+        assert_eq!(a.cursor, None);
+        let (outline, label) = colours(&mut a);
+        assert_eq!(outline, theme::layer_color(crate::ontology::Layer::Application), "deselected: the layer's own colour");
+        assert!(!label.contains(&theme::t().yellow) && !label.contains(&theme::t().hilite), "and nothing tinted");
+        assert!(a.whereami().on.is_none(), "nothing is under the cursor, as far as the keys are concerned");
+        // The keyboard has to stand somewhere: the first key goes back to where it was.
+        press(&mut a, "l");
+        assert_eq!(a.cursor, Some(x), "back, and that was the whole of the move");
+        press(&mut a, "l");
+        assert_eq!(a.cursor, Some(y), "then it moves as ever");
+        // Any other key comes back and then does what it does.
+        a.last_click = None;
+        click(&mut a, 50, 15);
+        press(&mut a, "t");
+        assert!(matches!(a.insert.as_ref().map(|i| i.target), Some(Target::Element(id)) if id == y));
+        key(&mut a, KeyCode::Esc);
+        // If the shape it was on has gone, the first one will do.
+        a.last_click = None;
+        click(&mut a, 50, 15);
+        a.doc.remove_element(y);
+        press(&mut a, "j");
+        assert_eq!(a.cursor, Some(x));
+    }
+
+    #[test]
+    fn dragging_the_empty_canvas_moves_the_view_and_the_diagram_stays_under_the_pointer() {
+        let mut a = app();
+        let (x, _) = two(&mut a);
+        let before = a.camera;
+        let under = a.world_at(50, 15).unwrap();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 50, 15);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 44, 18);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 38, 20);
+        assert_eq!(a.camera, (before.0 + 12.0, before.1 - 5.0), "pulled left and down: the view goes right and up");
+        assert_eq!(a.world_at(38, 20), Some(under), "what was under the pointer still is");
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 38, 20);
+        assert_eq!(a.cursor, Some(x), "a drag is not a click: nothing was deselected");
+        assert!(a.undo.is_empty(), "and moving the view is not an edit: nothing to undo");
+        // Dragged further with the button up: nothing.
+        mouse(&mut a, MouseEventKind::Moved, 20, 10);
+        assert_eq!(a.camera, (before.0 + 12.0, before.1 - 5.0));
+        // A press and release in one place is the click, and that deselects.
+        a.last_click = None;
+        click(&mut a, 50, 15);
+        assert_eq!(a.cursor, None);
+    }
+
+    #[test]
+    fn a_right_click_on_a_shape_raises_a_menu_of_what_can_be_done_to_it() {
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        // `y` is at (30, 2): a right-click on it stands on it and raises the menu there.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), 36, 5);
+        assert_eq!(a.cursor, Some(y));
+        assert!(a.palette.is_none(), "not the add palette: that is a right-click on the empty canvas");
+        let menu = a.ctx.as_ref().expect("the context menu");
+        assert_eq!(menu.title, "Contacts API");
+        let labels: Vec<&str> = menu.entries.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["Properties…", "Edit label", "New connected shape…", "Refers to…", "Handles: resize, connect", "Copy", "Delete"]);
+        assert!(menu.entries.iter().all(|e| e.avail.ok()), "all of them possible here");
+        assert_eq!(a.whereami().mode, Mode::Normal);
+        // Drawn at the pointer; a click on an entry does it. Properties, first.
+        shown(&mut a);
+        let area = a.ctx.as_ref().unwrap().drawn.get();
+        assert_eq!((area.x, area.y), (37, 5), "down and right of where it was clicked");
+        click(&mut a, area.x + 4, area.y + 1);
+        assert!(a.ctx.is_none(), "the menu goes");
+        assert_eq!(a.sheet.as_ref().map(|s| s.target), Some(Some(Target::Element(y))), "and the properties come");
+        key(&mut a, KeyCode::Esc);
+        // From the keyboard it is a list like any other — and an entry's own key does it too.
+        a.last_click = None;
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), 6, 5);
+        assert_eq!(a.cursor, Some(x));
+        press(&mut a, "j");
+        key(&mut a, KeyCode::Enter);
+        assert!(matches!(a.insert.as_ref().map(|i| i.target), Some(Target::Element(id)) if id == x), "edit label");
+        key(&mut a, KeyCode::Esc);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), 6, 5);
+        press(&mut a, "d");
+        assert!(a.ctx.is_none() && a.confirm.is_some(), "d is delete, here as everywhere — and still asks first");
+        press(&mut a, "n");
+        // A click off it, or esc, and it is gone with nothing done.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), 6, 5);
+        shown(&mut a);
+        click(&mut a, 90, 30);
+        assert!(a.ctx.is_none());
+        assert_eq!((a.doc.elements.len(), a.cursor), (2, Some(x)), "nothing changed, and the click did not land on the diagram");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), 6, 5);
+        key(&mut a, KeyCode::Esc);
+        assert!(a.ctx.is_none());
+    }
+
+    #[test]
+    fn the_menu_is_about_what_was_clicked_a_line_an_entity_a_shape_on_a_whiteboard() {
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        let r = a.doc.connect(RelationKind::Request, x, y).unwrap();
+        let labels = |a: &App| a.ctx.as_ref().map(|m| m.entries.iter().map(|e| e.label.clone()).collect::<Vec<_>>()).unwrap_or_default();
+        // On a line: the line's own things.
+        let mid = a.doc.label_point(a.doc.relation(r).unwrap(), LinkNode::Centre).unwrap();
+        let (c, row) = cell(&a, (mid.0.round(), mid.1.round()));
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), c, row);
+        assert_eq!(a.focused_relation(), Some(r), "it stands on the line");
+        assert_eq!(a.ctx.as_ref().map(|m| m.title.as_str()), Some("request"));
+        assert_eq!(labels(&a), ["Properties…", "Label", "Change its kind…", "Bend it", "Straight / right-angled / curved", "Remove"]);
+        press(&mut a, "b");
+        assert_eq!(a.whereami().mode, Mode::Bend, "bend it");
+        key(&mut a, KeyCode::Esc);
+        key(&mut a, KeyCode::Esc);
+        // On an entity: its attributes are on the menu.
+        a.run_excmd("view data".into());
+        a.run_excmd("add entity".into());
+        press(&mut a, "order");
+        key(&mut a, KeyCode::Esc);
+        let e = a.doc.elements[0].clone();
+        let (c, row) = cell(&a, (e.x + 3.0, e.y + 2.0));
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), c, row);
+        assert!(labels(&a).contains(&"Attributes…".to_string()), "{:?}", labels(&a));
+        key(&mut a, KeyCode::Esc);
+        // On a whiteboard there are no other layers, so nothing to refer to is offered.
+        a.run_excmd("tabnew freeform".into());
+        a.run_excmd("add box".into());
+        key(&mut a, KeyCode::Esc);
+        let e = a.doc.elements[0].clone();
+        let (c, row) = cell(&a, (e.x + 3.0, e.y + 2.0));
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), c, row);
+        assert!(!labels(&a).iter().any(|l| l.starts_with("Refers")), "{:?}", labels(&a));
+    }
+
+    #[test]
+    fn a_corner_of_a_shape_is_dragged_to_resize_it_and_the_opposite_corner_stays() {
+        let mut a = app();
+        let (x, _) = two(&mut a);
+        let was = a.doc.element(x).unwrap().clone();
+        // The bottom-right corner, out and down.
+        drag(&mut a, (was.right(), was.bottom()), (was.right() + 6.0, was.bottom() + 3.0));
+        let e = a.doc.element(x).unwrap().clone();
+        assert_eq!((e.x, e.y, e.w, e.h), (was.x, was.y, was.w + 6.0, was.h + 3.0), "wider and taller, from where it stood");
+        assert_eq!(a.undo.len(), 1, "one undo step for the whole drag");
+        // The top-left corner, in: the bottom-right corner is what stays.
+        drag(&mut a, (e.x, e.y), (e.x + 4.0, e.y + 1.0));
+        let f = a.doc.element(x).unwrap().clone();
+        assert_eq!((f.right(), f.bottom()), (e.right(), e.bottom()));
+        assert_eq!((f.x, f.y, f.w, f.h), (e.x + 4.0, e.y + 1.0, e.w - 4.0, e.h - 1.0));
+        // Pulled in past the smallest a shape can be, it stops there.
+        drag(&mut a, (f.right(), f.bottom()), (f.x - 20.0, f.y - 20.0));
+        let g = a.doc.element(x).unwrap().clone();
+        assert_eq!((g.w, g.h, g.x, g.y), (MIN_W, MIN_H, f.x, f.y));
+        // Anywhere but a corner it is the shape that moves, not its size.
+        press(&mut a, "uuu");
+        let h = a.doc.element(x).unwrap().clone();
+        assert_eq!((h.w, h.h), (was.w, was.h));
+        drag(&mut a, (h.x + 6.0, h.y + 2.0), (h.x + 9.0, h.y + 2.0));
+        let i = a.doc.element(x).unwrap().clone();
+        assert_eq!((i.x, i.w, i.h), (h.x + 3.0, h.w, h.h));
+        // A locked shape keeps its size, and says why.
+        a.doc.element_mut(x).unwrap().locked = true;
+        drag(&mut a, (i.right(), i.bottom()), (i.right() + 5.0, i.bottom() + 2.0));
+        assert_eq!(a.doc.element(x).unwrap().w, i.w);
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("locked")), "{:?}", a.status);
+    }
+
+    #[test]
+    fn the_properties_are_a_small_dialog_beside_the_shape_and_a_click_away_closes_it() {
+        let mut a = app();
+        let (x, _) = two(&mut a);
+        press(&mut a, "c");
+        shown(&mut a);
+        let (area, e) = (a.sheet_area.unwrap(), a.doc.element(x).unwrap().clone());
+        assert_eq!((area.x, area.y), (e.right() as u16 + 3, e.y as u16 + 1), "to the right of the shape, level with its top");
+        assert!(area.width <= 40 && area.height <= 12, "lean: {area:?}");
+        // A click on a tab turns to it; on a field, stands on it; a double click steps in.
+        let hits = a.sheet.as_ref().unwrap().drawn.borrow().clone();
+        let (text_tab, _) = *hits.iter().find(|(_, h)| *h == sheet::Hit::Tab(form::Tab::Text)).unwrap();
+        click(&mut a, text_tab.x + 1, text_tab.y);
+        assert_eq!(a.sheet.as_ref().unwrap().tab, form::Tab::Text);
+        shown(&mut a);
+        let hits = a.sheet.as_ref().unwrap().drawn.borrow().clone();
+        let (row, _) = *hits.iter().find(|(_, h)| *h == sheet::Hit::Field(1)).unwrap();
+        a.last_click = None;
+        click(&mut a, row.x + 2, row.y);
+        assert_eq!((a.sheet.as_ref().unwrap().sel, a.sheet.as_ref().unwrap().editing.is_some()), (1, false));
+        click(&mut a, row.x + 2, row.y);
+        assert!(a.sheet.as_ref().unwrap().editing.is_some(), "a double click steps into the field");
+        key(&mut a, KeyCode::Esc);
+        // The wheel moves through the fields.
+        mouse(&mut a, MouseEventKind::ScrollDown, row.x, row.y);
+        assert_eq!(a.sheet.as_ref().unwrap().sel, 2);
+        // And a click anywhere off it is done with it: gone, and nothing else happened.
+        a.last_click = None;
+        click(&mut a, 100, 30);
+        assert!(a.sheet.is_none());
+        assert_eq!(a.cursor, Some(x), "the click that closed it did not also land on the diagram");
+        // Near the right edge there is no room beside the shape on that side: it goes left.
+        a.doc.element_mut(x).unwrap().x = 100.0;
+        a.camera = (0.0, 0.0);
+        press(&mut a, "c");
+        shown(&mut a);
+        let area = a.sheet_area.unwrap();
+        assert!(area.right() <= 100 - 2 && area.right() + 3 >= 100, "to its left: {area:?}");
+    }
+
+    #[test]
     fn ctrl_t_asks_the_kind_makes_the_tab_and_opens_the_line_to_name_it() {
         let mut a = app();
         two(&mut a);
@@ -4576,7 +7260,8 @@ mod tests {
         key(&mut a, KeyCode::Enter);
         assert_eq!(a.tabs.len(), 2);
         assert_eq!(a.tab, 1);
-        assert_eq!(a.doc.metadata.view, View::Free, "the second row is architecture");
+        assert_eq!(a.doc.metadata.view, View::Freeform, "the second row is the whiteboard");
+        assert_eq!(a.layers().0, [View::Freeform], "which has no layers");
         assert!(a.doc.elements.is_empty(), "a fresh diagram");
         assert_eq!(a.cmdline.as_ref().map(|c| c.buf.as_str()), Some("tabrename "));
         press(&mut a, "Payments");
@@ -4598,7 +7283,7 @@ mod tests {
         assert_eq!(a.tab_name(), "sketch");
         a.run_excmd("add".into());
         let rows = a.palette.as_ref().unwrap().rows();
-        assert!(rows.iter().all(|k| k.is_sketch() || k.layer() == crate::ontology::Layer::Composite), "{rows:?}");
+        assert!(rows.iter().all(|k| k.is_sketch()), "{rows:?}");
         key(&mut a, KeyCode::Esc);
         a.run_excmd("add box".into());
         key(&mut a, KeyCode::Esc);
@@ -4617,9 +7302,9 @@ mod tests {
         let mut a = app();
         two(&mut a);
         a.run_excmd("tabnew freeform notes".into());
-        a.run_excmd("grid off".into());
+        a.run_excmd("grid on".into());
         let mut path = std::env::temp_dir();
-        path.push(format!("vim-shapes-tabs-{}.json", std::process::id()));
+        path.push(format!("shapes-tabs-{}.json", std::process::id()));
         a.run_excmd(format!("w {}", path.display()));
         let mut b = app();
         b.run_excmd(format!("o {}", path.display()));
@@ -4627,15 +7312,15 @@ mod tests {
         assert_eq!(b.tabs.len(), 2);
         assert_eq!(b.tab, 1, "opens on the tab that was open");
         assert_eq!(b.tab_name(), "notes");
-        assert!(!b.doc.metadata.page.grid, "the grid setting is part of the file, on the diagram");
+        assert!(b.doc.metadata.page.grid, "the grid setting is part of the file, on the diagram");
         b.run_excmd("tabclose".into());
         assert_eq!(b.tabs.len(), 1);
         assert_eq!(b.doc.elements.len(), 2, "back on the first tab, diagram intact");
         b.run_excmd("tabclose".into());
         assert_eq!(b.tabs.len(), 1, "the only tab stays");
-        assert!(b.doc.metadata.page.grid, "each diagram has its own grid: the first was never turned off");
+        assert!(!b.doc.metadata.page.grid, "each diagram has its own grid: the first was never turned on, and off is the default");
         b.run_excmd("grid".into());
-        assert!(!b.doc.metadata.page.grid, ":grid toggles");
+        assert!(b.doc.metadata.page.grid, ":grid toggles");
     }
 
     #[test]
@@ -4667,7 +7352,7 @@ mod tests {
     fn t_drags_a_label_anywhere_and_zero_puts_it_back_in_one_undo_step() {
         let mut a = app();
         let (x, y) = two(&mut a);
-        let r = a.doc.connect(RelationKind::Realization, x, y).unwrap();
+        let r = a.doc.connect(RelationKind::Request, x, y).unwrap();
         a.doc.relation_mut(r).unwrap().label = Some("uses".into());
         let place = |a: &App| { let l = &canvas::label_lines(a.doc.element(x).unwrap(), "CRM")[0]; (l.0, l.1) };
         let before = place(&a);
@@ -4746,8 +7431,8 @@ mod tests {
     fn visual_mode_picks_shapes_configures_what_they_share_moves_them_together_and_dd_deletes() {
         let mut a = app();
         let (x, y) = two(&mut a);
-        let z = a.doc.add(DataObject, "invoice", 2.0, 20.0);
-        let r = a.doc.connect(RelationKind::Access, x, z).unwrap();
+        let z = a.doc.add(Topic, "invoice", 2.0, 20.0);
+        let r = a.doc.connect(RelationKind::Publishes, x, z).unwrap();
         a.set_cursor(x);
         press(&mut a, "v");
         press(&mut a, "l ");
@@ -4771,11 +7456,15 @@ mod tests {
         press(&mut a, "u");
         assert_eq!(a.doc.element(x).unwrap().label, "CRM", "one undo step for the set — last key: {}", a.last_resolved);
         assert_eq!(a.whereami().mode, Mode::Visual, "still picking");
+        // The dialog on a picked set says so, and says where the shapes differ.
+        press(&mut a, "c");
+        key(&mut a, KeyCode::Tab);
         use ratatui::{backend::TestBackend, Terminal};
         let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
         term.draw(|f| a.draw(f)).unwrap();
         let out: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
         assert!(out.contains("2 shapes picked") && out.contains("mixed"), "{out}");
+        key(&mut a, KeyCode::Esc);
         // HJKL move the set; the relation to the unpicked shape follows its moved end.
         let before = a.doc.end_points(a.doc.relation(r).unwrap()).unwrap();
         press(&mut a, "J");
@@ -4853,7 +7542,8 @@ mod tests {
 
     #[test]
     fn theme_switches_the_palette_keeps_the_choice_in_the_config_file_and_says_why() {
-        let dir = std::env::temp_dir().join(format!("vim-shapes-theme-{}", std::process::id()));
+        let _theme = theme::test_lock();
+        let dir = std::env::temp_dir().join(format!("shapes-theme-{}", std::process::id()));
         // SAFETY: this test alone touches the variable, and only reads it back through the
         // config module.
         unsafe { std::env::set_var("XDG_CONFIG_HOME", &dir) };
@@ -4863,12 +7553,12 @@ mod tests {
         assert_eq!(theme::mode(), theme::Mode::Light);
         assert_eq!(theme::source(), theme::Source::Command);
         assert!(matches!(&a.status, Some((m, Tone::Note)) if m.contains("kept")), "{:?}", a.status);
-        assert_eq!(crate::config::load_from(&dir.join("vim-shapes").join("config.json")).theme.as_deref(), Some("light"));
+        assert_eq!(crate::config::load_from(&dir.join("shapes").join("config.json")).theme.as_deref(), Some("light"));
         use ratatui::{backend::TestBackend, Terminal};
         let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
         term.draw(|f| a.draw(f)).unwrap();
         let buf = term.backend().buffer();
-        assert_eq!(buf[(100, 28)].bg, theme::LIGHT.ground, "an empty cell is the palette's ground, not the terminal's");
+        assert_eq!(buf[(40, 20)].bg, theme::LIGHT.ground, "an empty cell is the palette's ground, not the terminal's");
         let label = buf.content.iter().find(|c| c.bg == theme::LIGHT.yellow).expect("the cursor's label sits on the light yellow");
         assert_eq!(label.fg, theme::LIGHT.inverse);
         assert!(buf.content.iter().any(|c| c.fg == theme::LIGHT.ink), "ordinary text is the light ink");
@@ -4885,8 +7575,9 @@ mod tests {
 
     #[test]
     fn p_opens_the_property_browser_and_its_keys_shape_an_object_type_s_rows() {
+        let _theme = theme::test_lock();
         let mut a = app();
-        a.doc.metadata.view = View::Ontology;
+        on_layer(&mut a, View::Ontology);
         let x = a.doc.add(ShapeKind::ObjectType, "Airport", 2.0, 2.0);
         let plain = a.doc.add(ShapeKind::Box, "note", 40.0, 2.0);
         a.set_cursor(plain);
@@ -4954,7 +7645,7 @@ mod tests {
     #[test]
     fn an_ontology_exports_its_reference_and_its_definition_and_lands_in_draw_io_as_classes() {
         let mut a = app();
-        a.doc.metadata.view = View::Ontology;
+        on_layer(&mut a, View::Ontology);
         let x = a.doc.add(ShapeKind::ObjectType, "Airport", 2.0, 2.0);
         let y = a.doc.add(ShapeKind::Interface, "Place", 40.0, 2.0);
         let mut code = crate::model::Property::new("code");
@@ -4963,7 +7654,7 @@ mod tests {
         a.doc.element_mut(x).unwrap().status = crate::model::Status::Deprecated;
         a.doc.element_mut(y).unwrap().status = crate::model::Status::Experimental;
         a.doc.connect(RelationKind::Implements, x, y).unwrap();
-        let dir = std::env::temp_dir().join(format!("vim-shapes-ontology-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shapes-ontology-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         a.run_excmd(format!("export {}", dir.join("o.md").display()));
         let md = std::fs::read_to_string(dir.join("o.md")).unwrap();
@@ -4986,7 +7677,7 @@ mod tests {
     fn a_deprecated_type_and_row_wear_a_red_x_and_nothing_else_is_red() {
         use ratatui::{backend::TestBackend, Terminal};
         let mut a = app();
-        a.doc.metadata.view = View::Ontology;
+        on_layer(&mut a, View::Ontology);
         let x = a.doc.add(ShapeKind::ObjectType, "Airport", 2.0, 2.0);
         let mut old = crate::model::Property::new("iata");
         old.status = crate::model::Status::Deprecated;
@@ -5006,7 +7697,7 @@ mod tests {
 
     #[test]
     fn ink_switches_between_line_art_and_braille_and_keeps_the_choice() {
-        let dir = std::env::temp_dir().join(format!("vim-shapes-ink-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shapes-ink-{}", std::process::id()));
         // SAFETY: this test alone touches the variable, and only reads it back through the
         // config module.
         unsafe { std::env::set_var("XDG_CONFIG_HOME", &dir) };
@@ -5014,7 +7705,7 @@ mod tests {
         two(&mut a);
         a.run_excmd("ink lines".into());
         assert_eq!(wire::ink(), wire::Ink::Lines);
-        assert_eq!(crate::config::load_from(&dir.join("vim-shapes").join("config.json")).ink.as_deref(), Some("lines"));
+        assert_eq!(crate::config::load_from(&dir.join("shapes").join("config.json")).ink.as_deref(), Some("lines"));
         use ratatui::{backend::TestBackend, Terminal};
         let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
         term.draw(|f| a.draw(f)).unwrap();
@@ -5037,13 +7728,13 @@ mod tests {
     fn g_wraps_a_picked_set_gp_goes_up_to_it_and_gu_dissolves_it() {
         let mut a = app();
         let (x, y) = two(&mut a);
-        let outside = a.doc.add(DataObject, "invoice", 90.0, 40.0);
+        let outside = a.doc.add(Topic, "invoice", 90.0, 40.0);
         press(&mut a, "v");
         a.selection = vec![x, y];
         press(&mut a, "g");
         assert!(!a.visual && a.selection.is_empty(), "picking is over");
         let g = a.cursor.expect("the cursor is on the new grouping");
-        assert_eq!(a.doc.element(g).unwrap().kind, ShapeKind::Grouping);
+        assert_eq!(a.doc.element(g).unwrap().kind, ShapeKind::System, "on the application layer, the box is a system");
         assert_eq!(a.whereami().mode, Mode::Insert, "type its name");
         press(&mut a, "Sales");
         key(&mut a, KeyCode::Esc);
@@ -5190,7 +7881,7 @@ mod eyeball {
         let mut a = App::new();
         a.loading = false;
         a.run_excmd("idiom service".into());
-        a.run_excmd("layers".into());
+        a.run_excmd("stack".into());
         a.on_key(keymap::Stroke::k('n').event());
         for c in "annotations".chars() {
             a.on_key(keymap::Stroke::k(c).event());
@@ -5223,15 +7914,15 @@ mod eyeball {
         wire::set_ink(wire::Ink::Lines);
         let mut a = App::new();
         a.loading = false;
-        let x = a.doc.add(ShapeKind::ApplicationComponent, "Order service", 2.0, 2.0);
-        let y = a.doc.add(ShapeKind::ApplicationService, "Orders API", 34.0, 2.0);
+        let x = a.doc.add(ShapeKind::Service, "Order service", 2.0, 2.0);
+        let y = a.doc.add(ShapeKind::Api, "Orders API", 34.0, 2.0);
         let z = a.doc.add(ShapeKind::Node, "db host", 2.0, 12.0);
         let c = a.doc.add(ShapeKind::Cloud, "internet", 34.0, 12.0);
         let e = a.doc.add(ShapeKind::Ellipse, "customer", 62.0, 3.0);
         let d = a.doc.add(ShapeKind::Cylinder, "orders db", 62.0, 13.0);
         let dm = a.doc.add(ShapeKind::Diamond, "ok?", 20.0, 22.0);
-        a.doc.connect(RelationKind::Realization, x, y).unwrap();
-        let r = a.doc.connect(RelationKind::Serving, z, x).unwrap();
+        a.doc.connect(RelationKind::Request, x, y).unwrap();
+        let r = a.doc.connect(RelationKind::Link, z, x).unwrap();
         a.doc.relation_mut(r).unwrap().label = Some("serves".into());
         a.doc.connect(RelationKind::Link, c, e).unwrap();
         let l = a.doc.connect(RelationKind::Link, y, d).unwrap();
@@ -5272,7 +7963,7 @@ mod eyeball {
         use ratatui::{backend::TestBackend, Terminal};
         let mut a = App::new();
         a.loading = false;
-        a.run_excmd("kind ontology".into());
+        a.run_excmd("view ontology".into());
         let t = a.doc.add(ShapeKind::ObjectType, "Truck", 4.0, 2.0);
         a.set_cursor(t);
         a.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
@@ -5296,11 +7987,11 @@ mod eyeball {
             theme::set_mode(mode, theme::Source::Flag);
             let mut a = App::new();
             a.loading = false;
-            let x = a.doc.add(ShapeKind::ApplicationComponent, "Order service", 2.0, 2.0);
-            let y = a.doc.add(ShapeKind::ApplicationService, "Contacts API", 34.0, 2.0);
+            let x = a.doc.add(ShapeKind::Service, "Order service", 2.0, 2.0);
+            let y = a.doc.add(ShapeKind::Api, "Contacts API", 34.0, 2.0);
             let z = a.doc.add(ShapeKind::Node, "db host", 2.0, 12.0);
-            a.doc.connect(RelationKind::Realization, x, y).unwrap();
-            let r = a.doc.connect(RelationKind::Serving, z, x).unwrap();
+            a.doc.connect(RelationKind::Request, x, y).unwrap();
+            let r = a.doc.connect(RelationKind::Link, z, x).unwrap();
             a.doc.relation_mut(r).unwrap().label = Some("serves".into());
             a.doc.element_mut(y).unwrap().color = Some(crate::ontology::Paint::Purple.into());
             a.set_cursor(x);
@@ -5334,7 +8025,7 @@ mod eyeball {
         n.line = crate::ontology::LineStyle::Dashed;
         n.head = crate::ontology::End::Triangle;
         a.doc.relation_mut(r).unwrap().style = Some(n);
-        let mut path = std::path::PathBuf::from("/private/tmp/claude-501/-Users-circuits-code-offgriddev-vim-shapes/f7dc6f1a-b208-4bd7-9a3b-d2dd0f5427f4/scratchpad");
+        let mut path = std::path::PathBuf::from("/private/tmp/claude-501/-Users-circuits-code-offgriddev-shapes/f7dc6f1a-b208-4bd7-9a3b-d2dd0f5427f4/scratchpad");
         path.push("clean.png");
         let o = crate::export::Options::preview();
         println!("{:?}", crate::export::write(&a.doc, "t", &o, &path));
@@ -5456,9 +8147,68 @@ mod eyeball {
             x += k.default_size().0 + 4.0;
             a.set_cursor(id);
         }
-        let c = a.doc.add(ShapeKind::ApplicationComponent, "Billing", 2.0, 14.0);
-        a.doc.connect(RelationKind::Flow, 0, c).unwrap();
-        a.doc.connect(RelationKind::Association, 5, 1).unwrap();
+        let c = a.doc.add(ShapeKind::Service, "Billing", 2.0, 14.0);
+        a.doc.connect(RelationKind::Link, 0, c).unwrap();
+        a.doc.connect(RelationKind::Link, 5, 1).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        println!("{}", dump(&term));
+    }
+
+    /// `cargo test eyeball_the_pointer -- --ignored --nocapture`: what the mouse raises —
+    /// the arrows on a hovered shape, the menu a right-click brings, and the properties
+    /// dialog beside the shape.
+    #[test]
+    #[ignore]
+    fn eyeball_the_pointer() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        wire::set_ink(wire::Ink::Lines);
+        let mut term = Terminal::new(TestBackend::new(110, 20)).unwrap();
+        let mut a = App::new();
+        a.loading = false;
+        a.run_excmd("idiom request".into());
+        a.camera = (0.0, 0.0);
+        let at = |kind, col, row| MouseEvent { kind, column: col, row, modifiers: KeyModifiers::NONE };
+        a.on_mouse(at(MouseEventKind::Moved, 8, 6));
+        term.draw(|f| a.draw(f)).unwrap();
+        println!("{}\n", dump(&term));
+        a.on_mouse(at(MouseEventKind::Down(MouseButton::Right), 8, 6));
+        term.draw(|f| a.draw(f)).unwrap();
+        println!("{}\n", dump(&term));
+        a.on_key(keymap::Stroke::code(KeyCode::Enter).event());
+        term.draw(|f| a.draw(f)).unwrap();
+        println!("{}", dump(&term));
+    }
+
+    /// `cargo test eyeball_the_five_layers -- --ignored --nocapture`: the stack idiom, one
+    /// screen a layer, then the reference picker on a database — to read what the header's
+    /// strip, a layer's lines and a shape's references look like.
+    #[test]
+    #[ignore]
+    fn eyeball_the_five_layers() {
+        wire::set_ink(wire::Ink::Lines);
+        let mut term = Terminal::new(TestBackend::new(124, 22)).unwrap();
+        let mut a = App::new();
+        a.loading = false;
+        a.run_excmd("idiom stack".into());
+        for view in View::FIVE {
+            a.run_excmd(format!("view {}", view.name()));
+            term.draw(|f| a.draw(f)).unwrap();
+            println!("{}\n", dump(&term));
+        }
+        a.run_excmd("view infrastructure".into());
+        if let Some(db) = a.doc.elements.iter().find(|e| e.kind == ShapeKind::Database).map(|e| e.id) {
+            a.set_cursor(db);
+        }
+        a.on_key(keymap::Stroke::k('R').event());
+        term.draw(|f| a.draw(f)).unwrap();
+        println!("{}\n", dump(&term));
+        // And from a shape that does refer: an entity, with the database it is stored in.
+        a.on_key(keymap::Stroke::code(KeyCode::Esc).event());
+        a.run_excmd("idiom network".into());
+        term.draw(|f| a.draw(f)).unwrap();
+        println!("{}\n", dump(&term));
+        a.run_excmd("view data".into());
+        a.on_key(keymap::Stroke::k('R').event());
         term.draw(|f| a.draw(f)).unwrap();
         println!("{}", dump(&term));
     }
@@ -5469,8 +8219,7 @@ mod eyeball {
         let mut term = Terminal::new(TestBackend::new(110, 42)).unwrap();
         let mut a = App::new();
         a.loading = false;
-        a.run_excmd("idiom stack".into());
-        a.run_excmd("kind layered".into());
+        a.run_excmd("idiom request".into());
         a.on_key(keymap::Stroke::code(KeyCode::Tab).event());
         term.draw(|f| a.draw(f)).unwrap();
         println!("{}", dump(&term));

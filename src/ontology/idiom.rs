@@ -1,21 +1,29 @@
 //! Idioms: shapes of diagram that are *answers*, not merely legal.
 //!
-//! The rules say what may be drawn. An idiom says what is worth drawing — the seven or eight
-//! small diagrams every architect draws over and over, each a worked example of how the
-//! layers meet. `:idiom <name>` stamps one into the diagram you are working on, so a model
-//! can begin from a known-good shape rather than from a blank canvas.
+//! The rules say what may be drawn. An idiom says what is worth drawing — the small diagrams
+//! every architect draws over and over, each a worked example of one layer's lines.
+//! `:idiom <name>` stamps one into the diagram you are working on, so a model can begin from
+//! a known-good shape rather than from a blank canvas.
+//!
+//! An idiom belongs to a layer, because its lines do: it is offered on that layer and stamped
+//! there. One of them, `stack`, is the whole model in miniature — a few shapes on every
+//! layer — because what the layers have to do with each other is the one thing a single
+//! layer's idiom cannot show. Each of its shapes still goes on its own kind's layer, and
+//! what joins the layers is what always joins them: references.
 //!
 //! Every idiom is **built and linted by the tests**: each one becomes a real document, and
 //! the rules must pass every relation in it. An idiom that quietly taught a forbidden line
 //! would be a lesson in the wrong direction, and the build refuses it.
 
-use super::{ShapeKind, RelationKind};
+use super::{Layer, RelationKind, ShapeKind, View};
 use crate::layout;
-use crate::model::{Document, ElementId};
+use crate::model::{Document, ElementId, Ref};
 
 pub struct Idiom {
     /// What `:idiom` calls it.
     pub name: &'static str,
+    /// The layer it is drawn on.
+    pub view: View,
     /// One line for the completion list and the manual.
     pub tagline: &'static str,
     /// Why this shape, and what it fixes.
@@ -24,6 +32,16 @@ pub struct Idiom {
     pub elements: &'static [(&'static str, ShapeKind, &'static str)],
     /// `(kind, from alias, to alias)`.
     pub relations: &'static [(RelationKind, &'static str, &'static str)],
+    /// `(from alias, to alias)` — what refers to what, across the layers it draws on.
+    pub refs: &'static [(&'static str, &'static str)],
+}
+
+impl Idiom {
+    /// The layers it draws on, in the layers' own order. An element goes on its kind's
+    /// layer — an idiom has no say in that — so this is read off the elements.
+    pub fn layers(&self) -> Vec<Layer> {
+        Layer::FIVE.into_iter().filter(|l| self.elements.iter().any(|(_, k, _)| k.layer() == *l)).collect()
+    }
 }
 
 use ShapeKind::*;
@@ -31,191 +49,198 @@ use RelationKind::*;
 
 pub static IDIOMS: &[Idiom] = &[
     Idiom {
+        name: "erd",
+        view: View::Data,
+        tagline: "customer, order, order line, product — both kinds of relationship",
+        story: "The entity-relationship diagram everyone has drawn. A customer has orders, and an \
+                order is still itself without its customer: non-identifying, dashed. An order \
+                line is line 3 *of* an order and nothing without it: identifying, solid. Each \
+                line runs from the parent to the child, a bar at the one and a crow's foot at \
+                the many.",
+        elements: &[
+            ("customer", Entity, "customer"),
+            ("order", Entity, "order"),
+            ("line", Entity, "order_line"),
+            ("product", Entity, "product"),
+        ],
+        refs: &[],
+        relations: &[
+            (NonIdentifying, "customer", "order"),
+            (Identifying, "order", "line"),
+            (NonIdentifying, "product", "line"),
+        ],
+    },
+    Idiom {
+        name: "network",
+        view: View::Infrastructure,
+        tagline: "the internet, a gateway, the nodes behind it, and their database",
+        story: "The path a request takes through the infrastructure. Traffic is routed from the \
+                internet to a gateway, from the gateway to the nodes, and from the nodes to the \
+                database — which is routed to and never from. The network link to storage says \
+                something else: that the two are joined, and how much can pass. Give each route \
+                its protocol and port and each link its bandwidth.",
+        elements: &[
+            ("internet", External, "Internet"),
+            ("gateway", Gateway, "Load balancer"),
+            ("node", Node, "App cluster"),
+            ("db", Database, "Orders DB"),
+            ("store", Storage, "Backups"),
+        ],
+        refs: &[],
+        relations: &[
+            (Routes, "internet", "gateway"),
+            (Routes, "gateway", "node"),
+            (Routes, "node", "db"),
+            (NetworkLink, "db", "store"),
+        ],
+    },
+    Idiom {
         name: "object-link",
+        view: View::Ontology,
         tagline: "two object types joined one-to-many",
         story: "The smallest ontology: an Airport and the Flights that leave it. The link type's \
                 ends are its cardinality — a bar at the one, a crow's foot at the many — and the \
                 labels at each end are the API names each side reads the link by.",
         elements: &[("airport", ObjectType, "Airport"), ("flight", ObjectType, "Flight")],
+        refs: &[],
         relations: &[(LinkType, "airport", "flight")],
     },
     Idiom {
         name: "interface",
+        view: View::Ontology,
         tagline: "an interface and two object types that implement it",
         story: "Polymorphism: a Vehicle interface, implemented by Truck and Van. What is drawn \
                 against the interface — a link constraint, an action — holds for every \
                 implementer, which is the whole reason to draw the abstract shape.",
         elements: &[("vehicle", Interface, "Vehicle"), ("truck", ObjectType, "Truck"), ("van", ObjectType, "Van")],
+        refs: &[],
         relations: &[(Implements, "truck", "vehicle"), (Implements, "van", "vehicle")],
     },
     Idiom {
         name: "action",
+        view: View::Ontology,
         tagline: "an action type and the object type it modifies",
         story: "An action is a node of its own: Assign driver takes parameters and, by its rule, \
                 modifies a Delivery. Drawn as a shape joined by its verb, its parameters have a \
                 compartment and every other type it touches gets a verb of its own.",
         elements: &[("action", ActionType, "Assign driver"), ("delivery", ObjectType, "Delivery")],
+        refs: &[],
         relations: &[(Modifies, "action", "delivery")],
     },
     Idiom {
-        name: "service",
-        tagline: "a component, the service it promises, and the process that uses it",
-        story: "The seam between application and business. The process never sees the \
-                component: it uses a SERVICE, which the component realizes. Swap the component \
-                and the process does not notice — which is the whole point of drawing the \
-                service rather than an arrow straight from the box to the box.",
+        name: "request",
+        view: View::Application,
+        tagline: "a caller, the API it calls, the service behind it, and a third party",
+        story: "Calls that wait for an answer. The web shop requests the Orders API; the API's \
+                own request says which service stands behind it, so the service can be replaced \
+                without the caller noticing; and the service requests a payment provider it does \
+                not run. Give each request its protocol, and its method and path.",
         elements: &[
-            ("process", BusinessProcess, "Handle claim"),
-            ("service", ApplicationService, "Claims API"),
-            ("component", ApplicationComponent, "Claims system"),
+            ("shop", Service, "Web shop"),
+            ("api", Api, "Orders API"),
+            ("orders", Service, "Orders service"),
+            ("pay", ExternalSystem, "Payment provider"),
         ],
-        relations: &[(Realization, "component", "service"), (Serving, "service", "process")],
+        refs: &[],
+        relations: &[(Request, "shop", "api"), (Request, "api", "orders"), (Request, "orders", "pay")],
     },
     Idiom {
-        name: "stack",
-        tagline: "the full layered stack, from the actor down to the node",
-        story: "One column through every core layer. An actor takes a role; the role is \
-                assigned to a process; the process realizes the business service the actor \
-                actually experiences. Underneath, an application service serves the process \
-                and a component realizes it; underneath that, a technology service serves the \
-                component and a node realizes it. Every crossing of a layer goes through a \
-                service — that is the pattern.",
+        name: "events",
+        view: View::Application,
+        tagline: "one service publishes to a topic, two others subscribe",
+        story: "Eventing. The orders service publishes 'order placed' to a topic and carries on; \
+                shipping and billing each subscribe. Nothing joins the publisher to its \
+                consumers — that is the point of the topic, and the reason an arrow from orders \
+                straight to shipping labelled with an event name would be a diagram with the \
+                topic missing.",
         elements: &[
-            ("actor", BusinessActor, "Customer"),
-            ("role", BusinessRole, "Account holder"),
-            ("process", BusinessProcess, "Open account"),
-            ("bsvc", BusinessService, "Account opening"),
-            ("asvc", ApplicationService, "Account API"),
-            ("component", ApplicationComponent, "Core banking"),
-            ("tsvc", TechnologyService, "Database service"),
-            ("node", Node, "DB cluster"),
+            ("orders", Service, "Orders service"),
+            ("topic", Topic, "order-placed"),
+            ("shipping", Service, "Shipping"),
+            ("billing", Service, "Billing"),
         ],
+        refs: &[],
         relations: &[
-            (Assignment, "actor", "role"),
-            (Assignment, "role", "process"),
-            (Realization, "process", "bsvc"),
-            (Serving, "bsvc", "actor"),
-            (Serving, "asvc", "process"),
-            (Realization, "component", "asvc"),
-            (Serving, "tsvc", "component"),
-            (Realization, "node", "tsvc"),
-        ],
-    },
-    Idiom {
-        name: "motivation",
-        tagline: "from a stakeholder's concern down to the capability that answers it",
-        story: "Why anything on the diagram exists. A stakeholder has a driver; an assessment \
-                of that driver influences a goal; the goal is made measurable by an outcome \
-                and concrete by a requirement; and a capability realizes the requirement — \
-                which is the hook every component on every other diagram can hang from.",
-        elements: &[
-            ("stakeholder", Stakeholder, "CFO"),
-            ("driver", Driver, "Run cost"),
-            ("assessment", Assessment, "Licence costs rising 15%/yr"),
-            ("goal", Goal, "Cut run cost 20%"),
-            ("outcome", Outcome, "Cloud bill down by Q4"),
-            ("requirement", Requirement, "Move to managed database"),
-            ("capability", Capability, "Cloud operations"),
-        ],
-        relations: &[
-            (Association, "stakeholder", "driver"),
-            (Association, "driver", "assessment"),
-            (Influence, "assessment", "goal"),
-            (Realization, "outcome", "goal"),
-            (Realization, "requirement", "goal"),
-            (Realization, "capability", "requirement"),
+            (Publishes, "orders", "topic"),
+            (Subscribes, "shipping", "topic"),
+            (Subscribes, "billing", "topic"),
         ],
     },
     Idiom {
         name: "process",
-        tagline: "an event, the processes it sets off, and the object they work on",
-        story: "Time, drawn left to right. An event triggers a process, which triggers the \
-                next, which raises the event that ends it. The object the processes read and \
-                write hangs off them with ACCESS — the one relation that says data without \
-                saying sequence.",
+        view: View::Business,
+        tagline: "an event, the tasks it sets off, a decision, and the event that ends it",
+        story: "A process, left to right. An event triggers the first task; the tasks follow in \
+                sequence to a decision, which has one way out for each answer; and the last \
+                task triggers the event that says the work is done. Events are dashed in and \
+                dashed out — they are how you get onto the path and off it, not steps along it.",
         elements: &[
-            ("start", BusinessEvent, "Order received"),
-            ("validate", BusinessProcess, "Validate order"),
-            ("ship", BusinessProcess, "Ship order"),
-            ("end", BusinessEvent, "Order shipped"),
-            ("order", BusinessObject, "Order"),
+            ("start", Event, "Order received"),
+            ("validate", Task, "Validate order"),
+            ("stock", Decision, "In stock?"),
+            ("ship", Task, "Ship order"),
+            ("backorder", Task, "Back-order"),
+            ("end", Event, "Order shipped"),
         ],
+        refs: &[],
         relations: &[
-            (Triggering, "start", "validate"),
-            (Triggering, "validate", "ship"),
-            (Triggering, "ship", "end"),
-            (Access, "validate", "order"),
-            (Access, "ship", "order"),
+            (Trigger, "start", "validate"),
+            (Sequence, "validate", "stock"),
+            (Sequence, "stock", "ship"),
+            (Sequence, "stock", "backorder"),
+            (Trigger, "ship", "end"),
         ],
     },
     Idiom {
-        name: "data",
-        tagline: "a function on its data, the business object it stands for, and where it runs",
-        story: "How data crosses the layers. A business object is what the business talks \
-                about; a data object realizes it; an application function accesses the data \
-                object and a component is assigned to the function; an artifact realizes the \
-                component and is assigned to the node it is deployed on. Read it top to bottom \
-                and it answers 'where does the invoice actually live'.",
+        name: "value-chain",
+        view: View::Business,
+        tagline: "an event starts one process, which hands on to the next",
+        story: "Processes end to end. A signed contract triggers onboarding, and the end of \
+                onboarding is the start of billing: a trigger from one process to the next. \
+                Draw the chain first and open each chevron into its tasks on a diagram of its \
+                own.",
         elements: &[
-            ("bobj", BusinessObject, "Invoice"),
-            ("dobj", DataObject, "invoice"),
-            ("function", ApplicationFunction, "Render invoice"),
-            ("component", ApplicationComponent, "Billing"),
-            ("artifact", Artifact, "billing.jar"),
-            ("node", Node, "App server"),
+            ("signed", Event, "Contract signed"),
+            ("onboard", Process, "Onboard customer"),
+            ("bill", Process, "Bill customer"),
         ],
-        relations: &[
-            (Realization, "dobj", "bobj"),
-            (Access, "function", "dobj"),
-            (Assignment, "component", "function"),
-            (Realization, "artifact", "component"),
-            (Assignment, "node", "artifact"),
-        ],
+        refs: &[],
+        relations: &[(Trigger, "signed", "onboard"), (Trigger, "onboard", "bill")],
     },
     Idiom {
-        name: "deployment",
-        tagline: "a component, the artifact that ships it, the node it runs on, and the network",
-        story: "The technology view of one service. The component is realized by an artifact \
-                — the image, the jar — which is assigned to the node that runs it; the node \
-                runs system software and sits on a network. Draw this once per deployable and \
-                the infrastructure diagram writes itself.",
+        name: "stack",
+        view: View::Business,
+        tagline: "one order, seen on all five layers, each referring to what it rests on",
+        story: "The model in miniature. On the business layer an event triggers a task; on the                 application layer an API stands in front of a service; on the ontology layer a                 Customer is linked to its Orders; on the data layer two entities are related; on                 the infrastructure a cluster is routed to a database. No line crosses a layer.                 What joins them is that each thing refers to what it rests on: the task to the                 API that supports it and the object type it concerns, the API to the object                 type, each object type to the entity that backs it, the service to the node it                 runs on — and both entities to the one database they are stored in. Turn                 through the layers with gl, and follow a reference with gr.",
         elements: &[
-            ("component", ApplicationComponent, "Orders service"),
-            ("artifact", Artifact, "orders-svc:1.4"),
-            ("node", Node, "k8s cluster"),
-            ("sysw", SystemSoftware, "Kubernetes"),
-            ("net", CommunicationNetwork, "VPC"),
+            ("customer", Entity, "customer"),
+            ("order", Entity, "order"),
+            ("cluster", Node, "app cluster"),
+            ("db", Database, "orders-pg"),
+            ("Customer", ObjectType, "Customer"),
+            ("Order", ObjectType, "Order"),
+            ("api", Api, "Orders API"),
+            ("service", Service, "Orders service"),
+            ("received", Event, "Order received"),
+            ("fulfil", Task, "Fulfil order"),
         ],
         relations: &[
-            (Realization, "artifact", "component"),
-            (Assignment, "node", "artifact"),
-            (Assignment, "node", "sysw"),
-            (Association, "net", "node"),
+            (NonIdentifying, "customer", "order"),
+            (Routes, "cluster", "db"),
+            (LinkType, "Customer", "Order"),
+            (Request, "api", "service"),
+            (Trigger, "received", "fulfil"),
         ],
-    },
-    Idiom {
-        name: "migration",
-        tagline: "two plateaus, the gap between them, and the work that closes it",
-        story: "When. The as-is plateau aggregates what exists today; the to-be plateau, what \
-                will; the gap names the difference. A work package realizes the deliverable \
-                that realizes the to-be plateau, and a go-live event marks the moment. Time \
-                runs left to right, like a process.",
-        elements: &[
-            ("asis", Plateau, "As-is"),
-            ("legacy", ApplicationComponent, "Legacy CRM"),
-            ("gap", Gap, "Replace CRM"),
-            ("tobe", Plateau, "To-be"),
-            ("work", WorkPackage, "CRM migration"),
-            ("deliverable", Deliverable, "New CRM live"),
-            ("golive", ImplementationEvent, "Go-live"),
-        ],
-        relations: &[
-            (Aggregation, "asis", "legacy"),
-            (Association, "asis", "gap"),
-            (Association, "gap", "tobe"),
-            (Realization, "work", "deliverable"),
-            (Realization, "deliverable", "tobe"),
-            (Triggering, "work", "golive"),
+        refs: &[
+            ("customer", "db"),
+            ("order", "db"),
+            ("Customer", "customer"),
+            ("Order", "order"),
+            ("service", "cluster"),
+            ("service", "order"),
+            ("api", "Order"),
+            ("fulfil", "api"),
+            ("fulfil", "Order"),
         ],
     },
 ];
@@ -229,30 +254,52 @@ pub fn find(name: &str) -> Option<&'static Idiom> {
     })
 }
 
-/// Build an idiom as a document of its own, laid out by layer.
-#[cfg(test)]
-pub fn build(idiom: &Idiom) -> Document {
-    let mut doc = Document::default();
-    stamp(&mut doc, idiom, (0.0, 0.0));
-    doc
+/// Build an idiom as a tab of its own: every layer it draws on stamped, and its references
+/// made — the way `:idiom` does it, without an app.
+pub fn build(idiom: &Idiom) -> crate::model::Tab {
+    let mut tab = crate::model::Tab::new(idiom.name, idiom.view);
+    let mut placed = Vec::new();
+    for doc in &mut tab.layers {
+        placed.extend(stamp(doc, idiom, (0.0, 0.0)));
+    }
+    for doc in &mut tab.layers {
+        refer(doc, idiom, &placed);
+    }
+    tab
 }
 
-/// Add an idiom's elements and relations to `doc`, laid out by layer with its top-left at
-/// `origin`. Returns the new elements' ids, in the idiom's own order.
-pub fn stamp(doc: &mut Document, idiom: &Idiom, origin: (f64, f64)) -> Vec<ElementId> {
+/// The diagram an idiom is named for: the layer of its tab that it opens on.
+#[cfg(test)]
+pub fn built(idiom: &Idiom) -> Document {
+    build(idiom).current().clone()
+}
+
+/// Add the part of an idiom that belongs on `doc`'s layer — the elements whose kind is that
+/// layer's, and the relations between them — laid out by flow with its top-left at `origin`.
+/// Returns where each alias landed, so the idiom's references can be made once every layer
+/// is drawn.
+///
+/// By flow, because every layer's lines have a direction worth reading left to right:
+/// parent to child, caller to called, this task then that.
+pub fn stamp(doc: &mut Document, idiom: &Idiom, origin: (f64, f64)) -> Vec<(&'static str, Ref)> {
+    let Some(layer) = doc.metadata.view.layer() else { return Vec::new() };
     // Lay the idiom out on its own first, so its shape does not depend on what else is in
     // the diagram, then translate it into place.
     let mut scratch = Document::default();
-    let mut alias: Vec<(&str, ElementId)> = Vec::new();
-    for (a, kind, label) in idiom.elements {
+    let mut alias: Vec<(&'static str, ElementId)> = Vec::new();
+    for (a, kind, label) in idiom.elements.iter().filter(|(_, k, _)| k.layer() == layer) {
         let id = scratch.add(*kind, *label, 0.0, 0.0);
         alias.push((a, id));
     }
-    let id_of = |a: &str| alias.iter().find(|(n, _)| *n == a).map(|(_, id)| *id).expect("idiom alias");
+    let id_of = |a: &str| alias.iter().find(|(n, _)| *n == a).map(|(_, id)| *id);
     for (kind, from, to) in idiom.relations {
-        scratch.connect(*kind, id_of(from), id_of(to)).expect("idiom relation");
+        // A relation is on the layer both its ends are on; one whose ends are on two
+        // layers could not be an idiom's, and the tests refuse it.
+        if let (Some(f), Some(t)) = (id_of(from), id_of(to)) {
+            scratch.connect(*kind, f, t).expect("idiom relation");
+        }
     }
-    let pos = layout::layers(&scratch);
+    let pos = layout::flow(&scratch);
 
     let mut out = Vec::new();
     let mut map: Vec<(ElementId, ElementId)> = Vec::new();
@@ -260,11 +307,27 @@ pub fn stamp(doc: &mut Document, idiom: &Idiom, origin: (f64, f64)) -> Vec<Eleme
         let (_, x, y) = pos.iter().find(|p| p.0 == e.id).copied().unwrap_or((e.id, 0.0, 0.0));
         let id = doc.add(e.kind, e.label.clone(), origin.0 + x, origin.1 + y);
         map.push((e.id, id));
-        out.push(id);
+        if let Some((a, _)) = alias.iter().find(|(_, old)| *old == e.id) {
+            out.push((*a, Ref { layer, id }));
+        }
     }
     let new = |old: ElementId| map.iter().find(|(o, _)| *o == old).map(|(_, n)| *n).expect("mapped");
     for r in &scratch.relations {
         doc.connect(r.kind, new(r.from), new(r.to)).expect("stamped relation");
     }
     out
+}
+
+/// Make the idiom's references that start on `doc`'s layer, now that every layer is drawn
+/// and `placed` says where each alias landed.
+pub fn refer(doc: &mut Document, idiom: &Idiom, placed: &[(&'static str, Ref)]) {
+    let Some(layer) = doc.metadata.view.layer() else { return };
+    let at = |a: &str| placed.iter().find(|(n, _)| *n == a).map(|(_, r)| *r);
+    for (from, to) in idiom.refs {
+        if let (Some(f), Some(t)) = (at(from).filter(|f| f.layer == layer), at(to))
+            && doc.element(f.id).is_some_and(|e| !e.refs.contains(&t))
+        {
+            doc.toggle_ref(f.id, t);
+        }
+    }
 }

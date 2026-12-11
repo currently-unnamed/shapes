@@ -9,7 +9,7 @@
 use super::canvas::Target;
 use crate::fonts;
 use crate::model::{Align, Document, Element, ElementId, Fill, GridStyle, Node, Page, Paper, Raise, Relation, Status, VAlign, Visibility};
-use crate::ontology::{Colour, End, EndSize, LineStyle, Paint, RelationKind, Route, ShapeKind, View, LOOKS};
+use crate::ontology::{Colour, End, EndSize, LineStyle, Paint, RelationKind, Route, ShapeKind, LOOKS};
 
 /// What sort of value a field holds — which decides how it is typed, cycled and checked.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,7 +42,6 @@ pub enum Unit {
     /// Yes or no; space flips it.
     YesNo,
     /// What kind of diagram: freeform, or one of the architecture views.
-    View,
     /// A paper size by name, or `WxH` in cells.
     Paper,
     /// Portrait or landscape.
@@ -82,9 +81,8 @@ impl Unit {
             Unit::Width => "dots: 1, 2 or 3",
             Unit::Port => "auto, or a handle: tl top tr right br bottom bl left",
             Unit::Action => "enter runs it",
-            Unit::Layer => "a layer, by name (:layers)",
+            Unit::Layer => "a drawing layer, by name (:stack)",
             Unit::YesNo => "yes / no — space flips it",
-            Unit::View => "kind of diagram",
             Unit::Paper => "a paper size, or WxH in cells",
             Unit::Orientation => "portrait / landscape",
             Unit::Look => "a fill and line colour that go together",
@@ -113,7 +111,6 @@ impl Unit {
             Unit::Width => ["1", "2", "3"].iter().map(|s| s.to_string()).collect(),
             Unit::Port => PORTS.iter().map(|s| s.to_string()).collect(),
             Unit::YesNo => ["no", "yes"].iter().map(|s| s.to_string()).collect(),
-            Unit::View => View::ALL.iter().map(|v| v.name().to_string()).collect(),
             Unit::Paper => Paper::ALL.iter().map(|p| p.name()).collect(),
             Unit::Orientation => ["portrait", "landscape"].iter().map(|s| s.to_string()).collect(),
             Unit::Look => LOOKS.iter().map(|l| l.0.to_string()).collect(),
@@ -415,7 +412,6 @@ fn diagram_fields(doc: &Document) -> Vec<Field> {
         f(Style, "background", Unit::Colour, colour(p.background)),
         f(Style, "grid colour", Unit::Colour, colour(p.grid_color)),
         f(Text, "title", Unit::Text, doc.metadata.title.clone().unwrap_or_default()),
-        f(Text, "view", Unit::View, doc.metadata.view.name().to_string()),
         f(Arrange, "grid", Unit::YesNo, yes_no(p.grid)),
         f(Arrange, "grid style", Unit::GridStyle, p.grid_style.name().to_string()),
         f(Arrange, "grid size", Unit::Cells, p.grid_step().0.to_string()),
@@ -463,7 +459,6 @@ fn apply_diagram(doc: &mut Document, name: &str, value: &str) -> Result<(), Stri
             p.paper = Paper::Custom(w, h);
         }
         "title" => doc.metadata.title = if value.is_empty() { None } else { Some(value.to_string()) },
-        "view" => doc.metadata.view = View::parse(value).ok_or_else(|| format!("no view called {value:?} — {}", View::ALL.iter().map(|v| v.name()).collect::<Vec<_>>().join(", ")))?,
         _ => return Err(format!("the diagram has no field called {name:?}")),
     }
     Ok(())
@@ -479,7 +474,7 @@ pub fn locked(doc: &Document, target: Target) -> bool {
     }
 }
 
-pub const LOCKED: &str = "locked — unlock it on the arrange tab, or its layer in :layers";
+pub const LOCKED: &str = "locked — unlock it on the arrange tab, or its drawing layer in :stack";
 
 /// The field a relation node's label lives in.
 pub fn node_field(node: Node) -> &'static str {
@@ -543,7 +538,7 @@ fn relation_fields(r: &Relation) -> Vec<Field> {
     // Every relation's look can be set: a kind gives it a default, and any setting made here
     // becomes the relation's own. The rules still judge it by its kind.
     let n = r.notation();
-    vec![
+    let mut fields = vec![
         f(Style, "kind", Unit::RelationKind, r.kind.name().to_string()),
         f(Style, "look", Unit::Look, LOOKS.iter().find(|l| n.color == Some(Colour::Hex(l.2))).map_or("custom", |l| l.0).to_string()),
         f(Style, "route", Unit::Route, n.route.name().to_string()),
@@ -568,7 +563,15 @@ fn relation_fields(r: &Relation) -> Vec<Field> {
         f(Arrange, "to port", Unit::Port, port_name(r.to_port)),
         f(Arrange, "elbow", Unit::Cells, r.elbow.map(|e| e.to_string()).unwrap_or_default()),
         f(Arrange, "reverse", Unit::Action, "swap the two ends".into()),
-    ]
+    ];
+    // What a line of this kind carries — a bandwidth, a protocol — straight after its three
+    // labels, because it is what the line says when it has no label. The ontology declares
+    // them per kind; the sheet only lists what is declared.
+    let after_labels = fields.iter().position(|x| x.name == "head label").map_or(fields.len(), |i| i + 1);
+    for (i, fact) in r.kind.facts().iter().enumerate() {
+        fields.insert(after_labels + i, f(Text, fact.key, Unit::Text, r.facts.get(fact.key).cloned().unwrap_or_default()));
+    }
+    fields
 }
 
 /// A colour field's value: blank for none, a palette name, or a hex.
@@ -749,8 +752,8 @@ pub fn apply(doc: &mut Document, target: Target, name: &str, value: &str) -> Res
                     r.elbow = if value.is_empty() { None } else { Some(value.parse().map_err(|_| format!("elbow is cells from the tail along the first leg, not {value:?} — blank for half way"))?) };
                     return Ok(());
                 }
-                "tail" => look.tail = End::parse(value).ok_or_else(|| format!("no end called {value:?} — none, arrow, open-arrow, triangle, diamond, hollow-diamond, dot, crow, bar, circle"))?,
-                "head" => look.head = End::parse(value).ok_or_else(|| format!("no end called {value:?} — none, arrow, open-arrow, triangle, diamond, hollow-diamond, dot, crow, bar, circle"))?,
+                "tail" => look.tail = End::parse(value).ok_or_else(|| format!("no end called {value:?} — {}", End::names()))?,
+                "head" => look.head = End::parse(value).ok_or_else(|| format!("no end called {value:?} — {}", End::names()))?,
                 "from port" => {
                     r.from_port = parse_port(value)?;
                     return Ok(());
@@ -765,6 +768,8 @@ pub fn apply(doc: &mut Document, target: Target, name: &str, value: &str) -> Res
                     std::mem::swap(&mut r.from, &mut r.to);
                     std::mem::swap(&mut r.from_port, &mut r.to_port);
                     std::mem::swap(&mut r.tail_label, &mut r.head_label);
+                    // The bends run tail to head, so they turn round with the ends.
+                    r.bends.reverse();
                     return Ok(());
                 }
                 "tail label" => {
@@ -777,6 +782,11 @@ pub fn apply(doc: &mut Document, target: Target, name: &str, value: &str) -> Res
                 }
                 "head label" => {
                     r.set_label_at(Node::Head, value);
+                    return Ok(());
+                }
+                // One of the things a line of this kind carries; blank takes it away.
+                fact if r.kind.facts().iter().any(|f| f.key == fact) => {
+                    r.set_fact(fact, value);
                     return Ok(());
                 }
                 "font" => {
@@ -856,8 +866,8 @@ mod tests {
         assert_eq!(doc.element(id).unwrap().w, 20.0);
         assert!(apply(&mut doc, t, "width", "twenty").unwrap_err().contains("whole number"));
         assert!(apply(&mut doc, t, "width", "1").unwrap_err().contains("less than 4"));
-        assert!(apply(&mut doc, t, "kind", "comp").is_ok());
-        assert_eq!(doc.element(id).unwrap().kind, ShapeKind::ApplicationComponent);
+        assert!(apply(&mut doc, t, "kind", "gate").is_ok());
+        assert_eq!(doc.element(id).unwrap().kind, ShapeKind::Gateway);
         assert!(apply(&mut doc, t, "kind", "nonsense").is_err());
         assert!(apply(&mut doc, t, "x", "-5").is_ok(), "a shape may sit left of the origin");
     }
@@ -898,7 +908,7 @@ mod tests {
         assert!(apply(&mut doc, Target::Relation(r, Node::Centre), "line", "dash").is_ok());
         let n = doc.relation(r).unwrap().notation();
         assert_eq!((n.line, n.tail, n.head), (LineStyle::Dashed, End::None, End::Crow), "each setting kept the others");
-        assert!(apply(&mut doc, Target::Relation(r, Node::Centre), "kind", "flow").is_ok());
+        assert!(apply(&mut doc, Target::Relation(r, Node::Centre), "kind", "trigger").is_ok());
         assert!(doc.relation(r).unwrap().style.is_none(), "a typed relation's look is its kind's until it is set");
         let fs = fields(&doc, Target::Relation(r, Node::Centre)).unwrap();
         assert_eq!(fs.iter().find(|f| f.name == "line").unwrap().value, "dashed", "and the sheet shows the kind's look");
@@ -941,10 +951,36 @@ mod tests {
     }
 
     #[test]
+    fn a_line_s_facts_are_fields_of_its_sheet_and_follow_its_kind() {
+        let mut doc = Document::default();
+        let a = doc.add(ShapeKind::Service, "shop", 0.0, 0.0);
+        let b = doc.add(ShapeKind::Api, "orders", 40.0, 0.0);
+        let r = doc.connect(RelationKind::Request, a, b).unwrap();
+        let t = Target::Relation(r, Node::Centre);
+        let text = |doc: &Document| fields(doc, t).unwrap().into_iter().filter(|f| f.tab == Tab::Text).map(|f| f.name).collect::<Vec<_>>();
+        assert_eq!(&text(&doc)[..6], ["tail label", "label", "head label", "protocol", "method", "path"], "straight after the labels, in the kind's order");
+        apply(&mut doc, t, "protocol", "HTTPS").unwrap();
+        apply(&mut doc, t, "path", " /orders ").unwrap();
+        assert_eq!(doc.relation(r).unwrap().facts_said().as_deref(), Some("HTTPS /orders"));
+        assert_eq!(fields(&doc, t).unwrap().iter().find(|f| f.name == "path").unwrap().value, "/orders");
+        apply(&mut doc, t, "path", "").unwrap();
+        assert_eq!(doc.relation(r).unwrap().facts_said().as_deref(), Some("HTTPS"), "blank takes it away");
+        // A fact is the kind's: another kind's is not a field here, and is refused by name.
+        assert!(apply(&mut doc, t, "bandwidth", "1 Gbps").is_err());
+        apply(&mut doc, t, "kind", "stream").unwrap();
+        assert_eq!(&text(&doc)[3..4], ["protocol"], "a stream has a protocol and nothing else");
+        assert!(!text(&doc).contains(&"method"));
+        let json = serde_json::to_string(&doc).unwrap();
+        assert!(json.contains("\"facts\":{\"protocol\":\"HTTPS\"}"), "{json}");
+        assert_eq!(serde_json::from_str::<Document>(&json).unwrap(), doc);
+        assert!(!serde_json::to_string(&Document::default()).unwrap().contains("facts"));
+    }
+
+    #[test]
     fn a_kind_field_cycles_and_a_number_field_does_not() {
-        assert_eq!(Unit::ShapeKind.choices().unwrap()[1], "driver");
+        assert_eq!(Unit::ShapeKind.choices().unwrap()[1], "schema");
         assert!(Unit::Cells.choices().is_none());
-        assert_eq!(Unit::ShapeKind.step("driver", 1), None, "a choice cycles; it does not step");
+        assert_eq!(Unit::ShapeKind.step("schema", 1), None, "a choice cycles; it does not step");
         assert_eq!(Unit::Align.choices().unwrap(), ["left", "centre", "right"]);
         let fonts = Unit::Font.choices().unwrap();
         assert_eq!(fonts[0], "", "the default comes first");
@@ -976,7 +1012,7 @@ mod tests {
         let fs = fields(&doc, Target::Diagram).unwrap();
         let names = |t: Tab| fs.iter().filter(|f| f.tab == t).map(|f| f.name).collect::<Vec<_>>();
         assert_eq!(names(Tab::Style), ["rounded", "sketch", "shadow", "background", "grid colour"]);
-        assert_eq!(names(Tab::Text), ["title", "view"]);
+        assert_eq!(names(Tab::Text), ["title"], "which layer it is is not a setting: :view looks at another");
         assert_eq!(names(Tab::Arrange), ["grid", "grid style", "grid size", "page view", "paper", "orientation", "page width", "page height"]);
         assert!(!locked(&doc, Target::Diagram));
         apply(&mut doc, Target::Diagram, "rounded", "yes").unwrap();
@@ -989,14 +1025,14 @@ mod tests {
         apply(&mut doc, Target::Diagram, "paper", "a4").unwrap();
         apply(&mut doc, Target::Diagram, "orientation", "landscape").unwrap();
         apply(&mut doc, Target::Diagram, "title", "Order flow").unwrap();
-        apply(&mut doc, Target::Diagram, "view", "bus").unwrap();
         let p = &doc.metadata.page;
         assert!(p.rounded && !p.sketch && !p.shadow);
         assert_eq!(p.background, Some(Colour::Hex([244, 244, 244])));
         assert_eq!(p.grid_color, Some(Colour::Named(Paint::Aqua)));
         assert_eq!(p.grid_step(), (8, 4));
         assert_eq!((p.paper, p.landscape), (Paper::A4, true));
-        assert_eq!((doc.metadata.title.as_deref(), doc.metadata.view), (Some("Order flow"), View::Business));
+        assert_eq!(doc.metadata.title.as_deref(), Some("Order flow"));
+        assert!(apply(&mut doc, Target::Diagram, "view", "business").is_err(), "a diagram's layer is not written from the sheet");
         let fs = fields(&doc, Target::Diagram).unwrap();
         let value = |n: &str| fs.iter().find(|f| f.name == n).unwrap().value.clone();
         assert_eq!((value("background"), value("grid colour"), value("page width"), value("page height")), ("#f4f4f4".into(), "aqua".into(), "58".into(), "83".into()));
@@ -1039,8 +1075,8 @@ mod tests {
         assert_eq!(Unit::Fill.choices().unwrap()[..2], ["auto", "none"]);
         assert_eq!(Unit::Percent.choices().unwrap().len(), 10);
         // An architecture shape's auto fill is its layer's pastel; a plain one's is paper.
-        let app = doc.add(ShapeKind::ApplicationComponent, "b", 0.0, 10.0);
-        assert_eq!(doc.element(app).unwrap().fill_on(true), Some([181, 255, 255]));
+        let app = doc.add(ShapeKind::Entity, "b", 0.0, 10.0);
+        assert_eq!(doc.element(app).unwrap().fill_on(true), Some([255, 230, 204]));
         assert_eq!(doc.element(id).unwrap().fill_on(true), Some([255, 255, 255]));
     }
 

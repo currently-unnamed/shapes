@@ -1,19 +1,20 @@
 //! The ontology view's documentation: the diagram as a Markdown reference and as a plain
-//! definition, and the checks a schema has to pass.
+//! definition — and the checks a layer has to pass beyond its lines: a schema's, an
+//! entity-relationship diagram's, and the fact a line is not finished without.
 //!
 //! The pictures show the ontology; this is what a team's wiki page about it says, generated
 //! from the diagram so it cannot drift from the picture. Every name is Foundry's own, and the
 //! definition's keys are the SDK's — `apiName`, `primaryKey` — so a script reads it straight.
 
 use super::{RelationKind, ShapeKind};
-use crate::model::{Document, Element, Relation, Status};
+use crate::model::{Document, Element, Referred, Relation, Status};
 use serde_json::{json, Map, Value};
 use std::fmt::Write as _;
 
 /// Foundry's words for a link's cardinality, read off the ends the way an ER diagram does.
 fn cardinality(r: &Relation) -> (&'static str, &'static str) {
     use super::End;
-    let side = |e: End| if e == End::Crow { "many" } else { "one" };
+    let side = |e: End| if e.is_many() { "many" } else { "one" };
     let n = r.notation();
     (side(n.tail), side(n.head))
 }
@@ -44,9 +45,20 @@ fn name(doc: &Document, id: u32) -> String {
     doc.element(id).map(|e| e.display()).unwrap_or_else(|| "?".into())
 }
 
+/// The entities that back an object type: what it refers to on the data layer, by name.
+/// A reference the rules refuse, or whose target is gone, backs nothing.
+fn backing(e: &Element, referred: &[Referred]) -> Vec<String> {
+    referred
+        .iter()
+        .filter(|r| r.from == e.id && r.to.layer == super::Layer::Data && r.says.is_ok())
+        .filter_map(|r| r.name.clone())
+        .collect()
+}
+
 /// The reference, as a wiki page: object types first, then interfaces, actions, and the
-/// value types and shared properties last.
-pub fn markdown(doc: &Document) -> String {
+/// value types and shared properties last. `referred` is what the diagram's shapes refer to
+/// on the tab's other layers — the page says what backs each object type.
+pub fn markdown(doc: &Document, referred: &[Referred]) -> String {
     let mut out = String::new();
     let title = doc.metadata.title.clone().unwrap_or_else(|| "Ontology".into());
     let _ = writeln!(out, "# {title}\n");
@@ -68,8 +80,9 @@ pub fn markdown(doc: &Document) -> String {
         if let Some(t) = e.properties.iter().find(|p| p.title) {
             let _ = writeln!(out, "- Title: `{}`", t.name);
         }
-        for r in relations_of(doc, e.id, RelationKind::BackedBy) {
-            let _ = writeln!(out, "- Backed by: {}", name(doc, r.to));
+        let backed = backing(e, referred);
+        if !backed.is_empty() {
+            let _ = writeln!(out, "- Backed by: {}", backed.join(", "));
         }
         let groups: Vec<String> = doc.elements.iter().filter(|g| g.kind == ShapeKind::ObjectTypeGroup && doc.members(g.id).contains(&e.id)).map(|g| g.display()).collect();
         if !groups.is_empty() {
@@ -150,13 +163,13 @@ pub fn markdown(doc: &Document) -> String {
             }
             out.push('\n');
         }
-        let rules: Vec<String> = doc.relations.iter().filter(|r| r.from == e.id && r.kind.is_ontology()).map(|r| format!("{} {}", r.kind.verb(), name(doc, r.to))).collect();
+        let rules: Vec<String> = doc.relations.iter().filter(|r| r.from == e.id && r.kind.layer() == Some(super::Layer::Ontology)).map(|r| format!("{} {}", r.kind.verb(), name(doc, r.to))).collect();
         if !rules.is_empty() {
             let _ = writeln!(out, "Rules: {}\n", rules.join("; "));
         }
     }
 
-    for (kind, heading) in [(ShapeKind::ValueType, "Value types"), (ShapeKind::SharedProperty, "Shared properties"), (ShapeKind::Function, "Functions"), (ShapeKind::Datasource, "Datasources")] {
+    for (kind, heading) in [(ShapeKind::ValueType, "Value types"), (ShapeKind::SharedProperty, "Shared properties"), (ShapeKind::Function, "Functions")] {
         let es = of_kind(doc, kind);
         if es.is_empty() {
             continue;
@@ -171,7 +184,7 @@ pub fn markdown(doc: &Document) -> String {
 }
 
 /// The diagram as a plain definition, in the SDK's casing.
-pub fn definition(doc: &Document) -> Value {
+pub fn definition(doc: &Document, referred: &[Referred]) -> Value {
     let mut top = Map::new();
     top.insert("title".into(), json!(doc.metadata.title));
     let props = |e: &Element| -> Value {
@@ -228,7 +241,7 @@ pub fn definition(doc: &Document) -> Value {
                 m.insert("titleProperty".into(), json!(e.properties.iter().find(|p| p.title).map(|p| p.api_name.clone().unwrap_or_else(|| p.name.clone()))));
                 m.insert("properties".into(), props(e));
                 m.insert("implements".into(), relations_of(doc, e.id, RelationKind::Implements).iter().filter(|r| r.from == e.id).map(|r| json!(doc.element(r.to).map(api))).collect());
-                m.insert("datasources".into(), relations_of(doc, e.id, RelationKind::BackedBy).iter().map(|r| json!(name(doc, r.to))).collect());
+                m.insert("datasources".into(), backing(e, referred).into_iter().map(Value::from).collect());
                 Value::Object(m)
             })
             .collect(),
@@ -271,7 +284,7 @@ pub fn definition(doc: &Document) -> Value {
                     "rules".into(),
                     doc.relations
                         .iter()
-                        .filter(|r| r.from == e.id && r.kind.is_ontology())
+                        .filter(|r| r.from == e.id && r.kind.layer() == Some(super::Layer::Ontology))
                         .map(|r| json!({ "rule": r.kind.name(), "target": doc.element(r.to).map(api) }))
                         .collect(),
                 );
@@ -285,16 +298,23 @@ pub fn definition(doc: &Document) -> Value {
     Value::Object(top)
 }
 
-/// What a schema has to get right, each with the fix in words — wherever the diagram has
-/// ontology types on it.
+/// What a diagram has to get right beyond which line may join which shape, each with the
+/// fix in words. The rules (`allowed`) judge a line by its two ends; these judge what the
+/// ends and the line *hold* — an object type's properties, an entity's keys, a link's
+/// bandwidth. They follow the kinds, not the view, so they say nothing on a diagram that
+/// has none of them.
 pub fn check(doc: &Document) -> Vec<String> {
     let mut out = Vec::new();
-    if !doc.elements.iter().any(|e| e.kind.layer() == super::Layer::Ontology) {
-        return out;
-    }
     for e in doc.elements_in_order() {
         let who = e.display();
         match e.kind {
+            ShapeKind::Entity => {
+                if e.properties.is_empty() {
+                    out.push(format!("{who} has no attributes — P adds them"));
+                } else if !e.properties.iter().any(|p| p.primary_key) {
+                    out.push(format!("{who} has no primary key — p on a row in the attribute browser"));
+                }
+            }
             ShapeKind::ObjectType => {
                 let keys = e.properties.iter().filter(|p| p.primary_key).count();
                 if e.properties.is_empty() {
@@ -325,6 +345,24 @@ pub fn check(doc: &Document) -> Vec<String> {
     for r in &doc.relations {
         if r.kind == RelationKind::LinkType && r.label.as_deref().unwrap_or("").is_empty() {
             out.push(format!("the link type between {} and {} has no name — t on its centre node", name(doc, r.from), name(doc, r.to)));
+        }
+        // A relationship runs from the parent to the child, and the child is where it is
+        // stored: as a foreign key — and, if the relationship is identifying, as part of
+        // the child's own key. Said only once the child has attributes to mark; before
+        // that, "no attributes" is the thing to fix.
+        if matches!(r.kind, RelationKind::Identifying | RelationKind::NonIdentifying)
+            && let Some(child) = doc.element(r.to).filter(|c| c.kind == ShapeKind::Entity && !c.properties.is_empty())
+        {
+            let (parent, child_name) = (name(doc, r.from), child.display());
+            if !child.properties.iter().any(|p| p.foreign_key) {
+                out.push(format!("{child_name} has no foreign key for its relationship with {parent} — f on the attribute that holds {parent}'s key"));
+            } else if r.kind == RelationKind::Identifying && !child.properties.iter().any(|p| p.foreign_key && p.primary_key) {
+                out.push(format!("{parent} identifies {child_name}, so {parent}'s key is part of {child_name}'s — p on the foreign key, or make the relationship non-identifying"));
+            }
+        }
+        // The fact a line of this kind is not finished without.
+        if let Some(fact) = r.kind.essential().filter(|f| !r.facts.contains_key(f.key)) {
+            out.push(format!("the {} between {} and {} has no {} — c on it: {}, like {}", r.kind.name(), name(doc, r.from), name(doc, r.to), fact.key, fact.what, fact.example));
         }
     }
     out
@@ -371,9 +409,16 @@ mod tests {
 
     #[test]
     fn the_markdown_reference_reads_like_a_wiki_page_in_foundry_s_words() {
-        let md = markdown(&sample());
+        let d = sample();
+        let airport = d.elements[0].id;
+        // What backs it is on another layer: the page is told, since the diagram cannot know.
+        let good = Referred { from: airport, to: crate::model::Ref { layer: crate::ontology::Layer::Data, id: 7 }, name: Some("airport_dim".into()), says: Ok("is backed by") };
+        let gone = Referred { name: None, says: Err(crate::model::REFERENCE_GONE), ..good.clone() };
+        let md = markdown(&d, &[good.clone(), gone]);
         assert!(md.starts_with("# Flights\n"));
-        assert!(md.contains("## Object types\n\n### Airport\n\n- API name: `airport`\n- Primary key: `code`\n- Title: `name`"), "{md}");
+        assert!(md.contains("## Object types\n\n### Airport\n\n- API name: `airport`\n- Primary key: `code`\n- Title: `name`\n- Backed by: airport_dim\n"), "{md}");
+        assert!(!markdown(&d, &[]).contains("Backed by"), "and says nothing when nothing is referred to");
+        assert_eq!(definition(&d, &[good])["objectTypes"][0]["datasources"][0], "airport_dim");
         assert!(md.contains("| `location` | geopoint |"));
         assert!(md.contains("- **departures** — one Airport to many Flight (`departures`)"), "{md}");
         assert!(md.contains("Implements: Place"));
@@ -385,7 +430,7 @@ mod tests {
 
     #[test]
     fn the_definition_uses_the_sdk_s_casing() {
-        let v = definition(&sample());
+        let v = definition(&sample(), &[]);
         assert_eq!(v["objectTypes"][0]["apiName"], "airport");
         assert_eq!(v["objectTypes"][0]["primaryKey"], "code");
         assert_eq!(v["objectTypes"][0]["titleProperty"], "name");
@@ -419,8 +464,61 @@ mod tests {
         let warnings = check(&d);
         assert!(warnings.iter().any(|w| w.contains("2 primary keys")), "{warnings:?}");
         assert!(warnings.iter().any(|w| w.contains("title is not a string")), "{warnings:?}");
-        d.metadata.view = View::Free;
+        d.metadata.view = View::Data;
         assert!(!check(&d).is_empty(), "the checks follow the types, not the view");
         assert!(check(&Document::default()).is_empty(), "and say nothing without them");
+    }
+
+    #[test]
+    fn an_entity_relationship_diagram_is_checked_for_its_keys() {
+        let mut d = Document::on(View::Data);
+        let order = d.add(ShapeKind::Entity, "order", 0.0, 0.0);
+        let line = d.add(ShapeKind::Entity, "order_line", 40.0, 0.0);
+        let rel = d.connect(RelationKind::Identifying, order, line).unwrap();
+        let w = check(&d);
+        assert_eq!(w, ["order has no attributes — P adds them", "order_line has no attributes — P adds them"], "first things first: {w:?}");
+        let key = |name: &str| { let mut p = Property::new(name); p.primary_key = true; p };
+        d.element_mut(order).unwrap().properties = vec![key("id")];
+        d.element_mut(line).unwrap().properties = vec![Property::new("order_id"), Property::new("line_no")];
+        let w = check(&d);
+        assert!(w.iter().any(|m| m == "order_line has no primary key — p on a row in the attribute browser"), "{w:?}");
+        assert!(w.iter().any(|m| m.starts_with("order_line has no foreign key for its relationship with order")), "{w:?}");
+        // A foreign key that is not part of the key: fine for a non-identifying relationship,
+        // a contradiction for an identifying one.
+        let e = d.element_mut(line).unwrap();
+        e.properties[0].foreign_key = true;
+        e.properties[1].primary_key = true;
+        let w = check(&d);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("order identifies order_line") && w[0].contains("non-identifying"), "{w:?}");
+        d.relation_mut(rel).unwrap().kind = RelationKind::NonIdentifying;
+        assert!(check(&d).is_empty(), "the dashed line says exactly what the keys say");
+        d.relation_mut(rel).unwrap().kind = RelationKind::Identifying;
+        d.element_mut(line).unwrap().properties[0].primary_key = true;
+        assert!(check(&d).is_empty(), "and so does the solid one, once the key agrees");
+    }
+
+    #[test]
+    fn a_network_link_is_not_finished_without_its_bandwidth() {
+        let mut d = Document::on(View::Infrastructure);
+        let a = d.add(ShapeKind::Node, "web", 0.0, 0.0);
+        let b = d.add(ShapeKind::Database, "db", 40.0, 0.0);
+        let link = d.connect(RelationKind::NetworkLink, a, b).unwrap();
+        let route = d.connect(RelationKind::Routes, a, b).unwrap();
+        let w = check(&d);
+        assert_eq!(w.len(), 1, "a route's protocol is welcome, not demanded: {w:?}");
+        assert!(w[0].contains("network-link between web and db has no bandwidth") && w[0].contains("10 Gbps"), "{w:?}");
+        d.relation_mut(link).unwrap().set_fact("bandwidth", "10 Gbps");
+        assert!(check(&d).is_empty());
+        // What a line carries is what it is called, until it is given a name.
+        let r = d.relation_mut(route).unwrap();
+        r.set_fact("port", "5432");
+        r.set_fact("protocol", "TCP");
+        assert_eq!(r.caption(crate::model::Node::Centre).as_deref(), Some("TCP 5432"), "in the kind's order, not the order they were set");
+        assert_eq!(r.caption(crate::model::Node::Head), None);
+        r.label = Some("replication".into());
+        assert_eq!(r.caption(crate::model::Node::Centre).as_deref(), Some("replication"), "a label of its own wins");
+        r.set_fact("port", " ");
+        assert!(!r.facts.contains_key("port"), "blank takes a fact away");
     }
 }

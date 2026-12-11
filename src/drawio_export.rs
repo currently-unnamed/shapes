@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use crate::model::{Document, Element, Relation};
-use crate::ontology::{End, Layer, LineStyle, Shape, ShapeKind};
+use crate::ontology::{End, LineStyle, Shape, ShapeKind};
 
 const CELL_W: f64 = 10.0;
 const CELL_H: f64 = 20.0;
@@ -20,7 +20,7 @@ pub fn export(doc: &Document, path: &Path) -> std::io::Result<()> {
 
 pub fn to_xml(doc: &Document) -> String {
     let mut s = String::new();
-    s.push_str("<mxfile host=\"vim-shapes\">\n");
+    s.push_str("<mxfile host=\"shapes\">\n");
     s.push_str(&format!(
         "  <diagram name=\"{}\" id=\"page-1\">\n",
         escape(doc.metadata.title.as_deref().unwrap_or("Page-1"))
@@ -56,10 +56,10 @@ pub fn to_xml(doc: &Document) -> String {
 }
 
 fn element_cell(e: &Element, looks: &str) -> String {
-    let fill = match e.fill {
-        crate::model::Fill::Auto => layer_fill(e.kind.layer()).to_string(),
-        crate::model::Fill::None => "none".to_string(),
-        crate::model::Fill::Colour(c) => c.hex_on(true),
+    // The file is paper, so every fill takes its value on a light ground.
+    let fill = match e.fill_on(true) {
+        Some(c) => format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]),
+        None => "none".to_string(),
     };
     let shape = match e.kind.shape() {
         // A leaned rectangle is the desktop tool's parallelogram, its slant in pixels; it
@@ -232,6 +232,11 @@ fn relation_cell(doc: &Document, r: &Relation, sketch: bool) -> String {
             End::Circle => format!("{key}=oval;{fill}=0;"),
             End::Crow => format!("{key}=ERmany;{fill}=0;"),
             End::Bar => format!("{key}=ERone;{fill}=0;"),
+            // draw.io has the four crow's-foot ends by name.
+            End::ExactlyOne => format!("{key}=ERmandOne;{fill}=0;"),
+            End::ZeroOrOne => format!("{key}=ERzeroToOne;{fill}=0;"),
+            End::OneOrMany => format!("{key}=ERoneToMany;{fill}=0;"),
+            End::ZeroOrMany => format!("{key}=ERzeroToMany;{fill}=0;"),
         }
     };
     // The route in the desktop tool's words: no edge style is a straight line.
@@ -282,21 +287,6 @@ fn relation_cell(doc: &Document, r: &Relation, sketch: bool) -> String {
     )
 }
 
-/// The fills architects already read the layers in.
-fn layer_fill(l: Layer) -> &'static str {
-    match l {
-        Layer::Motivation => "#CCCCFF",
-        Layer::Strategy => "#F5DEAA",
-        Layer::Business => "#FFFFB5",
-        Layer::Application => "#B5FFFF",
-        Layer::Technology => "#C9E7B7",
-        Layer::Implementation => "#FFE0E0",
-        Layer::Ontology => "#E2EEFA",
-        Layer::Composite => "none",
-        Layer::Sketch => "#FFFFFF",
-    }
-}
-
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
@@ -309,17 +299,17 @@ mod tests {
     #[test]
     fn the_export_is_a_draw_io_file_with_every_element_and_relation() {
         let mut doc = Document::default();
-        let a = doc.add(ShapeKind::ApplicationComponent, "CRM <v2>", 1.0, 1.0);
-        let b = doc.add(ShapeKind::ApplicationService, "Contacts", 20.0, 1.0);
-        doc.connect(RelationKind::Realization, a, b).unwrap();
+        let a = doc.add(ShapeKind::Service, "CRM <v2>", 1.0, 1.0);
+        let b = doc.add(ShapeKind::Topic, "Contacts", 20.0, 1.0);
+        doc.connect(RelationKind::Publishes, a, b).unwrap();
         let xml = to_xml(&doc);
         assert!(xml.starts_with("<mxfile"));
         // Escaped twice on purpose: once for HTML (the value is html=1) and once for the XML
         // attribute it sits in. draw.io unwraps both and shows the angle brackets.
         assert!(xml.contains("CRM &amp;lt;v2&amp;gt;"), "labels are escaped: {xml}");
         assert!(xml.contains("source=\"e0\" target=\"e1\""));
-        assert!(xml.contains("dashed=1;") && xml.contains("endFill=0;"), "realization is dashed with a hollow head");
-        assert!(xml.contains("fillColor=#B5FFFF"), "application layer fill");
+        assert!(xml.contains("dashed=1;") && xml.contains("endFill=0;"), "publishing is dashed with an open head");
+        assert!(xml.contains("fillColor=#FFFFFF"), "the application layer's fill is plain paper: {xml}");
         doc.element_mut(a).unwrap().color = Some(crate::ontology::Paint::Purple.into());
         let r = doc.relations[0].id;
         let mut n = doc.relation(r).unwrap().notation();
@@ -329,7 +319,7 @@ mod tests {
         let xml = to_xml(&doc);
         assert!(xml.contains("strokeColor=#8f3f71"), "a painted shape keeps its colour in draw.io — the paper value of purple: {xml}");
         assert!(xml.contains("strokeWidth=2;strokeColor=#9d0006;"), "and so does a painted, widened link");
-        assert!(xml.contains("grid=\"1\" gridSize=\"10\" page=\"1\" pageVisible=\"0\" pageWidth=\"850\" pageHeight=\"1100\">"), "{xml}");
+        assert!(xml.contains("grid=\"0\" gridSize=\"10\" page=\"1\" pageVisible=\"0\" pageWidth=\"850\" pageHeight=\"1100\">"), "{xml}");
         let page = &mut doc.metadata.page;
         page.rounded = true;
         page.sketch = true;
@@ -337,10 +327,10 @@ mod tests {
         page.page_view = true;
         page.landscape = true;
         page.paper = crate::model::Paper::A4;
-        page.grid = false;
+        page.grid = true;
         page.background = Some(crate::ontology::Colour::Hex([255, 255, 240]));
         let xml = to_xml(&doc);
-        assert!(xml.contains("grid=\"0\" gridSize=\"10\" page=\"1\" pageVisible=\"1\" pageWidth=\"1160\" pageHeight=\"830\" background=\"#fffff0\">"), "{xml}");
+        assert!(xml.contains("grid=\"1\" gridSize=\"10\" page=\"1\" pageVisible=\"1\" pageWidth=\"1160\" pageHeight=\"830\" background=\"#fffff0\">"), "{xml}");
         assert!(xml.contains("rounded=1;sketch=1;curveFitting=1;jiggle=2;shadow=1;\" vertex"), "the three looks on every shape: {xml}");
         assert!(xml.contains("html=1;sketch=1;curveFitting=1;jiggle=2;"), "a sketched edge too");
         let e = doc.element_mut(b).unwrap();

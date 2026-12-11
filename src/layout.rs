@@ -1,33 +1,36 @@
 //! Automatic arrangement — two pictures of the same diagram.
 //!
-//! **Layers** stacks the elements by the storey they live on: motivation on top, the core stack
-//! beneath it, implementation under that. It is the picture an enterprise architect expects,
-//! and it is right for any diagram whose point is *what sits on what*.
-//!
 //! **Flow** columns the elements by how far downstream they sit along their relations — sources
-//! on the left, whatever everything feeds on the right. It is right for a process or a data
-//! flow, where the point is *what leads to what*.
+//! on the left, whatever everything feeds on the right. Every layer's lines have a direction
+//! worth reading that way — parent to child, caller to called, this task then that — so it is
+//! the default.
+//!
+//! **Kinds** stacks the elements in rows by what they are, in palette order: on the
+//! application layer the services, then the APIs, then the topics. A diagram is one layer, so
+//! there is no stack of layers to draw; what a row can still say is *what sort of thing*, and
+//! that is right for an inventory — every node, every entity — where the point is what there
+//! is rather than what leads to what.
 //!
 //! Both return new positions and change nothing; the app applies them as one undo step. Both
 //! work in world cells, and neither knows the screen exists.
 
 use crate::model::{Document, ElementId};
-use crate::ontology::Layer;
+use crate::ontology::ShapeKind;
 
 /// Gap between elements in a row, and between rows: room for a relation's three nodes and
 /// their labels to be seen and stood on, not just a line's worth.
 pub const GUT_X: f64 = 14.0;
 pub const GUT_Y: f64 = 6.0;
 
-/// Elements in rows by layer; within a row, ordered so that things sit near what they relate
+/// Elements in rows by kind; within a row, ordered so that things sit near what they relate
 /// to in the row above — one barycentre pass, because the row above is always placed first.
-pub fn layers(doc: &Document) -> Vec<(ElementId, f64, f64)> {
+pub fn kinds(doc: &Document) -> Vec<(ElementId, f64, f64)> {
     let mut out = Vec::new();
     let mut y = 0.0;
     let mut prev: Vec<(ElementId, f64)> = Vec::new();
-    for layer in Layer::ALL {
+    for kind in ShapeKind::ALL {
         let mut row: Vec<&crate::model::Element> =
-            doc.elements.iter().filter(|e| e.kind.layer() == layer).collect();
+            doc.elements.iter().filter(|e| e.kind == kind).collect();
         if row.is_empty() {
             continue;
         }
@@ -132,41 +135,41 @@ mod tests {
     }
 
     #[test]
-    fn layers_stack_business_over_application_over_technology() {
+    fn kinds_stack_in_palette_order_whatever_order_they_were_added_in() {
         let mut doc = Document::default();
-        let n = doc.add(Node, "", 0.0, 0.0);
-        let p = doc.add(BusinessProcess, "", 0.0, 0.0);
-        let c = doc.add(ApplicationComponent, "", 0.0, 0.0);
-        let pos = layers(&doc);
-        assert!(at(&pos, p).1 < at(&pos, c).1, "business above application");
-        assert!(at(&pos, c).1 < at(&pos, n).1, "application above technology");
+        let t = doc.add(Topic, "", 0.0, 0.0);
+        let s = doc.add(Service, "", 0.0, 0.0);
+        let a = doc.add(Api, "", 0.0, 0.0);
+        let pos = kinds(&doc);
+        assert!(at(&pos, s).1 < at(&pos, a).1, "services above APIs");
+        assert!(at(&pos, a).1 < at(&pos, t).1, "APIs above topics");
     }
 
     #[test]
-    fn layers_put_an_element_under_what_it_relates_to() {
+    fn kinds_put_an_element_under_what_it_relates_to() {
         let mut doc = Document::default();
-        let p1 = doc.add(BusinessProcess, "left", 0.0, 0.0);
-        let p2 = doc.add(BusinessProcess, "right", 50.0, 0.0);
-        // Added first, so it would sit on the left if only x were used — but it serves the
-        // process on the right, and should land under it.
-        let s = doc.add(ApplicationService, "", 0.0, 0.0);
-        let s2 = doc.add(ApplicationService, "", 1.0, 0.0);
-        doc.connect(RelationKind::Serving, s, p2).unwrap();
-        doc.connect(RelationKind::Serving, s2, p1).unwrap();
-        let pos = layers(&doc);
-        assert!(at(&pos, s2).0 < at(&pos, s).0, "s2 serves the left process, so it sits left of s");
+        let p1 = doc.add(Service, "left", 0.0, 0.0);
+        let p2 = doc.add(Service, "right", 50.0, 0.0);
+        // Added first, so it would sit on the left if only x were used — but the service on
+        // the right publishes to it, and it should land under that one.
+        let s = doc.add(Topic, "", 0.0, 0.0);
+        let s2 = doc.add(Topic, "", 1.0, 0.0);
+        doc.connect(RelationKind::Publishes, p2, s).unwrap();
+        doc.connect(RelationKind::Publishes, p1, s2).unwrap();
+        let pos = kinds(&doc);
+        assert!(at(&pos, s2).0 < at(&pos, s).0, "s2 is the left service's topic, so it sits left of s");
     }
 
     #[test]
     fn flow_columns_by_the_longest_path_not_the_shortest() {
         let mut doc = Document::default();
-        let a = doc.add(BusinessEvent, "", 0.0, 0.0);
-        let b = doc.add(BusinessProcess, "", 0.0, 0.0);
-        let c = doc.add(BusinessProcess, "", 0.0, 0.0);
-        doc.connect(RelationKind::Triggering, a, b).unwrap();
-        doc.connect(RelationKind::Triggering, b, c).unwrap();
+        let a = doc.add(Event, "", 0.0, 0.0);
+        let b = doc.add(Task, "", 0.0, 0.0);
+        let c = doc.add(Task, "", 0.0, 0.0);
+        doc.connect(RelationKind::Trigger, a, b).unwrap();
+        doc.connect(RelationKind::Sequence, b, c).unwrap();
         // Also directly a → c: the short path would place c level with b.
-        doc.connect(RelationKind::Flow, a, c).unwrap();
+        doc.connect(RelationKind::Trigger, a, c).unwrap();
         let pos = flow(&doc);
         assert!(at(&pos, a).0 < at(&pos, b).0);
         assert!(at(&pos, b).0 < at(&pos, c).0, "c is fed by b, so it must be right of b");
@@ -175,10 +178,10 @@ mod tests {
     #[test]
     fn a_cycle_does_not_hang_the_flow_layout() {
         let mut doc = Document::default();
-        let a = doc.add(BusinessProcess, "", 0.0, 0.0);
-        let b = doc.add(BusinessProcess, "", 0.0, 0.0);
-        doc.connect(RelationKind::Flow, a, b).unwrap();
-        doc.connect(RelationKind::Flow, b, a).unwrap();
+        let a = doc.add(Task, "", 0.0, 0.0);
+        let b = doc.add(Task, "", 0.0, 0.0);
+        doc.connect(RelationKind::Sequence, a, b).unwrap();
+        doc.connect(RelationKind::Sequence, b, a).unwrap();
         assert_eq!(flow(&doc).len(), 2);
     }
 }

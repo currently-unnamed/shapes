@@ -1,14 +1,18 @@
 //! The relation picker — asked the moment a relation is dropped, and again by `r`.
 //!
-//! It lists every kind, always: the ones the rules allow between these two elements first and
-//! in full colour, the rest dimmed with the reason beside them. The rules are advisory, so a
-//! dimmed row can still be chosen — the relation is drawn and marked, and `:lint` will list it
-//! — but the reason is on screen at the one moment it can change a mind.
+//! It lists every line of the layer the diagram is looking at, always: the ones the rules
+//! allow between these two elements first and in full colour, the rest dimmed with the reason
+//! beside them. The rules are advisory, so a dimmed row can still be chosen — the relation is
+//! drawn and marked, and `:lint` will list it — but the reason is on screen at the one moment
+//! it can change a mind.
 //!
-//! Both halves are grouped by [`Family`] — structural, dependency, dynamic, the ontology's
-//! schema and its action rules, other — so the lit half reads as the sorts of thing you could
-//! be saying here, and from an ontology shape the architecture's families sink, whole, into
-//! the refused half.
+//! Only the layer's own lines, and the plain link: the other layers' lines mean nothing here,
+//! and a menu of twenty with sixteen of them refused for the same reason teaches nothing. A
+//! relation that already *is* another layer's line keeps its row, so `r` on it shows what it
+//! is and why it is marked.
+//!
+//! Both halves are grouped by [`Family`], so the lit half reads as the sorts of thing you
+//! could be saying here.
 
 use super::{chrome, theme};
 use crate::model::{Document, ElementId, RelationId};
@@ -22,15 +26,18 @@ pub struct State {
     /// The relation being re-kinded, if this is `r` rather than a drop.
     pub existing: Option<RelationId>,
     pub sel: usize,
-    /// Every kind, allowed first, each with the rules' verdict.
+    /// The layer's kinds, allowed first, each with the rules' verdict.
     pub rows: Vec<(RelationKind, Result<(), &'static str>)>,
 }
 
 impl State {
     pub fn new(doc: &Document, from: ElementId, to: ElementId, existing: Option<RelationId>) -> State {
         let (a, b) = (doc.element(from).map(|e| e.kind), doc.element(to).map(|e| e.kind));
+        let view = doc.metadata.view;
+        let is = existing.and_then(|id| doc.relation(id)).map(|r| r.kind);
         let mut rows: Vec<(RelationKind, Result<(), &'static str>)> = RelationKind::ALL
             .into_iter()
+            .filter(|r| view.offers(*r) || Some(*r) == is)
             .map(|r| {
                 let verdict = match (a, b) {
                     (Some(a), Some(b)) => ontology::allowed(r, a, b),
@@ -42,10 +49,7 @@ impl State {
         // Stable, so within each half the picker keeps the table's own order.
         rows.sort_by_key(|(_, v)| v.is_err());
         // Re-kinding starts on the kind it already is; a new one starts on the best allowed.
-        let sel = existing
-            .and_then(|id| doc.relation(id))
-            .and_then(|r| rows.iter().position(|(k, _)| *k == r.kind))
-            .unwrap_or(0);
+        let sel = is.and_then(|kind| rows.iter().position(|(k, _)| *k == kind)).unwrap_or(0);
         State { from, to, existing, sel, rows }
     }
 
@@ -165,37 +169,60 @@ impl Widget for Picker<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ontology::ShapeKind;
+    use crate::ontology::{ShapeKind, View};
 
     #[test]
     fn the_picker_offers_the_allowed_kinds_first_and_starts_on_the_best() {
         let mut doc = Document::default();
-        let c = doc.add(ShapeKind::ApplicationComponent, "", 0.0, 0.0);
-        let s = doc.add(ShapeKind::ApplicationService, "", 30.0, 0.0);
+        doc.metadata.view = View::Application;
+        let c = doc.add(ShapeKind::Service, "", 0.0, 0.0);
+        let s = doc.add(ShapeKind::Topic, "", 30.0, 0.0);
         let st = State::new(&doc, c, s, None);
-        assert_eq!(st.rows.len(), RelationKind::ALL.len(), "every kind is listed");
+        let kinds: Vec<RelationKind> = st.rows.iter().map(|r| r.0).collect();
+        assert_eq!(kinds, [RelationKind::Publishes, RelationKind::Subscribes, RelationKind::Link, RelationKind::Request, RelationKind::Stream], "the layer's lines and the plain link, allowed first");
         let first_refused = st.rows.iter().position(|(_, v)| v.is_err()).unwrap();
         assert!(st.rows[..first_refused].iter().all(|(_, v)| v.is_ok()));
-        assert_eq!(st.picked().map(|p| p.0), Some(RelationKind::Realization), "component realizes service is the best line here");
+        assert_eq!(st.picked().map(|p| p.0), Some(RelationKind::Publishes), "a service publishes to a topic: the best line here");
     }
 
     #[test]
-    fn from_an_object_type_the_schema_is_lit_and_the_architecture_sinks_whole() {
+    fn another_layer_s_lines_are_not_on_the_menu_unless_the_relation_already_is_one() {
         let mut doc = Document::default();
+        doc.metadata.view = View::Data;
+        let a = doc.add(ShapeKind::Entity, "", 0.0, 0.0);
+        let b = doc.add(ShapeKind::Entity, "", 30.0, 0.0);
+        let st = State::new(&doc, a, b, None);
+        assert_eq!(st.rows.iter().map(|r| r.0).collect::<Vec<_>>(), [RelationKind::Identifying, RelationKind::NonIdentifying, RelationKind::Link]);
+        // Drawn anyway, some other way — a file edited by hand, a kind changed afterwards.
+        let r = doc.connect(RelationKind::Request, a, b).unwrap();
+        let st = State::new(&doc, a, b, Some(r));
+        let (kind, verdict) = st.picked().unwrap();
+        assert_eq!(kind, RelationKind::Request, "it keeps its row, and the picker opens on it");
+        assert!(verdict.unwrap_err().contains("relationships"), "with the reason it is marked");
+        // A whiteboard has one line.
+        doc.metadata.view = View::Freeform;
+        assert_eq!(State::new(&doc, a, b, None).rows.len(), 1);
+    }
+
+    #[test]
+    fn from_an_object_type_the_schema_is_lit_and_the_action_rules_sink_whole() {
+        let mut doc = Document::default();
+        doc.metadata.view = View::Ontology;
         let a = doc.add(ShapeKind::ObjectType, "", 0.0, 0.0);
         let b = doc.add(ShapeKind::Interface, "", 30.0, 0.0);
         let st = State::new(&doc, a, b, None);
         assert_eq!(st.picked().map(|p| p.0), Some(RelationKind::LinkType), "the schema leads");
         let heads: Vec<(Family, bool)> = lines(&st).iter().filter_map(|r| if let Row::Family(f, l) = r { Some((*f, *l)) } else { None }).collect();
         assert_eq!(heads[0], (Family::Schema, true));
-        assert!(heads.contains(&(Family::Structural, false)), "structural is refused here, as a family");
-        assert_eq!(heads.iter().filter(|h| h.0 == Family::Structural).count(), 1, "one heading per family per half: {heads:?}");
+        assert!(heads.contains(&(Family::Rules, false)), "an action's verbs are refused here, as a family");
+        assert_eq!(heads.iter().filter(|h| h.0 == Family::Rules).count(), 1, "one heading per family per half: {heads:?}");
     }
 
     #[test]
     fn the_selection_stays_on_screen_in_a_short_picker() {
         use ratatui::{backend::TestBackend, Terminal};
         let mut doc = Document::default();
+        doc.metadata.view = View::Ontology;
         let a = doc.add(ShapeKind::ObjectType, "", 0.0, 0.0);
         let b = doc.add(ShapeKind::Interface, "", 30.0, 0.0);
         let mut st = State::new(&doc, a, b, None);
@@ -210,10 +237,11 @@ mod tests {
     #[test]
     fn rekinding_starts_on_the_kind_the_relation_already_is() {
         let mut doc = Document::default();
-        let a = doc.add(ShapeKind::BusinessProcess, "", 0.0, 0.0);
-        let b = doc.add(ShapeKind::BusinessProcess, "", 30.0, 0.0);
-        let r = doc.connect(RelationKind::Flow, a, b).unwrap();
+        doc.metadata.view = View::Business;
+        let a = doc.add(ShapeKind::Process, "", 0.0, 0.0);
+        let b = doc.add(ShapeKind::Process, "", 30.0, 0.0);
+        let r = doc.connect(RelationKind::Trigger, a, b).unwrap();
         let st = State::new(&doc, a, b, Some(r));
-        assert_eq!(st.picked().map(|p| p.0), Some(RelationKind::Flow));
+        assert_eq!(st.picked().map(|p| p.0), Some(RelationKind::Trigger), "not sequence, though sequence is listed first");
     }
 }

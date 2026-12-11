@@ -20,7 +20,11 @@ pub enum Op {
     Idiom,
     Layout,
     Lint,
-    Kind,
+    Layer,
+    Refer,
+    Trace,
+    Planes,
+    Legend,
     Title,
     Export,
     Help,
@@ -35,7 +39,7 @@ pub enum Op {
     Render,
     Debug,
     Sheet,
-    Layers,
+    Stack,
     Props,
     Diagram,
 }
@@ -47,7 +51,7 @@ pub enum Arg {
     Path,
     /// A kind of shape, as `:add` takes.
     Kind,
-    /// A view kind, as `:kind` takes.
+    /// A layer of the architecture, as `:view` takes.
     View,
     /// One of a small fixed set of words.
     Verb(&'static [&'static str]),
@@ -75,9 +79,14 @@ pub static COMMANDS: &[ExCmd] = &[
     ExCmd { name: "quit", aliases: &["q"], op: Op::Quit, arg: Arg::None, what: "quit — asks if there is unsaved work; :q! does not" },
     ExCmd { name: "add", aliases: &["a"], op: Op::Add, arg: Arg::Kind, what: "add an element — bare opens the palette, :add <kind> skips it" },
     ExCmd { name: "idiom", aliases: &["i"], op: Op::Idiom, arg: Arg::Idiom, what: "stamp a worked shape into the diagram — bare lists them" },
-    ExCmd { name: "layout", aliases: &["l"], op: Op::Layout, arg: Arg::Verb(&["layers", "flow"]), what: "arrange everything: by layer (default), or by flow" },
+    ExCmd { name: "layout", aliases: &["l"], op: Op::Layout, arg: Arg::Verb(&["flow", "kinds"]), what: "arrange everything: by flow (default) — what leads to what — or in rows by kind" },
     ExCmd { name: "lint", aliases: &[], op: Op::Lint, arg: Arg::None, what: "list every relation the rules refuse, and jump to the first" },
-    ExCmd { name: "kind", aliases: &["k", "view"], op: Op::Kind, arg: Arg::View, what: "what sort of diagram this is — narrows what :add offers" },
+    // Canonically `view`, so `:lay…` still means layout; `:layer` reaches it as an alias.
+    ExCmd { name: "view", aliases: &["layer"], op: Op::Layer, arg: Arg::View, what: "look at another layer of this tab — data, infrastructure, ontology, application, business; bare, says which this is (gl / gL step through them)" },
+    ExCmd { name: "refer", aliases: &["ref"], op: Op::Refer, arg: Arg::None, what: "what the cursor's shape refers to on the other layers — pick, enter makes or takes away (R); gr follows one" },
+    ExCmd { name: "trace", aliases: &[], op: Op::Trace, arg: Arg::None, what: "what the cursor's shape rests on, and what rests on it, through every layer — enter goes there (gs)" },
+    ExCmd { name: "planes", aliases: &[], op: Op::Planes, arg: Arg::None, what: "the tab's layers stood one over another as planes, with what crosses between them — rendered to a PNG and opened (gV)" },
+    ExCmd { name: "legend", aliases: &[], op: Op::Legend, arg: Arg::None, what: "fold the legend of the architecture's layers, bottom right, to one chip — or open it again (gk)" },
     ExCmd { name: "title", aliases: &["t"], op: Op::Title, arg: Arg::Text, what: "name the diagram" },
     ExCmd { name: "export", aliases: &["E"], op: Op::Export, arg: Arg::Path, what: "export — bare opens the dialog (png, svg, pdf, xml, html); :export <file.ext> writes it outright" },
     ExCmd { name: "help", aliases: &["h"], op: Op::Help, arg: Arg::Topic, what: "the manual — :help <topic> jumps to a page" },
@@ -91,11 +100,10 @@ pub static COMMANDS: &[ExCmd] = &[
     ExCmd { name: "theme", aliases: &[], op: Op::Theme, arg: Arg::Verb(&["dark", "light", "auto"]), what: "the palette: dark, light, or auto (the terminal's hint) — kept in the config file; bare, says which and why" },
     ExCmd { name: "render", aliases: &["r"], op: Op::Render, arg: Arg::Path, what: "write this tab as a PNG, its cells drawn through a monospace font (:render <out.png> [px] [font])" },
     ExCmd { name: "debug", aliases: &["dbg"], op: Op::Debug, arg: Arg::None, what: "the debugging panel — the app's state, live, and what the last keys did" },
-    ExCmd { name: "sheet", aliases: &[], op: Op::Sheet, arg: Arg::None, what: "the property sheet on the right — toggle it (c opens it and gives it the keys)" },
-    ExCmd { name: "diagram", aliases: &["dia", "page"], op: Op::Diagram, arg: Arg::None, what: "the sheet on the diagram itself: rounded, sketch, shadow, background, grid, paper" },
-    // Canonically `stack`, so `:lay…` still means layout; `:layers` reaches it as an alias.
+    ExCmd { name: "sheet", aliases: &[], op: Op::Sheet, arg: Arg::None, what: "the properties dialog, beside whatever the cursor is on — as c opens it; again closes it" },
+    ExCmd { name: "diagram", aliases: &["dia", "page"], op: Op::Diagram, arg: Arg::None, what: "the properties of the diagram itself: rounded, sketch, shadow, background, grid, paper" },
     ExCmd { name: "props", aliases: &["properties", "params"], op: Op::Props, arg: Arg::None, what: "the property browser on the cursor's object type, interface or action type (P): its rows, typed" },
-    ExCmd { name: "stack", aliases: &["layers", "ly"], op: Op::Layers, arg: Arg::None, what: "the layer browser (:layers): show, hide, lock, reorder, rename layers; move things between them" },
+    ExCmd { name: "stack", aliases: &[], op: Op::Stack, arg: Arg::None, what: "the drawing-layer browser: show, hide, lock, reorder and rename the drawing layers of this diagram, and move things between them" },
 ];
 
 /// The command a typed name means, if any.
@@ -140,7 +148,7 @@ pub fn candidates(buf: &str) -> Vec<String> {
         Arg::None | Arg::Text => Vec::new(),
         Arg::Path => paths(&rest),
         Arg::Kind => ShapeKind::ALL.iter().map(|k| k.slug().to_string()).filter(|s| s.starts_with(&rest)).collect(),
-        Arg::View => View::ALL.iter().map(|v| v.name().to_string()).filter(|s| s.starts_with(&rest)).collect(),
+        Arg::View => View::FIVE.iter().map(|v| v.name().to_string()).filter(|s| s.starts_with(&rest)).collect(),
         Arg::Verb(list) => list.iter().map(|s| s.to_string()).filter(|s| s.starts_with(&rest)).collect(),
         Arg::Idiom => idiom::IDIOMS.iter().map(|i| i.name.to_string()).filter(|s| s.starts_with(&rest)).collect(),
         Arg::Topic => manual::tags().into_iter().filter(|t| t.to_ascii_lowercase().starts_with(&rest.to_ascii_lowercase())).collect(),
@@ -197,10 +205,11 @@ mod tests {
     #[test]
     fn completion_knows_the_shape_of_each_argument() {
         assert_eq!(candidates("la"), vec!["layout"]);
-        assert_eq!(candidates("layout "), vec!["layout flow", "layout layers"]);
-        assert!(candidates("add comp").contains(&"add component".to_string()));
-        assert!(candidates("kind tech").contains(&"kind technology".to_string()));
-        assert!(candidates("idiom s").contains(&"idiom service".to_string()));
+        assert_eq!(candidates("layout "), vec!["layout flow", "layout kinds"]);
+        assert!(candidates("add gate").contains(&"add gateway".to_string()));
+        assert!(candidates("view infra").contains(&"view infrastructure".to_string()));
+        assert_eq!(resolve("layer").map(|c| c.op), Some(Op::Layer), "and :layer is the same command");
+        assert!(candidates("idiom v").contains(&"idiom value-chain".to_string()));
         assert!(candidates("new ").is_empty());
         assert_eq!(candidates("tabnew "), vec!["tabnew architecture", "tabnew freeform"]);
         assert_eq!(resolve("tr").map(|c| c.op), Some(Op::TabRename));

@@ -52,7 +52,25 @@ pub struct Scene<'a> {
     pub grid: bool,
     /// How the diagram is drawn: line art, or braille.
     pub ink: super::wire::Ink,
+    /// What the shapes here refer to on the tab's other layers, already looked up — the
+    /// canvas sees one layer and cannot ask.
+    pub refs: &'a [Chip],
 }
+
+/// A reference, as it is written under the shape that makes it: an arrow leaving the layer,
+/// and what it points at, in that layer's colour — or in red, if the rules refuse it or the
+/// target is gone. Not a line, on purpose: the thing it points at is not on this layer to be
+/// drawn to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chip {
+    pub on: ElementId,
+    pub layer: Layer,
+    pub text: String,
+    pub broken: bool,
+}
+
+/// The mark that opens a chip.
+pub const REFERS: &str = "⇢";
 
 /// How far a sketched outline wanders on screen, in cells: under half a cell, so a shape
 /// still reads as the box it is, and the wobble shows in the braille.
@@ -386,6 +404,22 @@ impl Scene<'_> {
             }
         }
 
+        // What each shape refers to, on the row under it: outside the outline — whose last
+        // row is `bottom()` itself — so it never fights the label for room, and one chip
+        // after another along the row.
+        for e in self.doc.elements_in_order() {
+            if !self.doc.element_visible(e.id) {
+                continue;
+            }
+            let mut x = e.x + 1.0;
+            for chip in self.refs.iter().filter(|c| c.on == e.id) {
+                let text = format!("{REFERS} {}", chip.text);
+                let colour = if chip.broken { theme::t().red } else { theme::layer_color(chip.layer) };
+                put(buf, x, e.bottom() + 1.0, &text, Style::new().fg(colour));
+                x += text.chars().count() as f64 + 2.0;
+            }
+        }
+
         // A relation's three nodes: a label may sit at either end and at the centre, the
         // focused node wears a ◆, and a refusal wears a ⚠ at the centre.
         for r in self.doc.relations_in_order() {
@@ -398,7 +432,7 @@ impl Scene<'_> {
                 let Some((px, py)) = self.doc.label_point(r, node) else { continue };
                 let text = match self.insert {
                     Some((Target::Relation(id, n), s)) if id == r.id && n == node => Some(format!("{s}█")),
-                    _ => r.label_at(node).map(str::to_string),
+                    _ => r.caption(node),
                 };
                 let mut badge = String::new();
                 if refused && node == Node::Centre {
@@ -577,7 +611,7 @@ mod page_tests {
         let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
         term.draw(|f| {
             f.render_widget(
-                Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, picked: &[], camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille },
+                Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, picked: &[], camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, refs: &[] },
                 f.area(),
             )
         })
@@ -633,7 +667,7 @@ mod page_tests {
             let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
             term.draw(|f| {
                 f.render_widget(
-                    Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, picked: &[], camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille },
+                    Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, picked: &[], camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, refs: &[] },
                     f.area(),
                 )
             })
@@ -701,12 +735,94 @@ mod tests {
             .join("\n")
     }
 
+    /// A scene of a document and nothing else, in the given ink.
+    fn plain(doc: &Document, ink: crate::ui::wire::Ink) -> Scene<'_> {
+        Scene {
+            doc,
+            cursor: None,
+            focus_rel: None,
+            focus_node: Node::Centre,
+            holding: None,
+            picked: &[],
+            camera: (0.0, 0.0),
+            letters: None,
+            insert: None,
+            refused: &[],
+            reshape: None,
+            labels: true,
+            grid: false,
+            ink,
+            refs: &[],
+        }
+    }
+
+    #[test]
+    fn a_relationship_wears_its_cardinality_as_two_marks_at_each_end() {
+        let mut doc = Document::on(crate::ontology::View::Data);
+        let order = doc.add(ShapeKind::Entity, "order", 2.0, 2.0);
+        let line = doc.add(ShapeKind::Entity, "order_line", 50.0, 2.0);
+        let r = doc.connect(RelationKind::Identifying, order, line).unwrap();
+        let out = screen(plain(&doc, crate::ui::wire::Ink::Lines), 80, 12);
+        let row = out.lines().find(|l| l.contains('⟩')).unwrap_or_else(|| panic!("a crow's foot at the child:\n{out}"));
+        // Read along the line: two bars leaving the parent — exactly one — and a ring then a
+        // crow's foot arriving at the child — zero or many.
+        let marks: String = row.chars().filter(|c| "├┼○⟩".contains(*c)).collect();
+        assert_eq!(marks, "├┼○⟩", "{row}");
+        // One-or-many is a bar where the ring was; the end is the cardinality, so that is
+        // all there is to change.
+        let mut look = doc.relation(r).unwrap().notation();
+        look.head = crate::ontology::End::OneOrMany;
+        doc.relation_mut(r).unwrap().style = Some(look);
+        let out = screen(plain(&doc, crate::ui::wire::Ink::Lines), 80, 12);
+        let row = out.lines().find(|l| l.contains('⟩')).unwrap();
+        assert_eq!(row.chars().filter(|c| "├┼○⟩".contains(*c)).collect::<String>(), "├┼┼⟩", "{row}");
+        // And in braille the same ends are strokes: something is drawn where they are.
+        let dots = screen(plain(&doc, crate::ui::wire::Ink::Braille), 80, 12);
+        assert!(dots.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)));
+    }
+
+    #[test]
+    fn what_a_shape_refers_to_is_written_under_it_in_the_other_layer_s_colour() {
+        let mut doc = Document::on(crate::ontology::View::Data);
+        let order = doc.add(ShapeKind::Entity, "order", 2.0, 2.0);
+        let chips = [
+            Chip { on: order, layer: Layer::Infrastructure, text: "orders-pg".into(), broken: false },
+            Chip { on: order, layer: Layer::Infrastructure, text: "(gone)".into(), broken: true },
+        ];
+        let mut term = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        term.draw(|f| f.render_widget(Scene { refs: &chips, ..plain(&doc, crate::ui::wire::Ink::Lines) }, f.area())).unwrap();
+        let buf = term.backend().buffer();
+        let e = doc.element(order).unwrap();
+        let under = e.bottom() as u16 + 1;
+        let row: String = (0..60).map(|x| buf[(x, under)].symbol().to_string()).collect();
+        assert!(row.contains("⇢ orders-pg  ⇢ (gone)"), "under the box, one after another: {row:?}");
+        let at = |word: &str| buf[(row[..row.find(word).unwrap()].chars().count() as u16, under)].fg;
+        assert_eq!(at("orders-pg"), theme::layer_color(Layer::Infrastructure), "in the colour of the layer it is on");
+        assert_eq!(at("(gone)"), theme::t().red, "and red when the reference is broken");
+        // Nothing is drawn between the layers: a reference is not a line.
+        assert!(doc.relations.is_empty());
+    }
+
+    #[test]
+    fn a_line_with_no_name_is_labelled_by_what_it_carries() {
+        let mut doc = Document::on(crate::ontology::View::Infrastructure);
+        let a = doc.add(ShapeKind::Gateway, "edge", 2.0, 2.0);
+        let b = doc.add(ShapeKind::Node, "web", 50.0, 2.0);
+        let r = doc.connect(RelationKind::NetworkLink, a, b).unwrap();
+        assert!(!screen(plain(&doc, crate::ui::wire::Ink::Lines), 80, 12).contains("Gbps"));
+        doc.relation_mut(r).unwrap().set_fact("bandwidth", "10 Gbps");
+        assert!(screen(plain(&doc, crate::ui::wire::Ink::Lines), 80, 12).contains("10 Gbps"), "the bandwidth is on the line");
+        doc.relation_mut(r).unwrap().label = Some("uplink".into());
+        let out = screen(plain(&doc, crate::ui::wire::Ink::Lines), 80, 12);
+        assert!(out.contains("uplink") && !out.contains("10 Gbps"), "a name of its own takes its place: {out}");
+    }
+
     #[test]
     fn labels_and_kind_tags_are_written_over_the_outlines() {
         let mut doc = Document::default();
-        let a = doc.add(ShapeKind::ApplicationComponent, "Billing", 2.0, 2.0);
-        let b = doc.add(ShapeKind::DataObject, "invoice", 30.0, 2.0);
-        doc.connect(RelationKind::Access, a, b).unwrap();
+        let a = doc.add(ShapeKind::Service, "Billing", 2.0, 2.0);
+        let b = doc.add(ShapeKind::Topic, "invoice", 30.0, 2.0);
+        doc.connect(RelationKind::Publishes, a, b).unwrap();
         let out = screen(
             Scene {
                 doc: &doc,
@@ -723,12 +839,13 @@ mod tests {
                 labels: true,
                 grid: false,
                 ink: crate::ui::wire::Ink::Braille,
+                refs: &[],
             },
             60,
             12,
         );
         assert!(out.contains("Billing"), "{out}");
-        assert!(out.contains("component"), "{out}");
+        assert!(out.contains("service"), "{out}");
         assert!(out.contains("invoice"), "{out}");
         assert!(out.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)), "something was drawn in braille");
     }
@@ -755,6 +872,7 @@ mod tests {
             labels: true,
             grid: true,
             ink: crate::ui::wire::Ink::Braille,
+            refs: &[],
         };
         let mut term = Terminal::new(TestBackend::new(60, 10)).unwrap();
         term.draw(|f| f.render_widget(scene(None), f.area())).unwrap();
@@ -800,6 +918,7 @@ mod tests {
                 labels: true,
                 grid: false,
                 ink: crate::ui::wire::Ink::Braille,
+                refs: &[],
             };
             term.draw(|f| f.render_widget(scene, f.area())).unwrap();
             let buf = term.backend().buffer().clone();
@@ -860,6 +979,7 @@ mod tests {
             labels: true,
             grid: true,
             ink: crate::ui::wire::Ink::Braille,
+            refs: &[],
         };
         assert!(!screen(scene((0.0, 0.0), None), 30, 10).contains("db"), "off screen");
         assert!(screen(scene((38.0, 28.0), None), 30, 10).contains("db"), "the camera brings it in");

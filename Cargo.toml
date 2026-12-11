@@ -1,5 +1,5 @@
 [package]
-name = "vim-shapes"
+name = "shapes"
 version = "0.1.0"
 edition = "2024"
 description = "architecture diagrams, driven like vim — a terminal diagramming tool with an ontology under it"

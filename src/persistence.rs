@@ -8,6 +8,7 @@ use std::fmt;
 use std::path::Path;
 
 use crate::model::{Document, Workspace, CURRENT_VERSION, WORKSPACE_VERSION};
+use crate::ontology::View;
 
 #[derive(Debug)]
 pub enum LoadError {
@@ -34,8 +35,16 @@ pub fn save(ws: &Workspace, path: &Path) -> std::io::Result<()> {
 /// Open a file as a workspace. A version-2 file — one bare diagram, before there were tabs —
 /// opens as a workspace of one tab named after the file, so nothing saved earlier is lost.
 pub fn load(path: &Path) -> Result<Workspace, LoadError> {
+    load_noting(path).map(|(ws, _)| ws)
+}
+
+/// [`load`], and how many shapes and lines were drawn in the vocabulary from before the five
+/// layers and have been turned into plain ones (see [`crate::legacy`]) — so that whoever
+/// opened the file can be told its meaning did not come with it.
+pub fn load_noting(path: &Path) -> Result<(Workspace, usize), LoadError> {
     let text = std::fs::read_to_string(path).map_err(LoadError::Io)?;
-    let value: serde_json::Value = serde_json::from_str(&text).map_err(LoadError::Parse)?;
+    let mut value: serde_json::Value = serde_json::from_str(&text).map_err(LoadError::Parse)?;
+    let converted = crate::legacy::upgrade(&mut value);
     let ws: Workspace = if value.get("tabs").is_some() {
         serde_json::from_value(value).map_err(LoadError::Parse)?
     } else {
@@ -43,8 +52,11 @@ pub fn load(path: &Path) -> Result<Workspace, LoadError> {
         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "diagram 1".into());
         Workspace::single(name, doc)
     };
+    let mut ws = ws;
+    // A tab from before tabs had layers arrives holding its one diagram; give it the rest.
+    ws.tabs = ws.tabs.into_iter().map(crate::model::Tab::settled).collect();
     validate_workspace(&ws).map_err(LoadError::Invalid)?;
-    Ok(ws)
+    Ok((ws, converted))
 }
 
 pub fn validate_workspace(ws: &Workspace) -> Result<(), String> {
@@ -55,7 +67,23 @@ pub fn validate_workspace(ws: &Workspace) -> Result<(), String> {
         return Err("a workspace with no tabs".into());
     }
     for t in &ws.tabs {
-        validate(&t.diagram).map_err(|e| format!("tab {:?}: {e}", t.name))?;
+        // A tab is a whiteboard or the five layers, each in its place — the app finds a
+        // layer by where it is, so a file that shuffled them would open looking at the wrong
+        // one and say nothing.
+        let views: Vec<View> = t.layers.iter().map(|d| d.metadata.view).collect();
+        if views != [View::Freeform] && views != View::FIVE {
+            return Err(format!(
+                "tab {:?}: a tab holds one freeform diagram, or the five layers in order — it holds {}",
+                t.name,
+                if views.is_empty() { "nothing".to_string() } else { views.iter().map(|v| v.name()).collect::<Vec<_>>().join(", ") }
+            ));
+        }
+        if t.layer >= t.layers.len() {
+            return Err(format!("tab {:?}: it is showing layer {}, and has {}", t.name, t.layer + 1, t.layers.len()));
+        }
+        for d in &t.layers {
+            validate(d).map_err(|e| format!("tab {:?}, {}: {e}", t.name, d.metadata.view.name()))?;
+        }
     }
     Ok(())
 }
@@ -91,15 +119,17 @@ mod tests {
 
     fn tmp(tag: &str) -> std::path::PathBuf {
         let mut p = std::env::temp_dir();
-        p.push(format!("vim-shapes-{tag}-{}.json", std::process::id()));
+        p.push(format!("shapes-{tag}-{}.json", std::process::id()));
         p
     }
 
     #[test]
     fn save_then_load_round_trips_every_tab() {
         let mut ws = Workspace::new();
-        ws.tabs[0].diagram.add(ShapeKind::CommunicationNetwork, "Ingest", 3.0, 4.0);
-        ws.tabs.push(crate::model::Tab { name: "second".into(), diagram: Document::default() });
+        ws.tabs[0].layers[3].add(ShapeKind::Topic, "Ingest", 3.0, 4.0);
+        ws.tabs[0].layers[0].add(ShapeKind::Entity, "event", 3.0, 4.0);
+        ws.tabs[0].layer = 3;
+        ws.tabs.push(crate::model::Tab::new("second", View::Freeform));
         ws.current = 1;
         ws.grid = false;
         let path = tmp("rt");
@@ -120,14 +150,14 @@ mod tests {
         let ws = load(&path).expect("load");
         std::fs::remove_file(&path).ok();
         assert_eq!(ws.tabs.len(), 1);
-        assert_eq!(ws.tabs[0].diagram.elements[0].label, "db");
-        assert!(ws.tabs[0].name.starts_with("vim-shapes-v2"), "named after the file: {}", ws.tabs[0].name);
+        assert_eq!(ws.tabs[0].current().elements[0].label, "db");
+        assert!(ws.tabs[0].name.starts_with("shapes-v2"), "named after the file: {}", ws.tabs[0].name);
         assert!(ws.grid);
     }
 
     #[test]
     fn load_missing_file_is_an_io_error() {
-        match load(Path::new("/nonexistent/vim-shapes-does-not-exist.json")) {
+        match load(Path::new("/nonexistent/shapes-does-not-exist.json")) {
             Err(LoadError::Io(_)) => {}
             other => panic!("expected Io error, got {other:?}"),
         }

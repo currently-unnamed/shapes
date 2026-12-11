@@ -209,14 +209,24 @@ pub fn ellipse_points(cx: f64, cy: f64, rx: f64, ry: f64, t_start: f64, t_end: f
     points
 }
 
-/// A cloud is five overlapping bumps, each its own closed curve.
+/// A cloud is overlapping bumps, each its own closed curve, and the cloud is what they make
+/// together: puffs of unequal size along the top, the tallest right of the middle, a low one
+/// at each end, and three broad shallow ones along the bottom so that it sits nearly flat —
+/// which is what makes it a cloud and not a flower. It fills its box from side to side.
+///
+/// They run in order round the cloud, left and over the top and back along the bottom: the
+/// clean picture fills the ground between their centres, and takes them as a ring.
+/// (Centre across, centre down, width and height, as fractions of the box.)
 fn cloud_bumps(x: f64, y: f64, w: f64, h: f64) -> Vec<Vec<Point>> {
-    let bumps: [(f64, f64, f64, f64); 5] = [
-        (0.30, 0.55, 0.28, 0.45),
-        (0.50, 0.30, 0.32, 0.55),
-        (0.72, 0.50, 0.30, 0.48),
-        (0.40, 0.75, 0.25, 0.35),
-        (0.62, 0.75, 0.25, 0.35),
+    let bumps: [(f64, f64, f64, f64); 8] = [
+        (0.19, 0.63, 0.36, 0.50),
+        (0.36, 0.40, 0.36, 0.62),
+        (0.57, 0.33, 0.40, 0.64),
+        (0.76, 0.47, 0.34, 0.54),
+        (0.84, 0.67, 0.30, 0.44),
+        (0.71, 0.74, 0.36, 0.42),
+        (0.54, 0.76, 0.40, 0.42),
+        (0.35, 0.74, 0.40, 0.44),
     ];
     bumps
         .into_iter()
@@ -482,7 +492,10 @@ pub(crate) fn general(shape: Shape, x: f64, y: f64, w: f64, h: f64) -> Vec<Curve
         }
         Shape::Or => {
             // Flat on the left; two curves meeting at a point on the right.
-            let mut pts = Vec::new();
+            // Each curve is its own run, in order along it: a renderer that joins a run's
+            // points into a line (the clean picture) drew one run of the two interleaved as a
+            // zigzag from top to bottom and back, forty times.
+            let (mut pts, mut mirror) = (Vec::new(), Vec::new());
             let steps = 40;
             for i in 0..=steps {
                 let t = i as f64 / steps as f64;
@@ -491,9 +504,9 @@ pub(crate) fn general(shape: Shape, x: f64, y: f64, w: f64, h: f64) -> Vec<Curve
                 let px = (1.0 - t) * (1.0 - t) * x + 2.0 * (1.0 - t) * t * cx + t * t * r;
                 let py = (1.0 - t) * (1.0 - t) * y + 2.0 * (1.0 - t) * t * cy + t * t * (y + h / 2.0);
                 pts.push((px, py));
-                pts.push((px, b - (py - y)));
+                mirror.push((px, b - (py - y)));
             }
-            vec![CurvePrimitive::Points(pts), CurvePrimitive::Lines(vec![((x, y), (x, b))])]
+            vec![CurvePrimitive::Points(pts), CurvePrimitive::Points(mirror), CurvePrimitive::Lines(vec![((x, y), (x, b))])]
         }
         _ => Vec::new(),
     }
@@ -655,6 +668,16 @@ fn end(tip: Point, from: Point, end: crate::ontology::End, scale: f64, lines: &m
         return;
     }
     let (ux, uy) = (dx / len, dy / len);
+    // A crow's-foot end is two marks: the one at the tip, and the other drawn as if the
+    // line ended just behind it — a crow's foot is longer than a bar, so it is cleared by
+    // more.
+    if let Some((at_tip, behind)) = end.compound() {
+        self::end(tip, from, at_tip, scale, lines, points);
+        let clear = if at_tip == End::Crow { 2.7 } else { 1.2 } * scale;
+        let back = from_visual((vt.0 - ux * clear, vt.1 - uy * clear));
+        self::end(back, from, behind, scale, lines, points);
+        return;
+    }
     let (nx, ny) = (-uy, ux);
     let mut seg = |p: Point, q: Point| lines.push((from_visual(p), from_visual(q)));
     let along = |d: f64, s: f64| (vt.0 - ux * d * scale + nx * s * scale, vt.1 - uy * d * scale + ny * s * scale);
@@ -703,6 +726,7 @@ fn end(tip: Point, from: Point, end: crate::ontology::End, scale: f64, lines: &m
             seg(back, vt);
         }
         End::Bar => seg(along(1.0, 1.2), along(1.0, -1.2)),
+        End::ExactlyOne | End::ZeroOrOne | End::OneOrMany | End::ZeroOrMany => unreachable!("a compound end was taken apart above"),
     }
 }
 

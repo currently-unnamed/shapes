@@ -50,13 +50,14 @@ fn slugs_are_unique_and_resolve_back_to_their_kind() {
         let dup = ShapeKind::ALL.iter().filter(|o| o.slug() == k.slug()).count();
         assert_eq!(dup, 1, "{} is used twice", k.slug());
     }
-    assert_eq!(ShapeKind::parse("comp"), Some(ApplicationComponent), "a unique prefix resolves");
-    assert_eq!(ShapeKind::parse("app-"), None, "an ambiguous prefix does not");
+    assert_eq!(ShapeKind::parse("gate"), Some(Gateway), "a unique prefix resolves");
+    assert_eq!(ShapeKind::parse("ext"), None, "an ambiguous prefix does not");
+    assert_eq!(ShapeKind::parse("external"), Some(External), "but a whole slug wins over a longer one it begins");
 }
 
 #[test]
 fn every_kind_lists_itself_exactly_once() {
-    assert_eq!(ShapeKind::ALL.len(), 83);
+    assert_eq!(ShapeKind::ALL.len(), 60);
     for (i, k) in ShapeKind::ALL.iter().enumerate() {
         assert!(!ShapeKind::ALL[i + 1..].contains(k), "{} appears twice", k.name());
     }
@@ -64,7 +65,7 @@ fn every_kind_lists_itself_exactly_once() {
 
 #[test]
 fn the_palette_order_is_by_layer() {
-    let mut last = Layer::Motivation;
+    let mut last = Layer::Data;
     for k in ShapeKind::ALL {
         assert!(k.layer() >= last, "{} is filed out of layer order", k.name());
         last = k.layer();
@@ -72,74 +73,219 @@ fn the_palette_order_is_by_layer() {
 }
 
 #[test]
-fn the_rules_say_what_an_architect_would_expect() {
-    let ok = |r, a, b| assert_eq!(allowed(r, a, b), Ok(()), "{a:?} {} {b:?} should be allowed", RelationKind::verb(r));
-    let no = |r, a, b| assert!(allowed(r, a, b).is_err(), "{a:?} {} {b:?} should be refused", RelationKind::verb(r));
+fn the_palette_is_limited_to_a_handful_of_kinds_a_layer() {
+    // The point of the five layers is that each is small enough to hold in the head. A layer
+    // that grows past this has stopped being a vocabulary and become a catalogue.
+    for l in Layer::FIVE {
+        let n = ShapeKind::ALL.iter().filter(|k| k.layer() == l).count();
+        assert!((2..=8).contains(&n), "{} has {n} kinds", l.name());
+        let lines = RelationKind::ALL.iter().filter(|r| r.layer() == Some(l)).count();
+        assert!(lines >= 2, "{} has {lines} kinds of line — a layer is its lines", l.name());
+        let boxes = ShapeKind::ALL.iter().filter(|k| k.layer() == l && k.is_composite()).count();
+        assert_eq!(boxes, 1, "{} has one box to draw around things", l.name());
+        assert_eq!(View::of(l).grouping().layer(), l, "and wrapping a selection makes that one");
+    }
+}
 
-    ok(Realization, BusinessProcess, BusinessService);
-    ok(Realization, ApplicationComponent, ApplicationService);
-    ok(Realization, ApplicationComponent, BusinessProcess);
-    ok(Realization, Node, ApplicationComponent);
-    ok(Realization, DataObject, BusinessObject);
-    ok(Realization, ApplicationComponent, Requirement);
-    ok(Realization, Capability, Requirement);
-    no(Realization, BusinessProcess, ApplicationComponent);
-    no(Realization, BusinessService, BusinessProcess);
+fn ok(r: RelationKind, a: ShapeKind, b: ShapeKind) {
+    assert_eq!(allowed(r, a, b), Ok(()), "{a:?} {} {b:?} should be allowed", r.verb());
+}
 
-    ok(Serving, ApplicationService, BusinessProcess);
-    ok(Serving, TechnologyService, ApplicationComponent);
-    ok(Serving, BusinessService, BusinessActor);
-    no(Serving, BusinessService, ApplicationComponent);
-    no(Serving, BusinessObject, BusinessProcess);
-    no(Serving, ApplicationService, Requirement);
+fn no(r: RelationKind, a: ShapeKind, b: ShapeKind) {
+    assert!(allowed(r, a, b).is_err(), "{a:?} {} {b:?} should be refused", r.verb());
+}
 
-    ok(Assignment, BusinessActor, BusinessRole);
-    ok(Assignment, BusinessRole, BusinessProcess);
-    ok(Assignment, ApplicationComponent, ApplicationFunction);
-    ok(Assignment, Node, Artifact);
-    no(Assignment, BusinessProcess, BusinessProcess);
-    no(Assignment, ApplicationComponent, BusinessProcess);
+#[test]
+fn layers_do_not_connect() {
+    // The rule the whole model stands on: whatever the line, if its ends are on two layers
+    // it is refused — and the refusal says what to do instead.
+    for r in RelationKind::ALL.into_iter().filter(|r| r.is_specific()) {
+        for a in ShapeKind::ALL.into_iter().filter(|k| !k.is_sketch()) {
+            for b in ShapeKind::ALL.into_iter().filter(|k| !k.is_sketch()) {
+                if a.layer() != b.layer() {
+                    let why = allowed(r, a, b).unwrap_err();
+                    assert!(why.contains("layers do not connect") && why.contains("refer"), "{a:?} {} {b:?}: {why}", r.verb());
+                }
+            }
+        }
+    }
+    // The examples that are tempting to draw.
+    no(Request, Service, Entity);
+    no(Routes, Service, Node);
+    no(NonIdentifying, Entity, Database);
+    no(Trigger, Event, Service);
+    no(LinkType, ObjectType, Entity);
+}
 
-    ok(Access, BusinessProcess, BusinessObject);
-    ok(Access, ApplicationFunction, DataObject);
-    ok(Access, ApplicationComponent, DataObject);
-    no(Access, ApplicationComponent, BusinessObject);
-    no(Access, BusinessProcess, BusinessProcess);
+#[test]
+fn a_layer_s_line_means_nothing_on_another_layer() {
+    // Two things on one layer, joined by another layer's line: refused, and the reason is
+    // that layer's own lines, so the picker says what to reach for.
+    for r in RelationKind::ALL.into_iter().filter(|r| r.is_specific()) {
+        for l in Layer::FIVE {
+            if r.layer() == Some(l) {
+                continue;
+            }
+            for a in ShapeKind::ALL.into_iter().filter(|k| k.layer() == l) {
+                assert_eq!(allowed(r, a, a), Err(l.lines()), "{} between two {:?}", r.name(), a);
+            }
+        }
+    }
+    assert!(allowed(Request, Entity, Entity).unwrap_err().contains("relationships"));
+    assert!(allowed(Identifying, Service, Service).unwrap_err().contains("requests"));
+    assert!(allowed(Sequence, Node, Node).unwrap_err().contains("networking"));
+    assert!(allowed(NetworkLink, Task, Task).unwrap_err().contains("sequence"));
+    assert!(allowed(Request, ObjectType, ObjectType).unwrap_err().contains("link types"));
+}
 
-    ok(Composition, BusinessProcess, BusinessProcess);
-    ok(Composition, ApplicationComponent, ApplicationComponent);
-    ok(Aggregation, Grouping, Node);
-    ok(Aggregation, Plateau, ApplicationComponent);
-    no(Composition, BusinessProcess, Node);
-    no(Composition, ApplicationComponent, ApplicationProcess);
-    no(Composition, Goal, Goal);
-    ok(Aggregation, Goal, Goal);
+#[test]
+fn the_data_layer_is_an_entity_relationship_diagram() {
+    ok(Identifying, Entity, Entity);
+    ok(NonIdentifying, Entity, Entity);
+    no(Identifying, Schema, Entity);
+    no(NonIdentifying, Entity, Schema);
+    assert_eq!(allowed_kinds(Entity, Entity), vec![Identifying, NonIdentifying, Link]);
+    // Parent to child: exactly one parent, zero or many children — solid if the child's key
+    // includes the parent's, dashed if it does not.
+    for r in [Identifying, NonIdentifying] {
+        assert_eq!((r.notation().tail, r.notation().head), (End::ExactlyOne, End::ZeroOrMany));
+    }
+    assert_eq!(Identifying.notation().line, LineStyle::Solid);
+    assert_eq!(NonIdentifying.notation().line, LineStyle::Dashed);
+}
 
-    ok(Triggering, BusinessEvent, BusinessProcess);
-    ok(Flow, ApplicationComponent, ApplicationComponent);
-    no(Triggering, BusinessProcess, ApplicationProcess);
-    no(Flow, BusinessProcess, BusinessObject);
+#[test]
+fn the_infrastructure_layer_is_links_and_routes() {
+    for a in [Node, Database, Storage, Gateway, External, Network] {
+        for b in [Node, Database, Storage, Gateway, External, Network] {
+            ok(NetworkLink, a, b);
+        }
+    }
+    ok(Routes, External, Gateway);
+    ok(Routes, Gateway, Node);
+    ok(Routes, Node, Database);
+    ok(Routes, Node, Storage);
+    no(Routes, Database, Node);
+    no(Routes, Storage, Node);
+    assert_eq!(NetworkLink.notation().head, End::None, "a link has no direction");
+    assert_eq!(Routes.notation().head, End::Arrow, "a route has one");
+}
 
-    ok(Influence, Assessment, Goal);
-    ok(Influence, CourseOfAction, Goal);
-    no(Influence, ApplicationComponent, Goal);
+#[test]
+fn the_application_layer_keeps_requests_and_events_apart() {
+    ok(Request, Service, Api);
+    ok(Request, Api, Service);
+    ok(Request, Service, Service);
+    ok(Request, Service, ExternalSystem);
+    ok(Request, ExternalSystem, Api);
+    no(Request, Service, Topic);
+    no(Request, Topic, Service);
+    ok(Publishes, Service, Topic);
+    ok(Publishes, ExternalSystem, Topic);
+    no(Publishes, Service, Service);
+    no(Publishes, Topic, Service);
+    ok(Subscribes, Service, Topic);
+    no(Subscribes, Topic, Service);
+    no(Subscribes, Service, Service);
+    ok(Stream, Service, Service);
+    ok(Stream, Service, ExternalSystem);
+    no(Stream, Service, Topic);
+    for r in [Request, Publishes, Subscribes, Stream] {
+        no(r, System, Service);
+        no(r, Service, System);
+    }
+    assert_eq!(allowed_kinds(Service, Topic), vec![Publishes, Subscribes, Link]);
+    assert_eq!(allowed_kinds(Service, Api), vec![Request, Stream, Link]);
+    // A microservice is a service, in every line it can take.
+    for r in [Request, Publishes, Subscribes, Stream] {
+        for other in [Service, Api, Topic, ExternalSystem] {
+            assert_eq!(allowed(r, Microservice, other), allowed(r, Service, other), "{} to {other:?}", r.name());
+            assert_eq!(allowed(r, other, Microservice), allowed(r, other, Service), "{} from {other:?}", r.name());
+        }
+    }
+    ok(Request, Microservice, Microservice);
+    // A micro UI is where requests begin: it calls, and only another micro UI calls it.
+    ok(Request, MicroUi, Api);
+    ok(Request, MicroUi, Microservice);
+    ok(Stream, MicroUi, Service);
+    ok(Request, MicroUi, MicroUi);
+    no(Request, Service, MicroUi);
+    no(Request, Api, MicroUi);
+    no(Stream, Microservice, MicroUi);
+    no(Publishes, MicroUi, Topic);
+    no(Subscribes, MicroUi, Topic);
+    assert!(allowed(Request, Service, MicroUi).unwrap_err().contains("draw the line from it"));
+    assert!(allowed(Publishes, MicroUi, Topic).unwrap_err().contains("service behind it"));
+    assert_eq!(allowed_kinds(MicroUi, Api), vec![Request, Stream, Link]);
+}
 
-    ok(Specialization, BusinessActor, BusinessActor);
-    no(Specialization, BusinessActor, BusinessRole);
+#[test]
+fn the_business_layer_is_sequence_and_what_triggers_it() {
+    ok(Sequence, Task, Task);
+    ok(Sequence, Task, Decision);
+    ok(Sequence, Decision, Task);
+    ok(Sequence, Process, Process);
+    no(Sequence, Event, Task);
+    no(Sequence, Task, Event);
+    ok(Trigger, Event, Process);
+    ok(Trigger, Event, Task);
+    ok(Trigger, Task, Event);
+    ok(Trigger, Process, Event);
+    ok(Trigger, Process, Process);
+    no(Trigger, Task, Task);
+    no(Trigger, Event, Event);
+    for r in [Sequence, Trigger] {
+        no(r, Role, Task);
+        no(r, Task, Role);
+    }
+    assert_eq!(allowed_kinds(Event, Task), vec![Trigger, Link]);
+    assert_eq!(allowed_kinds(Task, Task), vec![Sequence, Link]);
+}
 
-    // Plain shapes: a line, an arrow, part-of — and nothing the ontology would have to vouch for.
-    ok(Association, Box, ApplicationComponent);
-    ok(Flow, Box, Circle);
-    ok(Flow, Text, ApplicationComponent);
-    ok(Composition, Box, Box);
-    ok(Aggregation, Grouping, Box);
-    no(Realization, Box, BusinessService);
-    no(Serving, Cylinder, ApplicationComponent);
-    no(Access, ApplicationFunction, Cylinder);
+#[test]
+fn the_ontology_layer_has_its_own_grammar_in_foundry_s_words() {
+    ok(LinkType, ObjectType, ObjectType);
+    ok(LinkType, ObjectType, Interface);
+    no(LinkType, ObjectType, ActionType);
+    ok(Implements, ObjectType, Interface);
+    no(Implements, Interface, ObjectType);
+    ok(Extends, Interface, Interface);
+    no(Extends, ObjectType, Interface);
+    for verb in [Creates, Modifies, Deletes, Links, Unlinks] {
+        ok(verb, ActionType, ObjectType);
+        ok(verb, ActionType, Interface);
+        no(verb, ObjectType, ObjectType);
+    }
+    ok(Calls, ActionType, Function);
+    no(Calls, ObjectType, Function);
+    ok(Uses, ObjectType, SharedProperty);
+    ok(Uses, SharedProperty, ValueType);
+    no(Uses, SharedProperty, ObjectType);
+    no(LinkType, ObjectTypeGroup, ObjectType);
+    assert_eq!(allowed_kinds(ObjectType, ObjectType)[0], LinkType, "the link type is the first thing offered between two object types");
+    assert_eq!(allowed_kinds(ActionType, ObjectType)[0], Creates);
+    assert_eq!(LinkType.notation().tail, End::Bar);
+    assert_eq!(LinkType.notation().head, End::Crow);
+    assert_eq!(RelationKind::parse("link-t"), Some(LinkType));
+    assert_eq!(ShapeKind::parse("object_type"), Some(ObjectType));
+    assert_eq!(ShapeKind::parse("object_t"), None, "object type or object type group: ambiguous");
+    assert_eq!(View::parse("ont"), Some(View::Ontology));
+    assert_eq!(View::Ontology.badge(), "architecture · ontology");
+}
 
-    ok(Realization, WorkPackage, Deliverable);
-    ok(Realization, Deliverable, Plateau);
-    ok(Triggering, WorkPackage, ImplementationEvent);
+#[test]
+fn a_plain_shape_takes_a_plain_link_and_nothing_else() {
+    // A note is joined to what it is about; a whiteboard's boxes to each other. Nothing with
+    // a meaning attaches to a shape that has none.
+    ok(Link, Box, Circle);
+    ok(Link, Note, Entity);
+    ok(Link, Service, Text);
+    ok(Link, Grouping, Box);
+    for r in RelationKind::ALL.into_iter().filter(|r| r.is_specific()) {
+        no(r, Box, Box);
+        no(r, Note, Entity);
+        assert!(allowed(r, Box, Service).unwrap_err().contains("plain link"), "{} says what to use instead", r.name());
+    }
 }
 
 #[test]
@@ -157,44 +303,88 @@ fn every_refusal_carries_a_reason_someone_can_act_on() {
 
 #[test]
 fn every_element_kind_can_take_at_least_one_specific_relation_somewhere() {
-    // A kind that could only ever be associated would be a kind the rules had forgotten.
-    for a in ShapeKind::ALL {
+    // A kind that could only ever take a plain link would be a kind the rules had forgotten.
+    // The boxes around things are the exception, and it is deliberate: what a schema or a
+    // lane says, it says by what is drawn inside it. A network is the one boundary that is
+    // also a thing — two networks are linked.
+    for a in ShapeKind::ALL.into_iter().filter(|k| !k.is_sketch()) {
         let some = ShapeKind::ALL.iter().any(|b| {
-            RelationKind::ALL.iter().any(|r| !matches!(r, Association | Link) && allowed(*r, a, *b).is_ok())
-        }) || ShapeKind::ALL.iter().any(|b| {
-            RelationKind::ALL.iter().any(|r| !matches!(r, Association | Link) && allowed(*r, *b, a).is_ok())
+            RelationKind::ALL.iter().any(|r| r.is_specific() && (allowed(*r, a, *b).is_ok() || allowed(*r, *b, a).is_ok()))
         });
-        assert!(some, "{} can only ever be associated", a.name());
+        assert_eq!(some, !a.is_composite() || a == Network, "{}", a.name());
     }
 }
 
 #[test]
 fn every_idiom_builds_and_lints_clean() {
     for i in idiom::IDIOMS {
-        let doc = idiom::build(i);
-        assert_eq!(doc.elements.len(), i.elements.len(), "idiom {}", i.name);
-        assert_eq!(doc.relations.len(), i.relations.len(), "idiom {}", i.name);
-        let problems = doc.lint();
+        let tab = idiom::build(i);
+        let layers: Vec<&crate::model::Document> = tab.layers.iter().collect();
+        // Every element landed somewhere, every relation between two of them, and every
+        // reference was made: nothing in the idiom was quietly dropped for crossing a layer.
+        assert_eq!(layers.iter().map(|d| d.elements.len()).sum::<usize>(), i.elements.len(), "idiom {}", i.name);
+        assert_eq!(layers.iter().map(|d| d.relations.len()).sum::<usize>(), i.relations.len(), "idiom {}: a relation's ends are on two layers", i.name);
+        assert_eq!(layers.iter().map(|d| d.elements.iter().map(|e| e.refs.len()).sum::<usize>()).sum::<usize>(), i.refs.len(), "idiom {}", i.name);
+        assert!(i.view.is_architecture(), "idiom {} belongs to a layer", i.name);
+        assert!(i.view.layer().is_some_and(|l| i.layers().contains(&l)), "idiom {} opens on a layer it draws on", i.name);
         assert!(
-            problems.is_empty(),
-            "idiom {} teaches a refused relation: {:?}",
-            i.name,
-            problems.iter().map(|p| p.why).collect::<Vec<_>>()
-        );
-        assert!(
-            i.relations.iter().any(|(k, _, _)| !matches!(k, Association | Link)),
-            "idiom {} says nothing — every relation is an association",
+            i.relations.iter().any(|(k, _, _)| k.is_specific()),
+            "idiom {} says nothing — every relation is a plain link",
             i.name
         );
-        // Laid out, nothing overlaps.
-        for a in &doc.elements {
-            for b in &doc.elements {
-                if a.id < b.id {
-                    let apart = a.right() <= b.x || b.right() <= a.x || a.bottom() <= b.y || b.bottom() <= a.y;
-                    assert!(apart, "idiom {}: {} overlaps {}", i.name, a.display(), b.display());
+        for doc in &layers {
+            let problems = doc.lint();
+            assert!(
+                problems.is_empty(),
+                "idiom {} teaches a refused relation: {:?}",
+                i.name,
+                problems.iter().map(|p| p.why).collect::<Vec<_>>()
+            );
+            assert!(doc.out_of_view().is_empty(), "idiom {} draws something that is not on its own layer", i.name);
+            for r in doc.referred(&layers) {
+                assert!(r.says.is_ok(), "idiom {} teaches a refused reference: {:?}", i.name, r);
+            }
+            // Laid out, nothing overlaps.
+            for a in &doc.elements {
+                for b in &doc.elements {
+                    if a.id < b.id {
+                        let apart = a.right() <= b.x || b.right() <= a.x || a.bottom() <= b.y || b.bottom() <= a.y;
+                        assert!(apart, "idiom {}: {} overlaps {}", i.name, a.display(), b.display());
+                    }
                 }
             }
         }
+    }
+}
+
+#[test]
+fn the_stack_idiom_is_the_whole_model_two_entities_and_the_one_database_they_refer_to() {
+    let stack = idiom::find("stack").expect("the cross-layer idiom");
+    assert_eq!(stack.layers(), Layer::FIVE, "something on every layer");
+    let tab = idiom::build(stack);
+    let layers: Vec<&crate::model::Document> = tab.layers.iter().collect();
+    // Two entities relate to each other — a line — and both refer to one database.
+    let data = &tab.layers[0];
+    assert_eq!(data.relations.len(), 1);
+    let stored: Vec<_> = data.referred(&layers).into_iter().filter(|r| r.says == Ok("is stored in")).collect();
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[0].to, stored[1].to, "the same database");
+    assert_eq!(stored[0].name.as_deref(), Some("orders-pg"));
+    // And it reaches from the business down: a task, by reference, to the database.
+    let says: Vec<&str> = layers.iter().flat_map(|d| d.referred(&layers)).filter_map(|r| r.says.ok()).collect();
+    for verb in ["realizes", "concerns", "applies", "is backed by", "runs on", "reads and writes", "is stored in"] {
+        assert!(says.contains(&verb), "nothing in the stack {verb} anything");
+    }
+    // Every other idiom stays on one layer and refers to nothing: a layer's lines, alone.
+    for i in idiom::IDIOMS.iter().filter(|i| i.name != "stack") {
+        assert_eq!((i.layers().len(), i.refs.len()), (1, 0), "{}", i.name);
+    }
+}
+
+#[test]
+fn every_layer_has_an_idiom_to_start_from() {
+    for v in View::FIVE {
+        assert!(idiom::IDIOMS.iter().any(|i| i.view == v), "nothing to stamp on the {} layer", v.name());
     }
 }
 
@@ -222,90 +412,54 @@ fn the_spec_is_the_same_bytes_twice_and_sorted() {
 #[test]
 fn the_spec_tabulates_the_same_rules_the_app_enforces() {
     let spec = emit::spec();
+    // What a line carries is part of what it is.
     let rels = spec["relations"].as_array().unwrap();
-    let comp = rels.iter().find(|r| r["kind"] == "composition").unwrap();
-    let targets = comp["allowed"]["process"].as_array().unwrap();
-    assert!(targets.iter().any(|t| t == "process"));
-    assert!(!targets.iter().any(|t| t == "node"));
+    let link = rels.iter().find(|r| r["kind"] == "network-link").unwrap();
+    assert_eq!(link["carries"][0]["key"], "bandwidth");
+    assert_eq!(link["carries"][0]["essential"], true);
+    assert!(rels.iter().find(|r| r["kind"] == "identifying").unwrap()["carries"].as_array().unwrap().is_empty());
+    // The references too: the other half of the grammar, by the same function the app asks.
+    assert_eq!(spec["references"]["entity"]["database"], "is stored in");
+    assert_eq!(spec["references"]["task"]["api"], "realizes");
+    assert!(spec["references"].get("database").is_none(), "the infrastructure refers to nothing");
+    assert!(spec["references"]["entity"].get("node").is_none());
+    let stack = spec["idioms"].as_array().unwrap().iter().find(|i| i["name"] == "stack").unwrap();
+    assert_eq!(stack["layers"].as_array().unwrap().len(), 5);
+    assert!(stack["references"].as_array().unwrap().iter().any(|r| r["from"] == "order" && r["to"] == "db"));
+    let rels = spec["relations"].as_array().unwrap();
+    let publishes = rels.iter().find(|r| r["kind"] == "publishes").unwrap();
+    let targets = publishes["allowed"]["service"].as_array().unwrap();
+    assert!(targets.iter().any(|t| t == "topic"));
+    assert!(!targets.iter().any(|t| t == "service"));
+    assert!(publishes["allowed"].get("entity").is_none(), "nothing on another layer can publish");
 }
 
 #[test]
-fn a_view_narrows_the_palette_and_free_does_not() {
-    assert!(View::Technology.shows(Node));
-    assert!(!View::Technology.shows(BusinessActor));
-    assert!(View::Technology.shows(Grouping), "a box is never out of place");
-    assert!(View::Business.shows(Text), "and neither is a note");
+fn a_view_is_one_layer_and_a_note_is_never_out_of_place() {
+    assert!(View::Infrastructure.shows(Node));
+    assert!(!View::Infrastructure.shows(Service));
+    assert!(View::Business.shows(Text) && View::Data.shows(Note), "a note belongs on any layer");
+    assert!(!View::Business.shows(Box), "but the rest of the whiteboard does not");
     for k in ShapeKind::ALL {
-        assert!(View::Free.shows(k), "the architecture shows every layer, the ontology's included: {}", k.name());
-        assert_eq!(View::Freeform.shows(k), k.is_sketch() || k.layer() == Layer::Composite, "{}", k.name());
-        assert_eq!(View::Ontology.shows(k), matches!(k.layer(), Layer::Ontology | Layer::Business | Layer::Application | Layer::Composite | Layer::Sketch), "{}", k.name());
+        assert_eq!(View::Freeform.shows(k), k.is_sketch(), "{}", k.name());
+        for v in View::FIVE {
+            assert_eq!(v.shows(k), Some(k.layer()) == v.layer() || k.is_annotation(), "{} on {}", k.name(), v.name());
+        }
     }
+    assert_eq!(View::default(), View::Data, "a new diagram is architecture, on the first layer");
 }
 
 #[test]
-fn the_ontology_view_has_its_own_grammar_in_foundry_s_words() {
-    let ok = |r, a, b| assert_eq!(allowed(r, a, b), Ok(()), "{a:?} {} {b:?} should be allowed", RelationKind::verb(r));
-    let no = |r, a, b| assert!(allowed(r, a, b).is_err(), "{a:?} {} {b:?} should be refused", RelationKind::verb(r));
-    ok(LinkType, ObjectType, ObjectType);
-    ok(LinkType, ObjectType, Interface);
-    no(LinkType, ObjectType, ActionType);
-    ok(Implements, ObjectType, Interface);
-    no(Implements, Interface, ObjectType);
-    ok(Extends, Interface, Interface);
-    no(Extends, ObjectType, Interface);
-    for verb in [Creates, Modifies, Deletes, Links, Unlinks] {
-        ok(verb, ActionType, ObjectType);
-        ok(verb, ActionType, Interface);
-        no(verb, ObjectType, ObjectType);
-    }
-    ok(Calls, ActionType, Function);
-    no(Calls, ObjectType, Function);
-    ok(Uses, ObjectType, SharedProperty);
-    ok(Uses, SharedProperty, ValueType);
-    no(Uses, SharedProperty, ObjectType);
-    ok(BackedBy, ObjectType, Datasource);
-    no(BackedBy, Datasource, ObjectType);
-    ok(Aggregation, ObjectTypeGroup, ObjectType);
-    no(Composition, ObjectType, ObjectType);
-    no(Specialization, ObjectType, ObjectType);
-    ok(Association, ObjectType, ActionType);
-    ok(Link, ObjectType, Box);
-    // The two vocabularies do not mix, and each refusal says which side to fix.
-    assert!(allowed(Realization, ObjectType, Interface).unwrap_err().contains("architecture relation"), "between two ontology types the architecture's words are refused");
-    assert!(allowed(LinkType, ApplicationComponent, DataObject).unwrap_err().contains("ontology relation"));
-    assert!(allowed(LinkType, ObjectType, Box).unwrap_err().contains("ontology relation"));
-    assert_eq!(allowed_kinds(ObjectType, ObjectType)[0], LinkType, "the link type is the first thing offered between two object types");
-    assert_eq!(allowed_kinds(ActionType, ObjectType)[0], Creates);
-    assert_eq!(LinkType.notation().tail, End::Bar);
-    assert_eq!(LinkType.notation().head, End::Crow);
-    assert_eq!(RelationKind::parse("link-t"), Some(LinkType));
-    assert_eq!(ShapeKind::parse("object_type"), Some(ObjectType));
-    assert_eq!(ShapeKind::parse("object_t"), None, "object type or object type group: ambiguous");
-    assert_eq!(View::parse("ont"), Some(View::Ontology));
-    assert_eq!(View::Ontology.badge(), "architecture · ontology");
-    // The seam: where the ontology meets the architecture it sits in.
-    ok(Realization, ObjectType, BusinessObject);
-    ok(Realization, Datasource, DataObject);
-    no(Realization, ObjectType, DataObject);
-    no(Realization, DataObject, ObjectType);
-    ok(Access, ApplicationComponent, ObjectType);
-    ok(Access, ApplicationFunction, Datasource);
-    no(Access, BusinessProcess, ObjectType);
-    ok(Serving, ActionType, BusinessProcess);
-    ok(Serving, Function, ApplicationComponent);
-    no(Serving, ObjectType, BusinessProcess);
-    ok(Aggregation, Grouping, ObjectType);
-    no(Flow, ApplicationComponent, ObjectType);
-    ok(Association, Node, ObjectType);
-}
-
-#[test]
-fn an_object_type_group_is_a_composite_that_holds_and_moves_its_types() {
+fn a_box_around_things_holds_and_moves_what_is_inside_it() {
     let mut doc = crate::model::Document::default();
     let g = doc.add(ObjectTypeGroup, "Logistics", 0.0, 0.0);
     let a = doc.add(ObjectType, "Truck", 4.0, 3.0);
     let outside = doc.add(ObjectType, "Invoice", 60.0, 3.0);
-    assert!(ObjectTypeGroup.is_composite() && Grouping.is_composite() && !ObjectType.is_composite());
+    for k in [Schema, Network, ObjectTypeGroup, System, Role, Grouping] {
+        assert!(k.is_composite(), "{}", k.name());
+        assert_eq!(k.pastel(), None, "a boundary has no fill: {}", k.name());
+    }
+    assert!(!ObjectType.is_composite());
     assert_eq!(doc.members(g), vec![a], "what sits inside belongs to it");
     assert!(!doc.members(g).contains(&outside));
     assert!(!doc.element(g).unwrap().casts_shadow(), "a boundary has no body");
@@ -314,37 +468,147 @@ fn an_object_type_group_is_a_composite_that_holds_and_moves_its_types() {
 #[test]
 fn the_check_report_names_what_is_wrong() {
     let mut doc = crate::model::Document::default();
-    let p = doc.add(BusinessProcess, "Pay", 0.0, 0.0);
-    let n = doc.add(Node, "db01", 30.0, 0.0);
-    doc.connect(Composition, p, n).unwrap();
     doc.metadata.view = View::Business;
+    let p = doc.add(Task, "Pay", 0.0, 0.0);
+    let n = doc.add(Node, "db01", 30.0, 0.0);
+    doc.connect(Sequence, p, n).unwrap();
     let r = emit::report(&doc);
-    assert!(r.contains("Pay is composed of db01"), "{r}");
+    assert!(r.contains("Pay is followed by db01 — layers do not connect"), "{r}");
     assert!(r.contains("db01 is Node — outside a business view"), "{r}");
-    let service = idiom::IDIOMS.iter().find(|i| i.name == "service").unwrap();
-    let clean = emit::report(&idiom::build(service));
+    let process = idiom::IDIOMS.iter().find(|i| i.name == "process").unwrap();
+    let clean = emit::report(&idiom::built(process));
     assert!(clean.starts_with("ok:"), "{clean}");
     // An ontology idiom is a start, not a schema: the report says what is still to do.
-    let started = emit::report(&idiom::build(&idiom::IDIOMS[0]));
+    let link = idiom::IDIOMS.iter().find(|i| i.name == "object-link").unwrap();
+    let started = emit::report(&idiom::built(link));
     assert!(started.contains("ontology: Airport has no properties"), "{started}");
 }
 
 #[test]
-fn the_relations_run_family_by_family_with_the_catch_alls_last() {
+fn a_line_s_facts_are_named_once_and_never_shadow_a_field_of_the_sheet() {
+    // A fact is a field of the relation's sheet by its key, so a key the sheet already uses
+    // would write the look instead of the fact — silently.
+    let taken = ["kind", "look", "route", "line", "width", "tail", "head", "end size", "colour", "opacity", "tail label", "label", "head label", "font", "size", "bold", "italic", "text colour", "label band", "label at", "from port", "to port", "elbow", "reverse", "locked", "layer"];
+    for r in RelationKind::ALL {
+        let facts = r.facts();
+        for (i, f) in facts.iter().enumerate() {
+            assert!(!taken.contains(&f.key), "{}: {:?} is already a field of the sheet", r.name(), f.key);
+            assert!(!facts[i + 1..].iter().any(|o| o.key == f.key), "{}: {:?} twice", r.name(), f.key);
+            assert!(!f.what.is_empty() && !f.example.is_empty(), "{}: {:?} is not described", r.name(), f.key);
+            assert_eq!(f.key, f.key.to_ascii_lowercase());
+        }
+        if let Some(e) = r.essential() {
+            assert!(facts.contains(&e), "{}'s essential fact is one of its facts", r.name());
+        }
+    }
+    assert_eq!(NetworkLink.facts()[0].key, "bandwidth", "what the infrastructure layer is there to say");
+    assert_eq!(NetworkLink.essential().map(|f| f.key), Some("bandwidth"));
+    assert!(Identifying.facts().is_empty(), "a relationship's ends are its cardinality: nothing more to carry");
+}
+
+#[test]
+fn references_cross_layers_and_only_layers_and_say_what_they_mean() {
+    let says = |a, b| refers(a, b).unwrap_or_else(|why| panic!("{a:?} should refer to {b:?}: {why}"));
+    // The user's own example: two entities relate to each other, and both refer to one database.
+    assert_eq!(allowed(NonIdentifying, Entity, Entity), Ok(()));
+    assert_eq!(says(Entity, Database), "is stored in");
+    assert_eq!(says(Entity, Storage), "is stored in");
+    assert_eq!(says(ObjectType, Entity), "is backed by");
+    assert_eq!(says(Service, Node), "runs on");
+    assert_eq!(says(Topic, Node), "runs on");
+    assert_eq!(says(Service, Database), "uses");
+    assert_eq!(says(Service, Entity), "reads and writes");
+    assert_eq!(says(Api, ObjectType), "applies");
+    assert_eq!(says(Task, Service), "realizes");
+    assert_eq!(says(Task, MicroUi), "realizes");
+    assert_eq!(says(Microservice, Node), "runs on");
+    assert_eq!(says(Microservice, Database), "uses");
+    assert_eq!(says(Microservice, Entity), "reads and writes");
+    assert_eq!(says(MicroUi, Storage), "is served from");
+    assert_eq!(says(MicroUi, ObjectType), "applies");
+    assert!(refers(MicroUi, Entity).unwrap_err().contains("service behind it"), "a front end does not read the tables");
+    assert_eq!(says(Process, Api), "realizes");
+    assert_eq!(says(Task, ActionType), "is carried out by");
+    assert_eq!(says(Process, ObjectType), "concerns");
+    // Never within a layer, never from or to a picture or a box, never from the ground up.
+    for a in ShapeKind::ALL {
+        for b in ShapeKind::ALL {
+            let r = refers(a, b);
+            if a.layer() == b.layer() || a.is_sketch() || b.is_sketch() || a.is_composite() || b.is_composite() || a.layer() == Layer::Infrastructure {
+                assert!(r.is_err(), "{a:?} → {b:?} should be refused");
+            }
+            match r {
+                Ok(verb) => assert!(!verb.is_empty() && verb == verb.to_lowercase(), "{a:?} → {b:?}: a verb, to read aloud"),
+                Err(why) => assert!(why.len() > 20, "{a:?} → {b:?}: {why:?} teaches nothing"),
+            }
+        }
+    }
+    assert!(refers(Entity, Entity).unwrap_err().contains("line"), "on one layer, the answer is a line");
+    assert!(refers(Database, Entity).unwrap_err().contains("rest on"), "the reference runs the other way");
+    assert!(refers(Entity, Node).unwrap_err().contains("database"), "a refusal says what it does refer to");
+    // A line and a reference are never both the answer for a pair.
+    for a in ShapeKind::ALL {
+        for b in ShapeKind::ALL {
+            let line = RelationKind::ALL.iter().any(|r| r.is_specific() && allowed(*r, a, b).is_ok());
+            assert!(!(line && refers(a, b).is_ok()), "{a:?} and {b:?} can be both joined and referred");
+        }
+    }
+    // A kind that can refer to nothing says so once, in words about itself.
+    assert!(refers_to_nothing(Database).unwrap().contains("rest on"));
+    assert!(refers_to_nothing(Event).unwrap().contains("event"));
+    assert_eq!(refers_to_nothing(Entity), None);
+    assert_eq!(refers_to_nothing(Service), None);
+    for k in ShapeKind::ALL {
+        assert_eq!(refers_to_nothing(k).is_some(), !ShapeKind::ALL.iter().any(|d| refers(k, *d).is_ok()), "{}", k.name());
+    }
+    // Every layer but the ground has something to say about another.
+    for l in Layer::FIVE {
+        let refers_out = ShapeKind::ALL.iter().any(|a| a.layer() == l && ShapeKind::ALL.iter().any(|b| refers(*a, *b).is_ok()));
+        assert_eq!(refers_out, l != Layer::Infrastructure, "{}", l.name());
+    }
+}
+
+#[test]
+fn the_relations_run_family_by_family_with_the_plain_link_last() {
     // The picker and the palette put a heading wherever the family changes, so a family
     // split across ALL would be headed twice — and its halves read as two families.
     let order: Vec<usize> = RelationKind::ALL.iter().map(|r| Family::ALL.iter().position(|f| *f == r.family()).unwrap()).collect();
     assert!(order.windows(2).all(|w| w[0] <= w[1]), "ALL is out of family order: {order:?}");
-    assert_eq!(RelationKind::ALL[RelationKind::ALL.len() - 2..], [Association, Link], "the two that say least, last");
+    assert_eq!(RelationKind::ALL.last(), Some(&Link), "the one that says nothing, last");
+    // And family by family is layer by layer, in the layers' own order.
+    let layers: Vec<Layer> = RelationKind::ALL.iter().filter_map(|r| r.layer()).collect();
+    assert!(layers.windows(2).all(|w| w[0] <= w[1]), "the lines are out of layer order");
 }
 
 #[test]
-fn an_ontology_shape_suggests_its_schema_and_not_what_fans_out() {
+fn a_shape_suggests_its_specific_lines_and_not_what_fans_out() {
     let s = suggestions(ObjectType, View::Ontology);
-    assert!(s.contains(&(Implements, Interface)) && s.contains(&(BackedBy, Datasource)) && s.contains(&(LinkType, ObjectType)));
+    assert!(s.contains(&(Implements, Interface)) && s.contains(&(LinkType, ObjectType)));
     assert!(s.iter().all(|(r, k)| r.is_specific() && allowed(*r, ObjectType, *k).is_ok()), "only allowed, specific lines");
-    // A function serves any behaviour of two layers: allowed, offered below, but not a suggestion.
-    assert!(allowed(Serving, Function, BusinessProcess).is_ok());
-    assert!(suggestions(Function, View::Ontology).is_empty());
-    assert!(suggestions(Grouping, View::Free).iter().all(|(r, _)| *r != Aggregation), "a composite aggregates anything");
+    let s = suggestions(Service, View::Application);
+    assert!(s.contains(&(Publishes, Topic)) && s.contains(&(Subscribes, Topic)) && s.contains(&(Request, Api)));
+    // A network link reaches everything on the layer: allowed, offered below, not suggested.
+    assert!(suggestions(Node, View::Infrastructure).iter().all(|(r, _)| *r != NetworkLink));
+    assert!(suggestions(Box, View::Freeform).is_empty() && suggestions(Note, View::Data).is_empty(), "a plain shape has nothing to suggest");
+    assert!(suggestions(Role, View::Business).is_empty(), "and a lane takes no lines");
+}
+
+#[test]
+fn every_verb_a_reference_can_say_reads_back_from_the_other_end() {
+    for src in ShapeKind::ALL {
+        for dst in ShapeKind::ALL {
+            if let Ok(verb) = refers(src, dst) {
+                assert!(read_back(verb).is_some(), "{} {verb} {} — and read from the {}'s end?", src.name(), dst.name(), dst.name());
+            }
+        }
+    }
+    assert_eq!(read_back("is stored in"), Some("stores"), "infrastructure stores data");
+}
+
+#[test]
+fn embodiment_is_derived_from_the_two_references_it_follows_and_from_nothing_else() {
+    let (backed, stored) = (refers(ShapeKind::ObjectType, ShapeKind::Entity).unwrap(), refers(ShapeKind::Entity, ShapeKind::Database).unwrap());
+    assert_eq!(derived(backed, stored), Some("embodies"));
+    assert_eq!(derived(stored, backed), None, "the chain runs one way");
+    assert!(refers(ShapeKind::Database, ShapeKind::ObjectType).is_err(), "and is never a reference of its own: the infrastructure refers to nothing");
 }

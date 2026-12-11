@@ -1,11 +1,19 @@
-//! The property browser — `P` on an object type, an interface or an action type; `:props`.
+//! The property browser — `P` on an entity, an object type, an interface or an action type;
+//! `:props`.
 //!
-//! An object type is its properties, and a list wants the grammar the layer browser already
-//! has: a docked panel with the keyboard, one row per property, a key per thing a row can
-//! be. Every change is one undo step and redraws the box at once, grown to hold its rows.
+//! An object type is its properties and an entity is its attributes, and a list wants the
+//! grammar the layer browser already has: a docked panel with the keyboard, one row per
+//! property, a key per thing a row can be. Every change is one undo step and redraws the box
+//! at once, grown to hold its rows.
+//!
+//! The two layers' rows are the same rows with different things to say about them: an
+//! ontology property has a title, a value type, an API name; an entity's attribute has keys
+//! — primary, foreign — and constraints. [`refuses`] is where that is decided, and a key
+//! that belongs to the other layer says so rather than quietly marking a row.
 
 use super::{chrome, theme};
 use crate::model::{BaseType, Document, Element, ElementId, Property, Status};
+use crate::ontology::ShapeKind;
 use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
 
@@ -64,17 +72,21 @@ impl Widget for Browser<'_> {
             Some((Typing::Type, _)) => " a base type: string, integer, date… — enter, or esc",
             Some((Typing::ValueType, _)) => " the value type it adopts, blank for none — enter, or esc",
             Some((Typing::ApiName, _)) => " the API name, blank for none — enter, or esc",
+            None if e.kind == ShapeKind::Entity => " j/k  n new  r rename  t type  T by name  p key  f foreign key  u unique  * not null  J/K move  d delete  esc",
             None => " j/k  n new  r rename  t type  T by name  p key  l title  s shared  [ array  * required  v value type  a api  J/K move  d delete  esc",
         };
         let body = chrome::hint(buf, inner, hint);
         let dim = Style::new().fg(theme::t().dim);
         let gone = Status::Deprecated.mark(false).unwrap_or_default();
         let mut lines: Vec<Line> = vec![
-            Line::from(vec![
-                Span::styled(" ⚿ primary key  ✎ title  ✱ shared  * required  ", dim),
-                Span::styled(gone, Style::new().fg(theme::t().red).bold()),
-                Span::styled(" deprecated", dim),
-            ]),
+            match e.kind {
+                ShapeKind::Entity => Line::styled(" ⚿ primary key  ⇢ foreign key  * not null  uq unique", dim),
+                _ => Line::from(vec![
+                    Span::styled(" ⚿ primary key  ✎ title  ✱ shared  * required  ", dim),
+                    Span::styled(gone, Style::new().fg(theme::t().red).bold()),
+                    Span::styled(" deprecated", dim),
+                ]),
+            },
             Line::raw(""),
         ];
         if e.properties.is_empty() && s.editing.is_none() {
@@ -113,14 +125,31 @@ fn fit(s: &str, room: usize) -> String {
     if s.chars().count() <= room { s.to_string() } else { s.chars().take(room.saturating_sub(1)).chain(['…']).collect() }
 }
 
+/// Why a key means nothing on this shape's rows, if it does not: the keys that belong to
+/// an ontology property are refused on an entity's attribute, and the other way about. The
+/// one place that is decided, so the browser's keys and `apply` cannot disagree.
+pub fn refuses(e: &Element, key: char) -> Option<&'static str> {
+    let entity = e.kind == ShapeKind::Entity;
+    match key {
+        'l' | 's' | 'v' | 'a' | '[' if entity => Some("that is an ontology property's — an attribute has a type, p a key, f a foreign key, u unique, * not null"),
+        'f' | 'u' if !entity => Some("a foreign key and a unique constraint are an entity's — on the data layer; here p is the key and l the title"),
+        _ => None,
+    }
+}
+
 /// One key on one row, applied to the element. Returns what to say, or why nothing changed.
 pub fn apply(e: &mut Element, sel: usize, key: char) -> Result<Option<String>, String> {
     let n = e.properties.len();
     if n == 0 {
         return Err("no rows yet — n adds one".into());
     }
+    if let Some(why) = refuses(e, key) {
+        return Err(why.into());
+    }
     let i = sel.min(n - 1);
     match key {
+        // An entity's primary key may be several attributes, so each is its own switch.
+        'p' if e.kind == ShapeKind::Entity => e.properties[i].primary_key = !e.properties[i].primary_key,
         // One primary key per object type: the mark moves.
         'p' => {
             let was = e.properties[i].primary_key;
@@ -129,6 +158,8 @@ pub fn apply(e: &mut Element, sel: usize, key: char) -> Result<Option<String>, S
             }
             e.properties[i].primary_key = !was;
         }
+        'f' => e.properties[i].foreign_key = !e.properties[i].foreign_key,
+        'u' => e.properties[i].unique = !e.properties[i].unique,
         'l' => {
             let was = e.properties[i].title;
             for p in &mut e.properties {
@@ -188,7 +219,45 @@ pub fn typed(e: &mut Element, sel: usize, what: Typing, text: &str) -> Result<us
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ontology::ShapeKind;
+
+    #[test]
+    fn an_entity_s_rows_are_attributes_with_keys_and_an_object_type_s_are_not() {
+        let mut doc = Document::default();
+        let id = doc.add(ShapeKind::Entity, "order_line", 0.0, 0.0);
+        let e = doc.element_mut(id).unwrap();
+        assert!(e.takes_rows());
+        assert_eq!(e.rows_word(), "attributes");
+        for name in ["order_id", "line_no", "product_id", "sku"] {
+            let at = e.properties.len();
+            typed(e, at, Typing::New, name).unwrap();
+        }
+        // A composite key: the mark does not move, each attribute is its own switch.
+        apply(e, 0, 'p').unwrap();
+        apply(e, 1, 'p').unwrap();
+        assert!(e.properties[0].primary_key && e.properties[1].primary_key);
+        apply(e, 0, 'f').unwrap();
+        apply(e, 2, 'f').unwrap();
+        apply(e, 3, 'u').unwrap();
+        apply(e, 2, '*').unwrap();
+        assert!(e.properties[0].row(30).starts_with("⚿ order_id") && e.properties[0].row(30).ends_with(" string fk"), "a key that is also foreign: {:?}", e.properties[0].row(30));
+        assert!(e.properties[2].row(30).starts_with("⇢ product_id*"), "{:?}", e.properties[2].row(30));
+        assert!(e.properties[3].row(30).ends_with(" string uq"), "{:?}", e.properties[3].row(30));
+        assert_eq!(e.properties[2].mark(true), "FK ", "letters on paper");
+        // The ontology's keys are not an attribute's, and say so.
+        for key in ['l', 's'] {
+            assert!(apply(e, 0, key).unwrap_err().contains("ontology property"), "{key}");
+        }
+        assert!(!e.properties.iter().any(|p| p.title || p.shared), "and nothing was marked");
+        let json = serde_json::to_string(&doc).unwrap();
+        assert!(json.contains("\"foreign_key\":true") && json.contains("\"unique\":true"), "{json}");
+        assert_eq!(serde_json::from_str::<Document>(&json).unwrap(), doc);
+        // And an object type has no foreign keys.
+        let o = doc.add(ShapeKind::ObjectType, "Order", 0.0, 20.0);
+        let e = doc.element_mut(o).unwrap();
+        typed(e, 0, Typing::New, "id").unwrap();
+        assert!(apply(e, 0, 'f').unwrap_err().contains("entity"));
+        assert!(!serde_json::to_string(&e.properties[0]).unwrap().contains("foreign_key"), "a plain row writes nothing new");
+    }
 
     #[test]
     fn renaming_a_marked_row_keeps_its_mark_and_a_deprecated_one_is_red() {

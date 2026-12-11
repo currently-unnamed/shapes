@@ -1,4 +1,4 @@
-//! The ontology, emitted — `vim-shapes --ontology` — and a diagram, checked — `--check`.
+//! The ontology, emitted — `shapes --ontology` — and a diagram, checked — `--check`.
 //!
 //! ## Why this is walked and not written
 //!
@@ -29,7 +29,7 @@ pub fn spec() -> Value {
                 let mut m = Map::new();
                 m.insert("name".into(), json!(l.name()));
                 m.insert("tagline".into(), json!(l.tagline()));
-                m.insert("storey".into(), json!(l.storey()));
+                m.insert("lines".into(), json!(l.lines()));
                 Value::Object(m)
             })
             .collect(),
@@ -49,6 +49,21 @@ pub fn spec() -> Value {
             })
             .collect(),
     );
+    // What may refer to what across layers, and what the reference says — the other half
+    // of the grammar. A line joins two things on one layer; this is everything else.
+    let mut references = Map::new();
+    for s in ShapeKind::ALL {
+        let mut targets = Map::new();
+        for d in ShapeKind::ALL {
+            if let Ok(verb) = super::refers(s, d) {
+                targets.insert(d.slug().into(), json!(verb));
+            }
+        }
+        if !targets.is_empty() {
+            references.insert(s.slug().into(), Value::Object(targets));
+        }
+    }
+    top.insert("references".into(), Value::Object(references));
     top.insert("rules".into(), RULES.iter().map(|r| json!(r)).collect());
     top.insert(
         "idioms".into(),
@@ -57,6 +72,20 @@ pub fn spec() -> Value {
             .map(|i| {
                 let mut m = Map::new();
                 m.insert("name".into(), json!(i.name));
+                m.insert("layer".into(), json!(i.view.name()));
+                m.insert("layers".into(), i.layers().iter().map(|l| json!(l.name())).collect());
+                m.insert(
+                    "references".into(),
+                    i.refs
+                        .iter()
+                        .map(|(f, t)| {
+                            let mut r = Map::new();
+                            r.insert("from".into(), json!(f));
+                            r.insert("to".into(), json!(t));
+                            Value::Object(r)
+                        })
+                        .collect(),
+                );
                 m.insert("tagline".into(), json!(i.tagline));
                 m.insert("story".into(), json!(i.story));
                 m.insert(
@@ -111,6 +140,22 @@ fn relation(r: RelationKind) -> Value {
     m.insert("family".into(), json!(r.family().name()));
     m.insert("tagline".into(), json!(r.tagline()));
     m.insert("summary".into(), json!(r.summary()));
+    // What a line of this kind carries beside its ends — a bandwidth, a protocol — in the
+    // order it is read aloud, and whether it is unfinished without one of them.
+    m.insert(
+        "carries".into(),
+        r.facts()
+            .iter()
+            .map(|f| {
+                let mut c = Map::new();
+                c.insert("key".into(), json!(f.key));
+                c.insert("what".into(), json!(f.what));
+                c.insert("example".into(), json!(f.example));
+                c.insert("essential".into(), json!(r.essential().is_some_and(|e| e.key == f.key)));
+                Value::Object(c)
+            })
+            .collect(),
+    );
     // Which sources may take this relation to which targets — the rules, tabulated. A model
     // reads this rather than the prose, and the prose is pinned to it by the tests.
     let mut allowed = Map::new();
@@ -126,6 +171,17 @@ fn relation(r: RelationKind) -> Value {
     }
     m.insert("allowed".into(), Value::Object(allowed));
     Value::Object(m)
+}
+
+/// A diagram's references, checked against the tab's other `layers`: one line for each the
+/// rules refuse or whose target is gone. Empty when they are all good — `--check` prints
+/// it after the diagram's own report.
+pub fn references(doc: &Document, layers: &[&Document]) -> String {
+    let name = |id| doc.element(id).map(|e| e.display()).unwrap_or_else(|| "?".into());
+    doc.referred(layers)
+        .into_iter()
+        .filter_map(|r| r.says.err().map(|why| format!("reference: {} → {} ({}) — {why}\n", name(r.from), r.name.as_deref().unwrap_or("?"), r.to.layer.name())))
+        .collect()
 }
 
 /// A diagram, checked — what `--check` prints. Every refused relation, and every element
@@ -157,7 +213,7 @@ pub fn report(doc: &Document) -> String {
         }
     }
     for w in super::doc::check(doc) {
-        out.push_str(&format!("ontology: {w}\n"));
+        out.push_str(&format!("{}: {w}\n", doc.metadata.view.name()));
     }
     if out.is_empty() {
         out.push_str(&format!(

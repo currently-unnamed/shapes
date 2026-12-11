@@ -79,6 +79,16 @@ pub fn source() -> Source {
     }
 }
 
+/// The palette is one global, and the test runner is many threads: a test that switches it
+/// holds this for as long as it reads colours back, or another test's switch lands between
+/// its draw and its assertion. (It did: with three tests switching, one failed every run.)
+#[cfg(test)]
+pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static THEME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // A test that failed while holding it has already said so; the next one still runs.
+    THEME.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn set_mode(m: Mode, from: Source) {
     MODE.store(if m == Mode::Light { 1 } else { 0 }, Ordering::Relaxed);
     SOURCE.store(
@@ -147,9 +157,9 @@ pub struct Theme {
     pub sand: Color,
     /// The ten named paints, in `Paint::ALL` order.
     pub paints: [[u8; 3]; 10],
-    /// The layers, in `Layer` order: motivation, strategy, business, application, technology,
-    /// implementation, composite, sketch.
-    pub layers: [Color; 9],
+    /// The layers, in `Layer::ALL` order: data, infrastructure, ontology, application,
+    /// business, and the plain shapes.
+    pub layers: [Color; 6],
 }
 
 pub const DARK: Theme = Theme {
@@ -172,14 +182,11 @@ pub const DARK: Theme = Theme {
     sand: Color::Rgb(168, 153, 132),
     paints: crate::ontology::PAINTS_DARK,
     layers: [
-        Color::Rgb(211, 134, 155),
-        Color::Rgb(215, 153, 33),
         Color::Rgb(254, 128, 25),
-        Color::Rgb(131, 165, 152),
         Color::Rgb(142, 192, 124),
-        Color::Rgb(251, 73, 52),
         Color::Rgb(69, 133, 136),
-        Color::Rgb(146, 131, 116),
+        Color::Rgb(235, 219, 178),
+        Color::Rgb(211, 134, 155),
         Color::Rgb(168, 153, 132),
     ],
 };
@@ -204,14 +211,11 @@ pub const LIGHT: Theme = Theme {
     sand: Color::Rgb(124, 111, 100),
     paints: crate::ontology::PAINTS_LIGHT,
     layers: [
-        Color::Rgb(143, 63, 113),
-        Color::Rgb(181, 118, 20),
         Color::Rgb(175, 58, 3),
-        Color::Rgb(66, 123, 88),
         Color::Rgb(121, 116, 14),
-        Color::Rgb(204, 36, 29),
         Color::Rgb(7, 102, 120),
-        Color::Rgb(124, 111, 100),
+        Color::Rgb(60, 56, 54),
+        Color::Rgb(143, 63, 113),
         Color::Rgb(102, 92, 84),
     ],
 };
@@ -260,26 +264,34 @@ pub fn band(ground: Color) -> Color {
     }
 }
 
-/// What a layer looks like. The one place the app paints by *what an element is*: the fills
-/// architects already read the layers in, translated to this palette. Yellow is taken by the
-/// cursor, so business — yellow everywhere else — is orange here, and the eye learns it in a
-/// minute.
+/// What a layer looks like. The one place the app paints by *what an element is*: one accent
+/// a layer, the same wherever the layer appears — its shapes, its bar in the legend, its
+/// row in the palette. Data is orange, infrastructure green, ontology blue, application the
+/// plain ink and business purple — its own colour, where a grey read as one more
+/// neutral beside application; yellow is
+/// the cursor's and red is a refusal's, so no layer has either.
 pub fn layer_color(l: Layer) -> Color {
     t().layers[layer_index(l)]
 }
 
-fn layer_index(l: Layer) -> usize {
-    match l {
-        Layer::Motivation => 0,
-        Layer::Strategy => 1,
-        Layer::Business => 2,
-        Layer::Application => 3,
-        Layer::Technology => 4,
-        Layer::Implementation => 5,
-        Layer::Ontology => 6,
-        Layer::Composite => 7,
-        Layer::Sketch => 8,
+/// A layer's accent as a plain colour on paper (`light`) or on a dark ground — what the clean
+/// picture sets a reference's name in, so the layer a thing refers to shows in the ink at a glance.
+pub fn layer_rgb(l: Layer, light: bool) -> [u8; 3] {
+    match (if light { &LIGHT } else { &DARK }).layers[layer_index(l)] {
+        Color::Rgb(r, g, b) => [r, g, b],
+        _ => [0, 0, 0],
     }
+}
+
+/// A layer's accent in both modes — for a test that draws while another test may be switching
+/// the mode, which is one global: the colour on screen is the layer's in one of them.
+#[cfg(test)]
+pub fn layer_colors(l: Layer) -> [Color; 2] {
+    [DARK.layers[layer_index(l)], LIGHT.layers[layer_index(l)]]
+}
+
+fn layer_index(l: Layer) -> usize {
+    Layer::ALL.iter().position(|x| *x == l).unwrap_or(Layer::ALL.len() - 1)
 }
 
 /// Relative luminance, the way WCAG measures it.
@@ -332,7 +344,7 @@ mod tests {
         for i in 0..10 {
             assert_ne!(DARK.paints[i], LIGHT.paints[i], "paint {i} has a value per mode");
         }
-        for i in 0..9 {
+        for i in 0..DARK.layers.len() {
             assert_ne!(DARK.layers[i], LIGHT.layers[i], "layer {i} has a value per mode");
         }
     }
@@ -359,6 +371,7 @@ mod tests {
 
     #[test]
     fn a_named_paint_is_the_mode_s_value_and_a_hex_is_itself() {
+        let _theme = test_lock();
         set_mode(Mode::Dark, Source::Default);
         assert_eq!(paint(Paint::Aqua), Color::Rgb(131, 165, 152));
         assert_eq!(colour(Colour::Hex([1, 2, 3])), Color::Rgb(1, 2, 3));

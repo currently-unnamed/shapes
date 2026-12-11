@@ -11,19 +11,23 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ontology::{self, Colour, LineStyle, Notation, RelationKind, ShapeKind, View};
+use crate::ontology::{self, Colour, Layer, LineStyle, Notation, RelationKind, ShapeKind, View};
 
 pub type ElementId = u32;
 pub type RelationId = u32;
 
 /// The file format of a whole workspace — every tab, and which one was open.
 ///
+/// 4: layers. A tab holds `layers` — one diagram if it is freeform, five if it is
+///    architecture, one for each layer of the model — and `layer`, the one showing. A
+///    version-3 tab held a single `diagram`; it still opens, as a freeform tab or as the
+///    layer its view named, with the other four empty.
 /// 3: tabs. A file is a workspace of diagrams, the way a draw.io file is a set of pages. A
 ///    version-2 file (one bare diagram) still opens, as a workspace of one tab.
-pub const WORKSPACE_VERSION: u32 = 3;
+pub const WORKSPACE_VERSION: u32 = 4;
 
-/// What a file holds: one diagram per tab, plus the two things that belong to the whole
-/// workspace rather than to any diagram — which tab was open, and whether the grid is shown.
+/// What a file holds: the tabs, plus the two things that belong to the whole workspace
+/// rather than to any diagram — which tab was open, and whether the grid is shown.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Workspace {
     pub version: u32,
@@ -40,21 +44,75 @@ fn yes() -> bool {
     true
 }
 
-/// One tab: a name, and the diagram in it.
+/// One tab: a name, and what is in it.
+///
+/// A tab is one of two things. A *freeform* tab is one diagram, a whiteboard. An
+/// *architecture* tab is one model seen five ways: five diagrams, one for each layer, in
+/// [`View::FIVE`]'s order — and each of them knows which layer it is by its own view. They
+/// are separate diagrams, not one diagram filtered, because the layers do not connect: a
+/// layer has its own shapes, its own lines, its own arrangement on the page, and nothing
+/// drawn on one can be moved, grouped or joined by something on another. What crosses
+/// between them is a reference, and a reference names its layer.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Tab {
     pub name: String,
-    pub diagram: Document,
+    /// One diagram, or the five layers.
+    pub layers: Vec<Document>,
+    /// Which of them is showing.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub layer: usize,
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+impl Tab {
+    /// A fresh tab looking at `view`: a freeform tab if that is what it is, otherwise an
+    /// architecture tab with all five layers empty and that one showing.
+    pub fn new(name: impl Into<String>, view: View) -> Tab {
+        Tab::holding(name, Document::on(view))
+    }
+
+    /// A tab around one diagram — what a file from before tabs had layers holds. A freeform
+    /// diagram is the whole tab; a diagram of a layer becomes that layer, with the other
+    /// four empty beside it.
+    pub fn holding(name: impl Into<String>, diagram: Document) -> Tab {
+        let view = diagram.metadata.view;
+        match View::FIVE.iter().position(|v| *v == view) {
+            None => Tab { name: name.into(), layers: vec![diagram], layer: 0 },
+            Some(at) => {
+                let mut layers: Vec<Document> = View::FIVE.into_iter().map(Document::on).collect();
+                layers[at] = diagram;
+                Tab { name: name.into(), layers, layer: at }
+            }
+        }
+    }
+
+    /// The one-diagram tab of an older file, given its five layers if it is architecture.
+    /// A tab already whole is returned as it is.
+    pub fn settled(mut self) -> Tab {
+        if self.layers.len() == 1 && self.layers[0].metadata.view.is_architecture() {
+            let only = self.layers.remove(0);
+            return Tab::holding(self.name, only);
+        }
+        self
+    }
+
+    /// The diagram that is showing.
+    pub fn current(&self) -> &Document {
+        &self.layers[self.layer.min(self.layers.len() - 1)]
+    }
 }
 
 impl Workspace {
-    /// A workspace of one fresh tab.
+    /// A workspace of one fresh tab — architecture, on the first layer.
     pub fn new() -> Workspace {
         Workspace::single("diagram 1".into(), Document::default())
     }
 
     pub fn single(name: String, diagram: Document) -> Workspace {
-        Workspace { version: WORKSPACE_VERSION, grid: true, current: 0, tabs: vec![Tab { name, diagram }] }
+        Workspace { version: WORKSPACE_VERSION, grid: true, current: 0, tabs: vec![Tab::holding(name, diagram)] }
     }
 }
 
@@ -66,10 +124,17 @@ impl Default for Workspace {
 
 /// The file format. Bumped when a saved file would no longer open the way it was saved.
 ///
+/// 3 (amended): the page's grid is off unless turned on. A file that omitted `grid` (it was on)
+///    now opens with it off; one that said `grid: false` is unchanged. No bump — nothing else
+///    about the file moved.
+/// 3: the five-layer vocabulary. A diagram is one layer — data, infrastructure, ontology,
+///    application or business — or a freeform sketch, and its kinds and relations are that
+///    layer's. A format-2 file still opens: `legacy` rewrites it on the way in, keeping the
+///    picture and dropping the kinds that no longer exist.
 /// 2: the first ontology-typed format — elements have an `ShapeKind`, relations a
 ///    `RelationKind`, and the document a `View`. (1 was a sketch with bare shapes and is not
 ///    read: nothing was ever saved in it outside this repository.)
-pub const CURRENT_VERSION: u32 = 2;
+pub const CURRENT_VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Document {
@@ -87,6 +152,15 @@ pub struct Document {
     pub next_element_id: ElementId,
     #[serde(default)]
     pub next_relation_id: RelationId,
+}
+
+impl Document {
+    /// An empty diagram looking at `view`.
+    pub fn on(view: View) -> Document {
+        let mut doc = Document::default();
+        doc.metadata.view = view;
+        doc
+    }
 }
 
 impl Default for Document {
@@ -122,8 +196,11 @@ pub struct Metadata {
 /// apply to everything on it.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Page {
-    /// The faint dots that mark the canvas. On unless turned off.
-    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    /// The faint marks on the canvas. Off unless turned on: the picture is the diagram, and a
+    /// grid is a tool for placing things, not part of what is drawn. (Format 3 kept it on by
+    /// default and omitted the field when on, so a file that omitted it opens with the grid off
+    /// now; one that turned it off still says so and stays off.)
+    #[serde(default, skip_serializing_if = "is_false")]
     pub grid: bool,
     /// Cells between grid marks across; down is half that, so the marks square up. Zero is
     /// the usual four.
@@ -168,7 +245,7 @@ impl Element {
 impl Default for Page {
     fn default() -> Page {
         Page {
-            grid: true,
+            grid: false,
             grid_size: 0,
             grid_style: GridStyle::Auto,
             grid_color: None,
@@ -213,8 +290,9 @@ fn is_true(b: &bool) -> bool {
     *b
 }
 
-/// One row of an ontology type: a property of an object type or interface, or a parameter of
-/// an action type. Foundry's words, unchanged.
+/// One row of a shape that has rows: a property of an object type or interface, a parameter
+/// of an action type — Foundry's words, unchanged — or an attribute of an entity, which is
+/// the same thing one layer down: a name, a type, and whether it is a key.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Property {
     pub name: String,
@@ -225,9 +303,17 @@ pub struct Property {
     /// Holds many values.
     #[serde(default, skip_serializing_if = "is_false")]
     pub array: bool,
-    /// The property that identifies an object — one per object type.
+    /// The property that identifies an object — one per object type. On an entity, part of
+    /// its primary key, which may be several attributes.
     #[serde(default, skip_serializing_if = "is_false")]
     pub primary_key: bool,
+    /// An entity's attribute that holds another entity's key — the child's end of a
+    /// relationship.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub foreign_key: bool,
+    /// An entity's attribute that no two rows share.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unique: bool,
     /// The property an object is shown by.
     #[serde(default, skip_serializing_if = "is_false")]
     pub title: bool,
@@ -254,6 +340,8 @@ impl Property {
             base_type: BaseType::String,
             array: false,
             primary_key: false,
+            foreign_key: false,
+            unique: false,
             title: false,
             shared: false,
             required: false,
@@ -275,6 +363,11 @@ impl Property {
     /// The row's mark: symbols on the screen, letters on paper, where a sans face has no
     /// glyph for a key.
     pub fn mark(&self, plain: bool) -> &'static str {
+        // A key that is also a foreign key is still marked as the key: that it points
+        // elsewhere is said beside its type.
+        if self.foreign_key && !self.primary_key {
+            return if plain { "FK " } else { "⇢ " };
+        }
         match (plain, self.primary_key, self.title, self.shared, self.status) {
             (false, true, ..) => "⚿ ",
             (false, _, true, ..) => "✎ ",
@@ -297,6 +390,13 @@ impl Property {
         }
         if let Some(v) = &self.value_type {
             ty.push_str(&format!(" ‹{v}›"));
+        }
+        // An entity's constraints, where the mark has no room for them.
+        if self.foreign_key && self.primary_key {
+            ty.push_str(" fk");
+        }
+        if self.unique {
+            ty.push_str(" uq");
         }
         ty
     }
@@ -503,10 +603,10 @@ impl Element {
     /// Rows above the compartment: the kind's tag, the name, and the rule between.
     pub const HEADER: f64 = 3.0;
 
-    /// Whether this kind carries rows at all — an object type's properties, an interface's,
-    /// an action's parameters.
+    /// Whether this kind carries rows at all — an entity's attributes, an object type's
+    /// properties, an interface's, an action's parameters.
     pub fn takes_rows(&self) -> bool {
-        matches!(self.kind, ShapeKind::ObjectType | ShapeKind::Interface | ShapeKind::ActionType)
+        matches!(self.kind, ShapeKind::Entity | ShapeKind::ObjectType | ShapeKind::Interface | ShapeKind::ActionType)
     }
 
     /// Whether a compartment is drawn: the kind takes rows, and there are some.
@@ -514,9 +614,14 @@ impl Element {
         self.takes_rows() && !self.properties.is_empty()
     }
 
-    /// What the rows read: a parameter or a property.
+    /// What the rows read, in the layer's own word: an entity has attributes, an action
+    /// parameters, an object type properties.
     pub fn rows_word(&self) -> &'static str {
-        if self.kind == ShapeKind::ActionType { "parameters" } else { "properties" }
+        match self.kind {
+            ShapeKind::ActionType => "parameters",
+            ShapeKind::Entity => "attributes",
+            _ => "properties",
+        }
     }
 
     /// The box as tall as its rows need: a border, the header, the rows, a border.
@@ -884,7 +989,39 @@ pub struct Element {
     /// on it, and it can still be related to.
     #[serde(default, skip_serializing_if = "is_false")]
     pub locked: bool,
+    /// What this refers to on the tab's other layers — the entity stored in *that*
+    /// database, the service running on *that* node. Never a line: see
+    /// [`ontology::refers`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<Ref>,
 }
+
+/// A reference to an element on another layer of the same tab: which layer, and which
+/// element there. A layer is its own diagram with its own ids, so the id alone would not
+/// say enough.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ref {
+    pub layer: Layer,
+    pub id: ElementId,
+}
+
+/// A reference, looked up: what it is called on the layer it points at, and what the rules
+/// make of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Referred {
+    /// The element that refers.
+    pub from: ElementId,
+    pub to: Ref,
+    /// What the target is called; `None` if it is no longer there.
+    pub name: Option<String>,
+    /// The verb, if the reference is good — "is stored in" — or why it is not.
+    pub says: Result<&'static str, &'static str>,
+}
+
+/// Why a reference whose target has been deleted is marked. Deleting the target does not
+/// reach into another layer to tidy up — that layer has its own undo, and a reference that
+/// vanished silently is worse than one that says it is broken.
+pub const REFERENCE_GONE: &str = "what it referred to is no longer there — R refers it elsewhere, or takes the reference away";
 
 fn one() -> u8 {
     1
@@ -986,7 +1123,7 @@ impl Element {
     /// nothing; a colour takes the ground's value.
     pub fn fill_on(&self, light: bool) -> Option<[u8; 3]> {
         match self.fill {
-            Fill::Auto => self.kind.layer().pastel(),
+            Fill::Auto => self.kind.pastel(),
             Fill::None => None,
             Fill::Colour(c) => Some(c.on(light)),
         }
@@ -1230,6 +1367,16 @@ pub struct Relation {
     /// half way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elbow: Option<i64>,
+    /// What the line carries beside its ends — a bandwidth, a protocol — by the key its
+    /// kind declares ([`RelationKind::facts`]). Sorted, so a file is the same bytes every
+    /// time it is written.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub facts: std::collections::BTreeMap<String, String>,
+    /// Places the line is made to pass through, tail to head — its bends. With none the
+    /// line takes its route's own path; with some it runs straight from each to the next,
+    /// so a line can be led round a shape, or two lines between the same pair spread apart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bends: Vec<(f64, f64)>,
 }
 
 impl Relation {
@@ -1298,6 +1445,36 @@ impl Relation {
         }
     }
 
+    /// What the line carries, read aloud in its kind's order: `HTTPS GET /orders`. Only the
+    /// facts the kind declares — one left over from a kind it used to be says nothing here.
+    pub fn facts_said(&self) -> Option<String> {
+        let said: Vec<&str> = self.kind.facts().iter().filter_map(|f| self.facts.get(f.key)).map(String::as_str).collect();
+        if said.is_empty() { None } else { Some(said.join(" ")) }
+    }
+
+    /// What is written at a node of the line: its label there — and at the centre, where
+    /// there is no label, what the line carries. A link with a bandwidth and no name is
+    /// labelled by its bandwidth, because that is what it is.
+    pub fn caption(&self, node: Node) -> Option<String> {
+        match (self.label_at(node), node) {
+            (Some(l), _) => Some(l.to_string()),
+            (None, Node::Centre) => self.facts_said(),
+            (None, _) => None,
+        }
+    }
+
+    /// Set what the line carries under `key`; an empty value takes it away.
+    pub fn set_fact(&mut self, key: &str, value: &str) {
+        match value.trim() {
+            "" => {
+                self.facts.remove(key);
+            }
+            v => {
+                self.facts.insert(key.to_string(), v.to_string());
+            }
+        }
+    }
+
     pub fn set_label_at(&mut self, node: Node, text: &str) {
         let v = if text.trim().is_empty() { None } else { Some(text.trim().to_string()) };
         match node {
@@ -1358,6 +1535,29 @@ impl Document {
                 _ => None,
             }
         });
+        // A line with bends goes where it is led, from each to the next. An orthogonal one
+        // stays at right angles while it does: each leg is one corner — across, then up or
+        // down, or the other way about, whichever way the line leaves its first shape — so
+        // dragging a bend moves two legs and leaves every angle square. Any other line runs
+        // straight from bend to bend.
+        if !r.bends.is_empty() {
+            let through: Vec<(f64, f64)> = std::iter::once(p1).chain(r.bends.iter().copied()).chain(std::iter::once(p2)).collect();
+            if r.notation().route != ontology::Route::Orthogonal {
+                return Some(through);
+            }
+            let across = across_first.flatten().unwrap_or((through[1].0 - p1.0).abs() >= (through[1].1 - p1.1).abs() * 2.0);
+            let mut out = vec![p1];
+            for leg in through.windows(2) {
+                let (a, b) = (leg[0], leg[1]);
+                let corner = if across { (b.0, a.1) } else { (a.0, b.1) };
+                // Two points in line need no corner between them.
+                if corner != a && corner != b {
+                    out.push(corner);
+                }
+                out.push(b);
+            }
+            return Some(out);
+        }
         Some(crate::shapes::route_from(p1, p2, r.notation().route, r.elbow, across_first.flatten()))
     }
 
@@ -1389,8 +1589,82 @@ impl Document {
             stroke: 1,
             layer,
             locked: false,
+            refs: Vec::new(),
         });
         id
+    }
+
+    /// Put a bend in a relation at `at`, in its place along the line: between whichever two
+    /// of its points — its ends and the bends it has — `at` lies nearest to the leg of.
+    /// Returns the new bend's index.
+    pub fn add_bend(&mut self, rel: RelationId, at: (f64, f64)) -> Option<usize> {
+        let r = self.relation(rel)?;
+        let (p1, p2) = self.end_points(r)?;
+        let pts: Vec<(f64, f64)> = std::iter::once(p1).chain(r.bends.iter().copied()).chain(std::iter::once(p2)).collect();
+        // How far `at` is from a leg, in what the eye sees: a cell is twice as tall as wide.
+        let off = |a: (f64, f64), b: (f64, f64)| {
+            let (ax, ay, bx, by, px, py) = (a.0, a.1 * 2.0, b.0, b.1 * 2.0, at.0, at.1 * 2.0);
+            let (dx, dy) = (bx - ax, by - ay);
+            let len2 = dx * dx + dy * dy;
+            let t = if len2 < f64::EPSILON { 0.0 } else { (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0) };
+            ((px - ax - dx * t).powi(2) + (py - ay - dy * t).powi(2)).sqrt()
+        };
+        let leg = (0..pts.len() - 1).min_by(|i, j| off(pts[*i], pts[*i + 1]).partial_cmp(&off(pts[*j], pts[*j + 1])).unwrap_or(std::cmp::Ordering::Equal))?;
+        self.relation_mut(rel)?.bends.insert(leg, at);
+        Some(leg)
+    }
+
+    /// Carry the bends of every relation whose two ends both moved by `(dx, dy)` along with
+    /// them. A bend is a place on the page, so a line whose whole length moves has to take
+    /// its bends with it; one with an end left behind keeps them, and stretches.
+    pub fn shift_bends(&mut self, moved: &[ElementId], dx: f64, dy: f64) {
+        for r in self.relations.iter_mut().filter(|r| moved.contains(&r.from) && moved.contains(&r.to)) {
+            for b in &mut r.bends {
+                *b = (b.0 + dx, b.1 + dy);
+            }
+        }
+    }
+
+    /// Make `from` refer to `to`, or stop it if it already does. Returns whether it now
+    /// refers. Like `connect`, this never asks the rules: a reference they refuse is kept
+    /// and marked.
+    pub fn toggle_ref(&mut self, from: ElementId, to: Ref) -> bool {
+        let Some(e) = self.element_mut(from) else { return false };
+        match e.refs.iter().position(|r| *r == to) {
+            Some(at) => {
+                e.refs.remove(at);
+                false
+            }
+            None => {
+                e.refs.push(to);
+                true
+            }
+        }
+    }
+
+    /// Every reference made on this diagram, looked up among the tab's `layers` and judged.
+    /// This is the only place a reference is checked: the chips on the canvas, `:lint`, the
+    /// header's count and `--check` all read it.
+    pub fn referred(&self, layers: &[&Document]) -> Vec<Referred> {
+        let mut out = Vec::new();
+        for e in self.elements_in_order() {
+            for to in &e.refs {
+                let target = layers
+                    .iter()
+                    .find(|d| d.metadata.view == View::of(to.layer))
+                    .and_then(|d| d.element(to.id));
+                out.push(Referred {
+                    from: e.id,
+                    to: *to,
+                    name: target.map(|t| t.display()),
+                    says: match target {
+                        Some(t) => ontology::refers(e.kind, t.kind),
+                        None => Err(REFERENCE_GONE),
+                    },
+                });
+            }
+        }
+        out
     }
 
     pub fn element(&self, id: ElementId) -> Option<&Element> {
@@ -1431,7 +1705,7 @@ impl Document {
         }
         let id = self.alloc_relation_id();
         let layer = self.metadata.layer;
-        self.relations.push(Relation { id, kind, from, to, label: None, tail_label: None, head_label: None, style: None, from_port: None, to_port: None, layer, locked: false, offsets: [(0.0, 0.0); 3], text: TextStyle::default(), label_at: None, elbow: None });
+        self.relations.push(Relation { id, kind, from, to, label: None, tail_label: None, head_label: None, style: None, from_port: None, to_port: None, layer, locked: false, offsets: [(0.0, 0.0); 3], text: TextStyle::default(), label_at: None, elbow: None, facts: Default::default(), bends: Vec::new() });
         Ok(id)
     }
 
@@ -1469,13 +1743,15 @@ impl Document {
     /// each element's edge faces the other. The one place this is decided.
     pub fn end_points(&self, r: &Relation) -> Option<((f64, f64), (f64, f64))> {
         let (a, b) = (self.element(r.from)?, self.element(r.to)?);
+        // An end with no port leaves its shape toward wherever the line goes next: the
+        // other shape — or, on a line with bends, the first bend it meets.
         let p1 = match r.from_port {
             Some(p) => a.handles()[(p as usize).min(7)],
-            None => crate::shapes::edge_point(a.x, a.y, a.w, a.h, b.center()),
+            None => crate::shapes::edge_point(a.x, a.y, a.w, a.h, r.bends.first().copied().unwrap_or_else(|| b.center())),
         };
         let p2 = match r.to_port {
             Some(p) => b.handles()[(p as usize).min(7)],
-            None => crate::shapes::edge_point(b.x, b.y, b.w, b.h, a.center()),
+            None => crate::shapes::edge_point(b.x, b.y, b.w, b.h, r.bends.last().copied().unwrap_or_else(|| a.center())),
         };
         Some((p1, p2))
     }
@@ -1672,21 +1948,21 @@ mod tests {
     #[test]
     fn document_round_trips_through_json() {
         let mut doc = Document::default();
-        let a = doc.add(ApplicationComponent, "CRM", 1.0, 2.0);
-        let d = doc.add(DataObject, "customers", 20.0, 2.0);
-        doc.connect(RelationKind::Access, a, d).unwrap();
+        let a = doc.add(Service, "CRM", 1.0, 2.0);
+        let d = doc.add(ExternalSystem, "billing", 20.0, 2.0);
+        doc.connect(RelationKind::Request, a, d).unwrap();
         doc.metadata.view = View::Application;
 
         let json = serde_json::to_string(&doc).expect("serialize");
         let restored: Document = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(restored, doc);
-        assert!(json.contains("\"application_component\""), "kinds are written by name: {json}");
+        assert!(json.contains("\"external_system\""), "kinds are written by name: {json}");
     }
 
     #[test]
     fn a_default_text_style_stays_out_of_the_file_and_a_set_one_round_trips() {
         let mut doc = Document::default();
-        let a = doc.add(BusinessActor, "Customer", 0.0, 0.0);
+        let a = doc.add(Task, "Approve", 0.0, 0.0);
         let json = serde_json::to_string(&doc).unwrap();
         assert!(!json.contains("\"text\""), "nothing to say, nothing written: {json}");
         let e = doc.element_mut(a).unwrap();
@@ -1704,15 +1980,15 @@ mod tests {
             { "id": 0, "kind": "node", "x": 0.0, "y": 0.0, "w": 4.0, "h": 4.0 } ] }"#;
         let doc: Document = serde_json::from_str(old).expect("deserialize");
         assert_eq!(doc.elements[0].label, "");
-        assert_eq!(doc.metadata.view, View::Free);
+        assert_eq!(doc.metadata.view, View::Data);
     }
 
     #[test]
     fn removing_an_element_removes_the_relations_that_touched_it() {
         let mut doc = Document::default();
-        let a = doc.add(BusinessProcess, "", 0.0, 0.0);
-        let b = doc.add(BusinessService, "", 10.0, 0.0);
-        doc.connect(RelationKind::Realization, a, b).unwrap();
+        let a = doc.add(Task, "", 0.0, 0.0);
+        let b = doc.add(Task, "", 10.0, 0.0);
+        doc.connect(RelationKind::Sequence, a, b).unwrap();
         doc.remove_element(a);
         assert_eq!(doc.elements.len(), 1);
         assert!(doc.relations.is_empty(), "no line to nowhere survives");
@@ -1721,22 +1997,22 @@ mod tests {
     #[test]
     fn a_relation_to_itself_is_refused() {
         let mut doc = Document::default();
-        let a = doc.add(BusinessProcess, "", 0.0, 0.0);
-        assert!(doc.connect(RelationKind::Flow, a, a).is_err());
+        let a = doc.add(Task, "", 0.0, 0.0);
+        assert!(doc.connect(RelationKind::Sequence, a, a).is_err());
     }
 
     #[test]
     fn lint_names_the_relation_the_rules_refuse_and_why() {
         let mut doc = Document::default();
-        let p = doc.add(BusinessProcess, "", 0.0, 0.0);
+        let p = doc.add(Task, "", 0.0, 0.0);
         let n = doc.add(Node, "", 30.0, 0.0);
-        let bad = doc.connect(RelationKind::Composition, p, n).unwrap();
-        let ok = doc.connect(RelationKind::Association, p, n).unwrap();
+        let bad = doc.connect(RelationKind::Sequence, p, n).unwrap();
+        let ok = doc.connect(RelationKind::Link, p, n).unwrap();
         let problems = doc.lint();
         assert_eq!(problems.len(), 1);
         assert_eq!(problems[0].relation, bad);
         assert!(!problems.iter().any(|p| p.relation == ok));
-        assert!(problems[0].why.contains("same layer"), "{}", problems[0].why);
+        assert!(problems[0].why.contains("layers do not connect"), "{}", problems[0].why);
     }
 
     #[test]
@@ -1830,8 +2106,8 @@ mod tests {
     fn a_grouping_holds_what_is_drawn_inside_it_by_position() {
         let mut doc = Document::default();
         let g = doc.add(Grouping, "crm", 0.0, 0.0);
-        let inside = doc.add(ApplicationComponent, "", 2.0, 2.0);
-        let outside = doc.add(ApplicationComponent, "", 100.0, 2.0);
+        let inside = doc.add(Service, "", 2.0, 2.0);
+        let outside = doc.add(Service, "", 100.0, 2.0);
         assert_eq!(doc.members(g), vec![inside]);
         doc.element_mut(outside).unwrap().x = 4.0;
         assert_eq!(doc.members(g).len(), 2, "moving in is joining");
@@ -1859,11 +2135,11 @@ mod tests {
     #[test]
     fn incident_lists_outgoing_before_incoming_in_a_stable_order() {
         let mut doc = Document::default();
-        let a = doc.add(BusinessActor, "", 0.0, 0.0);
-        let r = doc.add(BusinessRole, "", 20.0, 0.0);
-        let l = doc.add(Location, "", 0.0, 20.0);
-        let inc = doc.connect(RelationKind::Aggregation, l, a).unwrap();
-        let out = doc.connect(RelationKind::Assignment, a, r).unwrap();
+        let a = doc.add(Task, "", 0.0, 0.0);
+        let r = doc.add(Decision, "", 20.0, 0.0);
+        let l = doc.add(Event, "", 0.0, 20.0);
+        let inc = doc.connect(RelationKind::Trigger, l, a).unwrap();
+        let out = doc.connect(RelationKind::Sequence, a, r).unwrap();
         assert_eq!(doc.incident(a), vec![out, inc]);
         assert_eq!(doc.other_end(inc, a), Some(l));
     }

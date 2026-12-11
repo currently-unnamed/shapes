@@ -547,7 +547,37 @@ fn end_glyph(end: End, dir: (i64, i64)) -> Option<char> {
             (false, _, true) => '⋎',
             (false, _, false) => '⋏',
         },
+        End::ExactlyOne | End::ZeroOrOne | End::OneOrMany | End::ZeroOrMany => unreachable!("a compound end is drawn as its two marks"),
     })
+}
+
+/// A crow's-foot end's second mark, one cell back along the line from the first: a bar
+/// crossing the line, or a ring on it. Mid-line, so a bar is a cross rather than a tee.
+fn behind_glyph(mark: End, dir: (i64, i64)) -> char {
+    match mark {
+        End::Circle => '○',
+        _ if dir.0.abs() >= dir.1.abs() => '┼',
+        _ => '╪',
+    }
+}
+
+/// Draw one end of a relation: its glyph at the tip — and, for a crow's-foot end, its
+/// second mark in the cell behind, toward where the line comes from.
+fn draw_end(g: &mut Grid, end: End, tip: (i64, i64), dir: (i64, i64), colour: Color) {
+    let (at_tip, behind) = match end.compound() {
+        Some((a, b)) => (a, Some(b)),
+        None => (end, None),
+    };
+    if let Some(ch) = end_glyph(at_tip, dir) {
+        g.fixed(tip.0, tip.1, ch, colour);
+    }
+    if let Some(mark) = behind {
+        // One cell back along the dominant axis — the way the last stretch of line runs.
+        let step = if dir.0.abs() >= dir.1.abs() { (dir.0.signum(), 0) } else { (0, dir.1.signum()) };
+        if step != (0, 0) {
+            g.fixed(tip.0 - step.0, tip.1 - step.1, behind_glyph(mark, dir), colour);
+        }
+    }
 }
 
 /// Draw the whole scene in line art into `buf`. Grid dots, the ground and every label are
@@ -578,13 +608,9 @@ pub fn paint(scene: &Scene, area: Rect, buf: &mut Buffer) {
         if cells.len() >= 2 {
             let last = cells.len() - 1;
             let head_dir = (cells[last].0 - cells[last - 1].0, cells[last].1 - cells[last - 1].1);
-            if let Some(ch) = end_glyph(n.head, head_dir) {
-                g.fixed(cells[last].0, cells[last].1, ch, colour);
-            }
+            draw_end(&mut g, n.head, cells[last], head_dir, colour);
             let tail_dir = (cells[0].0 - cells[1].0, cells[0].1 - cells[1].1);
-            if let Some(ch) = end_glyph(n.tail, tail_dir) {
-                g.fixed(cells[0].0, cells[0].1, ch, colour);
-            }
+            draw_end(&mut g, n.tail, cells[0], tail_dir, colour);
         }
     }
     // The relation in hand.

@@ -18,10 +18,10 @@ fn fade(c: Color, t: f32) -> Color {
 
 const LOGO: [&str; 5] = [
     "╭────────╮        ╭────────╮",
-    "│ actor  │ ─────▷ │ service │",
+    "│  api   │ ─────▷ │ service │",
     "╰────────╯        ╰───┬────╯",
     "                 ╭────┴─────╮",
-    "                 │component │",
+    "                 │  topic   │",
 ];
 
 impl Widget for Splash {
@@ -55,7 +55,7 @@ impl Widget for Splash {
             Line::styled("", bg),
             Line::from(vec![
                 Span::styled(":", Style::new().fg(theme::t().grid).bg(theme::t().inverse)),
-                Span::styled("vim-shapes", Style::new().fg(theme::t().green).bg(theme::t().inverse).bold()),
+                Span::styled("shapes", Style::new().fg(theme::t().green).bg(theme::t().inverse).bold()),
                 Span::styled(concat!("  v", env!("CARGO_PKG_VERSION")), Style::new().fg(theme::t().dim).bg(theme::t().inverse)),
             ]),
             rule(),
@@ -90,8 +90,8 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(70, 20)).unwrap();
         term.draw(|f| f.render_widget(Splash, f.area())).unwrap();
         let text: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
-        assert!(text.contains("actor") && text.contains("component"));
-        assert!(text.contains(":vim-shapes"));
+        assert!(text.contains("api") && text.contains("topic"));
+        assert!(text.contains(":shapes"));
         assert!(text.contains("press any key to continue"));
         assert!(!text.contains("driven like vim"), "no tagline on the title screen");
     }

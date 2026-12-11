@@ -9,7 +9,7 @@
 //! is valid; `Enter` on the last thing does too.
 
 use super::{chrome, theme};
-use crate::ontology::{Shape, View};
+use crate::ontology::{Layer, Shape, View};
 use crate::shapes::{self, CurvePrimitive};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::prelude::*;
@@ -71,10 +71,12 @@ pub struct State {
     pub entries: Vec<Entry>,
     pub sel: usize,
     pub error: Option<String>,
+    /// Where each kind's picture was last drawn — written by the draw, read by a click.
+    pub drawn: std::cell::RefCell<Vec<(Rect, usize)>>,
 }
 
 /// The two kinds, in the order they are drawn.
-pub const KINDS: [View; 2] = [View::Freeform, View::Free];
+pub const KINDS: [View; 2] = View::KINDS;
 
 impl State {
     pub fn new() -> State {
@@ -89,6 +91,7 @@ impl State {
             entries: Vec::new(),
             sel: 0,
             error: None,
+            drawn: Default::default(),
         };
         s.read_dir();
         s
@@ -177,6 +180,20 @@ impl State {
                 _ => Some("pick a file to open".into()),
             },
         }
+    }
+
+    /// A click at a screen cell. On one of the two kinds it picks that kind — and a double
+    /// click is the form's submit, exactly as `^enter` is: with a name it makes the
+    /// diagram, without one it says a name is needed.
+    pub fn click(&mut self, col: u16, row: u16, double: bool) -> Outcome {
+        let hit = self.drawn.borrow().iter().find(|(r, _)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom()).map(|(_, i)| *i);
+        let Some(kind) = hit else { return Outcome::Nothing };
+        self.error = None;
+        self.choice = Choice::New;
+        self.side = Side::Right;
+        self.new_focus = NewFocus::Kind;
+        self.kind = kind;
+        if double { self.confirm() } else { Outcome::Nothing }
     }
 
     fn confirm(&mut self) -> Outcome {
@@ -310,7 +327,7 @@ pub struct Dialog<'a> {
 impl Widget for Dialog<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let s = self.state;
-        let inner = chrome::panel(buf, area, "vim-shapes — a new diagram, or an old one", theme::t().aqua);
+        let inner = chrome::panel(buf, area, "shapes — a new diagram, or an old one", theme::t().aqua);
         let hint = match (s.side, s.choice) {
             (Side::Left, _) => " j/k choose   tab or enter → the right side   ^enter confirm   esc: an unnamed diagram",
             (Side::Right, Choice::New) => " type the name   tab → the kind   h/l pick   enter or ^enter confirm   esc",
@@ -378,16 +395,20 @@ impl Dialog<'_> {
         }
         let pic_w = (area.width / KINDS.len() as u16).saturating_sub(3).min(30);
         buf.set_stringn(area.x, pics_y - 1, format!("{}kind", chrome::marker(on_kind)), area.width as usize, Style::new().fg(theme::t().dim));
+        let mut drawn = s.drawn.borrow_mut();
+        drawn.clear();
         for (i, view) in KINDS.iter().enumerate() {
             let x = area.x + 1 + i as u16 * (pic_w + 3);
             let rect = Rect { x, y: pics_y, width: pic_w, height: pic_h };
+            // The picture and the caption under it: either is the kind.
+            drawn.push((Rect { height: pic_h + 1, ..rect }, i));
             let chosen = s.kind == i;
             let accent = match (chosen, on_kind) {
                 (true, true) => theme::t().green,
                 (true, false) => theme::t().aqua,
                 _ => theme::t().dim,
             };
-            let caption = format!("{}{}", chrome::marker(chosen), view.badge());
+            let caption = format!("{}{}", chrome::marker(chosen), view.kind());
             buf.set_stringn(x, rect.bottom(), &caption, pic_w as usize, Style::new().fg(accent).bold());
             picture(*view, chosen).render(Rect { height: pic_h - 1, ..rect }, buf);
             if chosen {
@@ -448,7 +469,7 @@ fn fit(s: &str, room: usize) -> String {
 }
 
 /// The kind, as a small braille picture: a box and a circle joined by a line for freeform;
-/// three stacked boxes, each in its layer's colour, for architecture.
+/// five bars, each in its layer's colour and none of them joined, for architecture.
 fn picture(view: View, chosen: bool) -> impl Widget {
     let dim = move |c: Color| if chosen { c } else { theme::t().dim };
     Canvas::default()
@@ -479,12 +500,10 @@ fn picture(view: View, chosen: bool) -> impl Widget {
                     ctx.draw(&CLine { x1: 10.0, y1: flip(3.0), x2: 17.0, y2: flip(5.2), color: dim(theme::t().sand) });
                 }
                 _ => {
-                    draw(ctx, Shape::RoundedRectangle, 2.0, 0.3, 24.0, 2.0, dim(theme::t().orange));
-                    draw(ctx, Shape::Rectangle, 2.0, 3.0, 24.0, 2.0, dim(theme::t().aqua));
-                    draw(ctx, Shape::Rectangle, 2.0, 5.7, 24.0, 2.0, dim(theme::t().green));
-                    for x in [8.0, 20.0] {
-                        ctx.draw(&CLine { x1: x, y1: flip(2.3), x2: x, y2: flip(3.0), color: dim(theme::t().structure) });
-                        ctx.draw(&CLine { x1: x, y1: flip(5.0), x2: x, y2: flip(5.7), color: dim(theme::t().structure) });
+                    // Business on top and data at the bottom, the way a stack is read — and
+                    // no line between any two of them, because the layers do not connect.
+                    for (i, layer) in Layer::FIVE.iter().rev().enumerate() {
+                        draw(ctx, Shape::Rectangle, 2.0, 0.2 + i as f64 * 1.56, 24.0, 1.2, dim(theme::layer_color(*layer)));
                     }
                 }
             }
@@ -506,7 +525,7 @@ mod tests {
     /// One directory per test: two tests sharing one would race each other's cleanup.
     fn tmpdir(tag: &str) -> PathBuf {
         let mut d = std::env::temp_dir();
-        d.push(format!("vim-shapes-start-{tag}-{}", std::process::id()));
+        d.push(format!("shapes-start-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(d.join("sub")).unwrap();
         std::fs::write(d.join("a.json"), "{}").unwrap();
         std::fs::write(d.join("notes.txt"), "").unwrap();
@@ -539,10 +558,11 @@ mod tests {
         }
         press(&mut s, KeyCode::Enter);
         assert_eq!(s.new_focus, NewFocus::Kind);
+        assert_eq!(KINDS[s.kind], View::Data, "architecture is the one already picked");
         press(&mut s, KeyCode::Char('l'));
-        assert_eq!(KINDS[s.kind], View::Free, "freeform → architecture");
+        assert_eq!(KINDS[s.kind], View::Freeform, "architecture → freeform");
         let out = press(&mut s, KeyCode::Enter);
-        assert_eq!(out, Outcome::New { path: d.join("flow.json"), view: View::Free });
+        assert_eq!(out, Outcome::New { path: d.join("flow.json"), view: View::Freeform });
         // A name that is already a file is refused, with a way out.
         s.name = "a.json".into();
         assert_eq!(ctrl_enter(&mut s), Outcome::Nothing);

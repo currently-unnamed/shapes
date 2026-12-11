@@ -6,7 +6,7 @@
 //! back the way you came.
 //!
 //! The prose pages are authored below; the layer, element and relation pages are generated
-//! from the ontology, so `:help component` can never describe a kind the app does not have —
+//! from the ontology, so `:help service` can never describe a kind the app does not have —
 //! and a test asserts every `|link|` resolves to a real tag.
 
 use super::{chrome, excmd, theme};
@@ -294,19 +294,20 @@ fn build_pages() -> Vec<Page> {
     let mut pages = vec![
         page(
             "help.txt",
-            "*help.txt*  vim-shapes — architecture diagrams, driven like vim\n\
+            "*help.txt*  shapes — architecture diagrams, driven like vim\n\
              \n\
              # contents\n\
              \n\
              |intro|        what this is, in a page\n\
              |moving|       getting around the diagram\n\
              |relations|    drawing a line that means something\n\
+             |references|   what a shape on one layer has to do with one on another\n\
              |editing|      labels, moving, sizing, undo, picking\n\
-             |layers|       the ontology: the kinds of shapes, by layer\n\
+             |layers|       the five layers, and the kinds of shapes on each\n\
              |relation-kinds| the ways two elements join, by family\n\
-             |views|        what sort of diagram this is\n\
-             |tabs|         several diagrams in one file\n\
-             |stack|        layers: show, hide, lock, and the drawing order\n\
+             |views|        which layer a diagram is looking at\n\
+             |tabs|         several diagrams in one file, and the layers of each\n\
+             |stack|        drawing layers: show, hide, lock, and the drawing order\n\
              |idioms|       worked shapes to start from\n\
              |rules|        the lessons, in words\n\
              |files|        saving, opening, exporting\n\
@@ -316,8 +317,8 @@ fn build_pages() -> Vec<Page> {
              |commands|     every : command\n\
              \n\
              Press ? anywhere for the command menu — every key, and whether it works\n\
-             where you are standing. :help <topic> jumps to a page; :help component\n\
-             describes a kind, :help serving a relation.\n\
+             where you are standing. :help <topic> jumps to a page; :help service\n\
+             describes a kind, :help request a relation.\n\
              \n\
              The diagram is drawn in LINE ART by default — box drawing, arc corners,\n\
              diagonals — which a screenshare can follow; :ink braille draws it in dots\n\
@@ -334,9 +335,12 @@ fn build_pages() -> Vec<Page> {
             "*intro*  what this is\n\
              \n\
              A diagram here is a MODEL, not a picture. Every box is a kind of thing — an\n\
-             actor, a process, a component, a node — and every line is a kind of\n\
-             relationship. The kinds come from the |layers| of enterprise architecture, and\n\
-             which line may join which boxes is written down once, in the |rules|.\n\
+             entity, a node, a service, a process — and every line is a kind of\n\
+             relationship. An enterprise is looked at five ways, the five |layers|: data,\n\
+             infrastructure, ontology, application, business. Each has a handful of kinds\n\
+             and its own kind of line, and which line may join which boxes is written\n\
+             down once, in the |rules|. The layers never connect: a line joins two things\n\
+             on one layer.\n\
              \n\
              The app never refuses a line. It DRAWS what you ask, marks what the rules\n\
              refuse, and :lint lists it. A diagram is a sketch before it is a model.\n\
@@ -348,7 +352,7 @@ fn build_pages() -> Vec<Page> {
              freeform or architecture, drawn as pictures, h/l to pick; open walks the\n\
              working directory like any open dialog, enter into a folder, h up, enter on\n\
              a file. ^enter confirms from anywhere once everything is valid; esc goes on\n\
-             with an unnamed diagram. vim-shapes <file> skips all of it.\n\
+             with an unnamed diagram. shapes <file> skips all of it.\n\
              \n\
              # the first minute\n\
              \n\
@@ -357,11 +361,14 @@ fn build_pages() -> Vec<Page> {
              >  type a label    then esc — t types text again later\n\
              >  o               a NEW shape off this one, already related: pick its kind,\n\
              >                  then (architecture) the kind of relation, then type its label\n\
+             >  gl              the next layer of the tab — the legend, bottom right, says which\n\
+             >  R               what this shape refers to on the other layers\n\
              >  :w out.json     save\n\
              \n\
              Two existing shapes are joined by hand: enter takes hold of a relation,\n\
              hjkl carries it to the other shape, enter drops it and the picker asks\n\
-             which kind.\n\
+             which kind. :idiom stack stamps a small model on all five layers to look\n\
+             round in.\n\
              \n\
              See |moving|, |relations|, |editing|. Press ? for the keys that work here.\n"
                 .to_string(),
@@ -370,8 +377,9 @@ fn build_pages() -> Vec<Page> {
             "moving",
             "*moving*  getting around\n\
              \n\
-             There is no free cursor. The cursor is always ON an element, and hjkl hops\n\
-             to the nearest element in that direction — a count hops further: 3l.\n\
+             There is no free cursor. The cursor is ON an element, and hjkl hops to the\n\
+             nearest element in that direction — a count hops further: 3l. (A click on\n\
+             the empty canvas takes it off everything; any key puts it back.)\n\
              \n\
              >  h j k l     the nearest element that way\n\
              >  gg G        the first / last element, reading top to bottom\n\
@@ -385,7 +393,44 @@ fn build_pages() -> Vec<Page> {
              >  zv          pan freely: hjkl move the view, esc comes back — the cursor stays\n\
              \n\
              The view follows the cursor, moving as little as it can. A diagram is very\n\
-             often bigger than the terminal, and that is fine.\n"
+             often bigger than the terminal, and that is fine.\n\
+             \n\
+             # the mouse\n\
+             \n\
+             The keyboard does everything; the mouse does what a hand on one expects.\n\
+             \n\
+             >  click          stand on the shape or the line under the pointer (^o goes\n\
+             >                 back); on the legend, turn to the layer clicked; on the\n\
+             >                 empty canvas, take the cursor off everything — every shape\n\
+             >                 is its own colour again, and the next key brings it back\n\
+             >  hover          a shape under the pointer wears an arrow off each side\n\
+             >  click an arrow a NEW shape that way, already related — as o does\n\
+             >  drag an arrow  a line in hand, following the pointer: let go on another\n\
+             >                 shape to join the two (the picker asks which kind)\n\
+             >  double click   type the shape's label, as t does\n\
+             >  drag a shape   move it, and whatever is drawn inside it\n\
+             >  drag a corner  resize it: the corner follows the pointer, and the\n\
+             >                 opposite corner stays where it is\n\
+             >  drag a line    bend it — see |relations|: a right-angled line's middle\n\
+             >                 leg slides across; anywhere else a bend is made and\n\
+             >                 follows the pointer; a bend already there is moved\n\
+             >  right click    on a shape or a line, a MENU of what can be done to it —\n\
+             >                 properties, label, a connected shape, what it refers to,\n\
+             >                 copy, delete — each with the key that does the same; on\n\
+             >                 the empty canvas, add a shape THERE, as a does\n\
+             >  drag the canvas  move the view: press on the empty canvas and pull, and\n\
+             >                 the diagram comes with the pointer\n\
+             >  the wheel      pan the view\n\
+             \n\
+             While a label is being typed, a click anywhere off that shape finishes it,\n\
+             as esc does — so a shape just added can be left unnamed by clicking away.\n\
+             In the palette the wheel moves through the list, a click picks a row and a\n\
+             double click adds it. In the start dialog a click picks the kind of\n\
+             diagram and a double click submits the form. A whole drag is one undo step.\n\
+             \n\
+             The app asks the terminal for the mouse, so this is the same inside tmux\n\
+             as out of it. The price is the terminal's own: to select text with the\n\
+             mouse, hold shift (option, in some terminals) while dragging.\n"
                 .to_string(),
         ),
         page(
@@ -396,11 +441,11 @@ fn build_pages() -> Vec<Page> {
              hjkl carries it to another element — the line follows, dashed; enter drops\n\
              it. Esc lets go.\n\
              \n\
-             Dropping opens the PICKER: every relation kind, the ones the rules allow\n\
-             between these two elements first and lit, the rest dimmed with the reason.\n\
-             Both halves are grouped by family — structural, dependency, dynamic,\n\
-             ontology schema, action rules, other — so from an object type the schema\n\
-             is on top and the architecture's families sit together below. The first\n\
+             Dropping opens the PICKER: the ones the rules allow between these two\n\
+             elements first and lit, the rest dimmed with the reason.\n\
+             It lists the lines of the layer the diagram is looking at — relationships\n\
+             on the data layer, networking on the infrastructure — and the plain |link|;\n\
+             another layer's lines mean nothing here and are not on the menu. The first\n\
              lit row is the most specific line the rules permit, so enter twice draws\n\
              the best line. A dimmed row can still be chosen: the relation is drawn,\n\
              marked ⚠, and listed by :lint. See |relation-kinds|.\n\
@@ -413,7 +458,7 @@ fn build_pages() -> Vec<Page> {
              \n\
              o on a shape OPENS a new shape off it, already related: the palette asks\n\
              which kind of shape (the ones that can take a specific relation from here\n\
-             lit, the rest dimmed — they can still be associated), then on an\n\
+             lit, the rest dimmed — they can still be plainly linked), then on an\n\
              architecture tab the picker asks which kind of relation, and then you are\n\
              typing the new shape's label. On a freeform tab there is no picker: the\n\
              two are joined by a plain |link|, and you type the label at once.\n\
@@ -422,7 +467,7 @@ fn build_pages() -> Vec<Page> {
              relation and a kind together — implements → Interface, calls → Function —\n\
              grouped by family. A relation is suggested when it can reach only a few\n\
              kinds from here, because that is what makes it say something; one that\n\
-             reaches a dozen (serving, triggering) is still there, through the kinds\n\
+             reaches a whole layer (a network link) is still there, through the kinds\n\
              below and the picker. Enter on a suggested line draws it outright, no\n\
              picker. Every kind of shape is still listed underneath, and typing\n\
              searches both — a relation's name finds its lines.\n\
@@ -440,7 +485,7 @@ fn build_pages() -> Vec<Page> {
              >  t            label this node\n\
              >  enter or r   change its kind\n\
              >  x            remove it\n\
-             >  c            the sheet: its kind, look, three labels, ports, reverse\n\
+             >  c            its properties: its kind, look, three labels, ports, reverse\n\
              >  gd           go to the element at this end (from the centre: the far end)\n\
              >  esc          back to the element\n\
              \n\
@@ -449,15 +494,68 @@ fn build_pages() -> Vec<Page> {
              c on any relation opens its configuration: its kind, then its look — the\n\
              line solid, dashed or dotted; its width, 1, 2 or 3 dots; either end\n\
              nothing, an arrow, an open arrow, a triangle, a diamond, a hollow diamond,\n\
-             a dot, or an entity-relationship crow's foot, bar or ring; and its colour\n\
-             from the |palette| — then its three labels. h/l cycle each. A kind gives\n\
+             a dot, or an entity-relationship end; and its colour from the |palette| —\n\
+             then its three labels. h/l cycle each. A kind gives\n\
              the look its default, and a setting made here becomes the relation's own;\n\
              changing the kind puts it back to the kind's. The rules judge a relation\n\
              by its kind, never by its look.\n\
              \n\
+             # the shape of a line, and its bends\n\
+             \n\
+             On a relation, s turns its ROUTE: straight, then orthogonal — right-angled,\n\
+             three legs with two elbows — then curved, and round again. (It is the\n\
+             route field of its properties.)\n\
+             \n\
+             b BENDS it: a break is put in the line where the cursor is on it, and is\n\
+             in hand.\n\
+             \n\
+             >  h j k l      drag the bend a cell; H J K L four\n\
+             >  b            another bend, half way on to the next point\n\
+             >  tab          the next bend (shift: the one before)\n\
+             >  x            take this bend out\n\
+             >  0            straighten: take them all out\n\
+             >  esc          done — the line stays as it now runs\n\
+             \n\
+             A line is led through its bends, tail to head. A right-angled line stays\n\
+             right-angled while it is: each stretch between two bends is one corner, so\n\
+             moving a bend moves two legs and every angle stays square. Any other line\n\
+             runs straight from bend to bend. A line's bends are marked on it — rings,\n\
+             and the one in hand solid — while the cursor is on the line.\n\
+             \n\
+             With the mouse it is a drag, as in a desktop tool: press on a line and\n\
+             pull. On the middle leg of a right-angled line with no bends, the leg\n\
+             slides across and nothing else changes; anywhere else on any line, a bend\n\
+             is made where it was pressed and follows the pointer; on a bend, that bend\n\
+             moves. Bends move with a line when both its shapes move together, turn\n\
+             round when it is reversed, and are dropped by :layout, which puts\n\
+             everything somewhere new.\n\
+             \n\
+             # cardinality\n\
+             \n\
+             On the data layer a relationship's ENDS are its cardinality, in crow's-foot\n\
+             notation, and there is no other field for it. Each end is two marks: the one\n\
+             nearest the entity says how many at most — a bar for one, a crow's foot for\n\
+             many — and the one behind it how few — a bar for one, a ring for none.\n\
+             \n\
+             >  exactly-one    two bars                 zero-or-one    a ring and a bar\n\
+             >  one-or-many    a bar and a crow's foot  zero-or-many   a ring and a crow's foot\n\
+             \n\
+             A relationship runs from the parent to the child and starts as exactly one\n\
+             parent to zero or many children; c, then tail or head, changes an end.\n\
+             \n\
+             # what a line carries\n\
+             \n\
+             Some lines carry something a look cannot say: a network link its BANDWIDTH,\n\
+             a route its protocol and port, a request its protocol, method and path. They\n\
+             are fields on the relation's sheet (c), straight after its labels, and each\n\
+             kind's page lists its own. A line with no label of its own is labelled by\n\
+             what it carries — a link reads \"10 Gbps\" — and :lint asks for a network\n\
+             link's bandwidth, because how much can pass is what that layer is for.\n\
+             \n\
              The kinds are described in |relation-kinds|. The one lesson worth knowing\n\
-             first: the layer above never touches a component directly — it uses a\n\
-             |business-service| or |app-service|, which the component |realization|s.\n"
+             first: a line never crosses layers. A |service| is not joined to the\n\
+             |entity| it reads or the |node| it runs on — those live on other layers,\n\
+             and the picker says so. It REFERS to them: see |references|, and |rules|.\n"
                 .to_string(),
         ),
         page(
@@ -469,8 +567,9 @@ fn build_pages() -> Vec<Page> {
              >  gp  gu       up to the grouping this is inside; dissolve the one you are on\n\
              >  t            type the label — text (esc or enter when done)\n\
              >  T            move the label: hjkl drag it anywhere, HJKL four, 0 back, esc\n\
-             >  P            the property browser, on an object type's rows (see |ontology-kind|)\n\
-             >  c            the sheet: every property, in three tabs, docked on the right\n\
+             >  P            the rows of an entity (its attributes) or an object type\n\
+             >               (its properties) — see |entity| and |ontology-kind|\n\
+             >  c            its properties: a small dialog beside it, in three tabs\n\
              >  H J K L      move the element a cell; a count moves it further\n\
              >  ^H ^J ^K ^L  shift+ctrl: move it four cells at a time; relations follow\n\
              >  - = _ +      narrower / wider / shorter / taller\n\
@@ -480,7 +579,8 @@ fn build_pages() -> Vec<Page> {
              >  y  p         copy the element; paste it beside the cursor\n\
              >  u  ^r        undo, redo — every edit is one step\n\
              \n\
-             A |grouping| or |location| moves with everything drawn inside it. What is\n\
+             A box around things — a |schema|, a |network|, a |system|, a |role|, an\n\
+             |object_type_group|, a plain |grouping| — moves with everything drawn inside it. What is\n\
              inside is decided by position, so dragging an element into a box is how it\n\
              joins — there is nothing to join and nothing stored. In visual mode g wraps\n\
              what you picked in one and opens the line to name it; gp goes up to the\n\
@@ -492,14 +592,13 @@ fn build_pages() -> Vec<Page> {
              linked shape comes from o, the corners ^y ^u ^b ^n, or i then a side. The\n\
              ? menu says so where you stand, and :debug names the kind of terminal.\n\
              \n\
-             # the sheet\n\
+             # properties\n\
              \n\
-             c opens the SHEET, docked down the right: the properties of whatever the\n\
-             cursor is on, in three tabs — STYLE, TEXT, ARRANGE — and it follows the\n\
-             cursor while it is up. c gives it the keyboard; esc hands the keyboard back\n\
-             to the diagram and leaves the sheet up, so you walk the graph with hjkl and\n\
-             watch it retarget; c re-enters; q closes. The tab and the field you were on\n\
-             are kept across shapes that have them, so tuning six links is l, l, l.\n\
+             c opens the PROPERTIES of whatever the cursor is on: a small dialog right\n\
+             beside it, with three tabs — STYLE, TEXT, ARRANGE — a name and a value a\n\
+             row. Its last line says what sort of value the field under the cursor\n\
+             takes. It is got rid of as easily as it was got: esc, or a click anywhere\n\
+             off it. A right-click on a shape or a line has Properties on its menu.\n\
              \n\
              >  j/k          the next field       tab / shift-tab    the next tab\n\
              >  i            type into the field (esc or enter leaves it)\n\
@@ -507,9 +606,11 @@ fn build_pages() -> Vec<Page> {
              >  H/L          step a number by ten, stopping at its limit\n\
              >  t            the label\n\
              >  enter        run an action, or step into the field\n\
-             >  esc          keyboard back to the diagram     q     close\n\
+             >  esc  q       close it\n\
+             >  click        a tab turns to it; a field stands on it; a double click\n\
+             >               steps into it; the wheel moves through the fields\n\
              \n\
-             A shape's sheet: style — LOOK (eight fill-and-line pairs: paper, grey,\n\
+             A shape's: style — LOOK (eight fill-and-line pairs: paper, grey,\n\
              blue, green, orange, yellow, red, purple), FILL (auto for the layer's own\n\
              pastel in the exports, none, or a colour), OUTLINE on or off, COLOUR of the\n\
              line (the |palette|'s ten or any hex, blank for the layer's own), LINE\n\
@@ -531,12 +632,12 @@ fn build_pages() -> Vec<Page> {
              port at each end, REVERSE, which\n\
              swaps the ends for a line drawn the wrong way round, and the same drawing\n\
              order, layer and lock. Each field left is one undo step, and the diagram\n\
-             changes at once. On a narrow terminal the sheet floats, while it has the keys.\n\
+             changes at once.\n\
              \n\
-             # the diagram's own sheet\n\
+             # the diagram's own properties\n\
              \n\
-             :diagram (or c on an empty diagram) puts the sheet on the DIAGRAM itself and\n\
-             holds it there until esc. Style — ROUNDED (every box gets corners), SKETCH\n\
+             :diagram (or c on an empty diagram) opens the dialog on the DIAGRAM itself,\n\
+             in the middle of the screen. Style — ROUNDED (every box gets corners), SKETCH\n\
              (every outline drawn by an unsteady hand, the same way every frame), SHADOW\n\
              (a shade under each shape, in the exports), and two grounds: BACKGROUND and\n\
              GRID COLOUR. Text — the title and the |views| kind. Arrange — the grid on or\n\
@@ -587,7 +688,7 @@ fn build_pages() -> Vec<Page> {
              follows its moved end), - = and _ + STRETCH it narrower / wider and\n\
              shorter / taller — places and sizes scale together, as a desktop group\n\
              does dragged by a corner — y copies it with the relations among it, and dd\n\
-             deletes it — d asks, and a second d is the yes. c opens the sheet on the\n\
+             deletes it — d asks, and a second d is the yes. c opens the properties of the\n\
              SET: only what the shapes share, MIXED where they differ, and a value set\n\
              there is set on all of them at once, in one undo step. Its arrange tab\n\
              ends with the set's own actions: ALIGN left / centre / right / top /\n\
@@ -598,11 +699,15 @@ fn build_pages() -> Vec<Page> {
         ),
         page(
             "stack",
-            "*stack*  layers, and the drawing order\n\
+            "*stack*  drawing layers, and the drawing order\n\
              \n\
-             Every shape and relation sits on a LAYER, and the layers are a stack: the\n\
-             back one is drawn first. Most diagram tools have layers and show none of\n\
-             them — just \"to front\" and \"to back\". Here :layers opens a BROWSER, the\n\
+             Not the five |layers| of the architecture — those are what a diagram is\n\
+             ABOUT, and :view turns between them. These are what one diagram is DRAWN\n\
+             on.\n\
+             \n\
+             Every shape and relation sits on a drawing layer, and they are a stack: the\n\
+             back one is drawn first. Most diagram tools have them and show none of\n\
+             them — just \"to front\" and \"to back\". Here :stack opens a BROWSER, the\n\
              way a picture editor has one: the stack top first, each layer shown or\n\
              hidden, unlocked or locked, with what sits on it counted, the one new things\n\
              go on marked ▸, and the cursor's layer marked ←.\n\
@@ -619,11 +724,11 @@ fn build_pages() -> Vec<Page> {
              to a hidden shape is hidden with it. A locked layer's shapes and relations\n\
              stay where and as they are: moving, reshaping, relabelling and deleting are\n\
              refused, with the reason. A single shape or relation can be locked too, on\n\
-             the sheet's arrange tab.\n\
+             the properties dialog's arrange tab.\n\
              \n\
              # the drawing order\n\
              \n\
-             Within a layer things are drawn in document order, and the sheet's arrange\n\
+             Within a layer things are drawn in document order, and the properties dialog's arrange\n\
              tab moves one about: to front, to back, bring forward, send backward — each\n\
              one enter, each one undo step. The same tab shows which layer a thing is on,\n\
              cycled with h/l, and its lock. A shape's has snap to grid as well.\n\
@@ -636,14 +741,37 @@ fn build_pages() -> Vec<Page> {
             "tabs",
             "*tabs*  several diagrams in one file\n\
              \n\
-             Each tab is a diagram of its own, with its own cursor, view and undo. The file\n\
-             holds them all, the way a draw.io file holds pages. The header lists them,\n\
-             numbered; the one you are on is the solid block.\n\
+             The file holds every tab, the way a draw.io file holds pages. The header\n\
+             lists them, numbered; the one you are on is the solid block.\n\
              \n\
-             A tab is one of two kinds, chosen when it is made:\n\
+             A tab is one of two kinds, chosen when it is made — and it stays that kind:\n\
              \n\
+             >  architecture   a model in five layers; the first offered, so enter makes one\n\
              >  freeform       plain shapes, like a whiteboard — no ontology, nothing refused\n\
-             >  architecture   the enterprise ontology; :kind narrows it to one view\n\
+             \n\
+             # the five layers of an architecture tab\n\
+             \n\
+             An architecture tab is one model seen five ways: data, infrastructure,\n\
+             ontology, application, business. Each layer is a diagram of its own, with\n\
+             its own shapes, its own lines, its own cursor, view and undo.\n\
+             \n\
+             The LEGEND, bottom right of the diagram, is the key to them: a stack of the\n\
+             five, business on top and data at the bottom, each a bar of its own colour\n\
+             — which is what the colours on the diagram mean. The layer on screen is at\n\
+             full strength, marked ▸ ◂; the number beside a layer is how many shapes are\n\
+             drawn on it. Folded, it is one chip naming the layer on screen.\n\
+             \n\
+             >  gl  gL               the next / previous layer; 3gl is the third\n\
+             >  :view <layer>        turn to it by name, or a prefix: :view infra\n\
+             >  :view                which layer this is\n\
+             >  gk  (:legend)        fold the legend to its chip, or open it again\n\
+             >  click a bar          turn to that layer; click the title, or the chip, to fold\n\
+             \n\
+             The palette offers the layer's own kinds and the picker its own lines; see\n\
+             |layers|. Nothing drawn on one layer can be joined to, grouped with or moved\n\
+             by anything on another — what crosses between them is a reference; see\n\
+             |references|. The count beside ⚠ in the header is the whole tab's, and :lint\n\
+             turns to whichever layer has something the rules refuse.\n\
              \n\
              >  ^t                   a new tab — asks which kind, then opens the line to name it\n\
              >  :tabnew <kind> [name] the same, in one line\n\
@@ -673,7 +801,7 @@ fn build_pages() -> Vec<Page> {
              >  :render out.png            20 px per em, the first monospace font found\n\
              >  :render out.png 32         bigger type, a bigger picture\n\
              >  :render out.png 20 <font>  a font file of your own\n\
-             >  vim-shapes --render <file> <out.png> [--tab N] [--px 20] [--font <path>]\n\
+             >  shapes --render <file> <out.png> [--tab N] [--px 20] [--font <path>]\n\
              \n\
              Most monospace fonts have no braille, so a small stack of fonts is tried per\n\
              glyph — the terminal's own fallback rule — and the symbol fonts on the machine\n\
@@ -716,30 +844,33 @@ fn build_pages() -> Vec<Page> {
              >  V                 preview: the tab as a PNG, opened at once\n\
              \n\
              The file holds every tab (see |tabs|). It is JSON, pretty-printed, and names kinds by their slug —\n\
-             \"kind\": \"business_process\" — so it diffs and can be edited by hand. A file\n\
+             \"kind\": \"object_type\" — so it diffs and can be edited by hand. A file\n\
              that names an element that is not there is refused whole rather than opened\n\
              half-broken.\n\
              \n\
              Unsaved work is a COMPARISON against what was last saved, not a flag: undo\n\
              back to the saved state and the diagram is clean again.\n\
              \n\
-             >  vim-shapes --check <file>    lint a file and exit\n\
-             >  vim-shapes --ontology        the whole ontology, as JSON\n"
+             >  shapes --check <file>    lint a file and exit\n\
+             >  shapes --ontology        the whole ontology, as JSON\n"
                 .to_string(),
         ),
     ];
 
     // layers
     let mut t = String::from("*layers*  the ontology: the kinds of shapes\n\n");
-    t.push_str("Every element lives on one layer and is one of three sorts of thing: ACTIVE\n\
-                structure (something that acts), BEHAVIOUR (something that happens), or\n\
-                PASSIVE structure (something acted upon). The layer says where; the sort\n\
-                says what for; and the |rules| turn on the pairing.\n\
+    t.push_str("An architecture diagram is looked at five ways, and each way is a layer: what\n\
+                is stored, what it runs on, what it means, what the software does, and what\n\
+                the organisation does. Each layer has a handful of kinds and its own kind\n\
+                of line, and the layers never connect — a line joins two things on one\n\
+                layer. What a thing on one layer has to do with a thing on another is a\n\
+                reference. See |rules|.\n\
                 \n\
-                The last layer, |sketch|, is plain shapes: a box, a circle, a cylinder, a\n\
-                note. They mean whatever their label says, the rules leave them alone, and\n\
-                they are offered in every view — for the parts of a picture the ontology\n\
-                has no word for.\n\n");
+                The last, |sketch|, is plain shapes: a box, a circle, a cylinder, a note.\n\
+                They mean whatever their label says and the rules leave them alone. They\n\
+                are what a freeform diagram is made of; on a layer of the architecture\n\
+                only the note and the caption are offered, so that what is drawn there is\n\
+                a model.\n\n");
     for l in Layer::ALL {
         let _ = writeln!(t, "# |{}|  — {}", l.name(), l.tagline());
         for k in ShapeKind::ALL.iter().filter(|k| k.layer() == l) {
@@ -751,9 +882,11 @@ fn build_pages() -> Vec<Page> {
 
     for l in Layer::ALL {
         let mut t = format!("*{}*  {}\n\n", l.name(), l.tagline());
-        if let Some(s) = l.storey() {
-            let _ = writeln!(t, "Storey {s} of the core stack: realized by the layer below, serving the layer above.\n");
+        for line in chrome::wrap(l.lines(), 76) {
+            t.push_str(&line);
+            t.push('\n');
         }
+        t.push('\n');
         t.push_str("# kinds\n\n");
         for k in ShapeKind::ALL.iter().filter(|k| k.layer() == l) {
             let _ = writeln!(t, "|{:<22}| {:<10} {}", k.slug(), k.category().name().split(' ').next().unwrap_or(""), k.tagline());
@@ -772,7 +905,7 @@ fn build_pages() -> Vec<Page> {
         }
         t.push_str("\n# relations it can start\n\n");
         for r in RelationKind::ALL {
-            if r == RelationKind::Association {
+            if r == RelationKind::Link {
                 continue;
             }
             let targets: Vec<&str> = ShapeKind::ALL.iter().filter(|d| ontology::allowed(r, k, **d).is_ok()).map(|d| d.slug()).collect();
@@ -782,7 +915,7 @@ fn build_pages() -> Vec<Page> {
         }
         t.push_str("\n# relations it can receive\n\n");
         for r in RelationKind::ALL {
-            if r == RelationKind::Association {
+            if r == RelationKind::Link {
                 continue;
             }
             let sources: Vec<&str> = ShapeKind::ALL.iter().filter(|s| ontology::allowed(r, **s, k).is_ok()).map(|s| s.slug()).collect();
@@ -790,7 +923,22 @@ fn build_pages() -> Vec<Page> {
                 let _ = writeln!(t, "|{}| ← {}", r.name(), sources.join(", "));
             }
         }
-        t.push_str("\n|association| joins anything to anything, and says the least.\n");
+        t.push_str("\nA plain |link| joins anything to anything, and says nothing.\n");
+        // Across the layers: what it may refer to, and what may refer to it.
+        let to: Vec<String> = ShapeKind::ALL.iter().filter_map(|d| ontology::refers(k, *d).ok().map(|verb| format!("{verb} |{}|", d.slug()))).collect();
+        let by: Vec<String> = ShapeKind::ALL.iter().filter(|s| ontology::refers(**s, k).is_ok()).map(|s| format!("|{}|", s.slug())).collect();
+        if !to.is_empty() || !by.is_empty() {
+            t.push_str("\n# on the other layers — see |references|\n\n");
+            for line in &to {
+                let _ = writeln!(t, "⇢ {line}");
+            }
+            if !by.is_empty() {
+                for l in chrome::wrap(&format!("referred to by {}", by.join(", ")), 76) {
+                    t.push_str(&l);
+                    t.push('\n');
+                }
+            }
+        }
         pages.push(page(k.slug(), t));
     }
 
@@ -821,7 +969,14 @@ fn build_pages() -> Vec<Page> {
             n.tail.describe(),
             n.head.describe()
         );
-        if !matches!(r, RelationKind::Association | RelationKind::Link) {
+        if !r.facts().is_empty() {
+            t.push_str("# what it carries — fields on its sheet (c), after its labels\n\n");
+            for f in r.facts() {
+                let _ = writeln!(t, ">  {:<10} {} — {}", f.key, f.what, f.example);
+            }
+            t.push('\n');
+        }
+        if r != RelationKind::Link {
             let from: Vec<&str> = ShapeKind::ALL
                 .iter()
                 .filter(|s| ShapeKind::ALL.iter().any(|d| ontology::allowed(r, **s, *d).is_ok()))
@@ -832,7 +987,7 @@ fn build_pages() -> Vec<Page> {
                 t.push_str(&l);
                 t.push('\n');
             }
-            t.push_str("\nEach kind's own page says exactly what it may reach — :help component.\n");
+            t.push_str("\nEach kind's own page says exactly what it may reach — :help service.\n");
         }
         pages.push(page(r.name(), t));
     }
@@ -851,14 +1006,17 @@ fn build_pages() -> Vec<Page> {
     pages.push(page("palette", t));
 
     // views
-    let mut t = String::from("*views*  what sort of diagram this is\n\n\
-        :kind <view> says what the diagram is about, and the palette then offers only\n\
-        the layers that belong. Free — the default — offers everything.\n\n");
+    let mut t = String::from("*views*  which layer a diagram is looking at\n\n\
+        :view <layer> turns an architecture tab to another of its five layers (gl and\n\
+        gL step through them), and the palette then offers only that layer's kinds.\n\
+        Freeform is the other sort of tab: plain shapes and plain links, for\n\
+        brainstorming. See |tabs|.\n\n");
     for v in View::ALL {
         let _ = writeln!(t, "*view-{}*  {}", v.name(), v.tagline());
         let _ = writeln!(t, "    layers: {}\n", v.layers().iter().map(|l| l.name()).collect::<Vec<_>>().join(", "));
     }
-    t.push_str(":lint lists any element outside the view — listed, never refused.\n");
+    t.push_str(":add <kind> still adds a kind of another layer when asked by name, and :lint\n\
+                lists it as outside the view — listed, never refused.\n");
     pages.push(page("views", t));
 
     // idioms
@@ -877,6 +1035,9 @@ fn build_pages() -> Vec<Page> {
         }
         for (k, f, to) in i.relations {
             let _ = writeln!(t, ">  {f} |{}| {to}", k.name());
+        }
+        for (f, to) in i.refs {
+            let _ = writeln!(t, ">  {f} ⇢ {to}");
         }
         t.push('\n');
     }
@@ -898,20 +1059,72 @@ fn build_pages() -> Vec<Page> {
     let mut t = String::from("*commands*  every : command\n\n\
         Bare keys are grammar — moving, relating, editing — and ? lists them where you\n\
         stand. Everything else is a : command, tab-completed, with the argument completed\n\
-        too: :add completes kinds, :kind completes views, :o completes paths.\n\n");
+        too: :add completes kinds, :view completes layers, :o completes paths.\n\n");
     for c in excmd::COMMANDS {
         let aliases = if c.aliases.is_empty() { String::new() } else { format!(" ({})", c.aliases.iter().map(|a| format!(":{a}")).collect::<Vec<_>>().join(" ")) };
         let _ = writeln!(t, ">  :{:<9} {}{}", c.name, c.what, aliases);
     }
     t.push_str("\nA ! after :q or :o discards unsaved work without asking.\n");
+    // references: the grammar is generated, like the rules it sits beside
+    let mut r = String::from("*references*  what a shape on one layer has to do with one on another\n\n\
+        The layers of an architecture tab never connect: a line joins two things on one\n\
+        layer, in that layer's own terms. What a thing on one layer has to do with a\n\
+        thing on another is a REFERENCE. Two entities are joined by a relationship,\n\
+        and both refer to the one database they are stored in; two services call each\n\
+        other, and both refer to the node they run on. That is what makes the five\n\
+        layers one model rather than five pictures.\n\
+        \n\
+        A reference is not drawn as a line — the thing it points at is on another\n\
+        layer, and not on screen. It is written under the shape that makes it: ⇢ and\n\
+        the name of what it refers to, in that layer's colour.\n\
+        \n\
+        >  R  (:refer)   the reference picker, on the cursor's shape: everything on the\n\
+        >                other layers, what this may refer to first and lit, with what\n\
+        >                the reference says; the rest dimmed, with the reason\n\
+        >    j/k         pick                enter   refer to it, or stop referring\n\
+        >    g           go there            esc     close\n\
+        >  gr            follow this shape's reference to its layer; 2gr the second\n\
+        >  gR            back to where the last one was followed from\n\
+        \n\
+        The picker's last lines are the other direction, which is never stored and\n\
+        always asked: what REFERS TO this. Stand on a database and press R to see\n\
+        every entity stored in it and every service that uses it.\n\
+        \n\
+        References point at what a thing rests on, never back, and like the |rules|\n\
+        they are advisory: one the table refuses is kept, written in red, counted in\n\
+        the header and listed by :lint, with the reason. So is one whose target has\n\
+        since been deleted — deleting a database does not reach into the data layer to\n\
+        tidy up; the entities that referred to it say so, and undo on the\n\
+        infrastructure layer mends it.\n\
+        \n\
+        # what may refer to what\n\n");
+    for src in ShapeKind::ALL {
+        let mut by_verb: Vec<(&str, Vec<&str>)> = Vec::new();
+        for dst in ShapeKind::ALL {
+            if let Ok(verb) = ontology::refers(src, dst) {
+                match by_verb.iter_mut().find(|(v, _)| *v == verb) {
+                    Some((_, to)) => to.push(dst.slug()),
+                    None => by_verb.push((verb, vec![dst.slug()])),
+                }
+            }
+        }
+        for (verb, to) in by_verb {
+            let _ = writeln!(r, "|{:<12}| {:<18} {}", src.slug(), verb, to.iter().map(|s| format!("|{s}|")).collect::<Vec<_>>().join(" "));
+        }
+    }
+    r.push_str("\nNothing on the infrastructure layer refers to anything: it is what the others\n\
+                rest on. :idiom stack stamps a model on all five layers with every one of\n\
+                these in it.\n");
+    pages.push(page("references", r));
+
     pages.push(page(
         "ontology-kind",
         "*ontology-kind*  the ontology layer of the architecture\n\
          \n\
-         The architecture has an ONTOLOGY LAYER: a data platform's ontology, in Palantir\n\
-         Foundry's own words, beside the business it twins and the applications that read\n\
-         it. :kind ontology narrows the palette to that layer with business and application;\n\
-         the free view offers it with everything else. The palette offers:\n\
+         The third of the five layers is the ONTOLOGY: a data platform's ontology, in\n\
+         Palantir Foundry's own words — what the data MEANS, between the data layer that\n\
+         stores it and the applications that use it. :view ontology looks at it. The\n\
+         palette offers:\n\
          \n\
          >  object type       the schema of an entity or event, with its properties\n\
          >  interface         the shape object types share — dashed; implemented, extended\n\
@@ -919,7 +1132,6 @@ fn build_pages() -> Vec<Page> {
          >  function          code an action calls\n\
          >  shared property   one property definition used on many types\n\
          >  value type        a field type with meaning and constraints\n\
-         >  datasource        what backs an object type\n\
          >  object type group a box around the object types it groups\n\
          \n\
          The relations: LINK-TYPE between object types, its ends the cardinality — a bar for\n\
@@ -927,20 +1139,19 @@ fn build_pages() -> Vec<Page> {
          its end labels the API name on each side. IMPLEMENTS (object type → interface,\n\
          dashed, hollow head), EXTENDS (interface → interface), an action's verbs CREATES,\n\
          MODIFIES, DELETES, LINKS, UNLINKS (dotted arrows to the types it touches), CALLS\n\
-         (action → function), USES (a type → a shared property or value type), BACKED-BY\n\
-         (object type → datasource). Between two ontology types the architecture's relations\n\
-         are refused, and the ontology's elsewhere, each with the reason. Where the two meet:\n\
-         an object type REALIZES the business object it is the twin of (a datasource realizes\n\
-         a data object), the application layer ACCESSES object types, and an action or a\n\
-         function SERVES the process that invokes it.\n\
+         (action → function), USES (a type → a shared property or value type). Another\n\
+         layer's lines are refused here, and these elsewhere, each with the reason. What\n\
+         backs an object type is not drawn on this layer at all: it is an |entity| on the\n\
+         data layer, and the object type REFERS to it (R; see |references|).\n\
          \n\
          # properties\n\
          \n\
          An object type is its properties: a box with a header and a compartment of rows —\n\
          a mark, the name, the base type. ⚿ the primary key, ✎ the title, ✱ shared, [] an\n\
          array, ‹Email› a value type, * a required parameter, a red ✗ deprecated. P (or :props)\n\
-         on an object type, an interface or an action type opens the PROPERTY BROWSER,\n\
-         docked above the sheet; the box grows to hold its rows.\n\
+         on an object type, an interface or an action type opens the PROPERTY BROWSER\n\
+         (on an |entity|, the same browser edits its attributes, with keys of its own),\n\
+         docked down the right; the box grows to hold its rows.\n\
          \n\
          >  j/k          the row\n\
          >  n            a new row below — type its name, enter\n\
@@ -953,14 +1164,14 @@ fn build_pages() -> Vec<Page> {
          >  d            delete\n\
          >  esc          back to the diagram\n\
          \n\
-         The sheet adds API NAME, PLURAL, STATUS (experimental draws dashed; deprecated fades\n\
+         The properties dialog adds API NAME, PLURAL, STATUS (experimental draws dashed; deprecated fades\n\
          and wears a red ✗ — an x on paper) and VISIBILITY.\n\
          \n\
          # documentation\n\
          \n\
          :export ontology.md writes the diagram as a reference page — object types with\n\
-         property tables, link types with cardinality, interfaces with implementers,\n\
-         actions with parameters and rules. :export ontology.json writes a plain definition\n\
+         property tables and the entity that backs each, link types with cardinality,\n\
+         interfaces with implementers, actions with parameters and rules. :export ontology.json writes a plain definition\n\
          in the SDK's casing. Draw.io gets UML class cells. :lint and --check add the\n\
          schema's checks: no primary key, two of them, a title that is not a string, an\n\
          unnamed link type, an interface nothing implements, an action with no rule.\n"
@@ -1004,12 +1215,12 @@ mod tests {
     fn help_opens_at_the_contents_and_a_topic_resolves_by_prefix() {
         let mut s = State::new();
         assert_eq!(s.page_name(), "help.txt");
-        assert!(s.goto_topic("compon"));
-        assert_eq!(s.page_name(), "component");
-        assert!(s.goto_topic("Serving"));
-        assert_eq!(s.page_name(), "serving");
+        assert!(s.goto_topic("gatew"));
+        assert_eq!(s.page_name(), "gateway");
+        assert!(s.goto_topic("Publishes"));
+        assert_eq!(s.page_name(), "publishes");
         s.back();
-        assert_eq!(s.page_name(), "component");
+        assert_eq!(s.page_name(), "gateway");
         assert!(!s.goto_topic("no-such-thing"));
     }
 

@@ -56,13 +56,14 @@ impl Section {
             Section::Diagram => &[
                 "adding, arranging and checking are ex-commands: :add opens the palette",
                 "(or :add <kind> skips it), :idiom stamps a worked shape, :layout arranges",
-                "everything by layer or by flow, :kind sets what sort of diagram this is,",
+                "everything by flow or by kind, :view looks at another layer of the tab,",
                 ":lint lists what the rules refuse. :help is the manual. :debug opens a",
                 "panel of the app's state — the mode, the cursor, what the last keys did.",
             ],
             Section::Tab => &[
-                "each tab is a diagram of its own — FREEFORM (plain shapes, a whiteboard)",
-                "or ARCHITECTURE (the ontology, narrowed by :kind). The file holds them",
+                "each tab is one of two kinds — ARCHITECTURE, a model in five layers (data,",
+                "infrastructure, ontology, application, business; gl / gL or :view turn to",
+                "another), or FREEFORM, a whiteboard of plain shapes. The file holds them",
                 "all. :tabnew, :tabrename <name>, :tabclose, :tab N, :tabs.",
             ],
             Section::File => &[
@@ -103,7 +104,10 @@ pub enum Mode {
     Text,
     /// Panning: hjkl move the view, and the cursor stays where it was.
     View,
-    /// The sheet has the keyboard: its fields, not the diagram, take the keys.
+    /// Bending a line: one of its bends is in hand, and hjkl drag it.
+    Bend,
+    /// The properties dialog is up and has the keyboard: its fields, not the diagram, take
+    /// the keys. (It was a docked sheet once, and the name stayed in the code.)
     Sheet,
     /// The manual: a surface of its own, with a reader's keys.
     Manual,
@@ -159,6 +163,13 @@ pub struct Where {
     pub moving_end: bool,
     /// How many tabs there are — `gt` has nothing to cycle through with one.
     pub tabs: usize,
+    /// How many diagrams this tab holds: five layers if it is architecture, one if it is
+    /// freeform — and with one, `gl` has nowhere to go.
+    pub layers: usize,
+    /// How many things on other layers the cursor's shape refers to — `gr` follows one.
+    pub refs: usize,
+    /// A reference has been followed, so there is somewhere for `gR` to go back to.
+    pub trail: bool,
     /// The terminal cannot tell shift+ctrl from ctrl (no kitty keyboard protocol), so on
     /// the diagram ^hjkl are the move, and the linked-shape chords are the corners.
     pub plain_keys: bool,
@@ -301,6 +312,7 @@ pub static COMMANDS: &[Cmd] = &[
             _ if w.mode == Mode::Sheet => "j/k the next field; h/l cycle a choice or step a number",
             _ if w.mode == Mode::Text => "drag the label a cell that way — anywhere, outside the shape too (a count: further)",
             _ if w.mode == Mode::View => "pan the view that way (a count: further)",
+            _ if w.mode == Mode::Bend => "drag this bend a cell that way (a count: further)",
             _ if w.mode == Mode::Reshape && w.held => "drag the handle a cell that way",
             _ if w.mode == Mode::Reshape => "move to the next handle that way",
             _ if w.holding => "carry the relation to the element in that direction",
@@ -312,7 +324,7 @@ pub static COMMANDS: &[Cmd] = &[
               Stroke::code(KeyCode::Left), Stroke::code(KeyCode::Down),
               Stroke::code(KeyCode::Up), Stroke::code(KeyCode::Right)],
         prefix: None,
-        avail: |w| need(w.mode == Mode::View || (matches!(w.mode, Mode::Normal | Mode::Visual | Mode::Reshape | Mode::Sheet | Mode::Text) && w.on.is_some()), EMPTY),
+        avail: |w| need(matches!(w.mode, Mode::View | Mode::Bend) || (matches!(w.mode, Mode::Normal | Mode::Visual | Mode::Reshape | Mode::Sheet | Mode::Text) && w.on.is_some()), EMPTY),
         run: &[],
     },
     Cmd {
@@ -473,7 +485,8 @@ pub static COMMANDS: &[Cmd] = &[
         keys: "tab",
         short: "",
         what: |w| match () {
-            _ if w.mode == Mode::Sheet => "the sheet's next tab — style, text, arrange (shift: back)",
+            _ if w.mode == Mode::Sheet => "the dialog's next tab — style, text, arrange (shift: back)",
+            _ if w.mode == Mode::Bend => "the line's next bend (shift: the one before)",
             _ if w.on_relation() => "the next node of this link — tail, centre, head (shift: back)",
             _ => "step onto this shape's first relation (shift: its last)",
         },
@@ -481,7 +494,7 @@ pub static COMMANDS: &[Cmd] = &[
         on: &[Stroke::code(KeyCode::Tab), Stroke::code(KeyCode::BackTab)],
         prefix: None,
         avail: |w| {
-            if w.mode == Mode::Sheet { return Avail::Yes; }
+            if matches!(w.mode, Mode::Sheet | Mode::Bend) { return Avail::Yes; }
             if !w.normal() { return Avail::No(ONLY_NORMAL); }
             let Some(s) = w.on else { return Avail::No(EMPTY) };
             need(s.relations > 0, "no relations here yet — enter starts one")
@@ -566,6 +579,7 @@ pub static COMMANDS: &[Cmd] = &[
             _ if w.mode == Mode::Sheet => "run this action, or step into this field",
             _ if w.mode == Mode::Text => "leave the label here",
             _ if w.mode == Mode::View => "back to the cursor",
+            _ if w.mode == Mode::Bend => "leave the bend here",
             _ if w.mode == Mode::Reshape && w.moving_end && w.patched => "this handle is taken — pick an open one",
             _ if w.mode == Mode::Reshape && w.moving_end => "place the relation's end at this handle",
             _ if w.mode == Mode::Reshape && w.held => "let go of the handle",
@@ -578,7 +592,7 @@ pub static COMMANDS: &[Cmd] = &[
         section: Section::Relate,
         on: &[Stroke::code(KeyCode::Enter)],
         prefix: None,
-        avail: |w| need(matches!(w.mode, Mode::Text | Mode::View) || (matches!(w.mode, Mode::Normal | Mode::Reshape | Mode::Sheet) && w.on.is_some()), EMPTY),
+        avail: |w| need(matches!(w.mode, Mode::Text | Mode::View | Mode::Bend) || (matches!(w.mode, Mode::Normal | Mode::Reshape | Mode::Sheet) && w.on.is_some()), EMPTY),
         run: &[Stroke::code(KeyCode::Enter)],
     },
     Cmd {
@@ -612,6 +626,7 @@ pub static COMMANDS: &[Cmd] = &[
         short: "remove",
         what: |w| match w.mode {
             Mode::Reshape => "disconnect the relation attached at this handle",
+            Mode::Bend => "take this bend out of the line",
             _ => "remove this relation",
         },
         section: Section::Relate,
@@ -619,9 +634,33 @@ pub static COMMANDS: &[Cmd] = &[
         prefix: None,
         avail: |w| match w.mode {
             Mode::Reshape => need(w.patched && !w.held && !w.moving_end, "nothing is attached at this handle"),
+            Mode::Bend => Avail::Yes,
             _ => need(w.normal() && w.on_relation() && !w.holding, ON_RELATION),
         },
         run: &[Stroke::k('x')],
+    },
+    Cmd {
+        keys: "b",
+        short: "bend",
+        what: |w| match w.mode {
+            Mode::Bend => "another bend, half way to the next point — then hjkl drag it",
+            _ => "bend this line: a break where the cursor is on it — hjkl drag it, b adds another, tab the next, x takes one out, 0 straightens, esc done",
+        },
+        section: Section::Relate,
+        on: &[Stroke::k('b')],
+        prefix: None,
+        avail: |w| need(w.mode == Mode::Bend || (w.normal() && w.on_relation() && !w.holding), ON_RELATION),
+        run: &[Stroke::k('b')],
+    },
+    Cmd {
+        keys: "s",
+        short: "",
+        what: |_| "the shape of this line: straight, then orthogonal — right-angled, with elbows — then curved, and round again",
+        section: Section::Relate,
+        on: &[Stroke::k('s')],
+        prefix: None,
+        avail: |w| need(w.normal() && w.on_relation() && !w.holding, ON_RELATION),
+        run: &[Stroke::k('s')],
     },
     // ── editing ─────────────────────────────────────────────────────────────
     Cmd {
@@ -640,12 +679,12 @@ pub static COMMANDS: &[Cmd] = &[
     },
     Cmd {
         keys: "c",
-        short: "sheet",
+        short: "properties",
         what: |w| match (w.mode, w.on_relation(), w.on.is_some()) {
-            (Mode::Visual, ..) => "the sheet, on the picked set — only what they share; a value set here is set on all of them",
-            (_, true, _) => "the sheet, on this relation — its kind, look, labels and ports, in three tabs",
-            (_, _, true) => "the sheet, on this shape — every property in its own unit, in three tabs",
-            (_, _, false) => "the sheet, on the diagram itself — its looks, its grid, its page (:diagram, from anywhere)",
+            (Mode::Visual, ..) => "the properties of the picked set — only what they share; a value set here is set on all of them",
+            (_, true, _) => "this relation's properties, in a dialog beside it — its kind, look, labels and ports, in three tabs",
+            (_, _, true) => "this shape's properties, in a dialog beside it — three tabs; esc, or a click away, closes it",
+            (_, _, false) => "the diagram's own properties — its looks, its grid, its page (:diagram, from anywhere)",
         },
         section: Section::Edit,
         on: &[Stroke::k('c')],
@@ -663,17 +702,17 @@ pub static COMMANDS: &[Cmd] = &[
         section: Section::Edit,
         on: &[],
         prefix: None,
-        avail: |w| need(w.mode == Mode::Sheet, "only in the sheet — c"),
+        avail: |w| need(w.mode == Mode::Sheet, "only in the properties dialog — c"),
         run: &[],
     },
     Cmd {
         keys: "q",
         short: "",
-        what: |_| "close the sheet",
+        what: |_| "close the properties dialog",
         section: Section::Edit,
         on: &[Stroke::k('q')],
         prefix: None,
-        avail: |w| need(w.mode == Mode::Sheet, "only in the sheet — c"),
+        avail: |w| need(w.mode == Mode::Sheet, "only in the properties dialog — c"),
         run: &[],
     },
     Cmd {
@@ -699,6 +738,7 @@ pub static COMMANDS: &[Cmd] = &[
             Mode::Visual => "move the picked elements a cell (a count: that many)",
             Mode::Text => "drag the label four cells that way",
             Mode::View => "pan the view half a screen that way",
+            Mode::Bend => "drag this bend four cells that way",
             Mode::Sheet => "H/L step a number ten at a time, stopping at its limit (a choice: as h/l)",
             _ if w.on.is_some_and(|s| s.composite) => "move this box and everything inside it",
             _ => "move this element a cell (a count: that many)",
@@ -709,7 +749,7 @@ pub static COMMANDS: &[Cmd] = &[
         avail: |w| match w.mode {
             Mode::Visual => need(w.picked > 0, "nothing picked yet — space"),
             Mode::Reshape => need(w.held, "take hold of a handle first — enter"),
-            Mode::Text | Mode::View | Mode::Sheet => Avail::Yes,
+            Mode::Text | Mode::View | Mode::Sheet | Mode::Bend => Avail::Yes,
             _ => need(w.normal() && w.on_body() && !w.holding, ON_BODY),
         },
         run: &[],
@@ -747,11 +787,14 @@ pub static COMMANDS: &[Cmd] = &[
     Cmd {
         keys: "0",
         short: "",
-        what: |_| "put the label back where its alignment sets it",
+        what: |w| match w.mode {
+            Mode::Bend => "straighten the line: take every bend out of it",
+            _ => "put the label back where its alignment sets it",
+        },
         section: Section::Edit,
         on: &[Stroke::k('0')],
         prefix: None,
-        avail: |w| need(w.mode == Mode::Text, "only while moving a label — T"),
+        avail: |w| need(matches!(w.mode, Mode::Text | Mode::Bend), "only while moving a label (T) or bending a line (b)"),
         run: &[],
     },
     Cmd {
@@ -768,7 +811,7 @@ pub static COMMANDS: &[Cmd] = &[
         prefix: None,
         avail: |w| match w.mode {
             Mode::Visual => need(w.picked > 0, "nothing picked yet — space"),
-            Mode::Text | Mode::View => Avail::Yes,
+            Mode::Text | Mode::View | Mode::Bend => Avail::Yes,
             _ => need(w.normal() && w.on_body() && !w.holding, ON_BODY),
         },
         run: &[],
@@ -938,6 +981,82 @@ pub static COMMANDS: &[Cmd] = &[
         avail: |w| need(w.normal() && w.tabs > 1, "only one tab — ^t makes another"),
         run: &[Stroke::k('g'), Stroke::k('t')],
     },
+    Cmd {
+        keys: "gk",
+        short: "",
+        what: |_| "fold the legend of the layers, bottom right, to one chip — or open it again",
+        section: Section::Tab,
+        on: &[Stroke::k('k')],
+        prefix: Some(Prefix::G),
+        avail: |w| need(w.normal() && w.layers > 1, "a freeform tab has no layers, and so no legend of them"),
+        run: &[Stroke::k('g'), Stroke::k('k')],
+    },
+    Cmd {
+        keys: "R",
+        short: "",
+        what: |_| "refer to something on another layer — the entity's database, the service's node; enter makes or takes away",
+        section: Section::Relate,
+        on: &[Stroke::k('R')],
+        prefix: None,
+        avail: |w| match w.layers > 1 {
+            true => need(w.normal() && w.on_body(), "put the cursor on a shape — a shape refers to things, a line does not"),
+            false => Avail::No("a freeform tab has no other layers to refer to — references belong to an architecture tab"),
+        },
+        run: &[Stroke::k('R')],
+    },
+    Cmd {
+        keys: "gs",
+        short: "",
+        what: |_| "trace this shape through the stack — what it rests on, and what rests on it, on every layer; enter goes there",
+        section: Section::Move,
+        on: &[Stroke::k('s')],
+        prefix: Some(Prefix::G),
+        avail: |w| match w.layers > 1 {
+            true => need(w.normal() && w.on_body(), "put the cursor on a shape — the trace is of one thing"),
+            false => Avail::No("a freeform tab has no other layers to trace through — the stack belongs to an architecture tab"),
+        },
+        run: &[Stroke::k('g'), Stroke::k('s')],
+    },
+    Cmd {
+        keys: "gV",
+        short: "",
+        what: |_| "the planes — this tab's layers stood one over another, and what crosses between them, rendered to a PNG and opened",
+        section: Section::Diagram,
+        on: &[Stroke::k('V')],
+        prefix: Some(Prefix::G),
+        avail: |w| need(w.normal() && w.layers > 1, "a freeform tab has no layers to stand over one another — V previews it as it is"),
+        run: &[Stroke::k('g'), Stroke::k('V')],
+    },
+    Cmd {
+        keys: "gr",
+        short: "",
+        what: |_| "follow this shape's reference to the layer it points at — 2gr the second",
+        section: Section::Move,
+        on: &[Stroke::k('r')],
+        prefix: Some(Prefix::G),
+        avail: |w| need(w.normal() && w.on_body() && w.refs > 0, "this refers to nothing — R makes a reference"),
+        run: &[Stroke::k('g'), Stroke::k('r')],
+    },
+    Cmd {
+        keys: "gR",
+        short: "",
+        what: |_| "back to where the last reference was followed from",
+        section: Section::Move,
+        on: &[Stroke::k('R')],
+        prefix: Some(Prefix::G),
+        avail: |w| need(w.normal() && w.trail, "nowhere to go back to — gr follows a reference first"),
+        run: &[Stroke::k('g'), Stroke::k('R')],
+    },
+    Cmd {
+        keys: "gl / gL",
+        short: "",
+        what: |_| "the next / previous layer of this tab — 3gl is the third; :view <name> too",
+        section: Section::Tab,
+        on: &[Stroke::k('l'), Stroke::k('L')],
+        prefix: Some(Prefix::G),
+        avail: |w| need(w.normal() && w.layers > 1, "a freeform tab has no layers — :tabnew architecture starts a model"),
+        run: &[Stroke::k('g'), Stroke::k('l')],
+    },
     // ── files ───────────────────────────────────────────────────────────────
     Cmd {
         keys: "ZZ",
@@ -965,12 +1084,13 @@ pub static COMMANDS: &[Cmd] = &[
         short: "",
         what: |w| match () {
             _ if w.mode == Mode::Insert => "finish the label",
-            _ if w.mode == Mode::Sheet => "the keyboard back to the diagram — the sheet stays, and follows",
+            _ if w.mode == Mode::Sheet => "close the properties dialog",
             _ if w.mode == Mode::Reshape && w.moving_end => "put the relation's end back where it was",
             _ if w.mode == Mode::Reshape && w.held => "let go of the handle",
             _ if w.mode == Mode::Reshape => "step back out of the shape",
             _ if w.mode == Mode::Text => "leave the label where it is",
             _ if w.mode == Mode::View => "back to the cursor — the view stays where you panned it",
+            _ if w.mode == Mode::Bend => "leave the bend here, and the line as it now runs",
             _ if w.mode == Mode::Present => "back to editing",
             _ if w.holding => "let go of the relation",
             _ if w.mode == Mode::Visual => "stop picking",
@@ -981,7 +1101,7 @@ pub static COMMANDS: &[Cmd] = &[
         on: &[Stroke::code(KeyCode::Esc)],
         prefix: None,
         avail: |w| need(
-            matches!(w.mode, Mode::Insert | Mode::Reshape | Mode::Present | Mode::Sheet | Mode::Text | Mode::View) || w.holding || w.mode == Mode::Visual || w.on_relation(),
+            matches!(w.mode, Mode::Insert | Mode::Reshape | Mode::Present | Mode::Sheet | Mode::Text | Mode::View | Mode::Bend) || w.holding || w.mode == Mode::Visual || w.on_relation(),
             "nothing to back out of",
         ),
         run: &[Stroke::code(KeyCode::Esc)],
@@ -1069,6 +1189,9 @@ pub(crate) fn sample_wheres() -> Vec<Where> {
         elements: 0,
         dirty: false,
         tabs: 2,
+        layers: 5,
+        refs: 0,
+        trail: false,
         held: false,
         patched: false,
         moving_end: false,
@@ -1078,7 +1201,7 @@ pub(crate) fn sample_wheres() -> Vec<Where> {
     let body = Spot { focus: Focus::Body, composite: false, relations: 0, refused: false };
     let rel = Spot { focus: Focus::Relation, composite: false, relations: 2, refused: false };
     let mut v = vec![base];
-    for mode in [Mode::Normal, Mode::Visual, Mode::Insert, Mode::Manual, Mode::Reshape, Mode::Present, Mode::Sheet, Mode::Text, Mode::View] {
+    for mode in [Mode::Normal, Mode::Visual, Mode::Insert, Mode::Manual, Mode::Reshape, Mode::Present, Mode::Sheet, Mode::Text, Mode::View, Mode::Bend] {
         for on in [None, Some(body), Some(rel)] {
             for holding in [false, true] {
                 for held in [false, true] {

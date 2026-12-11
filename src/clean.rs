@@ -20,6 +20,38 @@ const PAPER: [u8; 3] = [255, 255, 255];
 const GRID_MINOR: [u8; 3] = [232, 232, 232];
 const GRID_MAJOR: [u8; 3] = [208, 208, 208];
 
+/// draw.io's sizes, at our scale. Its default shape is 120 by 60 with a 12px name; ours is a
+/// box of cells, ten pixels by twenty, and comes out about five thirds as large — so a size
+/// taken from draw.io is multiplied by this before it is drawn. Setting 12px on a shape this
+/// much bigger is what made the name a tenth of the box and unreadable.
+const DRAWIO: f64 = 5.0 / 3.0;
+/// The name, and the two corner texts (the type above, the reference below): 12px and 9px.
+const NAME: f64 = 12.0 * DRAWIO;
+const CORNER: f64 = 9.0 * DRAWIO;
+/// A line's label: draw.io's 11px edge label, near enough.
+const CAPTION: f64 = 10.0 * DRAWIO;
+/// How far the corner texts stand off the outline.
+const CORNER_PAD: f64 = 5.0;
+/// An outline or a line, one unit wide.
+const STROKE: f64 = 2.0;
+
+/// How wide a text is when set: measured in the face it will be drawn in, so that centring
+/// is centring. Counting characters (the screen's way, where every glyph is a cell) puts a
+/// proportional face left of centre, more the longer the name.
+pub(crate) fn measure(text: &str, size: f64) -> f64 {
+    static SANS_FACE: std::sync::OnceLock<Option<fontdue::Font>> = std::sync::OnceLock::new();
+    match SANS_FACE.get_or_init(|| SANS.iter().find_map(|f| load(f))) {
+        Some(f) => text.chars().map(|ch| f.metrics(ch, size as f32).advance_width as f64).sum(),
+        None => text.chars().count() as f64 * size * 0.55,
+    }
+}
+
+/// The `y` to give a text so that it sits centred on the cell row whose top is `top`: the
+/// raster centres a text in a row scaled to its size, and this undoes the difference.
+fn in_row(top: f64, size: f64, s: f64) -> f64 {
+    top + CELL_H * s / 2.0 - CELL_H * (size / 16.0) / 2.0
+}
+
 fn paint_rgb(c: Colour, light: bool) -> [u8; 3] {
     c.on(light)
 }
@@ -89,10 +121,13 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
         // is — on a flat ground, what a real alpha would show.
         let through = |c: [u8; 3]| mix(c, ground, 1.0 - e.drawn_opacity() as f64 / 100.0);
         let color = through(e.color.map(|c| paint_rgb(c, !dark)).unwrap_or(ink));
-        let width = 1.5 * s * e.stroke.max(1) as f64;
+        let width = STROKE * s * e.stroke.max(1) as f64;
         let composite = e.kind.is_composite();
         // The fill: `auto` is the layer's pastel — what architects read — on paper, and the
         // paper itself on a dark ground, where a pastel would glare; a plain shape is paper.
+        // The fill: `auto` is the layer's pastel — its colour domain, what says at a glance
+        // which layer a shape is on — on paper, and the paper itself on a dark ground, where a
+        // pastel would glare; a plain shape is paper.
         let fill = match (e.fill, dark) {
             (crate::model::Fill::Auto, true) => Some(paper),
             _ => e.fill_on(!dark).map(|c| if e.fill == crate::model::Fill::Auto && e.kind.is_sketch() { paper } else { c }),
@@ -117,8 +152,8 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
                 }
             }
         }
-        // The fill: the convex hull of the outline's points, which is the shape itself for
-        // everything convex and covers the rest. Not for a grouping — it is a boundary, and
+        // The fill: the outline's own outer boundary — or, where its pieces do not close up,
+        // the convex hull of its points, which is the shape itself for everything convex. Not for a grouping — it is a boundary, and
         // the things inside it must stay visible — nor for a figure or bare text.
         let filled = !composite && !matches!(e.kind.shape(), Shape::Text | Shape::StickFigure | Shape::Dashed) && fill.is_some();
         let paper = fill.unwrap_or(paper);
@@ -126,7 +161,7 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
         // under the shape — so it shows only past the edge, as a shadow does.
         let (sdx, sdy) = (3.0 * s, 3.0 * s);
         let shade = if dark { [0, 0, 0] } else { [170, 170, 170] };
-        // A cloud is five bumps, and what a desktop tool draws is their OUTLINE: each bump
+        // A cloud is its bumps, and what a desktop tool draws is their OUTLINE: each bump
         // filled with paper, then only the arcs that lie outside every other bump stroked.
         let cloud = e.kind.shape() == Shape::Cloud;
         let bumps: Vec<Vec<Point>> = if cloud {
@@ -141,7 +176,13 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
             Vec::new()
         };
         if filled && hull.len() >= 3 {
-            let hull = convex_hull(hull);
+            // A cloud's fill is its bumps, below, and what they leave open in the middle: the
+            // ground between their centres. Its hull would paint the dips between them.
+            let hull = if cloud {
+                bumps.iter().map(|b| { let n = b.len().max(1) as f64; b.iter().fold((0.0, 0.0), |(x, y), p| (x + p.0 / n, y + p.1 / n)) }).collect()
+            } else {
+                boundary(&polylines, 0.75 * s).unwrap_or_else(|| convex_hull(hull))
+            };
             // The shadow goes under every fill: a cloud's is its bumps', so it dips between
             // them as the cloud does; anything else's is its hull.
             if page.shadow {
@@ -156,38 +197,47 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
             for b in &bumps {
                 items.push(Item::Polygon { pts: b.clone(), fill: paper, stroke: None });
             }
-            // Neighbours are tested a little enlarged, so an arc that merely grazes another
-            // bump's edge is taken as inside it rather than left as a sliver.
-            let grown: Vec<Vec<Point>> = bumps
-                .iter()
-                .map(|b| {
-                    let n = b.len().max(1) as f64;
-                    let (cx, cy) = b.iter().fold((0.0, 0.0), |(x, y), p| (x + p.0 / n, y + p.1 / n));
-                    b.iter().map(|p| (cx + (p.0 - cx) * 1.12, cy + (p.1 - cy) * 1.12)).collect()
-                })
-                .collect();
+            // What shows of a bump is what lies outside every other bump. Each is walked finely
+            // — several steps to each of its sampled points — and tested against the others as
+            // they are, so that an arc runs right up to where it dips under its neighbour and
+            // the next one starts there. (They were tested enlarged, and only at the sampled
+            // points, once: that was enough for five bumps that barely touched, and left this
+            // cloud's outline in dashes, its shallow arcs dropped as slivers.)
+            const FINE: usize = 6;
             for (i, b) in bumps.iter().enumerate() {
+                let fine: Vec<Point> = (0..b.len())
+                    .flat_map(|k| {
+                        let (p, q) = (b[k], b[(k + 1) % b.len()]);
+                        (0..FINE).map(move |j| { let t = j as f64 / FINE as f64; (p.0 + (q.0 - p.0) * t, p.1 + (q.1 - p.1) * t) })
+                    })
+                    .collect();
+                let hidden: Vec<bool> = fine.iter().map(|&q| bumps.iter().enumerate().any(|(j, o)| j != i && inside_polygon(q, o))).collect();
+                // Start the walk where the bump is hidden, so that no visible arc is cut in two
+                // by where its points happen to begin; a bump nothing covers is one closed run.
+                let n = fine.len();
+                let from = hidden.iter().position(|h| *h).unwrap_or(0);
                 let mut run: Vec<Point> = Vec::new();
-                for &q in b {
-                    let inside = grown.iter().enumerate().any(|(j, o)| j != i && inside_polygon(q, o));
-                    // A run shorter than a few points is a sliver at a junction, not an arc.
-                    if inside {
-                        if run.len() >= 5 && e.outline {
+                for k in 0..=n {
+                    let at = (from + k) % n;
+                    if hidden[at] && k < n {
+                        if run.len() >= 2 && e.outline {
                             items.push(Item::Polyline { pts: std::mem::take(&mut run), color, width, dash: dash_of(e.drawn_line(), width) });
                         }
                         run.clear();
-                    } else {
-                        run.push(q);
+                    } else if !hidden[at] {
+                        run.push(fine[at]);
                     }
                 }
-                if run.len() >= 5 && e.outline {
+                if run.len() >= 2 && e.outline {
                     items.push(Item::Polyline { pts: run, color, width, dash: dash_of(e.drawn_line(), width) });
                 }
             }
             for (x, y, line) in canvas::label_lines(e, &e.label) {
-                let size = e.text.size.map(|n| n as f64 * s * 0.8).unwrap_or(15.0 * s);
+                let size = e.text.size.map(|n| n as f64 * s * 0.8).unwrap_or(NAME * s);
                 let t = &e.text;
-                items.push(Item::Text { x: px(x), y: py(y), text: line, color: t.color.map(|c| c.on(!dark)).unwrap_or(ink), font: t.font.clone(), size, bold: t.bold, italic: t.italic, underline: t.underline, band: t.band.then_some(paper) });
+                // Each line about the middle of where the screen put it, by its measured width.
+                let x = px(x + line.chars().count() as f64 / 2.0) - measure(&line, size) / 2.0;
+                items.push(Item::Text { x, y: in_row(py(y), size, s), text: line, color: t.color.map(|c| c.on(!dark)).unwrap_or(ink), font: t.font.clone(), size, bold: t.bold, italic: t.italic, underline: t.underline, band: t.band.then_some(paper) });
             }
             continue;
         }
@@ -202,38 +252,81 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
             }
         }
         // Labels: sans-serif, centred as on screen, the kind's tag small in the corner.
-        let size = e.text.size.map(|n| n as f64 * s * 0.8).unwrap_or(15.0 * s);
+        let size = e.text.size.map(|n| n as f64 * s * 0.8).unwrap_or(NAME * s);
         if composite {
-            items.push(Item::Text { x: px(e.x + 2.0), y: py(e.y) + 2.0 * s, text: e.kind.short().into(), color: [120, 120, 120], font: None, size: 12.0 * s, bold: false, italic: false, underline: false, band: None });
+            items.push(Item::Text { x: px(e.x + 2.0), y: py(e.y) + 2.0 * s, text: e.kind.short().into(), color: ink, font: None, size: CORNER * s, bold: false, italic: false, underline: false, band: None });
             if !e.label.is_empty() {
                 items.push(Item::Text { x: px(e.x + 2.0), y: py(e.y + 1.0) + 2.0 * s, text: e.label.clone(), color: ink, font: e.text.font.clone(), size, bold: true, italic: false, underline: false, band: None });
             }
             continue;
         }
-        // The kind's tag, top centre: inside every outline, an ellipse's included, where a
-        // corner would leave it hanging outside the curve.
+        // The kind's tag: 9px in the top-left corner, over the name, the way draw.io sets a
+        // shape's type. A curved outline has no corner to hang it in — an ellipse, a diamond, a
+        // cloud, a cylinder — so its tag stays top centre, inside the curve; a hexagon or a
+        // parallelogram is indented past its slanted corner.
+        let shape = e.kind.shape();
+        let curved = matches!(shape, Shape::Ellipse | Shape::Diamond | Shape::Cylinder | Shape::Cloud | Shape::Triangle);
+        let inset = match shape {
+            // A slanted, clipped or curved left edge: past it, as draw.io sets its text.
+            Shape::Hexagon | Shape::Parallelogram | Shape::Trapezoid | Shape::Step | Shape::Card | Shape::ManualInput | Shape::Tape => e.w * CELL_W * s * 0.16,
+            // Its left edge is a curve that starts well in from the box: past the whole bend.
+            Shape::DataStorage | Shape::InternalStorage | Shape::Delay => e.w * CELL_W * s * 0.3,
+            Shape::RoundedRectangle => 12.0 * s,
+            _ => CORNER_PAD * s,
+        };
+        // A leaned shape's corners are not over one another: the top edge sits left or right of
+        // the bottom by the lean, and each corner text follows its own edge.
+        // The lean is shared between them, half each way about the middle.
+        let (lean_top, lean_bottom) = (-e.skew / 2.0 * CELL_W * s, e.skew / 2.0 * CELL_W * s);
         if !e.kind.is_sketch() && e.h >= 4.0 {
-            let size = 11.0 * s;
-            let tag = e.tag_marked(true);
-            let w = tag.chars().count() as f64 * size * 0.55;
-            let x = px(e.x + e.w / 2.0) - w / 2.0;
-            items.push(Item::Text { x, y: py(e.y) + 4.0 * s, text: e.kind.short().into(), color: [120, 120, 120], font: None, size, bold: false, italic: false, underline: false, band: None });
+            let size = CORNER * s;
+            let tag = e.kind.short();
+            let x = if curved { px(e.x + e.w / 2.0) - measure(tag, size) / 2.0 } else { px(e.x) + inset + lean_top };
+            let y = py(e.y) + (CORNER_PAD - 2.0) * s;
+            items.push(Item::Text { x, y, text: tag.into(), color: ink, font: None, size, bold: false, italic: false, underline: false, band: None });
             // Paper's mark is a letter, since a sans face may have no ✗ — red all the same.
             if let Some(m) = e.status.mark(true) {
-                let x = x + (e.kind.short().chars().count() + 1) as f64 * size * 0.55;
-                items.push(Item::Text { x, y: py(e.y) + 4.0 * s, text: m.into(), color: paint_rgb(Paint::Red.into(), !dark), font: None, size, bold: true, italic: false, underline: false, band: None });
+                let x = x + measure(tag, size) + size * 0.4;
+                items.push(Item::Text { x, y, text: m.into(), color: paint_rgb(Paint::Red.into(), !dark), font: None, size, bold: true, italic: false, underline: false, band: None });
+            }
+            // The references, bottom-left, each in the ink of the layer it points at: what
+            // this is stored in, runs on, embodies. Red when the rules refuse it or it is gone.
+            let mut x = if curved { px(e.x) + e.w * CELL_W * s * 0.25 } else { px(e.x) + inset + lean_bottom };
+            let mut first = true;
+            for r in o.referred.iter().filter(|r| r.from == e.id) {
+                let name = r.name.clone().unwrap_or_else(|| "?".into());
+                let text = if first { name } else { format!(", {name}") };
+                let color = if r.says.is_err() { paint_rgb(Paint::Red.into(), !dark) } else { crate::ui::theme::layer_rgb(r.to.layer, !dark) };
+                let w = measure(&text, size);
+                items.push(Item::Text { x, y: py(e.y + e.h) - size * 1.25 - (CORNER_PAD - 2.0) * s, text, color, font: None, size, bold: false, italic: false, underline: false, band: None });
+                x += w;
+                first = false;
             }
         }
         let t = &e.text;
         let text_ink = t.color.map(|c| c.on(!dark)).unwrap_or(ink);
-        for (x, y, line) in canvas::label_lines(e, &e.label) {
-            items.push(Item::Text { x: px(x), y: py(y), text: line, color: text_ink, font: t.font.clone(), size, bold: t.bold || e.has_rows(), italic: t.italic, underline: t.underline, band: t.band.then_some(paper) });
+        let lines = canvas::label_lines(e, &e.label);
+        let count = lines.len() as f64;
+        for (i, (x, y, line)) in lines.into_iter().enumerate() {
+            // Down: a name set in the middle is in the middle of the shape, as draw.io sets
+            // it. The screen puts it half a row lower, to clear the type's row — which on
+            // paper is a small text in the corner and takes no row.
+            let y = if t.valign == crate::model::VAlign::Middle && !e.has_rows() { e.y + e.h / 2.0 - count / 2.0 + i as f64 } else { y };
+            // Across: where the screen put it, taken as an anchor — its left edge, its middle
+            // or its right — and the line set against that by its measured width.
+            let cells = line.chars().count() as f64;
+            let x = match t.align {
+                crate::model::Align::Left => px(x),
+                crate::model::Align::Centre => px(x + cells / 2.0) - measure(&line, size) / 2.0,
+                crate::model::Align::Right => px(x + cells) - measure(&line, size),
+            };
+            items.push(Item::Text { x, y: in_row(py(y), size, s), text: line, color: text_ink, font: t.font.clone(), size, bold: t.bold || e.has_rows(), italic: t.italic, underline: t.underline, band: t.band.then_some(paper) });
         }
         // The compartment: a rule under the header, a row per property in a smaller sans,
         // the type set against the right edge the way a class diagram does it.
         if let Some(ry) = e.header_rule() {
             items.push(Item::Polyline { pts: vec![(px(e.x), py(ry)), (px(e.right()), py(ry))], color, width, dash: None });
-            let row_size = 12.0 * s;
+            let row_size = 14.0 * s;
             // The parts run in property order; the overflow row, last, has no property of its
             // own. A deprecated row's letter is set apart in red, and the name where it stood.
             let gone = crate::model::Status::Deprecated.mark(true).unwrap_or_default();
@@ -246,7 +339,7 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
                     None => (px(x), head),
                 };
                 items.push(Item::Text { x, y: py(y) + 2.0 * s, text: head, color: ink, font: None, size: row_size, bold: false, italic: false, underline: false, band: None });
-                let tw = ty.chars().count() as f64 * row_size * 0.55;
+                let tw = measure(&ty, row_size);
                 items.push(Item::Text { x: px(e.right() - 2.0) - tw, y: py(y) + 2.0 * s, text: ty, color: [120, 120, 120], font: None, size: row_size, bold: false, italic: false, underline: false, band: None });
             }
         }
@@ -259,14 +352,14 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
         let n = r.notation();
         let color = if refused.contains(&r.id) { paint_rgb(Paint::Red.into(), !dark) } else { n.color.map(|c| paint_rgb(c, !dark)).unwrap_or(ink) };
         let color = mix(color, ground, 1.0 - n.opacity as f64 / 100.0);
-        let width = 1.5 * s * n.width.max(1) as f64;
+        let width = STROKE * s * n.width.max(1) as f64;
         // The ends are sized by the notation; so is what the line leaves clear for them.
         let es = s * n.end_size.scale();
         let mut pts: Vec<Point> = route.iter().map(|p| (px(p.0), py(p.1))).collect();
         // Shorten to the base of a hollow head or a diamond, so the line does not cross it.
         let trim = |e: End| -> f64 {
             match e {
-                End::Triangle | End::Diamond | End::HollowDiamond | End::Arrow => 14.0 * es,
+                End::Triangle | End::Diamond | End::HollowDiamond | End::Arrow => 16.0 * es,
                 End::Dot | End::Circle => 6.0 * es,
                 _ => 0.0,
             }
@@ -285,12 +378,12 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
         end(&mut items, b, ub, n.head, color, width, paper, es);
         end(&mut items, a, (-ua.0, -ua.1), n.tail, color, width, paper, es);
         for node in Node::ALL {
-            if let (Some(text), Some((cx, cy))) = (r.label_at(node), doc.label_point(r, node)) {
+            if let (Some(text), Some((cx, cy))) = (r.caption(node), doc.label_point(r, node)) {
                 let (cx, cy) = (px(cx), py(cy));
                 let t = &r.text;
-                let size = t.size.map_or(13.0 * s, |n| n as f64 * s * 0.8);
-                let w = text.chars().count() as f64 * size * 0.55;
-                items.push(Item::Text { x: cx - w / 2.0, y: cy - 10.0 * s, text: text.to_string(), color: t.color.map(|c| c.on(!dark)).unwrap_or(color), font: t.font.clone(), size, bold: t.bold, italic: t.italic, underline: false, band: t.band.then_some(paper) });
+                let size = t.size.map_or(CAPTION * s, |n| n as f64 * s * 0.8);
+                let w = measure(&text, size);
+                items.push(Item::Text { x: cx - w / 2.0, y: in_row(cy - CELL_H * s / 2.0, size, s), text: text.to_string(), color: t.color.map(|c| c.on(!dark)).unwrap_or(color), font: t.font.clone(), size, bold: t.bold, italic: t.italic, underline: false, band: Some(paper) });
             }
         }
     }
@@ -301,17 +394,26 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
 /// An arrowhead at `tip`, pointing along `u`, drawn the way a diagram tool draws it: filled
 /// or paper-filled polygons, real strokes, real circles.
 #[allow(clippy::too_many_arguments)]
-fn end(items: &mut Vec<Item>, tip: Point, u: (f64, f64), e: End, color: [u8; 3], width: f64, paper: [u8; 3], s: f64) {
+pub(crate) fn end(items: &mut Vec<Item>, tip: Point, u: (f64, f64), e: End, color: [u8; 3], width: f64, paper: [u8; 3], s: f64) {
     if e == End::None {
         return;
     }
     let (ux, uy) = u;
     let (nx, ny) = (-uy, ux);
     let along = |d: f64, side: f64| (tip.0 - ux * d + nx * side, tip.1 - uy * d + ny * side);
-    let (l, hw) = (14.0 * s, 6.0 * s);
+    let (l, hw) = (16.0 * s, 7.0 * s);
+    // A crow's-foot end is two marks: the one at the tip, then the other behind it — clear
+    // of the foot's length, or of the first bar.
+    if let Some((at_tip, behind)) = e.compound() {
+        end(items, tip, u, at_tip, color, width, paper, s);
+        let clear = if at_tip == End::Crow { l + 2.0 * s } else { 7.0 * s };
+        end(items, along(clear, 0.0), u, behind, color, width, paper, s);
+        return;
+    }
     match e {
         End::None => {}
-        End::Arrow => items.push(Item::Polygon { pts: vec![tip, along(l, hw), along(l, -hw)], fill: color, stroke: None }),
+        // draw.io's classic head: a barb with a notch in its base, not a bare triangle.
+        End::Arrow => items.push(Item::Polygon { pts: vec![tip, along(l * 1.15, hw * 1.1), along(l * 0.8, 0.0), along(l * 1.15, -hw * 1.1)], fill: color, stroke: None }),
         End::Triangle => items.push(Item::Polygon { pts: vec![tip, along(l, hw), along(l, -hw)], fill: paper, stroke: Some((color, width)) }),
         End::Open => {
             items.push(Item::Polyline { pts: vec![along(l, hw), tip, along(l, -hw)], color, width, dash: None });
@@ -332,7 +434,96 @@ fn end(items: &mut Vec<Item>, tip: Point, u: (f64, f64), e: End, color: [u8; 3],
             }
         }
         End::Bar => items.push(Item::Polyline { pts: vec![along(6.0 * s, hw), along(6.0 * s, -hw)], color, width, dash: None }),
+        End::ExactlyOne | End::ZeroOrOne | End::OneOrMany | End::ZeroOrMany => unreachable!("a compound end was taken apart above"),
     }
+}
+
+/// The outline's pieces as plain segments: a run of sampled points is the segments between
+/// each point and the next.
+fn segments(pieces: &[Vec<Point>]) -> Vec<(Point, Point)> {
+    pieces.iter().flat_map(|p| p.windows(2).map(|w| (w[0], w[1]))).collect()
+}
+
+/// The outline's outer boundary, as one polygon to fill: the shape itself, notches and
+/// hollows and all. The outline arrives as loose pieces, so they are joined where their ends
+/// meet and walked round the outside — from the leftmost point, at each corner taking the
+/// first piece round from the way just come, which is how the outside of any drawing is
+/// followed. A line inside the shape (a note's fold, a cube's edges) is passed by or walked
+/// out and back, and adds nothing. `None` if the pieces do not close up — drawn by a
+/// sketching hand, say — and then the hull is the fill, as it always was.
+///
+/// The hull alone was the fill once, and is the shape only for what is convex: a storage's
+/// hollow side and a chevron's notch were painted over, out past the line.
+fn boundary(pieces: &[Vec<Point>], eps: f64) -> Option<Vec<Point>> {
+    let mut nodes: Vec<Point> = Vec::new();
+    let mut node = |q: Point| match nodes.iter().position(|n| (n.0 - q.0).abs() <= eps && (n.1 - q.1).abs() <= eps) {
+        Some(i) => i,
+        None => {
+            nodes.push(q);
+            nodes.len() - 1
+        }
+    };
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    for (a, b) in segments(pieces) {
+        let (a, b) = (node(a), node(b));
+        if a != b && !edges.contains(&(a, b)) && !edges.contains(&(b, a)) {
+            edges.push((a, b));
+        }
+    }
+    let mut next: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for &(a, b) in &edges {
+        next[a].push(b);
+        next[b].push(a);
+    }
+    let start = (0..nodes.len()).min_by(|&a, &b| nodes[a].partial_cmp(&nodes[b]).unwrap_or(std::cmp::Ordering::Equal))?;
+    // Round from `back`, the way to where we came from, to the way to `to`: a full turn for
+    // going straight back, so that is taken only at a dead end.
+    let turn = |back: f64, at: usize, to: usize| {
+        let a = (nodes[to].1 - nodes[at].1).atan2(nodes[to].0 - nodes[at].0);
+        let d = (a - back).rem_euclid(std::f64::consts::TAU);
+        if d < 1e-9 { std::f64::consts::TAU } else { d }
+    };
+    let pick = |back: f64, at: usize| next[at].iter().copied().min_by(|&a, &b| turn(back, at, a).partial_cmp(&turn(back, at, b)).unwrap_or(std::cmp::Ordering::Equal));
+    // Nothing is left of the leftmost point, so the first step is taken as if come from there.
+    let first = pick(std::f64::consts::PI, start)?;
+    let (mut prev, mut at) = (start, first);
+    let mut walk = vec![nodes[start]];
+    for _ in 0..edges.len() * 2 + 2 {
+        if at == start {
+            return (walk.len() >= 3).then_some(walk);
+        }
+        walk.push(nodes[at]);
+        let back = (nodes[prev].1 - nodes[at].1).atan2(nodes[prev].0 - nodes[at].0);
+        let to = pick(back, at)?;
+        (prev, at) = (at, to);
+    }
+    None
+}
+
+/// How far `q` is from the nearest of the outline's segments.
+#[cfg(test)]
+fn off_outline(q: Point, segs: &[(Point, Point)]) -> f64 {
+    segs.iter()
+        .map(|&(a, b)| {
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let len2 = dx * dx + dy * dy;
+            let t = if len2 <= f64::EPSILON { 0.0 } else { (((q.0 - a.0) * dx + (q.1 - a.1) * dy) / len2).clamp(0.0, 1.0) };
+            ((q.0 - a.0 - t * dx).powi(2) + (q.1 - a.1 - t * dy).powi(2)).sqrt()
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// How far a fill strays from the outline it is meant to fill: the furthest any of its edges'
+/// middles lies from the outline. A fill that follows its outline is on it all the way round
+/// and strays nothing; one that cuts across a notch or a hollow has an edge out in the open.
+#[cfg(test)]
+fn strays(fill: &[Point], segs: &[(Point, Point)]) -> f64 {
+    (0..fill.len())
+        .map(|i| {
+            let (a, b) = (fill[i], fill[(i + 1) % fill.len()]);
+            off_outline(((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), segs)
+        })
+        .fold(0.0, f64::max)
 }
 
 /// The convex hull of a point set — Andrew's monotone chain.
@@ -608,6 +799,69 @@ mod tests {
     }
 
     #[test]
+    fn the_type_and_the_reference_are_draw_io_s_nine_the_name_its_twelve_at_our_scale_and_centred() {
+        use crate::model::{Ref, Referred};
+        use crate::ontology::Layer;
+        let o0 = Options { style: crate::export::Style::Clean, appearance: Appearance::Light, grid: false, ..Options::default() };
+        let mut d = Document::on(crate::ontology::View::Data);
+        let a = d.add(ShapeKind::Entity, "Opportunity", 4.0, 4.0);
+        let to = Ref { layer: Layer::Infrastructure, id: 0 };
+        let o = Options { referred: vec![Referred { from: a, to, name: Some("Orders DB".into()), says: Ok("is stored in") }], ..o0 };
+        let p = picture(&d, &o);
+        let text = |t: &str| p.items.iter().find_map(|i| match i { Item::Text { text, x, y, size, color, .. } if text == t => Some((*x, *y, *size, *color)), _ => None }).unwrap_or_else(|| panic!("no {t}"));
+        let (tx, ty, tsize, _) = text("entity");
+        let (nx, ny, nsize, _) = text("Opportunity");
+        let (rx, ry, rsize, rcolor) = text("Orders DB");
+        assert_eq!((tsize, nsize, rsize), (15.0, 20.0, 15.0), "9, 12 and 9 of draw.io's pixels, on a shape five thirds the size");
+        assert_eq!(tsize / nsize, 9.0 / 12.0, "the corner is to the name as 9 is to 12");
+        assert!(ty < ny && ny < ry, "type above the name above the reference");
+        assert!((tx - rx).abs() < 0.5, "both on the left edge");
+        assert_eq!(rcolor, crate::ui::theme::layer_rgb(Layer::Infrastructure, true), "the reference is in its layer's ink");
+        // Centred by what the name measures, not by its count of characters.
+        let e = d.element(a).unwrap();
+        let (ox, ..) = crate::export::frame_of(&d, o.border);
+        let middle = (e.x + e.w / 2.0 - ox) * CELL_W;
+        assert!((nx + measure("Opportunity", nsize) / 2.0 - middle).abs() < 0.5, "the name's middle is the shape's");
+    }
+
+    /// Every kind's fill, with how far it strays from its outline, in pixels.
+    fn fills_that_stray() -> Vec<(String, f64)> {
+        let o = Options { style: crate::export::Style::Clean, appearance: Appearance::Light, grid: false, ..Options::default() };
+        let mut out = Vec::new();
+        for k in ShapeKind::ALL {
+            if k.is_composite() || matches!(k.shape(), Shape::Text | Shape::StickFigure | Shape::Dashed | Shape::Cloud) {
+                continue;
+            }
+            let mut d = Document::default();
+            let id = d.add(k, "", 4.0, 4.0);
+            d.element_mut(id).unwrap().fill = crate::model::Fill::Colour(Colour::Hex([1, 2, 3]));
+            let p = picture(&d, &o);
+            let e = d.element(id).unwrap();
+            let (ox, oy, ..) = crate::export::frame_of(&d, o.border);
+            let pieces: Vec<Vec<Point>> = shapes::drawn(&d.metadata.page, e, 0.3)
+                .into_iter()
+                .flat_map(|prim| match prim {
+                    CurvePrimitive::Lines(ls) => ls.into_iter().map(|(a, b)| vec![a, b]).collect::<Vec<_>>(),
+                    CurvePrimitive::Points(ps) => vec![ps],
+                })
+                .map(|run| run.into_iter().map(|q| ((q.0 - ox) * CELL_W, (q.1 - oy) * CELL_H)).collect())
+                .collect();
+            let segs = segments(&pieces);
+            let fill = p.items.iter().find_map(|i| match i { Item::Polygon { pts, fill, stroke: None } if *fill == [1, 2, 3] => Some(pts.clone()), _ => None });
+            let Some(fill) = fill else { panic!("{} has no fill", k.name()) };
+            out.push((format!("{} ({:?})", k.name(), k.shape()), strays(&fill, &segs)));
+        }
+        out
+    }
+
+    #[test]
+    fn no_shape_s_fill_bleeds_past_its_outline() {
+        // Two pixels: a curve is sampled, and its chord is that much inside its arc.
+        let bad: Vec<String> = fills_that_stray().into_iter().filter(|(_, d)| *d > 2.0).map(|(n, d)| format!("{n}: {d:.0}px")).collect();
+        assert!(bad.is_empty(), "these fills cross open paper, outside their outline:\n{}", bad.join("\n"));
+    }
+
+    #[test]
     fn the_diagram_can_set_the_ground_the_grid_colour_a_shadow_and_a_sketched_hand() {
         let o = Options { style: crate::export::Style::Clean, appearance: Appearance::Light, grid: true, ..Options::default() };
         let mut d = doc();
@@ -653,7 +907,7 @@ mod tests {
         use crate::model::Fill;
         let o = Options { style: crate::export::Style::Clean, appearance: Appearance::Light, grid: true, ..Options::default() };
         let mut d = Document::default();
-        let a = d.add(ShapeKind::ApplicationComponent, "auto", 2.0, 2.0);
+        let a = d.add(ShapeKind::Entity, "auto", 2.0, 2.0);
         let b = d.add(ShapeKind::Box, "none", 30.0, 2.0);
         let c = d.add(ShapeKind::Box, "own", 60.0, 2.0);
         d.element_mut(b).unwrap().fill = Fill::None;
@@ -663,7 +917,7 @@ mod tests {
         d.element_mut(c).unwrap().opacity = 50;
         let p = picture(&d, &o);
         let fills: Vec<[u8; 3]> = p.items.iter().filter_map(|i| match i { Item::Polygon { fill, stroke: None, pts } if pts.len() == 4 => Some(*fill), _ => None }).collect();
-        assert!(fills.contains(&[181, 255, 255]), "auto on an application shape is its pastel: {fills:?}");
+        assert!(fills.contains(&[255, 230, 204]), "auto on a data shape is its layer's pastel: {fills:?}");
         assert!(fills.contains(&[128, 128, 228]), "a blue at half opacity is half way to paper: {fills:?}");
         assert_eq!(fills.len(), 2, "the fill-less box has no polygon");
         let dotted = p.items.iter().filter(|i| matches!(i, Item::Polyline { dash: Some((on, _)), .. } if *on < 2.0)).count();
@@ -688,7 +942,7 @@ mod tests {
             let id = d.add(ShapeKind::Box, *name, 2.0 + (i % 4) as f64 * 22.0, 2.0 + (i / 4) as f64 * 7.0);
             d.element_mut(id).unwrap().set_look(name).unwrap();
         }
-        let a = d.add(ShapeKind::ApplicationComponent, "auto", 2.0, 17.0);
+        let a = d.add(ShapeKind::Service, "auto", 2.0, 17.0);
         let b = d.add(ShapeKind::Box, "none", 24.0, 17.0);
         let c = d.add(ShapeKind::Ellipse, "dotted", 46.0, 17.0);
         let e = d.add(ShapeKind::Box, "no outline", 68.0, 17.0);
@@ -797,7 +1051,7 @@ mod tests {
         let p = picture(&d, &o);
         let legs = |p: &Picture| p.items.iter().filter_map(|i| match i { Item::Polyline { pts, .. } if pts.len() >= 2 => Some(pts.len()), _ => None }).max().unwrap();
         assert_eq!((legs(&straight), legs(&p)), (2, 4), "two points straight, four with two turns");
-        let head = |p: &Picture| p.items.iter().find_map(|i| match i { Item::Polygon { pts, stroke: None, .. } if pts.len() == 3 => Some(pts.clone()), _ => None }).unwrap();
+        let head = |p: &Picture| p.items.iter().find_map(|i| match i { Item::Polygon { pts, fill, stroke: None } if *fill == INK && pts.len() == 4 => Some(pts.clone()), _ => None }).unwrap();
         let (hs, ho) = (head(&straight), head(&p));
         assert_ne!(hs, ho, "the arrowhead points along the last leg, not the chord");
     }
@@ -845,7 +1099,7 @@ mod tests {
         let flight = d.add(ShapeKind::ObjectType, "Flight", 40.0, 2.0);
         let place = d.add(ShapeKind::Interface, "Place", 2.0, 16.0);
         let delay = d.add(ShapeKind::ActionType, "Delay flight", 40.0, 16.0);
-        let ds = d.add(ShapeKind::Datasource, "flights.parquet", 78.0, 4.0);
+        let func = d.add(ShapeKind::Function, "estimateDelay", 78.0, 16.0);
         let row = |name: &str, ty: BaseType| { let mut p = Property::new(name); p.base_type = ty; p };
         let e = d.element_mut(airport).unwrap();
         let mut code = row("code", BaseType::String);
@@ -880,12 +1134,12 @@ mod tests {
         r.head_label = Some("departures".into());
         d.connect(RelationKind::Implements, airport, place).unwrap();
         d.connect(RelationKind::Modifies, delay, flight).unwrap();
-        d.connect(RelationKind::BackedBy, flight, ds).unwrap();
+        d.connect(RelationKind::Calls, delay, func).unwrap();
         let o = Options { style: crate::export::Style::Clean, appearance: Appearance::Light, grid: true, zoom: 150, ..Options::default() };
         let out = std::env::var("EYEBALL_DIR").unwrap_or_else(|_| std::env::temp_dir().display().to_string());
         let path = std::path::PathBuf::from(out).join("ontology.png");
         crate::export::write(&d, "ontology", &o, &path).unwrap();
-        std::fs::write(std::path::PathBuf::from(std::env::var("EYEBALL_DIR").unwrap_or_default()).join("ontology.md"), crate::ontology::doc::markdown(&d)).ok();
+        std::fs::write(std::path::PathBuf::from(std::env::var("EYEBALL_DIR").unwrap_or_default()).join("ontology.md"), crate::ontology::doc::markdown(&d, &[])).ok();
         eprintln!("wrote {}", path.display());
     }
 
@@ -901,7 +1155,16 @@ mod tests {
         let strokes = p.items.iter().filter(|i| matches!(i, Item::Polyline { pts, .. } if pts.len() > 2)).count();
         assert!(strokes >= 5, "the outline is several arcs: {strokes}");
         let full: Vec<usize> = p.items.iter().filter_map(|i| match i { Item::Polyline { pts, .. } => Some(pts.len()), _ => None }).collect();
-        assert!(full.iter().all(|n| *n < 33), "no bump is stroked whole: {full:?}");
+        // A bump is 32 sampled points walked six steps each: an arc of all of them is a whole bump.
+        assert!(full.iter().all(|n| *n < 32 * 6), "no bump is stroked whole: {full:?}");
+        // And none of what is stroked lies inside another bump — the outline is the outside.
+        let fills: Vec<&Vec<Point>> = p.items.iter().filter_map(|i| match i { Item::Polygon { pts, stroke: None, .. } if pts.len() > 20 => Some(pts), _ => None }).collect();
+        assert_eq!(fills.len(), 8, "a fill a bump");
+        for i in &p.items {
+            if let Item::Polyline { pts, .. } = i {
+                assert!(pts.iter().all(|q| fills.iter().filter(|f| inside_polygon(*q, f)).count() <= 1), "an arc runs under a neighbour: a point of it is inside its own bump at most");
+            }
+        }
     }
 
     #[test]

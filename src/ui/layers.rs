@@ -1,4 +1,4 @@
-//! The layer browser — `:layers`.
+//! The drawing-layer browser — `:stack`.
 //!
 //! Most diagram tools have layers and show you none of them: "to front" and "to back" and
 //! that is all. This is the picture editor's answer instead — the stack, top layer first, each

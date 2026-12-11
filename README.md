@@ -1,6 +1,6 @@
-# vim-shapes
+# shapes
 
-Architecture diagrams, driven like vim: one key per action, everything on the keyboard, the whole diagram on screen in braille. You put down actors, processes, services, components and nodes, join them with relations that *mean* something, and the tool tells you when a line says something an architect would not — without leaving the terminal.
+Enterprise architecture, driven like vim: one key per action, everything on the keyboard, the whole diagram on screen. A model here is one enterprise seen **five ways** — its **data**, its **infrastructure**, its **ontology**, its **applications** and its **business** — each a layer with a handful of kinds and its own kind of line. You put down entities, nodes, object types, services and processes, join them with lines that *mean* something, say what each rests on in the layers beneath, and the tool tells you when a line says something an architect would not — without leaving the terminal.
 
 This README is the user's guide: how to build and run it, how to get help while you're inside it, and a tour of the workflow. `DESIGN.md` is the architecture and the reasoning; `AGENTS.md` is for anyone (or anything) changing the code.
 
@@ -21,15 +21,15 @@ Nothing else. No accounts, no network.
 cargo build --release
 cargo run --release                          # the title screen, then a dialog: a new diagram, or open one
 cargo run --release -- diagrams/example.json # opens a file
-cargo install --path .                       # puts `vim-shapes` on your PATH
+cargo install --path .                       # puts `shapes` on your PATH
 ```
 
 Two headless modes print and exit:
 
 ```sh
-vim-shapes --check diagram.json   # lint a file: every relation the rules refuse, every element outside the view
-vim-shapes --ontology             # the whole ontology as JSON — layers, kinds, relations, rules, idioms
-vim-shapes --render d.json out.png [--tab N] [--px 20] [--font <path>]   # one tab as a PNG
+shapes --check diagram.json   # lint a file, every layer: relations and references the rules refuse, elements off their layer
+shapes --ontology             # the whole ontology as JSON — layers, kinds, relations, references, rules, idioms
+shapes --render d.json out.png [--tab N] [--layer <name>] [--px 20] [--font <path>]   # one layer of one tab as a PNG
 ```
 
 `cargo test` runs the suite. The source is hand-formatted; please don't run `cargo fmt` over it.
@@ -40,11 +40,11 @@ vim-shapes --render d.json out.png [--tab N] [--px 20] [--font <path>]   # one t
 
 You are never more than one key from help:
 
-- **`a` / `:add`** — the **palette**: a search over the kinds of shape the view offers, with a braille picture of the picked kind, at its own proportions and in its layer's colour, beside what it is.
+- **`a` / `:add`** — the **palette**: a search over the kinds of shape the layer offers, with a braille picture of the picked kind, at its own proportions and in its layer's colour, beside what it is.
 - **`?`** — the **command menu**. Every command, with the ones you can use *right here* in colour and the rest dimmed with the reason they're out of reach. This is the most useful key to learn: it always answers "what can I do from where I'm standing?", and pressing a command's key inside the menu runs it.
-- **`:help`** (or `:h`) — the **manual**. `:help <topic>` jumps to a page: `:help relations`, `:help layers`, `:help component`, `:help serving`. Every kind of shape and every kind of relation has a page, generated from the ontology. Follow `|links|` with `Tab` and `Enter`; `^o` goes back; `q` closes.
+- **`:help`** (or `:h`) — the **manual**. `:help <topic>` jumps to a page: `:help layers`, `:help relations`, `:help references`, `:help service`, `:help request`. Every kind of shape and every kind of relation has a page, generated from the ontology. Follow `|links|` with `Tab` and `Enter`; `^o` goes back; `q` closes.
 - **The footer** — the bottom line shows the few keys that act on whatever the cursor is on *right now*. It stays short on purpose; `?` is the full list.
-- **`:`** — the command line. `Tab` completes command names, kinds of shapes, view kinds, idiom names and file paths. It is reachable from anywhere — every mode, every panel, the manual, the start dialog — except while a label is being typed, where the colon is text and `Esc` is one key away.
+- **`:`** — the command line. `Tab` completes command names, kinds of shapes, layers, idiom names and file paths. It is reachable from anywhere — every mode, every panel, the manual, the start dialog — except while a label is being typed, where the colon is text and `Esc` is one key away.
 
 If you get lost: **`Esc`** backs out of whatever you're in, one step at a time.
 
@@ -62,11 +62,14 @@ The app has two palettes, gruvbox dark and gruvbox light, and everything on scre
 
 ## The screen
 
-- **The header** (top) — the file name (with `+` when there's unsaved work), the tabs, the diagram's kind, the element and relation counts, a red `⚠ n` if any relation is one the rules refuse, and the layer of the element under the cursor.
+- **The header** (top) — the file name (with `+` when there's unsaved work) and the tabs. On the right, the element and relation counts, a red `⚠ n` if anything on *any* layer is something the rules refuse, and the layer of the element under the cursor.
+- **The legend** (bottom right, over the diagram) — *Architecture Layers*: a stack of the tab's five layers, business on top and data at the bottom, each a bar of its own colour, which is also what the colours on the diagram mean. The layer on screen is at full strength and marked `▸ ◂`; the number beside a layer is how many shapes are drawn on it. `gk` (or `:legend`) folds it to a single chip that still names the layer on screen, and opens it again. A click on a bar turns to that layer; a click on the title, or the chip, folds and unfolds. A freeform tab has no layers and no legend.
 - **The diagram** — shapes in braille, coloured by layer, over faint dots that mark the canvas (`:grid` toggles them; `:diagram` sets their spacing and colour, the ground, the page and the diagram-wide looks). The cursor's element is yellow.
 - **The footer** (bottom) — the keys live for the thing under the cursor; the command line; questions; messages.
 
 There is no free cursor. The cursor is always **on an element**, and `h j k l` hop to the nearest element in that direction. A count hops further: `3l`. The view follows the cursor, moving as little as it can.
+
+**The mouse** does what a hand on one expects. A **click** stands on the shape or the line under the pointer (or, on the legend, turns to the layer clicked); a click on the **empty canvas** deselects — the cursor comes off everything and every shape is its own colour again, until the next key puts it back where it was — and a **drag on the empty canvas** moves the view, the diagram coming with the pointer. **Hovering** a shape gives it an arrow off each side: **click an arrow** for a new shape that way, already related (it is `o`), or **drag an arrow** to pull a line out of the shape — it follows the pointer — and let go on another shape to join the two, with the picker asking which kind of line. a **double click** on a shape types its label; a **drag** moves a shape and whatever is inside it, or bends a line (see *Relations*); a **drag on a corner** resizes it, the opposite corner staying where it is; a **right click** on a shape or a line raises a **menu** of what can be done to it — properties, label, a connected shape, what it refers to, copy, delete — each shown with the key that does the same, and a right click on the empty canvas adds a shape *there*, exactly as `a`, centred on the place clicked; and the **wheel** pans. While a label is being typed, a click anywhere off that shape finishes it, so a shape just added can be left unnamed by clicking away. In the palette the wheel moves through the list, a click picks a row and a double click adds it; in the start dialog a click picks the kind of diagram and a double click submits the form. A whole drag is one undo step. Nothing here is something a key cannot do. The app asks the terminal for the mouse, so a click means the same thing inside tmux as out of it (tmux hands the mouse to the program in the pane once it has asked; with `set -g mouse on` and the default bindings nothing needs changing). The price is the terminal's own: to select text with the mouse, hold `shift` (`option` in some terminals) while dragging.
 
 ---
 
@@ -77,41 +80,86 @@ There is no free cursor. The cursor is always **on an element**, and `h j k l` h
 Customer        type the label, then esc
 o               a NEW shape off this one, already related: pick its kind in the palette,
                 then (on an architecture tab) the kind of relation, then type its label
+gl              the next layer of the tab — the legend, bottom right, says which
+R               what this shape refers to on the other layers: pick it, enter
 :w flow.json    save
 ```
 
 That `o` is how most of a diagram gets drawn: stand on a shape, open the next one off it. `^h ^j ^k ^l` do the same in a direction, `^y ^u ^b ^n` at a corner, and the new shape lands that way, joined handle to facing handle. Two shapes that already exist are joined by hand: `Enter` takes hold of a relation, `h j k l` carries it to the other shape, `Enter` drops it and the picker asks which kind.
 
+To look round a finished one first: `:idiom stack` stamps a small model on all five layers — two entities, a database, two object types, a service behind an API, a task — with every reference between them. `gl` turns through the layers and `gr` follows a reference down.
+
 ---
 
 ## Tabs: two kinds of diagram
 
-Each tab is a diagram of its own, with its own cursor, view and undo; the file holds them all, the way a draw.io file holds pages. A tab is one of two kinds, chosen when it is made:
+The file holds every tab, the way a draw.io file holds pages. A tab is one of two kinds, chosen when it is made, and it stays that kind:
 
-- **freeform** — plain shapes, like a whiteboard. No ontology, nothing refused. The standard general-purpose diagram.
-- **architecture** — the enterprise ontology below, with `:kind` to narrow it to one view.
+- **architecture** — a model in five layers. The default: it is what the tool is for, and what `Enter` alone makes.
+- **freeform** — plain shapes, like a whiteboard. No ontology, nothing refused. For brainstorming before anything has a kind.
 
 `^t` makes a new tab: it asks which kind, then opens the command line ready for the name (`Enter` names it, `Esc` keeps "diagram N"). `:tabnew freeform notes` does the same in one line. `gt` / `gT` move between tabs, `:tab N` jumps, `:tabs` lists, `:tabrename <name>` renames, `:tabclose` closes (asking if the diagram is unsaved).
 
 ---
 
+## The five layers
+
+An architecture tab is one model seen five ways. Each layer is a diagram of its own — its own shapes, its own lines, its own cursor, view and undo — and each answers one question:
+
+| layer | the question | the kinds | the lines | what a line carries |
+|---|---|---|---|---|
+| **data** | what is stored | entity, schema | identifying and non-identifying relationships | a cardinality at each end, in crow's-foot notation |
+| **infrastructure** | what it runs on | node, database, storage, gateway, external network, network | network link, route | bandwidth and medium; protocol and port |
+| **ontology** | what it means | object type, interface, action type, function, shared property, value type, object type group | link type, implements, extends, uses, an action's verbs | cardinality, and the link's names |
+| **application** | what the software does | service, microservice, micro UI, API, topic, external system, system | request, publishes, subscribes, stream | protocol, method and path; the message and its schema |
+| **business** | what the organisation does | process, task, event, decision, role | sequence, trigger | the condition a sequence is taken on |
+
+Turning to a layer says what it is, on the footer, in that layer's own colour. `gl` and `gL` turn to the next and previous layer, `3gl` to the third, and `:view <layer>` (or `:layer`) to one by name or prefix — `:view infra`. The palette offers only the layer's own kinds, plus a note and a caption; the picker offers only the layer's own lines, plus the plain link. That is the point of it: on the data layer nobody is choosing between a relationship and a firewall rule.
+
+**The layers never connect.** A line joins two things on one layer, in that layer's terms — a relationship has a cardinality, a network link a bandwidth, a request a protocol — and a line from a service to an entity would have to be one of those and is none of them. Drawn anyway, it is marked and the reason says what to do instead: *refer* to it.
+
+## References
+
+What a thing on one layer has to do with a thing on another is a **reference**. Two entities are joined by a relationship, and both refer to the one database they are stored in. Two services call each other, and both refer to the node they run on. That is what makes the five layers one model rather than five pictures.
+
+`R` on a shape (or `:refer`) opens the **reference picker**: everything on the tab's other layers, layer by layer — what this shape may refer to first and lit, with what the reference would say; the rest dimmed with the reason. `Enter` makes a reference or takes it away, and the list stays open, since a service refers to several things. Its last lines are the other direction, which is never stored and always asked: what refers to *this*. Stand on a database and press `R` to see every entity stored in it and every service that uses it.
+
+A reference is written under the shape that makes it — `⇢ orders-pg`, in the colour of the layer it points at — and never drawn as a line. `gr` follows one to its layer and puts the cursor on its target (`2gr` the second); `gR` comes back.
+
+| from | may refer to | and it says |
+|---|---|---|
+| entity | database, storage | is stored in |
+| object type | entity | is backed by |
+| service, microservice, topic | node | runs on |
+| service, microservice | database, storage | uses |
+| micro UI | node, storage | is served from |
+| service, microservice, API | entity | reads and writes |
+| service, microservice, micro UI, API | object type, action type, function | applies |
+| process, task | service, microservice, micro UI, API, external system | realizes |
+| task | action type | is carried out by |
+| process, task | object type | concerns |
+
+References point at what a thing rests on, never back — the infrastructure refers to nothing. Like the rules for lines they are advisory: one the table refuses is kept, written in red, counted in the header and listed by `:lint`. So is one whose target has since been deleted: deleting a database does not reach into the data layer to tidy up — the entities that referred to it say so, and undo on the infrastructure layer mends it. `:help references` has the table as the app knows it.
+
+---
+
 ## Rendering
 
-`V` previews the current tab: a PNG in a scratch file, opened with whatever opens pictures on your machine, no questions asked. It is the *clean* picture, the way a desktop diagram tool draws one: white paper, a ruled grid, solid outlines, filled arrowheads, sans-serif labels. `:export` opens the export dialog — PNG, SVG, PDF, XML (draw.io) and HTML, in either the clean style or the terminal's own braille style, with zoom, size, a transparent or light ground, border and grid — and `:export file.svg` writes the format the extension names at the defaults. `:render out.png` writes the current tab as a picture. It is not a redrawing: the cells, exactly as the terminal shows them, braille and all, are rasterised through a real monospace font, so what is on screen and what is in the file are one rendering. Most monospace fonts have no braille, so a small stack of fonts is tried per glyph, the way a terminal falls back. `\` presents the diagram alone on screen, framed the way the rendering is.
+`V` previews the current tab: a PNG in a scratch file, opened with whatever opens pictures on your machine, no questions asked. It is the *clean* picture, the way a desktop diagram tool draws one: white paper, a ruled grid, solid outlines, filled arrowheads, sans-serif labels. `:export` opens the export dialog — PNG, SVG, PDF, XML (draw.io) and HTML, in either the clean style or the terminal's own braille style, with zoom, size, a transparent or light ground, border and grid — and `:export file.svg` writes the format the extension names at the defaults. `:render out.png` writes the layer on screen as a picture — an export is always of one layer. It is not a redrawing: the cells, exactly as the terminal shows them, braille and all, are rasterised through a real monospace font, so what is on screen and what is in the file are one rendering. Most monospace fonts have no braille, so a small stack of fonts is tried per glyph, the way a terminal falls back. `\` presents the diagram alone on screen, framed the way the rendering is.
 
 ---
 
 ## Elements
 
-**Add** with `:add` (the palette, a search) or `:add <kind>` to skip it: `:add process`, `:add component`, `:add node`. Kinds are completed on `Tab` and resolve on a unique prefix. Every kind has a full name (`Business Process`), a slug you type (`process`) and a short tag drawn inside its box.
+**Add** with `:add` (the palette, a search) or `:add <kind>` to skip it: `:add entity`, `:add service`, `:add node`. Kinds are completed on `Tab` and resolve on a unique prefix. Every kind has a full name (`External System`), a slug you type (`external-system`) and a short tag drawn inside its box.
 
-Every shape is of a **kind**, and the kinds come in **layers** — motivation, strategy, business, application, technology, implementation — plus two composites, grouping and location. `:help layers` lists them all with a line each; `:help component` says what one is for and which relations it can take.
+Every shape is of a **kind**, and a kind belongs to one of the five **layers** above. The palette offers the kinds of the layer you are on. `:add service` on the data layer still adds one — the tool never refuses — and `:lint` lists it as outside its layer. `:help layers` lists every kind with a line each; `:help service` says what one is for, which lines it can take, and what it may refer to.
 
-**Basic shapes** are a layer of their own, the general palette any diagramming tool has: `box`, `rounded-box`, `square`, `circle`, `ellipse`, `triangle`, `diamond`, `parallelogram`, `trapezoid`, `hexagon`, `cylinder`, `cloud`, `text` (a label with no outline), and the flowchart and misc shapes — `predefined-process`, `document`, `internal-storage`, `cube`, `step`, `tape`, `note`, `card`, `callout`, `stick-figure`, `data-storage`, `delay`, `display`, `manual-input`, `off-page`, `block-arrow`, `double-arrow`, `and`, `or`. Each is drawn in braille and exported to draw.io as its own shape. They mean whatever you write in them, the rules leave them alone (a line between two is an association, an arrow is a flow), and they are offered in every view — for the parts of a picture the ontology has no word for.
+**Plain shapes** are what a freeform tab is made of, the general palette any diagramming tool has: `box`, `rounded-box`, `square`, `circle`, `ellipse`, `triangle`, `diamond`, `parallelogram`, `trapezoid`, `hexagon`, `cylinder`, `cloud`, `text` (a label with no outline), and the flowchart and misc shapes — `predefined-process`, `document`, `internal-storage`, `cube`, `step`, `tape`, `note`, `card`, `callout`, `stick-figure`, `data-storage`, `delay`, `display`, `manual-input`, `off-page`, `block-arrow`, `double-arrow`, `and`, `or`. Each is drawn in braille and exported to draw.io as its own shape. They mean whatever you write in them and the rules leave them alone: a line between two is a plain link whose look is yours. On a layer of the architecture only `note` and `text` are offered — a comment on a model is never out of place, but the palette there is limited on purpose, so that what is drawn is a model.
 
-**Add** a shape on its own with `a` (or `:add`): the palette, and the new shape lands by the cursor, unconnected. **Label** with `t` — text (esc or enter when done). The text tab has the label's look: `bold`, `italic`, `underline` (the terminal's own, and the family's own faces in the pictures where it has them, faked where it does not), `text colour`, a `label band` under it for a label on a busy line or the grid, `wrap` (off cuts it to one line with an ellipsis), `label width` in cells (blank is the shape's inside, wider spills outside), `padding` in cells kept clear of the edge, `font`, `size`, `align` and `valign`. **Place the label** with `T`: `hjkl` drag it anywhere, outside the shape too, `HJKL` four cells at a time, `0` puts it back, `esc` leaves it; the same on any of a relation's three labels, and every export honours it. **Configure** with `c`, on a shape or a relation, always: a panel of every property, each in its own unit — the label as text, the kind as a kind of shape, x, y, width and height as whole cells, and how the label is set: `align` (left / centre / right) and `valign` (top / middle / bottom), which the screen honours, and `font` (any family on this machine, cycled or typed by prefix) and `size` (px), which `:render` honours, since a terminal has one font; on the style tab, `look` (the eight fill-and-line pairs every diagram tool offers: paper, grey, blue, green, orange, yellow, red, purple), `fill` (`auto` for the layer's own pastel in the exports, `none`, or any colour), `outline` (off leaves the fill and the label), `colour` for the line (a palette name or any hex, or blank for the layer's own; `Enter` on any colour field opens the picker: the palette, recent colours, and a swatch grid), `line` (solid, dashed, dotted), `stroke` (1 to 3 dots) and `opacity` (10 to 100 %). On screen a fill of your own tints the inside and opacity fades the shape toward the ground; the exports fill, dash and blend for real. `j`/`k` pick a field, `i` steps in, type, `esc` leaves it, and the diagram behind changes at once; `h`/`l` cycle a kind; `t` goes straight to the text. Each field left is one undo step. **Move** with `H J K L` (a count moves further), or four cells at a time with `^H ^J ^K ^L` (shift+ctrl); relations follow, at their ports. Terminals that speak the kitty keyboard protocol (kitty, WezTerm, Ghostty, iTerm2, Alacritty) tell shift+ctrl from ctrl; in one that does not (Terminal.app), `^h ^j ^k ^l` on the diagram are the move too, and linked shapes come from `o`, the corners `^y ^u ^b ^n`, or `i` then a side. `:debug` says which kind you have. **Lean** with `<` `>` (sideways) and `{` `}` (up and down), a cell each way, a count further, inside the shape too: a rectangle becomes a parallelogram, and any shape leans the same way; `skew x` and `skew y` on the arrange tab set them in cells. The draw.io file gets a parallelogram for a sideways lean. **Resize** with `- = _ +`, or **step into** the shape with `i`: a handle appears on each side and corner of its box. A handle is a *port*, where a relation attaches, and it is also what you drag. `h j k l` walk the handles; `Enter` on an open one takes hold, then `h j k l` drag it a cell and `^h ^j ^k ^l` (or `H J K L`) drag it four, `Esc` lets go. On a handle with a relation attached (a ring), `Enter` picks up that end: walk to an open handle and `Enter` places it, `Esc` puts it back; `x` disconnects it. `^h ^j ^k ^l` on an open handle open a **linked shape** on that side, `^y ^u ^b ^n` at that corner, and `o` out of whichever handle you stand on; the add dialog then shows a compass, and the direction can still be changed there with the same chords, or `Tab` onto the compass and `h j k l` / `y u b n`. `Esc` steps back out. **Delete** with `d` — it asks first, on the footer, naming what goes. **Copy / paste** with `y` / `p`. **Undo / redo** with `u` / `^r`; every edit is one step.
+**Add** a shape on its own with `a` (or `:add`): the palette, and the new shape lands by the cursor, unconnected. **Label** with `t` — text (esc or enter when done). The text tab has the label's look: `bold`, `italic`, `underline` (the terminal's own, and the family's own faces in the pictures where it has them, faked where it does not), `text colour`, a `label band` under it for a label on a busy line or the grid, `wrap` (off cuts it to one line with an ellipsis), `label width` in cells (blank is the shape's inside, wider spills outside), `padding` in cells kept clear of the edge, `font`, `size`, `align` and `valign`. **Place the label** with `T`: `hjkl` drag it anywhere, outside the shape too, `HJKL` four cells at a time, `0` puts it back, `esc` leaves it; the same on any of a relation's three labels, and every export honours it. **Configure** with `c`, on a shape or a relation, always (or *Properties* on the right-click menu): a small dialog right beside the thing, in three tabs — style, text, arrange — a name and a value a row, closed by `esc` or a click anywhere off it. Every property is there, each in its own unit — the label as text, the kind as a kind of shape, x, y, width and height as whole cells, and how the label is set: `align` (left / centre / right) and `valign` (top / middle / bottom), which the screen honours, and `font` (any family on this machine, cycled or typed by prefix) and `size` (px), which `:render` honours, since a terminal has one font; on the style tab, `look` (the eight fill-and-line pairs every diagram tool offers: paper, grey, blue, green, orange, yellow, red, purple), `fill` (`auto` for the layer's own pastel in the exports, `none`, or any colour), `outline` (off leaves the fill and the label), `colour` for the line (a palette name or any hex, or blank for the layer's own; `Enter` on any colour field opens the picker: the palette, recent colours, and a swatch grid), `line` (solid, dashed, dotted), `stroke` (1 to 3 dots) and `opacity` (10 to 100 %). On screen a fill of your own tints the inside and opacity fades the shape toward the ground; the exports fill, dash and blend for real. `j`/`k` pick a field, `i` steps in, type, `esc` leaves it, and the diagram behind changes at once; `h`/`l` cycle a kind; `t` goes straight to the text. Each field left is one undo step. **Move** with `H J K L` (a count moves further), or four cells at a time with `^H ^J ^K ^L` (shift+ctrl); relations follow, at their ports. Terminals that speak the kitty keyboard protocol (kitty, WezTerm, Ghostty, iTerm2, Alacritty) tell shift+ctrl from ctrl; in one that does not (Terminal.app), `^h ^j ^k ^l` on the diagram are the move too, and linked shapes come from `o`, the corners `^y ^u ^b ^n`, or `i` then a side. `:debug` says which kind you have. **Lean** with `<` `>` (sideways) and `{` `}` (up and down), a cell each way, a count further, inside the shape too: a rectangle becomes a parallelogram, and any shape leans the same way; `skew x` and `skew y` on the arrange tab set them in cells. The draw.io file gets a parallelogram for a sideways lean. **Resize** with `- = _ +`, or **step into** the shape with `i`: a handle appears on each side and corner of its box. A handle is a *port*, where a relation attaches, and it is also what you drag. `h j k l` walk the handles; `Enter` on an open one takes hold, then `h j k l` drag it a cell and `^h ^j ^k ^l` (or `H J K L`) drag it four, `Esc` lets go. On a handle with a relation attached (a ring), `Enter` picks up that end: walk to an open handle and `Enter` places it, `Esc` puts it back; `x` disconnects it. `^h ^j ^k ^l` on an open handle open a **linked shape** on that side, `^y ^u ^b ^n` at that corner, and `o` out of whichever handle you stand on; the add dialog then shows a compass, and the direction can still be changed there with the same chords, or `Tab` onto the compass and `h j k l` / `y u b n`. `Esc` steps back out. **Delete** with `d` — it asks first, on the footer, naming what goes. **Copy / paste** with `y` / `p`. **Undo / redo** with `u` / `^r`; every edit is one step.
 
-A **grouping** or **location** is a dashed box. Whatever is drawn inside it moves with it — membership is by position, so dragging an element in is how it joins.
+Every layer has one **box to draw around things**, and it has a name of its own: a **schema** (data), a **network** (infrastructure), an **object type group** (ontology), a **system** (application), a **role** — a lane (business); on a freeform tab, a plain **grouping**. It is a dashed box, and whatever is drawn inside it moves with it — membership is by position, so dragging an element in is how it joins. A box takes no lines of its own: the things inside it do.
 
 **Pan** the view without moving the cursor: `zh zj zk zl` a step (a count: further), `zH zJ zK zL` half a screen, shift+arrows the same, or `zv` for a view mode where `hjkl` pan freely until `esc`. The view stays where you put it until the cursor next moves; `zz` brings it back. **Find** things with `f` (every element wears a letter; press one), `/` (search labels; `n`/`N` step), `gg`/`G` (first / last, reading order), `zz` (centre the view).
 
@@ -123,7 +171,7 @@ The quickest way to draw is `o`: on a shape, it opens a new shape off it, alread
 
 Two shapes that already exist are joined in two moves. `Enter` on an element takes hold of one; `h j k l` (or `f`) carries it to another element — the line follows, dashed; `Enter` drops it. `Esc` lets go.
 
-Dropping opens the **picker**: every relation kind, the ones the rules allow between *these two* elements first and lit, the rest dimmed with the reason. The first lit row is the most specific line the rules permit, so `Enter` twice draws the best line. A dimmed row can still be chosen — the tool never refuses a line. It is drawn, marked `⚠`, and `:lint` lists it.
+Dropping opens the **picker**: the lines of the layer you are on, the ones the rules allow between *these two* elements first and lit, the rest dimmed with the reason. The first lit row is the most specific line the rules permit, so `Enter` twice draws the best line. A dimmed row can still be chosen — the tool never refuses a line. It is drawn, marked `⚠`, and `:lint` lists it.
 
 A relation is a stop on the walk like any shape: `h j k l` land on it, at the middle of its line, and carry on from it. On one:
 
@@ -132,41 +180,53 @@ A relation is a stop on the walk like any shape: `h j k l` land on it, at the mi
 | `Enter` or `r` | change its kind |
 | `x` | remove it |
 | `t` | label it |
-| `c` | the sheet: its kind and look, its three labels, its ports, and `reverse` |
+| `s` | the shape of the line: straight → orthogonal (right-angled) → curved |
+| `b` | bend it: a break where the cursor is on the line, in hand — `hjkl` drag it, `b` adds another, `tab` the next, `x` takes one out, `0` straightens, `esc` done |
+| `c` | its properties: its kind and look, its three labels, its ports, and `reverse` |
 | `Tab` | its next node: tail, centre, head — each with its own label |
 | `gd` | go to the element at this end (`^o` comes back) |
 | `Esc` | back to the element |
 
-`c` on a relation opens the sheet on it: its kind and its look — a `look` preset for the line colour, `route` (straight; orthogonal, which leaves along the longer axis, turns, crosses and turns in, with `elbow` on the arrange tab setting where in cells from the tail; curved), line (solid, dashed, dotted), width (1 to 3 dots), either end (arrows, triangles, diamonds, dots, and the ERD crow's foot, bar and ring), `end size` (small, normal, large), colour, and `opacity`; its three labels, with their own `font`, `size`, `bold`, `italic`, `text colour` and `label band`, and `label at`, where along the line the centre label sits in per cent; and, on the arrange tab, the port at each end and `reverse`, which swaps the ends of a line drawn the wrong way round. A kind gives the look its default, and a setting made here becomes the relation's own.
+`c` on a relation opens its properties: its kind and its look — a `look` preset for the line colour, `route` (straight; orthogonal, which leaves along the longer axis, turns, crosses and turns in, with `elbow` on the arrange tab setting where in cells from the tail; curved), line (solid, dashed, dotted), width (1 to 3 dots), either end (arrows, triangles, diamonds, dots, and the entity-relationship ends), `end size` (small, normal, large), colour, and `opacity`; its three labels, with their own `font`, `size`, `bold`, `italic`, `text colour` and `label band`, and `label at`, where along the line the centre label sits in per cent; and, on the arrange tab, the port at each end and `reverse`, which swaps the ends of a line drawn the wrong way round. A kind gives the look its default, and a setting made here becomes the relation's own.
 
-The kinds — composition, aggregation, assignment, realization, serving, access, influence, triggering, flow, specialization, association, and the plain link — are described in `:help relation-kinds`, and each has its own page. The one lesson worth knowing first: **the layer above never touches a component directly.** It uses a *service*, which the component *realizes*. `:help rules` has the rest.
+**Bending a line.** A line is led through its bends, tail to head. A right-angled line stays right-angled while it is — each stretch between two bends is one corner, so moving a bend moves two legs and every angle stays square — and any other line runs straight from bend to bend. With the mouse it works as in a desktop tool: press on a line and pull. On the middle leg of a right-angled line the leg slides across and nothing else changes; anywhere else a bend is made where you pressed and follows the pointer; on a bend, that bend moves. A line's bends are marked on it while the cursor is on the line. They move with the line when both its shapes move together, and `:layout` drops them, since it puts everything somewhere new.
+
+On the **data layer** the two ends of a relationship *are* its cardinality, in crow's-foot notation, and there is no other field for it. Each end is two marks: the one nearest the entity says how many at most (a bar for one, a crow's foot for many), the one behind it how few (a bar for one, a ring for none) — `exactly-one`, `zero-or-one`, `one-or-many`, `zero-or-many`. A relationship runs from the parent to the child and starts as exactly one parent to zero or many children; `c`, then `tail` or `head`, changes an end. It is solid if the child's key includes the parent's (identifying) and dashed if it does not.
+
+Some lines carry something a look cannot say — a network link its **bandwidth**, a route its protocol and port, a request its protocol, method and path. They are fields on the relation's sheet, straight after its labels, and a line with no label of its own is labelled by what it carries: a link reads `10 Gbps`. `:lint` asks for a network link's bandwidth, because how much can pass is what that layer is there to say.
+
+Every kind of line is described in `:help relation-kinds`, and each has its own page. The one lesson worth knowing first: **a line never crosses layers.** `:help rules` has the rest.
 
 ---
 
 ## Views, layouts, lint, idioms
 
-- **`:kind <view>`** says what sort of diagram this is — `free` (the default, everything), `layered`, `motivation`, `business`, `application`, `technology`, `implementation`. The palette then offers only the layers that belong, which is the difference between a menu of choices and a menu of possibilities.
-- **`:layout`** arranges everything by layer — motivation on top, the core stack beneath it, implementation under that — with each element pulled toward what it relates to in the row above. **`:layout flow`** columns by how far downstream things sit along their relations, for a process or a data flow. Either is one undo step.
-- **`:lint`** lists every relation the rules refuse and jumps to the first. The header's `⚠ n` is the same count, always.
-- **`:idiom <name>`** stamps a worked shape into the diagram — `service`, `stack`, `motivation`, `process`, `data`, `deployment`, `migration`. Every idiom is built and linted by the test suite, so what it teaches is a shape the rules pass. `:help idioms` explains each one.
+- **`:view <layer>`** (or `:layer`, or `gl` / `gL`) turns an architecture tab to another of its layers; bare, it says which one this is. The palette and the picker follow.
+- **`:layout`** arranges the layer by flow — columns by how far downstream things sit along their lines: parent to child, caller to called, this task then that. **`:layout kinds`** stacks it in rows by kind instead, for an inventory. Either is one undo step.
+- **`:lint`** finds what the rules refuse — a line, a reference, a reference whose target is gone — and goes to it, turning to another layer if that is where it is. Then it says what each layer still wants beyond its lines: an entity with no primary key, a relationship with no foreign key behind it, a network link with no bandwidth, an object type with no title. The header's `⚠ n` is the whole tab's count, always.
+- **`:idiom <name>`** stamps a worked shape — `erd` (data); `network` (infrastructure); `object-link`, `interface`, `action` (ontology); `request`, `events` (application); `process`, `value-chain` (business); and `stack`, the one that draws on all five and refers between them. An idiom goes on its own layer wherever you ask for it. Every one is built and linted by the test suite, so what it teaches is a shape the rules pass. `:help idioms` explains each.
 
 ---
 
 ## The diagram itself
 
-`:diagram` (or `c` on an empty diagram) puts the sheet on the diagram and holds it there. **Style**: `rounded` gives every box corners; `sketch` draws every outline by an unsteady hand, deterministically, on screen and in every export; `shadow` puts a shade under each shape in the exports; `background` and `grid colour` set the two grounds. **Text**: the title and the view. **Arrange**: the grid on or off, `grid style` (`auto` is dots on screen and ruled on paper; `dots` or `lines` say one way everywhere), `grid size` in cells (the density, on screen and in every picture), `page view` (the page's dashed edge on the canvas, and exports framed to the page rather than to the shapes), `paper` (US Letter, Legal, Tabloid, Executive, A0 to A7, B4, B5, 16:9, 16:10, 4:3, or `WxH` in cells), `orientation`, and a `page width` and `page height` that make it custom. Every colour field in the app is the same picker: ten palette names or any hex, typed, cycled, or chosen from the swatch grid with `Enter`.
+`:diagram` (or `c` on an empty diagram) opens the properties of the diagram itself. **Style**: `rounded` gives every box corners; `sketch` draws every outline by an unsteady hand, deterministically, on screen and in every export; `shadow` puts a shade under each shape in the exports; `background` and `grid colour` set the two grounds. **Text**: the title. **Arrange**: the grid on or off, `grid style` (`auto` is dots on screen and ruled on paper; `dots` or `lines` say one way everywhere), `grid size` in cells (the density, on screen and in every picture), `page view` (the page's dashed edge on the canvas, and exports framed to the page rather than to the shapes), `paper` (US Letter, Legal, Tabloid, Executive, A0 to A7, B4, B5, 16:9, 16:10, 4:3, or `WxH` in cells), `orientation`, and a `page width` and `page height` that make it custom. Every colour field in the app is the same picker: ten palette names or any hex, typed, cycled, or chosen from the swatch grid with `Enter`.
+
+## The data layer
+
+The data layer is an entity-relationship diagram in its usual syntax. An **entity** is drawn as a box with a header and a compartment of rows, its **attributes**: a mark, the name, the type — `⚿ id  integer` for a primary-key attribute, `⇢ customer_id  integer` for a foreign key, `*` after a name that may not be null, `uq` after the type of a unique one. `P` (or `:props`) on an entity opens the **attribute browser**: `n` new, `r` rename, `t` cycles the type and `T` types one, `p` primary key (a key may be several attributes, so each is its own switch), `f` foreign key, `u` unique, `*` not null, `J`/`K` reorder, `d` delete. Relationships and their cardinality are under *Relations*, above. An entity refers to the database or storage it lives in.
 
 ## The ontology layer
 
-The architecture has an **ontology layer**: a data platform's ontology, in Palantir Foundry's own words, drawn beside the business it twins and the applications that read it. `:kind ontology` narrows the palette to that layer with business and application; the free view offers it with everything else. Its kinds: **object types** with their properties, **link types** whose ends are the cardinality (a bar for `one`, a crow's foot for `many`; one-to-many by default, crow to crow for many-to-many; the centre label is the link's name and the end labels the API name on each side), **interfaces** that object types `implement` and other interfaces `extend`, **action types** drawn as nodes of their own and joined by their verbs (`creates`, `modifies`, `deletes`, `links`, `unlinks`, `calls` a function), **shared properties**, **value types**, **datasources** (`backed-by`) and **object type groups**. Between two ontology types the architecture's relations are refused, and the ontology's are refused elsewhere, each with the reason. Where the two meet, three bridges: an object type **realizes** the business object it is the twin of (and a datasource realizes a data object), the application layer **accesses** object types, and an action or a function **serves** the process that invokes it.
+The third layer is a data platform's ontology, in Palantir Foundry's own words: what the data *means*, between the data layer that stores it and the applications that use it. `:view ontology` looks at it. Its kinds: **object types** with their properties, **link types** whose ends are the cardinality (a bar for `one`, a crow's foot for `many`; one-to-many by default, crow to crow for many-to-many; the centre label is the link's name and the end labels the API name on each side), **interfaces** that object types `implement` and other interfaces `extend`, **action types** drawn as nodes of their own and joined by their verbs (`creates`, `modifies`, `deletes`, `links`, `unlinks`, `calls` a function), **shared properties**, **value types** and **object type groups**. What backs an object type is not drawn here: it is an entity on the data layer, and the object type refers to it.
 
-An object type is its properties, so it is drawn as a box with a header and a compartment of rows: a mark, the name, the base type — `⚿ code  string` for the primary key, `✎` for the title, `✱` for a shared property, `[]` for an array, `‹Email›` for a value type, `*` for a required parameter. `P` (or `:props`) on an object type, an interface or an action type opens the **property browser**, docked above the sheet: `n` new, `r` rename, `t` cycles the base type and `T` types one, `p` primary key, `l` title, `s` shared, `[` array, `*` required, `v` value type, `a` API name, `J`/`K` reorder, `d` delete. The box grows to hold its rows. The sheet adds `api name`, `plural`, `status` (experimental draws dashed, deprecated fades with a `†`) and `visibility`.
+An object type is its properties, so it is drawn as a box with a header and a compartment of rows: a mark, the name, the base type — `⚿ code  string` for the primary key, `✎` for the title, `✱` for a shared property, `[]` for an array, `‹Email›` for a value type, `*` for a required parameter. `P` (or `:props`) on an object type, an interface or an action type opens the **property browser**, docked down the right: `n` new, `r` rename, `t` cycles the base type and `T` types one, `p` primary key, `l` title, `s` shared, `[` array, `*` required, `v` value type, `a` API name, `J`/`K` reorder, `d` delete. The box grows to hold its rows. The properties dialog adds `api name`, `plural`, `status` (experimental draws dashed, deprecated fades with a `†`) and `visibility`.
 
-Two exports pay for the view: `:export ontology.md` writes the diagram as a reference page — object types with property tables, link types with cardinality, interfaces with implementers, actions with parameters and rules — and `:export ontology.json` writes a plain definition in the SDK's casing (`apiName`, `primaryKey`, `baseType`). Draw.io gets real UML class cells. `:lint` and `--check` add the schema's own checks: no primary key, two of them, a title that is not a string, an unnamed link type, an interface nothing implements, an action with no rule.
+Two exports pay for the view: `:export ontology.md` writes the diagram as a reference page — object types with property tables and the entity that backs each, link types with cardinality, interfaces with implementers, actions with parameters and rules — and `:export ontology.json` writes a plain definition in the SDK's casing (`apiName`, `primaryKey`, `baseType`). Draw.io gets real UML class cells. `:lint` and `--check` add the schema's own checks: no primary key, two of them, a title that is not a string, an unnamed link type, an interface nothing implements, an action with no rule.
 
-## Layers
+## Drawing layers
 
-Every shape and relation sits on a layer, and the layers are a stack. Most tools hide that behind "to front" and "to back"; here `:layers` opens a browser like a picture editor's: the stack top first, each layer shown or hidden (`space`), locked or not (`l`), with what sits on it counted, the current one (where new things go, `Enter`) marked. `n` makes a new layer, `r` renames, `J`/`K` reorder, `d` deletes (its things drop to the layer beneath), and `m` moves the cursor's shape or relation, or the picked set, onto the selected layer. A hidden layer cannot be stood on; a locked one refuses every change with the reason. Within a layer, the sheet's Arrange tab has to front, to back, bring forward, send backward, the layer itself, a per-item lock, and snap to grid. None of it is written to the file until a second layer exists.
+Not the five layers of the architecture — those are what a diagram is *about*. These are what one diagram is *drawn on*: every shape and relation sits on a drawing layer, and they are a stack. Most tools hide that behind "to front" and "to back"; here `:stack` opens a browser like a picture editor's: the stack top first, each layer shown or hidden (`space`), locked or not (`l`), with what sits on it counted, the current one (where new things go, `Enter`) marked. `n` makes a new layer, `r` renames, `J`/`K` reorder, `d` deletes (its things drop to the layer beneath), and `m` moves the cursor's shape or relation, or the picked set, onto the selected layer. A hidden layer cannot be stood on; a locked one refuses every change with the reason. Within a layer, the properties dialog's Arrange tab has to front, to back, bring forward, send backward, the layer itself, a per-item lock, and snap to grid. None of it is written to the file until a second layer exists.
 
 ---
 
@@ -174,11 +234,11 @@ Every shape and relation sits on a layer, and the layers are a stack. Most tools
 
 A grouping is a box drawn round other shapes, and membership is *where things sit*: a shape belongs to a grouping when its centre is inside the box. There is nothing to join and nothing stored — drag a shape in and it has joined, drag it out and it has left. Moving a grouping moves everything inside it. It draws open and dashed so what is inside stays legible.
 
-`g` on a picked set wraps it: a box round their bounds, behind them, and the line opens to name it. `gp` goes up to the grouping the cursor's shape is inside, `gu` dissolves the one under the cursor — the box goes and what was inside stays where it is. In an ontology, a box round object types is an object type group.
+`g` on a picked set wraps it: a box round their bounds, behind them, and the line opens to name it. `gp` goes up to the grouping the cursor's shape is inside, `gu` dissolves the one under the cursor — the box goes and what was inside stays where it is. The box `g` makes is the layer's own: a schema on the data layer, a network on the infrastructure, a role's lane on the business layer.
 
 ## Picking several elements
 
-`v` starts picking; `space` picks the element under the cursor (or puts it back); `h j k l` move between elements as usual. Then `H J K L` move the picked set together (`^H ^J ^K ^L` four cells; relations to shapes left behind follow their moved end), `- =` and `_ +` stretch it narrower or wider and shorter or taller (places and sizes scale together, as when a desktop tool's group is dragged by a corner; a count stretches further), `y` copies it with the relations among it, and `dd` deletes it (`d` asks, and a second `d` is the yes). `c` opens the sheet on the set: only what the shapes share, with `mixed` where they differ, and a value set there is set on all of them at once — one undo step. Its arrange tab ends with the set's own actions: align left / centre / right / top / middle / bottom and match width / height, all to the first picked shape (the one the cursor was on at `v`), and distribute across / down, which keep the two ends and space the rest evenly. `Esc` stops picking.
+`v` starts picking; `space` picks the element under the cursor (or puts it back); `h j k l` move between elements as usual. Then `H J K L` move the picked set together (`^H ^J ^K ^L` four cells; relations to shapes left behind follow their moved end), `- =` and `_ +` stretch it narrower or wider and shorter or taller (places and sizes scale together, as when a desktop tool's group is dragged by a corner; a count stretches further), `y` copies it with the relations among it, and `dd` deletes it (`d` asks, and a second `d` is the yes). `c` opens the properties of the set: only what the shapes share, with `mixed` where they differ, and a value set there is set on all of them at once — one undo step. Its arrange tab ends with the set's own actions: align left / centre / right / top / middle / bottom and match width / height, all to the first picked shape (the one the cursor was on at `v`), and distribute across / down, which keep the two ends and space the rest evenly. `Esc` stops picking.
 
 ---
 
@@ -196,14 +256,19 @@ A grouping is a box drawn round other shapes, and membership is *where things si
 | `V` | preview: the tab as a PNG, opened at once |
 | `:title <name>` | name the diagram |
 | `:ink` | `lines` (box drawing, the default) or `braille` — how the diagram is drawn; kept in the config file |
-| `:theme` | `dark`, `light` or `auto` — the palette, kept in `~/.config/vim-shapes/config.json`; bare, says which is on and why. `--light` / `--dark` on the command line for one run |
+| `:theme` | `dark`, `light` or `auto` — the palette, kept in `~/.config/shapes/config.json`; bare, says which is on and why. `--light` / `--dark` on the command line for one run |
 | `:grid` | toggle the canvas dots (`:grid on` / `:grid off`); the diagram's own setting, saved with it |
-| `:props` | the property browser on the cursor's object type, interface or action type (`P`) |
-| `:diagram` | the sheet on the diagram: rounded, sketch, shadow, background, grid, paper (`:dia`, `:page`) |
+| `:view <layer>` | turn to another layer of the tab (`:layer`, `gl` / `gL`) |
+| `:refer` | what the cursor's shape refers to on the other layers (`R`); `gr` follows one, `gR` comes back |
+| `:stack` | the drawing-layer browser |
+| `:props` | the rows of the cursor's entity, object type, interface or action type (`P`) |
+| `:diagram` | the properties of the diagram: rounded, sketch, shadow, background, grid, paper (`:dia`, `:page`) |
 | `:render <out.png> [px] [font]` | this tab as a PNG: the cells, braille and all, drawn through a monospace font |
 | `\` | present — the diagram alone, as `:render` writes it; `esc` comes back |
 
-The file holds every tab. It is JSON, pretty-printed, naming kinds by slug (`"kind": "business_process"`), so it diffs and can be edited by hand. A file that names an element that isn't there is refused whole rather than opened half-broken.
+The file holds every tab, and every layer of each. It is JSON, pretty-printed, naming kinds by name (`"kind": "object_type"`), so it diffs and can be edited by hand. A file that names an element that isn't there is refused whole rather than opened half-broken.
+
+**Older files still open.** A diagram saved before the five layers was drawn in a vocabulary that no longer exists — business, application and technology kinds joined by lines that crossed what are now layers — so there is no honest translation of its meaning. What is kept is the picture: each old kind becomes the plain shape it was drawn as, each old relation a plain link wearing its old look, and the tab opens as a freeform sketch to model from, with a note saying how many were converted. A tab that was only an ontology opens on the ontology layer, unchanged. Nothing on disk changes until you `:w`.
 
 Unsaved work is a **comparison** against what was last saved, not a flag: undo back to the saved state and the diagram is clean again.
 
@@ -212,7 +277,7 @@ Unsaved work is a **comparison** against what was last saved, not a flag: undo b
 ## Feedback
 
 - The in-app manual (`:help`) is the source of truth for anything this README skims.
-- Diagrams are plain JSON (`:w`), so a surprising one is easy to attach to a bug report; `vim-shapes --check` on it says what the tool thinks.
+- Diagrams are plain JSON (`:w`), so a surprising one is easy to attach to a bug report; `shapes --check` on it says what the tool thinks.
 - `cargo test` should pass on a clean checkout with zero warnings from `cargo build`.
 
 ## License

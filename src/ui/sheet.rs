@@ -1,11 +1,23 @@
-//! The sheet — the properties of whatever the cursor is on, docked down the right.
+//! The properties dialog — everything that can be set on whatever the cursor is on.
 //!
-//! A pane, not a modal. It is about the *current selection*, and it follows the cursor while
-//! it is open: `c` opens it and gives it the keyboard; `esc` hands the keyboard back to the
-//! diagram and leaves the sheet up, so you walk the graph with hjkl and watch it retarget;
-//! `c` again re-enters; `q` closes. Three tabs — style, text, arrange — with `tab` between
-//! them, and the tab and field you were on remembered across retargets where the next item
-//! has them, so tuning six links is l, l, l.
+//! A small dialog right beside the shape it is about, with a tab across its top for each
+//! sort of property — style, text, arrange. `c` opens it, and so does *Properties* on the
+//! menu a right-click raises. It has the keyboard and the mouse while it is up, and it is
+//! got rid of as easily as it was got: `esc`, or a click anywhere off it. `tab` turns to
+//! the next tab, or a click on one does; a click picks a field and a double click steps
+//! into it.
+//!
+//! Lean on purpose: a name and a value a row, nothing else. What sort of value a field
+//! takes, and the keys that change it, are said once — on the dialog's last line, for the
+//! field under the cursor — rather than beside every row.
+//!
+//! It was a pane docked down the right-hand side once, that stayed up and followed the
+//! cursor. That put a column of settings permanently beside the picture, and left two
+//! things on screen wanting the keyboard. A dialog is asked for, used and gone — and
+//! being beside its shape, the eye does not have to travel to it.
+//!
+//! Which tab and field you were on is remembered, so tuning six lines is still the same
+//! few keys on each.
 //!
 //! Inside it the grammar is the one used everywhere else: `j`/`k` field, `i` step in and
 //! type, `h`/`l` cycle a choice, `t` the label, `enter` on an action runs it. Every commit is
@@ -17,13 +29,27 @@ use super::form::{self, Field, Tab, Unit};
 use super::{chrome, theme};
 use crate::model::{Document, ElementId};
 use ratatui::prelude::*;
-use ratatui::widgets::Paragraph;
 
-/// How wide the sheet is when docked.
+/// How wide the dialog is: a name and a value on one line, and no wider — it sits beside
+/// a shape, and should not cover the diagram to do it.
 pub const WIDTH: u16 = 40;
-/// Narrower than this, the terminal cannot spare a dock: the sheet floats instead, and only
-/// while it has the keyboard, so the diagram stays visible the rest of the time.
+/// The width of a field's name.
+const NAME_W: usize = 13;
+/// The cells left clear between the dialog and the thing it is beside.
+const GAP: i32 = 2;
+/// How wide the browsers that still dock down the right — the drawing layers, a shape's
+/// rows — are when they do.
+pub const DOCK_WIDTH: u16 = 40;
+/// Narrower than this, the terminal cannot spare a dock, and they float instead.
 pub const DOCK_MIN: u16 = 100;
+
+/// What a click on the dialog lands on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hit {
+    Tab(Tab),
+    /// A field of the tab showing, by its place in that tab.
+    Field(usize),
+}
 
 pub struct State {
     pub target: Option<Target>,
@@ -41,13 +67,15 @@ pub struct State {
     all: Vec<Field>,
     /// The picked set, when the target is `Picked`.
     pub picked: Vec<ElementId>,
+    /// Where each tab and each field was last drawn — written by the draw, read by a click.
+    pub drawn: std::cell::RefCell<Vec<(Rect, Hit)>>,
 }
 
 impl State {
     /// Open on a target: the style tab for a shape; for a relation node, the text tab on that
     /// node's label, which is what you most often came for.
     pub fn open(doc: &Document, target: Option<Target>, picked: &[ElementId]) -> State {
-        let mut s = State { target: None, pinned: false, tab: Tab::Style, sel: 0, editing: None, focused: true, remembered: None, all: Vec::new(), picked: Vec::new() };
+        let mut s = State { target: None, pinned: false, tab: Tab::Style, sel: 0, editing: None, focused: true, remembered: None, all: Vec::new(), picked: Vec::new(), drawn: Default::default() };
         if let Some(Target::Relation(_, node)) = target {
             s.tab = Tab::Text;
             s.remembered = Some(form::node_field(node));
@@ -101,10 +129,28 @@ impl State {
     pub fn next_tab(&mut self, forward: bool) {
         let i = Tab::ALL.iter().position(|t| *t == self.tab).unwrap_or(0) as isize;
         let n = Tab::ALL.len() as isize;
-        self.tab = Tab::ALL[(i + if forward { 1 } else { -1 }).rem_euclid(n) as usize];
+        self.go_tab(Tab::ALL[(i + if forward { 1 } else { -1 }).rem_euclid(n) as usize]);
+    }
+
+    /// Turn to a tab, onto its first field.
+    pub fn go_tab(&mut self, tab: Tab) {
+        self.tab = tab;
         self.editing = None;
         self.sel = 0;
         self.remembered = self.field().map(|f| f.name);
+    }
+
+    /// Stand on a field of the tab showing.
+    pub fn go_field(&mut self, at: usize) {
+        if at < self.fields().len() {
+            self.sel = at;
+            self.remembered = self.field().map(|f| f.name);
+        }
+    }
+
+    /// What was drawn at a screen cell: a tab, or a field.
+    pub fn hit(&self, col: u16, row: u16) -> Option<Hit> {
+        self.drawn.borrow().iter().find(|(r, _)| col >= r.x && col < r.right() && row == r.y).map(|(_, h)| *h)
     }
 
     pub fn step_in(&mut self) {
@@ -160,77 +206,102 @@ pub struct Sheet<'a> {
     pub doc: &'a Document,
 }
 
+/// How tall the dialog is: its title, its tabs, the fields of the tab showing, and one
+/// line of keys — no taller than it has to be, since it sits beside the thing it is about.
+pub fn height(state: &State, avail: u16) -> u16 {
+    ((state.fields().len().max(1) + 3) as u16).min(avail)
+}
+
+/// Where the dialog goes: right beside what it is about — `beside`, that thing's box on
+/// the screen — so the properties and the shape are read together and the eye does not
+/// travel. To its right if there is room, else to its left, else wherever it fits; and in
+/// the middle of `within` when it is about nothing with a place, like the diagram itself.
+pub fn place(within: Rect, beside: Option<Rect>, w: u16, h: u16) -> Rect {
+    let (w, h) = (w.min(within.width), h.min(within.height));
+    let Some(b) = beside else { return chrome::centered(within, w, h) };
+    let fits = |x: i32| x >= within.x as i32 && x + w as i32 <= within.right() as i32;
+    let (right, left) = (b.right() as i32 + GAP, b.x as i32 - GAP - w as i32);
+    let x = match (fits(right), fits(left)) {
+        (true, _) => right,
+        (false, true) => left,
+        // No room either side: over it, as far right as the screen allows.
+        _ => (within.right() as i32 - w as i32).max(within.x as i32),
+    };
+    // Level with the top of the thing, and pulled up if that would run off the bottom.
+    let y = (b.y as i32).clamp(within.y as i32, (within.bottom() as i32 - h as i32).max(within.y as i32));
+    Rect { x: x as u16, y: y as u16, width: w, height: h }
+}
+
 impl Widget for Sheet<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let s = self.state;
-        let (title, accent) = match s.target {
+        let (what, accent) = match s.target {
             Some(Target::Element(id)) => match self.doc.element(id) {
-                Some(e) => (format!("{} · {}", e.display(), e.kind.name().to_ascii_lowercase()), theme::layer_color(e.kind.layer())),
+                Some(e) => (e.display(), theme::layer_color(e.kind.layer())),
                 None => ("shape".to_string(), theme::t().aqua),
             },
             Some(Target::Relation(id, _)) => match self.doc.relation(id) {
-                Some(r) => {
-                    let name = |i| self.doc.element(i).map(|e| e.display()).unwrap_or_default();
-                    (format!("{} {} {}", name(r.from), r.kind.verb(), name(r.to)), theme::t().structure)
-                }
+                Some(r) => (r.kind.name().to_string(), theme::t().structure),
                 None => ("relation".to_string(), theme::t().aqua),
             },
-            Some(Target::Diagram) => {
-                let what = self.doc.metadata.title.clone().unwrap_or_else(|| "diagram".into());
-                (format!("{what} · {}", self.doc.metadata.view.name()), theme::t().sand)
-            }
-            Some(Target::Picked) => (format!("{} shapes picked · what they share", s.picked.len()), theme::t().green),
+            Some(Target::Diagram) => (self.doc.metadata.title.clone().unwrap_or_else(|| "diagram".into()), theme::t().sand),
+            Some(Target::Picked) => (format!("{} shapes picked", s.picked.len()), theme::t().green),
             None => ("nothing selected".to_string(), theme::t().dim),
         };
-        let accent = if s.focused { accent } else { theme::t().dim };
-        let inner = chrome::panel(buf, area, &title, accent);
-        // The panel is forty columns, so the hint is for the field under the cursor: a
-        // number's steps, or a choice's cycle — one line of everything was cut at "t la".
-        let number = s.field().is_some_and(|f| f.unit.is_number());
-        let hint = match (s.focused, s.editing.is_some()) {
-            (_, true) => " type, then esc or enter to leave the field",
-            (true, false) if number => " h/l ±1  H/L ±10  i type  j/k  esc",
-            (true, false) => " j/k field  h/l cycle  i type  t label",
-            (false, false) => " c into the sheet   q closes",
+        let inner = chrome::panel(buf, area, &what, accent);
+        // One line of keys, and it is about the field under the cursor: what sort of value
+        // it takes, and the one or two keys that change it. Everything else is in `?`.
+        let hint = match (s.editing.is_some(), s.field()) {
+            (true, _) => " type · enter".to_string(),
+            (false, Some(f)) if f.unit == Unit::Action => " enter does it · esc".to_string(),
+            // The keys first, since they are what is needed; then what the value is, for
+            // as much of it as there is room.
+            (false, Some(f)) if f.unit.is_number() => format!(" h/l ±1 · i types · esc — {}", f.unit.name()),
+            (false, Some(f)) => format!(" h/l · i types · esc — {}", f.unit.name()),
+            (false, None) => " esc".to_string(),
         };
-        let body = chrome::hint(buf, inner, hint);
-        if body.height < 3 {
+        let body = chrome::hint(buf, inner, &hint);
+        let mut drawn = s.drawn.borrow_mut();
+        drawn.clear();
+        if body.height < 2 {
             return;
         }
-        // The tabs: the current one lit, the others dim; a marker, not an indent.
-        let mut tabs: Vec<Span> = vec![Span::raw(" ")];
+        // The tabs, across the top: the one showing is a block of the dialog's colour.
+        let mut x = body.x;
         for t in Tab::ALL {
-            let on = t == s.tab;
-            let style = match (on, s.focused) {
-                (true, true) => Style::new().fg(theme::t().inverse).bg(theme::t().aqua).bold(),
-                (true, false) => Style::new().fg(theme::t().aqua).bold(),
-                _ => Style::new().fg(theme::t().dim),
+            let label = format!(" {} ", t.name());
+            let w = label.chars().count() as u16;
+            let style = match t == s.tab {
+                true => Style::new().fg(theme::t().inverse).bg(accent).bold(),
+                false => Style::new().fg(theme::t().muted),
             };
-            tabs.push(Span::styled(format!(" {} ", t.name()), style));
-            tabs.push(Span::raw(" "));
+            buf.set_stringn(x, body.y, &label, body.right().saturating_sub(x) as usize, style);
+            drawn.push((Rect { x, y: body.y, width: w, height: 1 }, Hit::Tab(t)));
+            x += w + 1;
         }
-        Paragraph::new(Line::from(tabs)).render(Rect { height: 1, ..body }, buf);
-        let list = Rect { y: body.y + 2, height: body.height.saturating_sub(2), ..body };
-        let mut lines: Vec<Line> = Vec::new();
+        // The fields of the tab showing: a row each, a name and its value.
+        let list = Rect { y: body.y + 1, height: body.height.saturating_sub(1), ..body };
         if s.target.is_none() {
-            lines.push(Line::styled(" put the cursor on a shape or a relation, or :diagram", Style::new().fg(theme::t().dim)));
+            buf.set_stringn(list.x, list.y, " nothing under the cursor", list.width as usize, Style::new().fg(theme::t().dim));
         }
-        for (i, f) in s.fields().iter().enumerate() {
-            let on = i == s.sel && s.focused;
-            let name = format!("{}{:<11}", chrome::marker(i == s.sel), f.name);
+        let fields = s.fields();
+        let view = list.height as usize;
+        let off = s.sel.saturating_sub(view.saturating_sub(1)).min(fields.len().saturating_sub(view));
+        let value_w = (list.width as usize).saturating_sub(NAME_W + 2);
+        for (n, (i, f)) in fields.iter().enumerate().skip(off).take(view).enumerate() {
+            let y = list.y + n as u16;
+            let on = i == s.sel;
             let (value, vs) = match (&s.editing, on, f.mixed) {
-                (Some(t), true, _) => (format!("{t}█"), Style::new().fg(theme::t().green).bold()),
+                (Some(t), true, _) => (format!("{t}█"), Style::new().fg(theme::t().inverse).bg(theme::t().green).bold()),
                 (_, _, true) => ("mixed".into(), Style::new().fg(theme::t().dim).italic()),
-                _ => (f.value.clone(), if on { Style::new().fg(theme::t().ink).bold() } else { Style::new().fg(theme::t().muted) }),
+                _ => (f.value.clone(), if on { Style::new().fg(theme::t().bright).bold() } else { Style::new().fg(theme::t().ink) }),
             };
-            let ns = if on { Style::new().fg(theme::t().inverse).bg(accent).bold() } else { Style::new().fg(accent) };
-            let room = (list.width as usize).saturating_sub(12 + 1);
-            let value: String = if value.chars().count() > room { value.chars().take(room.saturating_sub(1)).chain(['…']).collect() } else { value };
-            lines.push(Line::from(vec![Span::styled(name, ns), Span::raw(" "), Span::styled(value, vs)]));
-            // The unit, dim, on its own line under the value: the sheet is narrow.
-            lines.push(Line::styled(format!("            {}", f.unit.name()), Style::new().fg(theme::t().dim)));
+            let ns = if on { Style::new().fg(theme::t().inverse).bg(accent).bold() } else { Style::new().fg(theme::t().muted) };
+            let value: String = if value.chars().count() > value_w { value.chars().take(value_w.saturating_sub(1)).chain(['…']).collect() } else { value };
+            buf.set_stringn(list.x.saturating_sub(1), y, format!("{}{:<w$}", chrome::marker(on), f.name, w = NAME_W), NAME_W + 1, ns);
+            buf.set_stringn(list.x + NAME_W as u16 + 1, y, format!("{value:<value_w$}"), value_w, vs);
+            drawn.push((Rect { y, height: 1, ..list }, Hit::Field(i)));
         }
-        Paragraph::new(lines).render(list, buf);
     }
 }
 
@@ -242,9 +313,9 @@ mod tests {
 
     fn doc() -> (Document, u32, u32, u32) {
         let mut d = Document::default();
-        let a = d.add(ShapeKind::ApplicationComponent, "CRM", 0.0, 0.0);
-        let b = d.add(ShapeKind::ApplicationService, "API", 40.0, 0.0);
-        let r = d.connect(RelationKind::Realization, a, b).unwrap();
+        let a = d.add(ShapeKind::Service, "CRM", 0.0, 0.0);
+        let b = d.add(ShapeKind::Api, "API", 40.0, 0.0);
+        let r = d.connect(RelationKind::Request, a, b).unwrap();
         (d, a, b, r)
     }
 
