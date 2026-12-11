@@ -318,7 +318,7 @@ mod tests {
         doc.relation_mut(r).unwrap().style = Some(n);
         let xml = to_xml(&doc);
         assert!(xml.contains("strokeColor=#8f3f71"), "a painted shape keeps its colour in draw.io — the paper value of purple: {xml}");
-        assert!(xml.contains("strokeWidth=2;strokeColor=#9d0006;"), "and so does a painted, widened link");
+        assert!(xml.contains("strokeWidth=2;") && !xml.contains("#9d0006"), "a widened line keeps its weight, and its colour is its kind's — not one painted on it: {xml}");
         assert!(xml.contains("grid=\"0\" gridSize=\"10\" page=\"1\" pageVisible=\"0\" pageWidth=\"850\" pageHeight=\"1100\">"), "{xml}");
         let page = &mut doc.metadata.page;
         page.rounded = true;

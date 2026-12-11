@@ -240,8 +240,8 @@ mod tests {
     use crate::model::Tab;
     use crate::ontology::View;
 
-    /// A tab with a database and a node on the infrastructure layer, two entities on the
-    /// data layer, and a service on the application layer.
+    /// A tab with two entities on the data layer, a database and a node on the infrastructure
+    /// layer, an object type on the ontology layer and a service on the application layer.
     fn tab() -> Tab {
         let mut t = Tab::new("model", View::Data);
         t.layers[0].add(ShapeKind::Entity, "customer", 0.0, 0.0);
@@ -249,6 +249,7 @@ mod tests {
         t.layers[1].add(ShapeKind::Database, "orders-pg", 0.0, 0.0);
         t.layers[1].add(ShapeKind::Node, "k8s", 40.0, 0.0);
         t.layers[1].add(ShapeKind::Network, "prod vpc", 0.0, 20.0);
+        t.layers[2].add(ShapeKind::ObjectType, "Order", 0.0, 0.0);
         t.layers[3].add(ShapeKind::Service, "orders", 0.0, 0.0);
         t
     }
@@ -260,13 +261,13 @@ mod tests {
     #[test]
     fn the_picker_lists_the_other_layers_with_what_may_be_referred_to_first() {
         let t = tab();
-        let order = t.layers[0].element(1).unwrap();
-        let st = State::new(order, &t.layers[0], &docs(&t));
+        let db = t.layers[1].element(0).unwrap();
+        let st = State::new(db, &t.layers[1], &docs(&t));
         let names: Vec<&str> = st.rows.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, ["orders-pg", "k8s", "orders"], "the database it can be stored in first; the boundary not at all");
-        assert_eq!(st.rows[0].says, Ok("is stored in"));
-        assert!(st.rows[1].says.unwrap_err().contains("database"), "an entity is not stored on a node, and the reason says where it is");
-        assert!(!names.contains(&"customer"), "nothing on its own layer: that is what lines are for");
+        assert_eq!(names, ["customer", "order", "Order", "orders"], "the entities it can store first, on the layer beneath; then what is not beneath it");
+        assert_eq!(st.rows[0].says, Ok("stores"));
+        assert!(st.rows[2].says.unwrap_err().contains("data layer"), "a database does not refer upward, and the reason says where it does refer");
+        assert!(!names.contains(&"k8s") && !names.contains(&"prod vpc"), "nothing on its own layer: that is what lines are for");
         assert!(st.rows.iter().all(|r| !r.on) && st.by.is_empty());
     }
 
@@ -274,25 +275,30 @@ mod tests {
     fn it_opens_on_what_is_already_referred_to_and_says_who_refers_back() {
         let mut t = tab();
         let db = Ref { layer: Layer::Infrastructure, id: 0 };
-        assert!(t.layers[0].toggle_ref(0, db) && t.layers[0].toggle_ref(1, db), "two entities, one database");
-        t.layers[3].toggle_ref(0, db);
-        let st = State::new(t.layers[0].element(1).unwrap(), &t.layers[0], &docs(&t));
-        assert_eq!(st.picked().map(|r| (r.name.as_str(), r.on)), Some(("orders-pg", true)));
-        // Seen from the database: nothing it refers to — said once, not row by row — and
-        // three things that refer to it.
+        let (customer, order) = (Ref { layer: Layer::Data, id: 0 }, Ref { layer: Layer::Data, id: 1 });
+        assert!(t.layers[1].toggle_ref(0, customer) && t.layers[1].toggle_ref(0, order), "one database, two entities");
+        t.layers[2].toggle_ref(0, db);
         let st = State::new(t.layers[1].element(0).unwrap(), &t.layers[1], &docs(&t));
-        assert!(st.rows.is_empty() && st.nothing.is_some_and(|why| why.contains("rest on")), "the infrastructure refers to nothing");
+        assert_eq!(st.picked().map(|r| (r.name.as_str(), r.on)), Some(("customer", true)));
+        // And the database, from above: the object type it embodies refers to it.
         let by: Vec<(&str, &str)> = st.by.iter().map(|(l, n, _)| (l.name(), n.as_str())).collect();
-        assert_eq!(by, [("data", "customer"), ("data", "order"), ("application", "orders")]);
-        assert_eq!(st.by[2].2, Ok("uses"));
+        assert_eq!(by, [("ontology", "Order")]);
+        assert_eq!(st.by[0].2, Ok("is embodied by"));
+        // Seen from an entity: nothing it refers to — said once, not row by row — and the
+        // database that stores it.
+        let st = State::new(t.layers[0].element(1).unwrap(), &t.layers[0], &docs(&t));
+        assert!(st.rows.is_empty() && st.nothing.is_some_and(|why| why.contains("ground")), "the data refers to nothing");
+        let by: Vec<(&str, &str)> = st.by.iter().map(|(l, n, _)| (l.name(), n.as_str())).collect();
+        assert_eq!(by, [("infrastructure", "orders-pg")]);
+        assert_eq!(st.by[0].2, Ok("stores"));
     }
 
     #[test]
     fn a_reference_to_something_deleted_is_still_listed_so_it_can_be_taken_away() {
         let mut t = tab();
-        t.layers[0].toggle_ref(1, Ref { layer: Layer::Infrastructure, id: 0 });
-        t.layers[1].remove_element(0);
-        let st = State::new(t.layers[0].element(1).unwrap(), &t.layers[0], &docs(&t));
+        t.layers[1].toggle_ref(0, Ref { layer: Layer::Data, id: 1 });
+        t.layers[0].remove_element(1);
+        let st = State::new(t.layers[1].element(0).unwrap(), &t.layers[1], &docs(&t));
         let gone = st.rows.iter().find(|r| r.on).expect("the reference is still there");
         assert_eq!((gone.name.as_str(), gone.kind, gone.says), ("(gone)", None, Err(REFERENCE_GONE)));
         assert_eq!(st.picked().map(|r| r.to), Some(gone.to), "and the picker opens on it");
@@ -302,19 +308,19 @@ mod tests {
     fn the_picker_draws_its_layers_a_tick_and_the_reasons() {
         use ratatui::{backend::TestBackend, Terminal};
         let mut t = tab();
-        t.layers[0].toggle_ref(1, Ref { layer: Layer::Infrastructure, id: 0 });
-        let st = State::new(t.layers[0].element(1).unwrap(), &t.layers[0], &docs(&t));
-        let mut term = Terminal::new(TestBackend::new(WIDTH, 16)).unwrap();
-        term.draw(|f| f.render_widget(Picker { state: &st, doc: &t.layers[0] }, f.area())).unwrap();
+        t.layers[1].toggle_ref(0, Ref { layer: Layer::Data, id: 1 });
+        let st = State::new(t.layers[1].element(0).unwrap(), &t.layers[1], &docs(&t));
+        let mut term = Terminal::new(TestBackend::new(WIDTH, 18)).unwrap();
+        term.draw(|f| f.render_widget(Picker { state: &st, doc: &t.layers[1] }, f.area())).unwrap();
         let out: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
-        assert!(out.contains("order refers to") && out.contains("── infrastructure") && out.contains("── application"), "{out}");
-        assert!(out.contains("✓ orders-pg") && out.contains("is stored in"), "{out}");
-        assert!(out.contains("refused from here") && out.contains("· an entity refers to where it is stored"), "{out}");
-        assert_eq!(out.matches("· an entity refers to where it is stored").count(), 1, "the reason is the shape's own: said once for the run, not beside every row");
+        assert!(out.contains("orders-pg refers to") && out.contains("── data") && out.contains("── application"), "{out}");
+        assert!(out.contains("✓ order") && out.contains("stores"), "{out}");
+        assert!(out.contains("refused from here") && out.contains("· a database or a storage service refers to the entitie"), "{out}");
+        assert_eq!(out.matches("· a database or a storage service refers to").count(), 1, "the reason is the shape's own: said once for the run, not beside every row");
         // Empty, it says how to get something to refer to.
-        let lone = Tab::new("empty", View::Data);
-        let mut d = lone.layers[0].clone();
-        let id = d.add(ShapeKind::Entity, "e", 0.0, 0.0);
+        let lone = Tab::new("empty", View::Infrastructure);
+        let mut d = lone.layers[1].clone();
+        let id = d.add(ShapeKind::Database, "e", 0.0, 0.0);
         let st = State::new(d.element(id).unwrap(), &d, &lone.layers.iter().collect::<Vec<_>>());
         term.draw(|f| f.render_widget(Picker { state: &st, doc: &d }, f.area())).unwrap();
         let out: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();

@@ -1,9 +1,10 @@
 //! The property browser — `P` on an entity, an object type, an interface or an action type;
 //! `:props`.
 //!
-//! An object type is its properties and an entity is its attributes, and a list wants the
-//! grammar the layer browser already has: a docked panel with the keyboard, one row per
-//! property, a key per thing a row can be. Every change is one undo step and redraws the box
+//! An object type is its properties and an entity is its attributes: its schema. Under every
+//! shape that has one there is a marker — `▸ schema · 3` — and this is what it opens: a
+//! dialog hanging from the shape, the whole of the schema in it, one row per property, a key
+//! per thing a row can be. A click on the marker opens it and another closes it. Every change is one undo step and redraws the box
 //! at once, grown to hold its rows.
 //!
 //! The two layers' rows are the same rows with different things to say about them: an
@@ -17,7 +18,29 @@ use crate::ontology::ShapeKind;
 use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
 
-pub const WIDTH: u16 = 40;
+/// Wide enough for the longest line of keys along its foot.
+pub const WIDTH: u16 = 110;
+
+/// Where the dialog goes: hanging from the shape whose schema it is — under it, its left
+/// edge on the shape's — so the list is read as the shape's own, the way the marker it
+/// opens from is. Above the shape if there is no room below; and wherever it fits, over
+/// the shape, if there is room neither way. (It was a panel docked at the top right once,
+/// beside the drawing layers' — a long look away from the entity it described.)
+pub fn place(within: Rect, shape: Option<Rect>, w: u16, h: u16) -> Rect {
+    let (w, h) = (w.min(within.width), h.min(within.height));
+    let Some(b) = shape else { return chrome::centered(within, w, h) };
+    let x = (b.x as i32).clamp(within.x as i32, (within.right() as i32 - w as i32).max(within.x as i32));
+    // Under the shape and the marker's row beneath it.
+    let (below, above) = (b.bottom() as i32 + 1, b.y as i32 - h as i32);
+    let y = if below + h as i32 <= within.bottom() as i32 {
+        below
+    } else if above >= within.y as i32 {
+        above
+    } else {
+        (within.bottom() as i32 - h as i32).max(within.y as i32)
+    };
+    Rect { x: x as u16, y: y as u16, width: w, height: h }
+}
 
 /// What is being typed into the selected row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,11 +59,24 @@ pub struct State {
     pub target: ElementId,
     pub sel: usize,
     pub editing: Option<(Typing, String)>,
+    /// Where each row was drawn, written by the draw and read by a click.
+    pub drawn: std::cell::RefCell<Vec<(Rect, usize)>>,
+    /// The whole dialog, as drawn: a click outside it closes it.
+    pub area: std::cell::Cell<Rect>,
 }
 
 impl State {
     pub fn new(target: ElementId) -> State {
-        State { target, sel: 0, editing: None }
+        State { target, sel: 0, editing: None, drawn: Default::default(), area: Default::default() }
+    }
+
+    pub fn row_at(&self, col: u16, row: u16) -> Option<usize> {
+        self.drawn.borrow().iter().find(|(r, _)| col >= r.x && col < r.right() && row == r.y).map(|(_, i)| *i)
+    }
+
+    pub fn contains(&self, col: u16, row: u16) -> bool {
+        let a = self.area.get();
+        col >= a.x && col < a.right() && row >= a.y && row < a.bottom()
     }
 
     pub fn move_by(&mut self, delta: isize, n: usize) {
@@ -64,7 +100,8 @@ impl Widget for Browser<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let s = self.state;
         let Some(e) = self.doc.element(s.target) else { return };
-        let title = format!("{} — {}", e.display(), e.rows_word());
+        s.area.set(area);
+        let title = format!("{} — schema: {} {}", e.display(), e.properties.len(), e.rows_word());
         let inner = chrome::panel(buf, area, &title, theme::layer_color(e.kind.layer()));
         let hint = match &s.editing {
             Some((Typing::New, _)) => " name the new one — enter, or esc",
@@ -72,8 +109,8 @@ impl Widget for Browser<'_> {
             Some((Typing::Type, _)) => " a base type: string, integer, date… — enter, or esc",
             Some((Typing::ValueType, _)) => " the value type it adopts, blank for none — enter, or esc",
             Some((Typing::ApiName, _)) => " the API name, blank for none — enter, or esc",
-            None if e.kind == ShapeKind::Entity => " j/k  n new  r rename  t type  T by name  p key  f foreign key  u unique  * not null  J/K move  d delete  esc",
-            None => " j/k  n new  r rename  t type  T by name  p key  l title  s shared  [ array  * required  v value type  a api  J/K move  d delete  esc",
+            None if e.kind == ShapeKind::Entity => " j/k  n new  r rename  t/T type  p key  f foreign  u unique  * not null  J/K move  d delete  esc",
+            None => " j/k  n new  r rename  t/T type  p key  l title  s shared  [ array  * req  v value  a api  J/K  d del  esc",
         };
         let body = chrome::hint(buf, inner, hint);
         let dim = Style::new().fg(theme::t().dim);
@@ -92,8 +129,13 @@ impl Widget for Browser<'_> {
         if e.properties.is_empty() && s.editing.is_none() {
             lines.push(Line::styled(" no rows yet — n adds one", Style::new().fg(theme::t().dim)));
         }
+        let mut drawn = Vec::new();
         for (i, p) in e.properties.iter().enumerate() {
             let on = i == s.sel;
+            let y = body.y + lines.len() as u16;
+            if y < body.bottom() {
+                drawn.push((Rect { x: body.x, y, width: body.width, height: 1 }, i));
+            }
             let text = match &s.editing {
                 // The mark, not the row's first two bytes: every symbol mark is three.
                 Some((Typing::Name, t)) if on => format!(" {}{t}█", p.mark(false)),
@@ -114,6 +156,7 @@ impl Widget for Browser<'_> {
                 _ => Line::styled(text, style),
             });
         }
+        *s.drawn.borrow_mut() = drawn;
         if let Some((Typing::New, t)) = &s.editing {
             lines.push(Line::styled(format!(" new: {t}█"), Style::new().fg(theme::t().green).bold()));
         }
@@ -270,7 +313,7 @@ mod tests {
         iata.status = Status::Deprecated;
         doc.element_mut(id).unwrap().properties = vec![code, iata];
         // Renaming the key row used to cut its three-byte mark at byte two, and panic.
-        let st = State { target: id, sel: 0, editing: Some((Typing::Name, "icao".into())) };
+        let st = State { editing: Some((Typing::Name, "icao".into())), ..State::new(id) };
         let mut term = Terminal::new(TestBackend::new(70, 12)).unwrap();
         term.draw(|f| f.render_widget(Browser { state: &st, doc: &doc }, f.area())).unwrap();
         let out: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();

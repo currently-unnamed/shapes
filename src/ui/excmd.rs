@@ -23,6 +23,7 @@ pub enum Op {
     Layer,
     Refer,
     Trace,
+    Problems,
     Planes,
     Legend,
     Title,
@@ -84,6 +85,7 @@ pub static COMMANDS: &[ExCmd] = &[
     // Canonically `view`, so `:lay…` still means layout; `:layer` reaches it as an alias.
     ExCmd { name: "view", aliases: &["layer"], op: Op::Layer, arg: Arg::View, what: "look at another layer of this tab — data, infrastructure, ontology, application, business; bare, says which this is (gl / gL step through them)" },
     ExCmd { name: "refer", aliases: &["ref"], op: Op::Refer, arg: Arg::None, what: "what the cursor's shape refers to on the other layers — pick, enter makes or takes away (R); gr follows one" },
+    ExCmd { name: "problems", aliases: &[], op: Op::Problems, arg: Arg::None, what: "every line and reference the rules refuse on this tab, listed with its reason — enter goes to one (g!, or a click on the header's ⚠)" },
     ExCmd { name: "trace", aliases: &[], op: Op::Trace, arg: Arg::None, what: "what the cursor's shape rests on, and what rests on it, through every layer — enter goes there (gs)" },
     ExCmd { name: "planes", aliases: &[], op: Op::Planes, arg: Arg::None, what: "the tab's layers stood one over another as planes, with what crosses between them — rendered to a PNG and opened (gV)" },
     ExCmd { name: "legend", aliases: &[], op: Op::Legend, arg: Arg::None, what: "fold the legend of the architecture's layers, bottom right, to one chip — or open it again (gk)" },

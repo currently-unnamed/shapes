@@ -1130,6 +1130,47 @@ impl Element {
     }
 }
 
+impl Element {
+    /// The height, in cells, that holds this shape's type, its name and the names of what it
+    /// refers to, each set as the pictures set them. In cells because that is what a shape's
+    /// size is; the pictures measure their own text and wrap it to fit, so this errs toward
+    /// room: a line too many is a taller shape, a line too few is a name left out.
+    fn height_for(&self, names: &[String], shape: ontology::Shape) -> f64 {
+        // A corner text is three quarters the size of a cell's worth of name, and its glyphs
+        // run to about seven pixels each in a cell ten wide, inside half a cell of margin.
+        let per_line = (((self.w - 1.0) * 10.0 / 7.0).floor() as usize).max(4);
+        let mut lines = 1;
+        let mut used = 0;
+        for name in names {
+            let n = name.chars().count();
+            // ", " between two on a line.
+            if used > 0 && used + 2 + n > per_line {
+                lines += 1;
+                used = n;
+            } else {
+                used += if used > 0 { 2 + n } else { n };
+            }
+        }
+        // The name's own lines: wrapped to the shape's inside, as a label is.
+        let inner = ((self.w - 2.0).max(1.0)) as usize;
+        let mut name_lines = 1;
+        let mut run = 0;
+        for word in self.label.split_whitespace() {
+            let n = word.chars().count();
+            if run > 0 && run + 1 + n > inner {
+                name_lines += 1;
+                run = n;
+            } else {
+                run += if run > 0 { 1 + n } else { n };
+            }
+        }
+        // The type's row — two under a cap, which is where a cylinder's type is set.
+        let type_rows = if shape == ontology::Shape::Cylinder { 2.0 } else { 1.0 };
+        // A line of references is a little under a cell; the rest is the margin at the foot.
+        (type_rows + name_lines as f64 + lines as f64 * 0.8625 + 0.6).ceil()
+    }
+}
+
 fn is_one(w: &u8) -> bool {
     *w == 1
 }
@@ -1432,9 +1473,26 @@ impl Node {
 }
 
 impl Relation {
-    /// How it is drawn: its own look if it has one, else its kind's.
+    /// How it is drawn. A plain link's look is its own, if it has one. Every other kind's is
+    /// the kind's — its line, its colour and its ends are the grammar, what makes a `creates`
+    /// read as one wherever it is drawn, and are not to be had otherwise by setting them.
+    /// What is its own is how it is laid: its route, its weight, how big its ends are, how
+    /// solid it is. And, on a relationship or a link type, the two ends: they are the
+    /// cardinality, which is the model and not a look.
+    ///
+    /// (Any relation could be given any look once: an orange dotted `creates` beside a grey
+    /// dashed one said two things where the model said one. A look saved that way is still
+    /// in its file; it is not drawn.)
     pub fn notation(&self) -> Notation {
-        self.style.unwrap_or_else(|| self.kind.notation())
+        let kind = self.kind.notation();
+        match self.style {
+            None => kind,
+            Some(own) if self.kind == RelationKind::Link => own,
+            Some(own) => {
+                let cardinal = |mine: ontology::End, its: ontology::End| if self.kind.ends_are_cardinality() && mine.is_cardinality() { mine } else { its };
+                Notation { line: kind.line, color: kind.color, tail: cardinal(own.tail, kind.tail), head: cardinal(own.head, kind.head), ..own }
+            }
+        }
     }
 
     pub fn label_at(&self, node: Node) -> Option<&str> {
@@ -1640,6 +1698,32 @@ impl Document {
                 true
             }
         }
+    }
+
+    /// Make room in a shape for what it refers to: if its type, its name and the names of
+    /// the things it refers to — wrapped to its width, the way the pictures set them inside
+    /// it — need more height than it has, it is made that much taller. Never shorter: a
+    /// height its drawer chose is theirs, and a reference taken away leaves it be. Returns
+    /// whether it grew.
+    ///
+    /// A shape says what it rests on inside itself, and one that rests on many things is a
+    /// taller shape: a database that stores eight tables is not the size of one that stores
+    /// one. Without this the names were squeezed against the shape's own, or counted and
+    /// left out. It is asked for when a reference is made — by `R`, and when an example is
+    /// built — and is part of that step. `names` are what its references are called, in
+    /// order, which only the tab's other layers know.
+    pub fn make_room(&mut self, id: ElementId, names: &[String]) -> bool {
+        let page = self.metadata.page.clone();
+        let Some(e) = self.element_mut(id) else { return false };
+        if e.kind.is_sketch() || e.kind.is_composite() || names.is_empty() {
+            return false;
+        }
+        let needed = e.height_for(names, page.shape(e.kind));
+        let grew = e.h < needed;
+        if grew {
+            e.h = needed;
+        }
+        grew
     }
 
     /// Every reference made on this diagram, looked up among the tab's `layers` and judged.

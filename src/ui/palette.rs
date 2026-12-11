@@ -436,7 +436,8 @@ mod tests {
         assert!(rows.contains(&ShapeKind::Node) && rows.contains(&ShapeKind::Network));
         assert!(!rows.contains(&ShapeKind::Service), "another layer's kinds are not offered");
         assert!(rows.contains(&ShapeKind::Note) && !rows.contains(&ShapeKind::Box), "a note is; the whiteboard is not");
-        assert_eq!(rows.len(), 8, "six kinds and two annotations: a palette to hold in the head");
+        assert_eq!(rows.len(), 9, "seven kinds and two annotations: a palette to hold in the head");
+        assert!(rows.contains(&ShapeKind::Transform), "a transform is infrastructure");
     }
 
     #[test]

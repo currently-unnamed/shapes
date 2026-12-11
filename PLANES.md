@@ -3,18 +3,30 @@
 Status: plan only. Nothing here is built; the 2D view comes first and is now in the draw.io style.
 
 ## What a plane says about the one below it
-The verbs live in `ontology::refers`; `README.md` has the table. Your five sentences, as built:
+The rule: **a thing refers only to the layer directly beneath its own.** Everything else is derived.
+The verbs live in `ontology::refers` and `ontology::derived`; `README.md` has both tables.
 
-| Sentence | How it is held |
-|---|---|
-| Data is stored in infrastructure | A reference: entity → database/storage, "is stored in". |
-| Infrastructure stores data | The same reference read from the other end (`ontology::read_back`). Never stored. |
-| Infrastructure embodies an ontology | Derived (`ontology::derived`): an object type is backed by an entity that is stored in a database, so the database embodies the object type. Never stored. |
-| Applications apply an ontology | A reference: service/microservice/micro UI/API → object type, action type, function, "applies". |
-| The business process realizes the application | A reference: process/task → service, microservice, micro UI, API, external system, "realizes". |
+| Step | Direct reference | Read back from below |
+|---|---|---|
+| Business → application | work **realizes** software | is realized by |
+| Application → ontology | software **applies** an object type, action type or function | is applied by |
+| Ontology → infrastructure | an object type **is embodied by** a database or storage | embodies |
+| Ontology → infrastructure | an object type **is constructed by** a transform | constructs |
+| Infrastructure → data | a database or storage **stores** an entity | is stored in |
+| Infrastructure → data | a transform **outputs** an entity | is output by |
 
-The infrastructure still refers to nothing. Both readings of it are worked out from the references
-other layers make, each time, so they cannot disagree with them.
+Derived, never stored: work **concerns** the ontology; software **uses** the database and **reads and
+writes** the entities; an object type **is backed by** the entities. The picture draws only the direct
+references; `--planes --derived` adds the rest, dashed.
+
+A **transform** is an infrastructure kind (Foundry's term), not a layer: its inputs are `input` lines on the
+infrastructure plane, from a database, a storage or the transform before it. Because a transform
+outputs its own dataset, an object type constructed by one is backed by exactly that dataset — or by
+none, if it is edit-only and the transform outputs nothing.
+
+Known imprecision of deriving (through a database, not a transform): a database that stores several entities makes every object type it
+embodies "backed by" all of them, and every service over those object types "read and write" all of
+them. The model can no longer say which entity backs which object type.
 
 ## The shape's three corners (the clean render, draw.io sized)
 Top-left 9px: the shape's type. Centre 12px: its name. Bottom-left 9px: what it refers to, in the ink
@@ -41,9 +53,9 @@ and never creates a line.
 1. **Done.** Verbs renamed, `read_back` and `derived` added, with tests.
 2. **Done.** `planes::compose` reads a tab's layers as a `Stack` (planes from the ground up, a riser
    per reference, derived risers marked). `shapes --planes <file>` prints it in words.
-3. **Done.** `planes::picture` lays each layer's own clean picture on a leaning sheet, the sheets
-   one over another from data up, with a riser for every reference in the colour of the layer it
-   points at — dashed when derived, red when refused. `shapes --render <file> <out> --planes`.
+3. **Done.** `planes::picture` sets each layer's own clean picture, flat and at its own size, on a leaning sheet, the sheets
+   one over another from data up, with a riser for every direct reference in the colour of the layer it
+   points at, red when refused; derived ones only with `--derived`, dashed. `shapes --render <file> <out> --planes`.
 4. **Done.** In the app: `gV` / `:planes` renders the stack and opens it; `gs` / `:trace` lists, for
    the cursor's shape, what it rests on and what rests on it through every layer, and enter goes
    there (`gR` comes back).
@@ -55,5 +67,3 @@ all of this on.
 - The manual (`ui/manual.rs`) has no page for the planes, the trace, `--mock`, `--planes` or `--clean`.
 - Where many risers converge on one thing their verbs can still crowd each other.
 - A riser between layers that are not neighbours passes over the sheets between them.
-- Text on a sheet is carried by its middle and shrunk, so a shape's several references, set side by
-  side on the flat layer, stand a little apart on the sheet.

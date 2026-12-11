@@ -175,13 +175,17 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
         } else {
             Vec::new()
         };
+        // The shape as one polygon: its outline's own outer boundary — or, where its pieces do
+        // not close up, the convex hull of its points. What is filled, and what a corner text
+        // is kept inside of.
+        let outer: Vec<Point> = if cloud || hull.len() < 3 { Vec::new() } else { boundary(&polylines, 0.75 * s).unwrap_or_else(|| convex_hull(hull.clone())) };
         if filled && hull.len() >= 3 {
             // A cloud's fill is its bumps, below, and what they leave open in the middle: the
             // ground between their centres. Its hull would paint the dips between them.
             let hull = if cloud {
                 bumps.iter().map(|b| { let n = b.len().max(1) as f64; b.iter().fold((0.0, 0.0), |(x, y), p| (x + p.0 / n, y + p.1 / n)) }).collect()
             } else {
-                boundary(&polylines, 0.75 * s).unwrap_or_else(|| convex_hull(hull))
+                outer.clone()
             };
             // The shadow goes under every fill: a cloud's is its bumps', so it dips between
             // them as the cloud does; anything else's is its hull.
@@ -260,58 +264,165 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
             }
             continue;
         }
-        // The kind's tag: 9px in the top-left corner, over the name, the way draw.io sets a
-        // shape's type. A curved outline has no corner to hang it in — an ellipse, a diamond, a
-        // cloud, a cylinder — so its tag stays top centre, inside the curve; a hexagon or a
-        // parallelogram is indented past its slanted corner.
-        let shape = e.kind.shape();
-        let curved = matches!(shape, Shape::Ellipse | Shape::Diamond | Shape::Cylinder | Shape::Cloud | Shape::Triangle);
-        let inset = match shape {
-            // A slanted, clipped or curved left edge: past it, as draw.io sets its text.
-            Shape::Hexagon | Shape::Parallelogram | Shape::Trapezoid | Shape::Step | Shape::Card | Shape::ManualInput | Shape::Tape => e.w * CELL_W * s * 0.16,
-            // Its left edge is a curve that starts well in from the box: past the whole bend.
-            Shape::DataStorage | Shape::InternalStorage | Shape::Delay => e.w * CELL_W * s * 0.3,
-            Shape::RoundedRectangle => 12.0 * s,
-            _ => CORNER_PAD * s,
+        // The kind's tag in the top-left corner, over the name, the way draw.io sets a shape's
+        // type; what the shape refers to in the bottom-left. Both start *inside the shape*:
+        // where its outline actually is at the height of the text, and a pad in from that. A
+        // box's corner is its corner; a hexagon's, a chevron's, a leaned shape's or a rounded
+        // one's is further in, and an ellipse or a diamond has none — there the text is moved
+        // toward the middle until the shape is wide enough to hold it.
+        //
+        // (The inset was a number per shape once, guessed, and a guess for every new shape:
+        // a micro UI's type sat across its slanted corner and its reference across its edge.)
+        let lines = canvas::label_lines(e, &e.label);
+        let count = lines.len() as f64;
+        // How far the name is moved up from the middle to leave the references their lines.
+        let mut lift = 0.0;
+        // Where text may be set: inside the outline — and, in a box with a bar down each side
+        // (a transform's), between the bars, which the outline knows nothing of.
+        let within: Vec<Point> = match e.kind.shape() {
+            Shape::PredefinedProcess => {
+                let (l, r) = (px(e.x + 2.0), px(e.right() - 2.0));
+                outer.iter().map(|q| (q.0.clamp(l.min(r), l.max(r)), q.1)).collect()
+            }
+            _ => outer.clone(),
         };
-        // A leaned shape's corners are not over one another: the top edge sits left or right of
-        // the bottom by the lean, and each corner text follows its own edge.
-        // The lean is shared between them, half each way about the middle.
-        let (lean_top, lean_bottom) = (-e.skew / 2.0 * CELL_W * s, e.skew / 2.0 * CELL_W * s);
         if !e.kind.is_sketch() && e.h >= 4.0 {
             let size = CORNER * s;
+            let pad = CORNER_PAD * s;
             let tag = e.kind.short();
-            let x = if curved { px(e.x + e.w / 2.0) - measure(tag, size) / 2.0 } else { px(e.x) + inset + lean_top };
-            let y = py(e.y) + (CORNER_PAD - 2.0) * s;
+            let mark = e.status.mark(true);
+            let tag_w = measure(tag, size) + mark.map_or(0.0, |m| size * 0.4 + measure(m, size));
+            // A text set at `y` has its ink from a little under `y` to a little over a size below.
+            let fit = |y: f64, w: f64| inside_span(&within, y + size * 0.1, y + size * 1.15).filter(|(l, r)| r - l >= w + 2.0 * pad);
+            // From its corner, a step at a time toward the middle, to the first height the
+            // shape is wide enough at — no further than a third of the way down (or up), which
+            // is the name's. Where it never fits, it stays in its corner, as far in as it can be.
+            let seat = |from: f64, toward: f64, w: f64| -> (f64, f64) {
+                let reach = (py(e.y + e.h) - py(e.y)) / 3.0;
+                let mut y = from;
+                while (y - from).abs() <= reach {
+                    if let Some((l, _)) = fit(y, w) {
+                        return (l + pad, y);
+                    }
+                    y += toward * 2.0 * s;
+                }
+                match inside_span(&within, from + size * 0.1, from + size * 1.15) {
+                    // Narrower than the text: about the middle of what there is.
+                    Some((l, r)) if r - l < w + 2.0 * pad => (((l + r) / 2.0 - w / 2.0).max(l + pad.min((r - l) / 2.0)), from),
+                    Some((l, _)) => (l + pad, from),
+                    None => (px(e.x) + pad, from),
+                }
+            };
+            let (x, y) = seat(py(e.y) + (CORNER_PAD - 2.0) * s, 1.0, tag_w);
             items.push(Item::Text { x, y, text: tag.into(), color: ink, font: None, size, bold: false, italic: false, underline: false, band: None });
             // Paper's mark is a letter, since a sans face may have no ✗ — red all the same.
-            if let Some(m) = e.status.mark(true) {
+            if let Some(m) = mark {
                 let x = x + measure(tag, size) + size * 0.4;
                 items.push(Item::Text { x, y, text: m.into(), color: paint_rgb(Paint::Red.into(), !dark), font: None, size, bold: true, italic: false, underline: false, band: None });
             }
-            // The references, bottom-left, each in the ink of the layer it points at: what
-            // this is stored in, runs on, embodies. Red when the rules refuse it or it is gone.
-            let mut x = if curved { px(e.x) + e.w * CELL_W * s * 0.25 } else { px(e.x) + inset + lean_bottom };
-            let mut first = true;
-            for r in o.referred.iter().filter(|r| r.from == e.id) {
-                let name = r.name.clone().unwrap_or_else(|| "?".into());
-                let text = if first { name } else { format!(", {name}") };
-                let color = if r.says.is_err() { paint_rgb(Paint::Red.into(), !dark) } else { crate::ui::theme::layer_rgb(r.to.layer, !dark) };
-                let w = measure(&text, size);
-                items.push(Item::Text { x, y: py(e.y + e.h) - size * 1.25 - (CORNER_PAD - 2.0) * s, text, color, font: None, size, bold: false, italic: false, underline: false, band: None });
-                x += w;
-                first = false;
+            // The references, each in the ink of the layer it points at: what this is stored
+            // in, runs on, embodies. Red when the rules refuse it or it is gone.
+            //
+            // They are set in lines, from the foot of the shape up, wrapped to what the shape
+            // is wide enough for at each line's height — as many lines as there is room for
+            // under the type, the name moving up out of their way. A thing that rests on four
+            // others says all four, inside itself. (On one line they ran out through the
+            // shape's side; cut to fit, the shape said "+2" of the very thing it is drawn to
+            // say.) Only when the shape is too small for all of them at any number of lines is
+            // the last line ended with how many more there are — `gs` and `R` have the list.
+            let refs: Vec<(String, [u8; 3])> = o
+                .referred
+                .iter()
+                .filter(|r| r.from == e.id)
+                .map(|r| {
+                    let color = if r.says.is_err() { paint_rgb(Paint::Red.into(), !dark) } else { crate::ui::theme::layer_rgb(r.to.layer, !dark) };
+                    (r.name.clone().unwrap_or_else(|| "?".into()), color)
+                })
+                .collect();
+            if !refs.is_empty() {
+                // Set a little closer than a line of prose: they are a list, and a short shape
+                // with a two-line name has the room for a second line of them only so.
+                let pitch = size * 1.15;
+                let foot = py(e.y + e.h) - pitch - (CORNER_PAD - 2.0) * s;
+                // The lowest line sits where the shape is wide enough for the longest name —
+                // its foot, unless it comes to a point there.
+                let widest = refs.iter().map(|(t, _)| measure(t, size)).fold(0.0, f64::max);
+                let (_, base) = seat(foot, -1.0, widest);
+                // The room at a line's height: from where the text may start, and how wide.
+                let room = |y: f64| inside_span(&within, y + size * 0.1, y + size * 1.15).map_or((px(e.x) + pad, 0.0), |(l, r)| (l + pad, (r - l - 2.0 * pad).max(0.0)));
+                // Lines there is room for: down to the lowest, up to under the type and the
+                // name's own lines.
+                let name_h = count * CELL_H * s;
+                let under_type = y + pitch;
+                let most = (((base - under_type - name_h) / pitch).floor() as usize + 1).max(1);
+                // `n` lines filled in order, each as full as its width allows; what is left over.
+                let fill = |n: usize| -> (Vec<Vec<usize>>, usize) {
+                    let mut rows: Vec<Vec<usize>> = vec![Vec::new(); n];
+                    let (mut row, mut used) = (0, 0.0);
+                    let mut at = 0;
+                    while at < refs.len() && row < n {
+                        let (_, w) = room(base - (n - 1 - row) as f64 * pitch);
+                        let piece = measure(&refs[at].0, size) + if rows[row].is_empty() { 0.0 } else { measure(", ", size) };
+                        // A name wider than a whole line still goes on one, alone: better
+                        // out of the side once than never said.
+                        if used + piece <= w || rows[row].is_empty() {
+                            rows[row].push(at);
+                            used += piece;
+                            at += 1;
+                        } else {
+                            row += 1;
+                            used = 0.0;
+                        }
+                    }
+                    (rows, refs.len() - at)
+                };
+                let (mut rows, mut left) = (1..=most).map(fill).find(|(_, left)| *left == 0).unwrap_or_else(|| fill(most));
+                // Too many for the shape: the last line gives up names until the count fits.
+                let more = |left: usize| format!(" +{left}");
+                if left > 0 {
+                    let (_, w) = room(base);
+                    let width = |row: &[usize]| row.iter().enumerate().map(|(i, r)| measure(&refs[*r].0, size) + if i == 0 { 0.0 } else { measure(", ", size) }).sum::<f64>();
+                    while let Some(last) = rows.last_mut() {
+                        if last.len() <= 1 || width(last) + measure(&more(left), size) <= w {
+                            break;
+                        }
+                        last.pop();
+                        left += 1;
+                    }
+                }
+                let n = rows.len();
+                for (i, row) in rows.iter().enumerate() {
+                    let line_y = base - (n - 1 - i) as f64 * pitch;
+                    let (mut x, _) = room(line_y);
+                    for (k, r) in row.iter().enumerate() {
+                        let (name, color) = &refs[*r];
+                        let text = if k == 0 { name.clone() } else { format!(", {name}") };
+                        let w = measure(&text, size);
+                        items.push(Item::Text { x, y: line_y, text, color: *color, font: None, size, bold: false, italic: false, underline: false, band: None });
+                        x += w;
+                    }
+                    if left > 0 && i + 1 == n {
+                        items.push(Item::Text { x, y: line_y, text: more(left), color: mix(ink, paper, 0.45), font: None, size, bold: false, italic: false, underline: false, band: None });
+                    }
+                }
+                // The name, if the references' lines have come up into it: to the middle of
+                // what is left between the type and them.
+                let block_top = base - (n - 1) as f64 * pitch;
+                let centre = (py(e.y) + py(e.y + e.h)) / 2.0;
+                // Into it, or as good as: a name sitting on the first of them reads as one more.
+                if block_top < centre + name_h / 2.0 + size * 0.5 {
+                    lift = (centre - (under_type + block_top) / 2.0).max(0.0);
+                }
             }
         }
         let t = &e.text;
         let text_ink = t.color.map(|c| c.on(!dark)).unwrap_or(ink);
-        let lines = canvas::label_lines(e, &e.label);
-        let count = lines.len() as f64;
         for (i, (x, y, line)) in lines.into_iter().enumerate() {
             // Down: a name set in the middle is in the middle of the shape, as draw.io sets
             // it. The screen puts it half a row lower, to clear the type's row — which on
             // paper is a small text in the corner and takes no row.
-            let y = if t.valign == crate::model::VAlign::Middle && !e.has_rows() { e.y + e.h / 2.0 - count / 2.0 + i as f64 } else { y };
+            let middle = t.valign == crate::model::VAlign::Middle && !e.has_rows();
+            let y = if middle { e.y + e.h / 2.0 - count / 2.0 + i as f64 } else { y };
             // Across: where the screen put it, taken as an anchor — its left edge, its middle
             // or its right — and the line set against that by its measured width.
             let cells = line.chars().count() as f64;
@@ -320,7 +431,7 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
                 crate::model::Align::Centre => px(x + cells / 2.0) - measure(&line, size) / 2.0,
                 crate::model::Align::Right => px(x + cells) - measure(&line, size),
             };
-            items.push(Item::Text { x, y: in_row(py(y), size, s), text: line, color: text_ink, font: t.font.clone(), size, bold: t.bold || e.has_rows(), italic: t.italic, underline: t.underline, band: t.band.then_some(paper) });
+            items.push(Item::Text { x, y: in_row(py(y), size, s) - if middle { lift } else { 0.0 }, text: line, color: text_ink, font: t.font.clone(), size, bold: t.bold || e.has_rows(), italic: t.italic, underline: t.underline, band: t.band.then_some(paper) });
         }
         // The compartment: a rule under the header, a row per property in a smaller sans,
         // the type set against the right edge the way a class diagram does it.
@@ -374,9 +485,45 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
         let (ua, ub) = (dir(pts[0], pts[1]), dir(pts[last - 1], pts[last]));
         pts[0] = (a.0 + ua.0 * trim(n.tail), a.1 + ua.1 * trim(n.tail));
         pts[last] = (b.0 - ub.0 * trim(n.head), b.1 - ub.1 * trim(n.head));
+        // A crow's-foot end meets its shape square on, whatever angle the line comes at: the
+        // last of the line is a short stub straight out of the side it attaches to, the bar
+        // and the foot are set on that, and the line itself joins the stub's far end. Set
+        // along a slanted line they leaned with it — the bar across the shape's edge, one
+        // toe of the foot inside the shape, over its type. An arrowhead points the way its
+        // line goes, and is left to.
+        let square = |e: End| matches!(e, End::Crow | End::Bar | End::ExactlyOne | End::ZeroOrOne | End::OneOrMany | End::ZeroOrMany);
+        // Straight into the shape from where the line touches it: across the nearest side.
+        let into = |p: Point, id: crate::model::ElementId| -> Option<(f64, f64)> {
+            let e = doc.element(id)?;
+            let sides = [((p.0 - px(e.x)).abs(), (1.0, 0.0)), ((px(e.right()) - p.0).abs(), (-1.0, 0.0)), ((p.1 - py(e.y)).abs(), (0.0, 1.0)), ((py(e.bottom()) - p.1).abs(), (0.0, -1.0))];
+            sides.into_iter().min_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal)).map(|(_, n)| n)
+        };
+        // Room for the marks: a foot and what stands behind it, or one mark alone.
+        let stub = |e: End| if e.compound().is_some() { 30.0 * es } else { 20.0 * es };
+        let apart = |p: Point, q: Point| ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt();
+        let (mut head_way, mut tail_way) = (ub, (-ua.0, -ua.1));
+        // Only where there is line enough to turn, and a turn to make: an end already square
+        // — an orthogonal route's — is left as it is.
+        if square(n.head) && let Some(nrm) = into(b, r.to) {
+            let last = pts.len() - 1;
+            if apart(pts[last - 1], b) > stub(n.head) * 2.0 && nrm.0 * ub.0 + nrm.1 * ub.1 < 0.999 {
+                pts[last] = (b.0 - nrm.0 * stub(n.head), b.1 - nrm.1 * stub(n.head));
+                pts.push(b);
+                head_way = nrm;
+            }
+        }
+        if square(n.tail)
+            && let Some(nrm) = into(a, r.from)
+            && apart(pts[1], a) > stub(n.tail) * 2.0
+            && nrm.0 * -ua.0 + nrm.1 * -ua.1 < 0.999
+        {
+            pts[0] = (a.0 - nrm.0 * stub(n.tail), a.1 - nrm.1 * stub(n.tail));
+            pts.insert(0, a);
+            tail_way = nrm;
+        }
         items.push(Item::Polyline { pts, color, width, dash: dash_of(n.line, width) });
-        end(&mut items, b, ub, n.head, color, width, paper, es);
-        end(&mut items, a, (-ua.0, -ua.1), n.tail, color, width, paper, es);
+        end(&mut items, b, head_way, n.head, color, width, paper, es);
+        end(&mut items, a, tail_way, n.tail, color, width, paper, es);
         for node in Node::ALL {
             if let (Some(text), Some((cx, cy))) = (r.caption(node), doc.label_point(r, node)) {
                 let (cx, cy) = (px(cx), py(cy));
@@ -498,6 +645,32 @@ fn boundary(pieces: &[Vec<Point>], eps: f64) -> Option<Vec<Point>> {
         (prev, at) = (at, to);
     }
     None
+}
+
+/// The part of a shape that is inside it all the way from `y0` down to `y1`: from the
+/// furthest right its left edge comes in that band to the furthest left its right edge does.
+/// What a line of text set in the band can use — narrower than the shape wherever an edge
+/// slants or curves through it. `None` where the band is not on the shape at all.
+fn inside_span(poly: &[Point], y0: f64, y1: f64) -> Option<(f64, f64)> {
+    if poly.len() < 3 {
+        return None;
+    }
+    let mut span: Option<(f64, f64)> = None;
+    for i in 0..=6 {
+        let y = y0 + (y1 - y0) * i as f64 / 6.0;
+        // Where this height crosses the outline: its leftmost and rightmost crossings.
+        let mut ends: Option<(f64, f64)> = None;
+        for k in 0..poly.len() {
+            let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
+            if (a.1 <= y) != (b.1 <= y) {
+                let x = a.0 + (b.0 - a.0) * (y - a.1) / (b.1 - a.1);
+                ends = Some(ends.map_or((x, x), |(l, r)| (l.min(x), r.max(x))));
+            }
+        }
+        let (l, r) = ends?;
+        span = Some(span.map_or((l, r), |(sl, sr)| (sl.max(l), sr.min(r))));
+    }
+    span.filter(|(l, r)| r > l)
 }
 
 /// How far `q` is from the nearest of the outline's segments.
@@ -852,6 +1025,141 @@ mod tests {
             out.push((format!("{} ({:?})", k.name(), k.shape()), strays(&fill, &segs)));
         }
         out
+    }
+
+    #[test]
+    fn every_kind_s_type_and_reference_are_set_inside_its_outline() {
+        use crate::model::{Ref, Referred};
+        use crate::ontology::{Layer, View};
+        let o0 = Options { style: crate::export::Style::Clean, appearance: Appearance::Light, grid: false, ..Options::default() };
+        let mut bad = Vec::new();
+        for k in ShapeKind::ALL {
+            // A cloud is drawn as its bumps and wears its name alone: it has no one outline to
+            // be inside of, and no corner. (It is the external network, which refers to nothing.)
+            if k.is_sketch() || k.is_composite() || k.shape() == Shape::Cloud {
+                continue;
+            }
+            let mut d = Document::on(View::of(k.layer()));
+            let id = d.add(k, "Name", 4.0, 4.0);
+            let to = Ref { layer: if k.layer() == Layer::Data { Layer::Infrastructure } else { Layer::Data }, id: 0 };
+            let o = Options { referred: vec![Referred { from: id, to, name: Some("ref".into()), says: Ok("is stored in") }], ..o0.clone() };
+            let p = picture(&d, &o);
+            let e = d.element(id).unwrap();
+            let (ox, oy, ..) = crate::export::frame_of(&d, o.border);
+            let pieces: Vec<Vec<Point>> = shapes::drawn(&d.metadata.page, e, 0.3)
+                .into_iter()
+                .flat_map(|prim| match prim {
+                    CurvePrimitive::Lines(ls) => ls.into_iter().map(|(a, b)| vec![a, b]).collect::<Vec<_>>(),
+                    CurvePrimitive::Points(ps) => vec![ps],
+                })
+                .map(|run| run.into_iter().map(|q| ((q.0 - ox) * CELL_W, (q.1 - oy) * CELL_H)).collect())
+                .collect();
+            let outline = boundary(&pieces, 0.75).unwrap_or_else(|| convex_hull(pieces.concat()));
+            for want in [k.short(), "ref"] {
+                let Some((x, y, size)) = p.items.iter().find_map(|i| match i { Item::Text { text, x, y, size, .. } if text == want => Some((*x, *y, *size)), _ => None }) else {
+                    bad.push(format!("{}: no {want}", k.name()));
+                    continue;
+                };
+                // The ink of the text: its four corners, all of them inside the shape.
+                let (w, top, bottom) = (measure(want, size), y + size * 0.15, y + size * 1.1);
+                let out = [(x, top), (x + w, top), (x, bottom), (x + w, bottom)].into_iter().filter(|q| !inside_polygon(*q, &outline)).count();
+                if out > 0 {
+                    bad.push(format!("{} ({:?}): {want:?} has {out} corner{} outside", k.name(), k.shape(), if out == 1 { "" } else { "s" }));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "these are set across their shape's outline:\n{}", bad.join("\n"));
+    }
+
+    /// A service that refers to the things named, drawn: every text with where it is and how
+    /// big, and the service's right edge and middle height.
+    fn referring(names: &[&str]) -> (Vec<(String, f64, f64, f64)>, f64, f64) {
+        use crate::model::{Ref, Referred};
+        use crate::ontology::{Layer, View};
+        let mut d = Document::on(View::Application);
+        let id = d.add(ShapeKind::Service, "Orders service", 4.0, 4.0);
+        let referred: Vec<Referred> = names.iter().enumerate().map(|(i, n)| Referred { from: id, to: Ref { layer: Layer::Data, id: i as u32 }, name: Some((*n).into()), says: Ok("uses") }).collect();
+        let o = Options { style: crate::export::Style::Clean, appearance: Appearance::Light, grid: false, referred, ..Options::default() };
+        let p = picture(&d, &o);
+        let e = d.element(id).unwrap();
+        let (ox, oy, ..) = crate::export::frame_of(&d, o.border);
+        let texts = p.items.iter().filter_map(|i| match i { Item::Text { text, x, y, size, .. } => Some((text.clone(), *x, *y, *size)), _ => None }).collect();
+        (texts, (e.x + e.w - ox) * CELL_W, (e.y + e.h / 2.0 - oy) * CELL_H)
+    }
+
+    #[test]
+    fn a_shape_s_references_wrap_onto_lines_inside_it_and_its_name_moves_up_for_them() {
+        let names = ["order", "order_line", "app cluster", "orders-pg"];
+        let (texts, right, middle) = referring(&names);
+        // All four are said, in full, and nothing is counted instead.
+        for n in names {
+            assert!(texts.iter().any(|(t, ..)| t == n || *t == format!(", {n}")), "{n} is not shown: {texts:?}");
+        }
+        assert!(!texts.iter().any(|(t, ..)| t.starts_with(" +")), "{texts:?}");
+        // On more than one line, each starting with a name and not a comma, none past the edge.
+        let refs: Vec<&(String, f64, f64, f64)> = texts.iter().filter(|(t, ..)| names.iter().any(|n| t == n || *t == format!(", {n}"))).collect();
+        let mut heights: Vec<i64> = refs.iter().map(|r| r.2.round() as i64).collect();
+        heights.sort();
+        heights.dedup();
+        assert!(heights.len() > 1, "one line would run out of the side: {refs:?}");
+        for h in &heights {
+            let first = refs.iter().filter(|r| r.2.round() as i64 == *h).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).unwrap();
+            assert!(!first.0.starts_with(','), "a line begins with a comma: {refs:?}");
+        }
+        assert!(refs.iter().all(|(t, x, _, size)| x + measure(t, *size) <= right), "{refs:?}");
+        // The name is above the references, and above the middle it would otherwise sit on.
+        let name = texts.iter().find(|(t, ..)| t == "Orders service").unwrap();
+        assert!(name.2 + name.3 <= heights[0] as f64, "the name is clear of the first line of them");
+        let (alone, ..) = referring(&["order"]);
+        let centred = alone.iter().find(|(t, ..)| t == "Orders service").unwrap();
+        assert!(name.2 < centred.2, "and has moved up to be so: {} against {}", name.2, centred.2);
+        assert!((centred.2 + CELL_H * (centred.3 / 16.0) / 2.0 - middle).abs() < 1.0, "with one reference there is room, and the name stays in the middle");
+    }
+
+    #[test]
+    fn more_references_than_a_shape_has_room_for_at_any_number_of_lines_are_counted() {
+        let names: Vec<String> = (1..=14).map(|i| format!("dependency-{i}")).collect();
+        let (texts, right, _) = referring(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(texts.iter().any(|(t, ..)| t == "dependency-1"), "the first is always shown: {texts:?}");
+        let shown = texts.iter().filter(|(t, ..)| t.contains("dependency-")).count();
+        let more = texts.iter().find(|(t, ..)| t.starts_with(" +")).expect("and the rest are counted");
+        assert_eq!(more.0, format!(" +{}", 14 - shown), "{texts:?}");
+        assert!(shown > 1, "it shows what it can before it counts: {shown}");
+        assert!(texts.iter().all(|(t, x, _, size)| x + measure(t, *size) <= right), "nothing runs out of the right edge: {texts:?}");
+    }
+
+    #[test]
+    fn a_crow_s_foot_meets_its_shape_square_on_however_the_line_comes_at_it() {
+        let o = Options { style: crate::export::Style::Clean, appearance: Appearance::Light, grid: false, ..Options::default() };
+        let mut d = Document::on(crate::ontology::View::Ontology);
+        let a = d.add(ShapeKind::ObjectType, "Order", 4.0, 4.0);
+        let b = d.add(ShapeKind::ObjectType, "Invoice", 44.0, 22.0);
+        d.connect(RelationKind::LinkType, a, b).unwrap();
+        let p = picture(&d, &o);
+        let (ox, oy, ..) = crate::export::frame_of(&d, o.border);
+        let boxed = |id| {
+            let e = d.element(id).unwrap();
+            ((e.x - ox) * CELL_W, (e.y - oy) * CELL_H, (e.x + e.w - ox) * CELL_W, (e.y + e.h - oy) * CELL_H)
+        };
+        // The line: its ends on the shapes, and a turn at each — out of the side, then across.
+        let line = p.items.iter().filter_map(|i| match i { Item::Polyline { pts, .. } if pts.len() == 4 => Some(pts.clone()), _ => None }).next().expect("a slanted link type is four points: a stub at each end");
+        let axis = |p: Point, q: Point| (p.0 - q.0).abs() < 0.01 || (p.1 - q.1).abs() < 0.01;
+        assert!(axis(line[0], line[1]) && axis(line[2], line[3]), "each stub is straight out of its side: {line:?}");
+        assert!(!axis(line[1], line[2]), "and the line between them is the slant: {line:?}");
+        // Every mark is outside both shapes: nothing leans in over an edge.
+        let inside = |q: Point, (x0, y0, x1, y1): (f64, f64, f64, f64)| q.0 > x0 + 1.0 && q.0 < x1 - 1.0 && q.1 > y0 + 1.0 && q.1 < y1 - 1.0;
+        for i in &p.items {
+            if let Item::Polyline { pts, .. } = i {
+                if pts.len() <= 3 && pts.iter().all(|q| q.0 > boxed(a).0 - 60.0) {
+                    assert!(pts.iter().all(|q| !inside(*q, boxed(a)) && !inside(*q, boxed(b))), "a mark is inside a shape: {pts:?}");
+                }
+            }
+        }
+        // A link that is already square is not given a turn it does not need.
+        let mut flat = Document::on(crate::ontology::View::Ontology);
+        let (x, y) = (flat.add(ShapeKind::ObjectType, "Order", 4.0, 4.0), flat.add(ShapeKind::ObjectType, "Product", 44.0, 4.0));
+        flat.connect(RelationKind::LinkType, x, y).unwrap();
+        assert!(picture(&flat, &o).items.iter().any(|i| matches!(i, Item::Polyline { pts, .. } if pts.len() == 2 && (pts[0].1 - pts[1].1).abs() < 0.01 && (pts[0].0 - pts[1].0).abs() > 100.0)), "a level link is one straight line");
     }
 
     #[test]

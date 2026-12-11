@@ -336,14 +336,18 @@ mod tests {
         assert_eq!(s.field().unwrap().name, "stroke");
         s.retarget(&d, Some(Target::Relation(r, Node::Centre)), &[]);
         assert_eq!((s.tab, s.field().unwrap().name), (Tab::Style, "kind"), "no stroke on a relation: back to the top of the same tab");
-        s.move_by(8);
-        assert_eq!(s.field().unwrap().name, "colour");
+        s.move_by(4);
+        assert_eq!(s.field().unwrap().name, "opacity");
         s.retarget(&d, Some(Target::Element(a)), &[]);
-        assert_eq!(s.field().unwrap().name, "colour", "a field both have stays under the cursor");
-        s.move_by(1);
+        assert_eq!(s.field().unwrap().name, "opacity", "a field both have stays under the cursor");
+        s.retarget(&d, Some(Target::Relation(r, Node::Centre)), &[]);
+        assert_eq!(s.field().unwrap().name, "opacity", "and back: a shape's opacity and a line's are the same field");
+        // A shape's line pattern is its own to set; a line of a kind has none to set.
+        s.retarget(&d, Some(Target::Element(a)), &[]);
+        s.move_by(-2);
         assert_eq!(s.field().unwrap().name, "line");
         s.retarget(&d, Some(Target::Relation(r, Node::Centre)), &[]);
-        assert_eq!(s.field().unwrap().name, "line", "a shape's line pattern and a link's are the same field");
+        assert_eq!(s.field().unwrap().name, "kind", "no line on a request — it is dashed or not by what it is: back to the top");
         s.retarget(&d, None, &[]);
         assert!(s.field().is_none());
     }

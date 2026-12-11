@@ -19,8 +19,10 @@ use ratatui::widgets::Paragraph;
 /// How many recent colours are kept.
 pub const RECENT: usize = 12;
 
-/// Wide enough for twelve swatches of two cells with a space between, in the panel's margins.
-pub const WIDTH: u16 = 44;
+/// Wide enough for twelve swatches of two cells with the bracket's place either side — four
+/// cells each — in the panel's margins. (It was 44 once, sized for swatches three cells wide,
+/// and the last two of every row were drawn off the edge: the palette had no grey or white.)
+pub const WIDTH: u16 = 52;
 
 /// One row of the picker: a title, and the colours under it. `None` is "no colour" — the
 /// default look, whatever that is for the field.
@@ -39,6 +41,11 @@ pub struct State {
     pub col: usize,
     /// A hex being typed, when it is.
     pub editing: Option<String>,
+    /// Where each swatch was drawn, written by the draw and read by a click: the rows have
+    /// titles between them, some of them and not others, so only the draw knows where one is.
+    pub drawn: std::cell::RefCell<Vec<(Rect, (usize, usize))>>,
+    /// The whole picker, as drawn: a click outside it lets it go.
+    pub area: std::cell::Cell<Rect>,
 }
 
 pub enum Outcome {
@@ -61,7 +68,7 @@ impl State {
         for (i, sw) in ontology::swatches().into_iter().enumerate() {
             rows.push(Row { title: if i == 0 { "swatches" } else { "" }, cells: sw.into_iter().map(|c| Some(Colour::Hex(c))).collect() });
         }
-        let mut s = State { target, field, blank, rows, row: 0, col: 0, editing: None };
+        let mut s = State { target, field, blank, rows, row: 0, col: 0, editing: None, drawn: Default::default(), area: Default::default() };
         // Open on the colour it has, where the picker shows it; a hex not in the grid opens
         // on the palette's "none", the same as nothing set.
         if let Some(c) = current {
@@ -77,6 +84,42 @@ impl State {
 
     pub fn picked(&self) -> Option<Colour> {
         self.rows.get(self.row).and_then(|r| r.cells.get(self.col).copied().flatten())
+    }
+
+    /// The swatch at a screen cell, as `(row, column)`.
+    pub fn cell_at(&self, col: u16, row: u16) -> Option<(usize, usize)> {
+        self.drawn.borrow().iter().find(|(r, _)| col >= r.x && col < r.right() && row == r.y).map(|(_, at)| *at)
+    }
+
+    pub fn contains(&self, col: u16, row: u16) -> bool {
+        let a = self.area.get();
+        col >= a.x && col < a.right() && row >= a.y && row < a.bottom()
+    }
+
+    /// A click: on a swatch, the cursor goes to it — and a second click on the swatch it is
+    /// already on takes it, as enter does, so a colour is two clicks and a look at its name
+    /// between them. Off the picker, it is let go. Typing a hex, the mouse is not for this.
+    pub fn click(&mut self, col: u16, row: u16) -> Outcome {
+        if self.editing.is_some() {
+            return Outcome::Open;
+        }
+        match self.cell_at(col, row) {
+            Some(at) if at == (self.row, self.col) => Outcome::Pick(self.picked()),
+            Some((r, c)) => {
+                self.row = r;
+                self.col = c;
+                Outcome::Open
+            }
+            None if !self.contains(col, row) => Outcome::Cancel,
+            None => Outcome::Open,
+        }
+    }
+
+    /// The wheel: a row at a time, as `j` and `k`.
+    pub fn scroll(&mut self, down: bool) {
+        if self.editing.is_none() {
+            self.move_by(if down { 1 } else { -1 }, 0);
+        }
     }
 
     fn move_by(&mut self, dr: isize, dc: isize) {
@@ -152,13 +195,15 @@ pub struct Picker<'a> {
 impl Widget for Picker<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let s = self.state;
+        s.area.set(area);
         let inner = chrome::panel(buf, area, &format!("colour · {}", s.field), theme::t().aqua);
         let hint = match s.editing {
             Some(_) => " type a hex or a name, enter takes it, esc back",
-            None => " hjkl pick  enter take  i hex  x clear  esc",
+            None => " hjkl or click pick  enter or click again take  i hex  x clear",
         };
         let body = chrome::hint(buf, inner, hint);
         let mut lines: Vec<Line> = Vec::new();
+        let mut drawn = Vec::new();
         // The value: what is under the cursor, by name and by hex, or the hex being typed.
         lines.push(match &s.editing {
             Some(t) => Line::from(vec![Span::styled(format!(" {t}█"), Style::new().fg(theme::t().green).bold())]),
@@ -179,6 +224,11 @@ impl Widget for Picker<'_> {
             let mut spans: Vec<Span> = vec![Span::raw(" ")];
             for (ci, c) in r.cells.iter().enumerate() {
                 let on = ri == s.row && ci == s.col;
+                // A swatch is its two cells and the bracket's place either side.
+                let rect = Rect { x: body.x + 1 + ci as u16 * 4, y: body.y + lines.len() as u16, width: 4, height: 1 };
+                if rect.y < body.bottom() && rect.right() <= body.right() {
+                    drawn.push((rect, (ri, ci)));
+                }
                 let (glyph, style) = match c {
                     Some(c) => ("██", Style::new().fg(theme::colour(*c))),
                     None => ("··", Style::new().fg(theme::t().dim)),
@@ -190,6 +240,7 @@ impl Widget for Picker<'_> {
             }
             lines.push(Line::from(spans));
         }
+        *s.drawn.borrow_mut() = drawn;
         Paragraph::new(lines).render(body, buf);
     }
 }
@@ -217,6 +268,40 @@ mod tests {
         s.key(key('k'));
         assert_eq!(s.row, 9, "wraps");
         assert!(matches!(s.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)), Outcome::Cancel));
+    }
+
+    #[test]
+    fn a_click_on_a_swatch_goes_to_it_a_second_takes_it_and_a_click_off_lets_go() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut s = State::open(Target::Diagram, "text colour", None, &[], "none");
+        let mut term = Terminal::new(TestBackend::new(WIDTH + 10, height() + 4)).unwrap();
+        let area = Rect { x: 5, y: 2, width: WIDTH, height: height() };
+        term.draw(|f| f.render_widget(Picker { state: &s }, area)).unwrap();
+        // Every swatch was drawn somewhere, and where it was drawn is a swatch on screen.
+        let cells: usize = s.rows.iter().map(|r| r.cells.len()).sum();
+        assert_eq!(s.drawn.borrow().len(), cells);
+        let buf = term.backend().buffer().clone();
+        let (rect, at) = *s.drawn.borrow().iter().find(|(_, at)| *at == (2, 3)).unwrap();
+        assert_eq!(buf[(rect.x + 1, rect.y)].symbol(), "█", "the click target is over the swatch it is for");
+        // The first click goes to it, and nothing is taken yet.
+        assert!(matches!(s.click(rect.x + 2, rect.y), Outcome::Open));
+        assert_eq!((s.row, s.col), at);
+        let want = s.picked();
+        // The second, on the same swatch, takes it.
+        assert!(matches!(s.click(rect.x + 1, rect.y), Outcome::Pick(c) if c == want && c.is_some()));
+        // "None" is a swatch like the rest: the palette's first.
+        let (none, _) = *s.drawn.borrow().iter().find(|(_, at)| *at == (0, 0)).unwrap();
+        s.click(none.x + 1, none.y);
+        assert!(matches!(s.click(none.x + 1, none.y), Outcome::Pick(None)));
+        // The wheel is j and k; a click on the panel but on no swatch does nothing; off it, lets go.
+        s.scroll(true);
+        assert_eq!(s.row, 1);
+        assert!(matches!(s.click(area.x + 1, area.y), Outcome::Open));
+        assert!(matches!(s.click(0, 0), Outcome::Cancel));
+        // While a hex is being typed the mouse leaves it alone.
+        s.key(key('i'));
+        assert!(matches!(s.click(0, 0), Outcome::Open));
+        assert!(s.editing.is_some());
     }
 
     #[test]

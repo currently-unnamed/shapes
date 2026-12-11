@@ -36,12 +36,14 @@ shapes — architecture diagrams, driven like vim
   shapes [file.json]        open the app (empty, or on a file)
   shapes --light | --dark   the palette for this run; :theme sets and keeps one
   shapes --check <file>     lint a file and exit
-  shapes --mock <file>      write a mock architecture — a shop's order-to-cash on all five layers — and exit
+  shapes --mock <file> [order]
+                            write a mock architecture — a shop's order-to-cash on all five layers, or
+                            with `order` one object type followed through them — and exit
   shapes --planes <file> [--tab N]
                             the tab's layers as one stack, in words: what rests on what, and exit
   shapes --ontology         the whole ontology, as JSON, and exit
   shapes --gallery <dir>    a picture of every kind and line, layer by layer, and exit
-  shapes --render <file> <out.png> [--tab N] [--layer <name>] [--clean | --planes] [--px 20] [--font <path>]
+  shapes --render <file> <out.png> [--tab N] [--layer <name>] [--clean | --planes [--derived]] [--px 20] [--font <path>]
                                 render one layer to a PNG — through a monospace font, or --clean as V shows
                                 it — or with --planes the whole tab, its layers stood over one another
 ";
@@ -118,7 +120,8 @@ fn main() -> io::Result<()> {
                     eprintln!("{} is a freeform sketch — it has no layers to stand over one another", t.name);
                     std::process::exit(1);
                 }
-                let p = planes::picture(&stack, &docs, &export::Options::preview());
+                // What was said, a layer down each; --derived adds what follows from it, dashed.
+                let p = planes::picture(&stack, &docs, args.iter().any(|a| a == "--derived"), &export::Options::preview());
                 return match export::write_picture(&p, &t.name, std::path::Path::new(out)) {
                     Ok(said) => {
                         println!("{}: {said}", t.name);
@@ -157,7 +160,7 @@ fn main() -> io::Result<()> {
         }
         Some("--mock") => {
             let Some(file) = args.get(1) else {
-                eprintln!("usage: shapes --mock <file>");
+                eprintln!("usage: shapes --mock <file> [{}]", mock::ALL.iter().map(|i| i.name).collect::<Vec<_>>().join(" | "));
                 std::process::exit(2);
             };
             let path = std::path::Path::new(file);
@@ -166,7 +169,18 @@ fn main() -> io::Result<()> {
                 eprintln!("{file} is already there — the mock is written to a new file");
                 std::process::exit(1);
             }
-            let ws = mock::workspace();
+            // Which one: the company, unless another is named.
+            let example = match args.get(2) {
+                None => mock::ALL[0],
+                Some(name) => match mock::named(name) {
+                    Some(e) => e,
+                    None => {
+                        eprintln!("no example called {name} — there is {}", mock::ALL.iter().map(|i| i.name).collect::<Vec<_>>().join(", "));
+                        std::process::exit(1);
+                    }
+                },
+            };
+            let ws = mock::workspace(example);
             if let Err(e) = persistence::save(&ws, path) {
                 eprintln!("{file}: {e}");
                 std::process::exit(1);

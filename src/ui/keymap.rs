@@ -170,6 +170,11 @@ pub struct Where {
     pub refs: usize,
     /// A reference has been followed, so there is somewhere for `gR` to go back to.
     pub trail: bool,
+    /// How many lines and references the rules refuse on this tab — what the header's ⚠ counts.
+    pub problems: usize,
+    /// The focused relation has been led somewhere of its own — a bend, a port it was moved
+    /// to, an elbow dragged — so there is something for `0` to put back.
+    pub rerouted: bool,
     /// The terminal cannot tell shift+ctrl from ctrl (no kitty keyboard protocol), so on
     /// the diagram ^hjkl are the move, and the linked-shape chords are the corners.
     pub plain_keys: bool,
@@ -787,6 +792,19 @@ pub static COMMANDS: &[Cmd] = &[
     Cmd {
         keys: "0",
         short: "",
+        what: |_| "reset this line: take out its bends, let go of the ports its ends were moved to and its elbow — it runs its own way again (ctrl+click on it too)",
+        section: Section::Relate,
+        on: &[Stroke::k('0')],
+        prefix: None,
+        avail: |w| match w.normal() && w.on_relation() {
+            false => Avail::No(ON_RELATION),
+            true => need(w.rerouted, "this line already runs its own way — it has no bend, no port of its own and no elbow to reset"),
+        },
+        run: &[Stroke::k('0')],
+    },
+    Cmd {
+        keys: "0",
+        short: "",
         what: |w| match w.mode {
             Mode::Bend => "straighten the line: take every bend out of it",
             _ => "put the label back where its alignment sets it",
@@ -1005,6 +1023,16 @@ pub static COMMANDS: &[Cmd] = &[
         run: &[Stroke::k('R')],
     },
     Cmd {
+        keys: "g!",
+        short: "",
+        what: |_| "the problems — every line and reference the rules refuse on this tab, listed with its reason; enter goes to one (a click on the header's ⚠ too)",
+        section: Section::Diagram,
+        on: &[Stroke::k('!')],
+        prefix: Some(Prefix::G),
+        avail: |w| need(w.normal() && w.problems > 0, "nothing the rules refuse on this tab — the header has no ⚠"),
+        run: &[Stroke::k('g'), Stroke::k('!')],
+    },
+    Cmd {
         keys: "gs",
         short: "",
         what: |_| "trace this shape through the stack — what it rests on, and what rests on it, on every layer; enter goes there",
@@ -1192,6 +1220,8 @@ pub(crate) fn sample_wheres() -> Vec<Where> {
         layers: 5,
         refs: 0,
         trail: false,
+        problems: 0,
+        rerouted: false,
         held: false,
         patched: false,
         moving_end: false,

@@ -55,6 +55,8 @@ pub struct Scene<'a> {
     /// What the shapes here refer to on the tab's other layers, already looked up — the
     /// canvas sees one layer and cannot ask.
     pub refs: &'a [Chip],
+    /// The shape whose schema is open in its dialog, if one is: its marker points down.
+    pub open_schema: Option<ElementId>,
 }
 
 /// A reference, as it is written under the shape that makes it: an arrow leaving the layer,
@@ -71,6 +73,65 @@ pub struct Chip {
 
 /// The mark that opens a chip.
 pub const REFERS: &str = "⇢";
+
+/// A chip as it is written, and where: its text, mark and all, and the cell it starts at.
+pub struct Placed {
+    pub x: f64,
+    pub y: f64,
+    pub text: String,
+}
+
+/// The marker under a shape that has a schema — an entity's attributes, an object type's
+/// properties — and the count of them: closed it points at the shape's side, open it points
+/// down at the dialog that hangs from it. Written for every shape that *takes* rows, with
+/// none yet too: it is how the first one is added.
+pub fn schema_chip(e: &Element, open: bool) -> Option<String> {
+    e.takes_rows().then(|| {
+        let n = e.properties.len();
+        format!("{} schema{}", if open { "▾" } else { "▸" }, if n == 0 { String::new() } else { format!(" · {n}") })
+    })
+}
+
+/// The row a shape's schema marker is written on: the first under it.
+pub fn schema_row(e: &Element) -> f64 {
+    e.bottom() + 1.0
+}
+
+/// Where a shape's chips are written: under it, one after another, kept to the shape's own
+/// width — a chip that would run past the shape's right edge starts the next row instead,
+/// indented, so the rows read as one list hanging from the shape and not as a second line
+/// of something else. One per chip, in the chips' order. Not a hard wrap: a name longer than
+/// the shape is wide is written whole, on a row of its own, and runs past the edge.
+///
+/// The one place it is decided: the draw writes them here, and a click finds one here.
+/// (They ran on along one row once, as far as there were references — under a database
+/// that stores a dozen tables, across its neighbours.)
+pub fn place_chips(e: &Element, chips: &[&Chip]) -> Vec<Placed> {
+    let (left, right, indent) = (e.x + 1.0, e.right(), 2.0);
+    // Under the schema's marker, where the shape has one: that row is its own.
+    let top = e.bottom() + 1.0 + if e.takes_rows() { 1.0 } else { 0.0 };
+    let (mut x, mut y) = (left, top);
+    let mut first_on_row = true;
+    let mut out = Vec::new();
+    for chip in chips {
+        let text = format!("{REFERS} {}", chip.text);
+        let w = text.chars().count() as f64;
+        // Not the first on its row, and it would not fit: the next row, indented.
+        if !first_on_row && x + w > right {
+            x = left + indent;
+            y += 1.0;
+        }
+        out.push(Placed { x, y, text });
+        x += w + 2.0;
+        first_on_row = false;
+    }
+    out
+}
+
+/// How many rows are written under a shape: its schema's marker, and its chips.
+pub fn chip_rows(e: &Element, chips: &[&Chip]) -> usize {
+    place_chips(e, chips).last().map_or(if e.takes_rows() { 1 } else { 0 }, |p| (p.y - e.bottom()) as usize)
+}
 
 /// How far a sketched outline wanders on screen, in cells: under half a cell, so a shape
 /// still reads as the box it is, and the wobble shows in the braille.
@@ -404,19 +465,22 @@ impl Scene<'_> {
             }
         }
 
-        // What each shape refers to, on the row under it: outside the outline — whose last
-        // row is `bottom()` itself — so it never fights the label for room, and one chip
-        // after another along the row.
+        // What each shape refers to, under it: outside the outline — whose last row is
+        // `bottom()` itself — so it never fights the label for room, one chip after another
+        // and wrapped to the shape's width.
         for e in self.doc.elements_in_order() {
             if !self.doc.element_visible(e.id) {
                 continue;
             }
-            let mut x = e.x + 1.0;
-            for chip in self.refs.iter().filter(|c| c.on == e.id) {
-                let text = format!("{REFERS} {}", chip.text);
+            // Its schema first, on a row of its own, in the shape's own layer's colour: it is
+            // the shape's, where a reference is to somewhere else.
+            if let Some(text) = schema_chip(e, self.open_schema == Some(e.id)) {
+                put(buf, e.x + 1.0, schema_row(e), &text, Style::new().fg(theme::layer_color(e.kind.layer())));
+            }
+            let chips: Vec<&Chip> = self.refs.iter().filter(|c| c.on == e.id).collect();
+            for (chip, at) in chips.iter().zip(place_chips(e, &chips)) {
                 let colour = if chip.broken { theme::t().red } else { theme::layer_color(chip.layer) };
-                put(buf, x, e.bottom() + 1.0, &text, Style::new().fg(colour));
-                x += text.chars().count() as f64 + 2.0;
+                put(buf, at.x, at.y, &at.text, Style::new().fg(colour));
             }
         }
 
@@ -611,7 +675,7 @@ mod page_tests {
         let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
         term.draw(|f| {
             f.render_widget(
-                Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, picked: &[], camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, refs: &[] },
+                Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, picked: &[], camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, refs: &[], open_schema: None },
                 f.area(),
             )
         })
@@ -667,7 +731,7 @@ mod page_tests {
             let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
             term.draw(|f| {
                 f.render_widget(
-                    Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, picked: &[], camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, refs: &[] },
+                    Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, picked: &[], camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, refs: &[], open_schema: None },
                     f.area(),
                 )
             })
@@ -753,6 +817,7 @@ mod tests {
             grid: false,
             ink,
             refs: &[],
+            open_schema: None,
         }
     }
 
@@ -782,6 +847,46 @@ mod tests {
     }
 
     #[test]
+    fn a_shape_s_references_are_kept_to_its_width_on_indented_rows_and_a_long_one_is_written_whole() {
+        let mut doc = Document::on(crate::ontology::View::Infrastructure);
+        let db = doc.add(ShapeKind::Database, "orders-pg", 4.0, 2.0);
+        let chip = |text: &str| Chip { on: db, layer: Layer::Data, text: text.into(), broken: false };
+        let chips = [chip("customer"), chip("order"), chip("order_line"), chip("product"), chip("a_table_with_a_very_long_name_indeed"), chip("x")];
+        let all: Vec<&Chip> = chips.iter().collect();
+        let e = doc.element(db).unwrap();
+        let placed = place_chips(e, &all);
+        assert_eq!(placed.len(), chips.len(), "one place a chip, in order");
+        // The first starts under the shape's left edge; every row after it is indented.
+        let first_row = e.bottom() + 1.0;
+        assert_eq!((placed[0].x, placed[0].y), (e.x + 1.0, first_row));
+        let rows: Vec<f64> = placed.iter().map(|p| p.y).collect();
+        assert!(rows.windows(2).all(|w| w[1] >= w[0]) && *rows.last().unwrap() > first_row, "they go down, not along: {rows:?}");
+        for p in placed.iter().filter(|p| p.y > first_row) {
+            assert!(p.x >= e.x + 3.0, "a row after the first is indented: {}", p.text);
+        }
+        // None runs past the shape that had room on a row of its own; the long one does, alone.
+        for (i, p) in placed.iter().enumerate() {
+            let w = p.text.chars().count() as f64;
+            let alone = placed.iter().filter(|q| q.y == p.y).count() == 1;
+            let starts_row = placed.iter().filter(|q| q.y == p.y).all(|q| q.x >= p.x);
+            assert!(p.x + w <= e.right() || starts_row, "{} runs past the shape though it does not start its row", p.text);
+            if i == 4 {
+                assert!(alone || starts_row, "the long name is written whole, from the start of a row");
+                assert!(p.text.ends_with("indeed"), "and not cut");
+            }
+        }
+        assert_eq!(chip_rows(e, &all), (rows.last().unwrap() - e.bottom()) as usize);
+        // And they are drawn where they are placed.
+        let mut term = Terminal::new(TestBackend::new(70, 20)).unwrap();
+        term.draw(|f| f.render_widget(Scene { refs: &chips, ..plain(&doc, crate::ui::wire::Ink::Lines) }, f.area())).unwrap();
+        let buf = term.backend().buffer();
+        for p in &placed {
+            let got: String = (0..p.text.chars().count() as u16).map(|i| buf[(p.x as u16 + i, p.y as u16)].symbol().to_string()).collect();
+            assert_eq!(got, p.text);
+        }
+    }
+
+    #[test]
     fn what_a_shape_refers_to_is_written_under_it_in_the_other_layer_s_colour() {
         let mut doc = Document::on(crate::ontology::View::Data);
         let order = doc.add(ShapeKind::Entity, "order", 2.0, 2.0);
@@ -793,7 +898,11 @@ mod tests {
         term.draw(|f| f.render_widget(Scene { refs: &chips, ..plain(&doc, crate::ui::wire::Ink::Lines) }, f.area())).unwrap();
         let buf = term.backend().buffer();
         let e = doc.element(order).unwrap();
-        let under = e.bottom() as u16 + 1;
+        // First under the box, its own schema's marker — an entity has attributes — and then
+        // what it refers to, on the row beneath that.
+        let marker: String = (0..60).map(|x| buf[(x, schema_row(e) as u16)].symbol().to_string()).collect();
+        assert!(marker.contains("▸ schema") && !marker.contains(REFERS), "{marker:?}");
+        let under = e.bottom() as u16 + 2;
         let row: String = (0..60).map(|x| buf[(x, under)].symbol().to_string()).collect();
         assert!(row.contains("⇢ orders-pg  ⇢ (gone)"), "under the box, one after another: {row:?}");
         let at = |word: &str| buf[(row[..row.find(word).unwrap()].chars().count() as u16, under)].fg;
@@ -840,6 +949,7 @@ mod tests {
                 grid: false,
                 ink: crate::ui::wire::Ink::Braille,
                 refs: &[],
+                open_schema: None,
             },
             60,
             12,
@@ -873,6 +983,7 @@ mod tests {
             grid: true,
             ink: crate::ui::wire::Ink::Braille,
             refs: &[],
+            open_schema: None,
         };
         let mut term = Terminal::new(TestBackend::new(60, 10)).unwrap();
         term.draw(|f| f.render_widget(scene(None), f.area())).unwrap();
@@ -919,6 +1030,7 @@ mod tests {
                 grid: false,
                 ink: crate::ui::wire::Ink::Braille,
                 refs: &[],
+                open_schema: None,
             };
             term.draw(|f| f.render_widget(scene, f.area())).unwrap();
             let buf = term.backend().buffer().clone();
@@ -980,6 +1092,7 @@ mod tests {
             grid: true,
             ink: crate::ui::wire::Ink::Braille,
             refs: &[],
+            open_schema: None,
         };
         assert!(!screen(scene((0.0, 0.0), None), 30, 10).contains("db"), "off screen");
         assert!(screen(scene((38.0, 28.0), None), 30, 10).contains("db"), "the camera brings it in");

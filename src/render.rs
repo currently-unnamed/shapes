@@ -68,6 +68,7 @@ pub fn cells(doc: &Document, grid: bool, labels: bool, border: f64) -> Buffer {
         ink: crate::ui::wire::ink(),
         // A picture is of one layer, and what it refers to is on the others.
         refs: &[],
+        open_schema: None,
     }
     .render(area, &mut buf);
     buf

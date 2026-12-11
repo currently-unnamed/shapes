@@ -9,12 +9,15 @@
 //! listing `--planes` prints, the drawing that will stand the layers over one another — is
 //! drawn from a [`Stack`], so that they say the same thing.
 //!
-//! Two things are in a stack that are in no layer's file. A riser can be read from either
-//! end ([`ontology::read_back`]): an entity is stored in a database, and the database
-//! stores the entity. And two risers in a row can say something of their two ends
-//! ([`ontology::derived`]): an object type is backed by an entity that is stored in a
-//! database, so the database embodies the object type. Both are worked out here, each time,
-//! from the references — which is why neither can be wrong about them.
+//! A thing refers only to the layer directly beneath its own ([`ontology::refers`]), so the
+//! references are four steps down the stack and no more. Two things are in a stack that are
+//! in no layer's file. A riser can be read from either end ([`ontology::read_back`]): a
+//! database stores an entity, and the entity is stored in the database. And risers in a row
+//! say something of their two ends ([`ontology::derived`]): an object type is embodied by a
+//! database that stores an entity, so the object type is backed by the entity — and so on
+//! down, a step at a time. Both are worked out here, each time, from the references — which
+//! is why neither can be wrong about them. What is derived is in the listing and the trace,
+//! marked; the picture draws what was said, and what follows from it only when asked.
 
 use crate::model::{Document, ElementId, Ref};
 use crate::ontology::{self, Layer, View};
@@ -25,10 +28,10 @@ pub type End = Ref;
 /// What crosses from one plane to another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Riser {
-    /// The thing that refers — or, of a derived riser, the thing at the far end of the chain,
-    /// which is the one the verb is said of: the database that embodies.
+    /// The thing that refers — or, of a derived riser, the thing the chain starts from. Always
+    /// the higher of the two: a reference is made downward.
     pub from: End,
-    /// The thing referred to — or, derived, the thing the chain started from.
+    /// The thing referred to — or, derived, the thing the chain ends at.
     pub to: End,
     /// The verb, `from` to `to`, or why the rules refuse the reference.
     pub says: Result<&'static str, &'static str>,
@@ -55,17 +58,29 @@ pub fn compose<'a>(layers: &[&'a Document]) -> Stack<'a> {
             risers.push(Riser { from: Ref { layer: *layer, id: r.from }, to: r.to, says: r.says, derived: false });
         }
     }
-    // What two good references in a row say of their ends.
+    // What good risers in a row say of their ends — and what that says with the next, until
+    // there is no more to say: a riser goes down, so one made of two goes further down than
+    // either, and this ends at the bottom of the stack.
     let mut chained: Vec<Riser> = Vec::new();
-    for a in &risers {
-        for b in risers.iter().filter(|b| b.from == a.to) {
-            let (Ok(first), Ok(second)) = (a.says, b.says) else { continue };
-            let Some(verb) = ontology::derived(first, second) else { continue };
-            let made = Riser { from: b.to, to: a.from, says: Ok(verb), derived: true };
-            if !chained.contains(&made) {
-                chained.push(made);
+    loop {
+        let mut found: Vec<Riser> = Vec::new();
+        // Either half may itself be derived: software applies an object type that *is backed
+        // by* a dataset — which was derived — and so reads and writes it.
+        let all: Vec<&Riser> = risers.iter().chain(&chained).collect();
+        for a in &all {
+            for b in all.iter().filter(|b| b.from == a.to) {
+                let (Ok(first), Ok(second)) = (a.says, b.says) else { continue };
+                let Some(verb) = ontology::derived(first, second) else { continue };
+                let made = Riser { from: a.from, to: b.to, says: Ok(verb), derived: true };
+                if !chained.contains(&made) && !found.contains(&made) {
+                    found.push(made);
+                }
             }
         }
+        if found.is_empty() {
+            break;
+        }
+        chained.extend(found);
     }
     risers.extend(chained);
     Stack { planes, risers }
@@ -117,24 +132,27 @@ impl Stack<'_> {
 
 // ─── the picture ────────────────────────────────────────────────────────
 
-/// How far a sheet leans: across, for every pixel down it. And how much of its depth shows —
-/// a sheet seen from above and in front is shorter than it is deep.
-const LEAN: f64 = 0.45;
-const DEPTH: f64 = 0.6;
-/// Text on a sheet, against its size on the flat layer: the shapes are foreshortened, and a
-/// name at full size would stand out of its box.
-const TEXT: f64 = 0.7;
+/// How far a sheet leans: across, for every pixel down it. The sheet is what says "plane";
+/// what is on it is not leaned with it.
+const LEAN: f64 = 0.35;
 
 /// The stack, drawn: each layer's own clean picture laid on a leaning sheet, the sheets one
 /// over another from the ground up, and every riser between the two things it joins.
 ///
-/// A sheet is the layer exactly as `V` shows it — the same picture, leaned — so nothing about
-/// how a shape or a line looks is decided here. What is added is only what no layer has: the
+/// A sheet is the layer exactly as `V` shows it — the same picture, flat and at its own size,
+/// set on the leaning sheet and not leaned with it — so nothing about how a shape or a line
+/// looks is decided here, and a shape on a plane is the shape it is on its layer. (They were
+/// leaned and foreshortened with the sheet once: every box a parallelogram, every name
+/// shrunk to fit, and a leaned rectangle no longer told from a parallelogram that means one.) What is added is only what no layer has: the
 /// sheet, its name, and the risers. A riser is in the colour of the layer it points at, as a
-/// reference's name is under its shape; dashed when it is derived; red when the rules refuse
-/// it. One whose target is gone has nowhere to go and is not drawn — its shape says so, in
-/// red, on its own sheet.
-pub fn picture(stack: &Stack, layers: &[&Document], o: &crate::export::Options) -> crate::export::Picture {
+/// reference's name is under its shape; red when the rules refuse it. One whose target is
+/// gone has nowhere to go and is not drawn — its shape says so, in red, on its own sheet.
+///
+/// Only what was *said* is drawn unless `derived` asks for the rest: a reference goes one
+/// layer down, so the risers are short, between neighbours, and never cross a sheet. What
+/// follows from them — dashed, when asked for — spans two layers and more, and drawn with
+/// them from the start it buried the four steps the stack is made of.
+pub fn picture(stack: &Stack, layers: &[&Document], derived: bool, o: &crate::export::Options) -> crate::export::Picture {
     use crate::export::{Appearance, Item, Picture, CELL_H, CELL_W};
     use crate::ui::theme;
     let s = o.scale();
@@ -150,18 +168,24 @@ pub fn picture(stack: &Stack, layers: &[&Document], o: &crate::export::Options) 
     // Every sheet the size of the largest layer, each layer in the middle of its own.
     let (w, h) = flat.iter().fold((0.0_f64, 0.0_f64), |(w, h), p| (w.max(p.width as f64), h.max(p.height as f64)));
     let (margin, gap) = (40.0 * s, 150.0 * s);
-    let rise = h * DEPTH + gap;
-    // Where a point of plane `k`'s sheet is on the page: the ground at the bottom.
-    let place = |k: usize, (u, v): (f64, f64)| (margin + u + (h - v) * LEAN, margin + (n - 1 - k) as f64 * rise + v * DEPTH);
+    let rise = h + gap;
+    // A sheet is as deep as the layer and wider by its lean, so that the layer, flat, lies
+    // wholly on it: between the sheet's top-left corner and its bottom-right.
+    let lean = h * LEAN;
+    let top = |k: usize| margin + (n - 1 - k) as f64 * rise;
+    // Where a point of plane `k`'s layer is on the page: the ground at the bottom.
+    let place = |k: usize, (u, v): (f64, f64)| (margin + lean + u, top(k) + v);
     let mut items: Vec<Item> = Vec::new();
     for (k, ((layer, _), pic)) in stack.planes.iter().zip(&flat).enumerate() {
         let accent = theme::layer_rgb(*layer, light);
         let tint = layer.pastel().map(|c| ontology::mix(c, ground, 0.7)).unwrap_or(ground);
         // An application's pastel is paper, and paper on paper is no sheet: a breath of grey.
         let tint = if tint == ground { ontology::mix(ink, ground, 0.96) } else { tint };
-        let corners: Vec<(f64, f64)> = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].into_iter().map(|c| place(k, c)).collect();
+        let (x0, y0) = (margin, top(k));
+        let corners = vec![(x0 + lean, y0), (x0 + lean + w + lean, y0), (x0 + w + lean, y0 + h), (x0, y0 + h)];
         items.push(Item::Polygon { pts: corners, fill: tint, stroke: Some((accent, 1.5 * s)) });
-        let at = place(k, (14.0 * s, h - 52.0 * s));
+        // The name in the sheet's near corner, which the lean leaves clear of the layer.
+        let at = (x0 + 26.0 * s, y0 + h - 44.0 * s);
         items.push(Item::Text { x: at.0, y: at.1, text: layer.name().into(), color: accent, font: None, size: 20.0 * s, bold: true, italic: false, underline: false, band: None });
         let (dx, dy) = ((w - pic.width as f64) / 2.0, (h - pic.height as f64) / 2.0);
         let on = |q: (f64, f64)| place(k, (q.0 + dx, q.1 + dy));
@@ -171,12 +195,9 @@ pub fn picture(stack: &Stack, layers: &[&Document], o: &crate::export::Options) 
                 Item::Dot { p, color } => Item::Dot { p: on(p), color },
                 Item::Polyline { pts, color, width, dash } => Item::Polyline { pts: pts.into_iter().map(on).collect(), color, width, dash },
                 Item::Polygon { pts, fill, stroke } => Item::Polygon { pts: pts.into_iter().map(on).collect(), fill, stroke },
-                // A text stays upright and is carried by its middle, so that a name centred in
-                // its shape is centred in the leaned shape too.
                 Item::Text { x, y, text, color, font, size, bold, italic, underline, band } => {
-                    let (tw, th) = (crate::clean::measure(&text, size), CELL_H * size / 16.0);
-                    let c = on((x + tw / 2.0, y + th / 2.0));
-                    Item::Text { x: c.0 - tw * TEXT / 2.0, y: c.1 - th * TEXT / 2.0, text, color, font, size: size * TEXT, bold, italic, underline, band }
+                    let at = on((x, y));
+                    Item::Text { x: at.0, y: at.1, text, color, font, size, bold, italic, underline, band }
                 }
             });
         }
@@ -193,7 +214,7 @@ pub fn picture(stack: &Stack, layers: &[&Document], o: &crate::export::Options) 
         Some(place(k, ((e.x + e.w / 2.0 - ox) * CELL_W * s + dx, (y - oy) * CELL_H * s + dy)))
     };
     let mut captions: Vec<Item> = Vec::new();
-    for r in &stack.risers {
+    for r in stack.risers.iter().filter(|r| derived || !r.derived) {
         let (Some(kf), Some(kt)) = (index(r.from.layer), index(r.to.layer)) else { continue };
         let (Some(a), Some(b)) = (edge(r.from, kf < kt), edge(r.to, kt < kf)) else { continue };
         let color = if r.says.is_err() { red } else { theme::layer_rgb(r.to.layer, light) };
@@ -214,15 +235,14 @@ pub fn picture(stack: &Stack, layers: &[&Document], o: &crate::export::Options) 
         let text = r.says.map_or("refused", |v| v);
         let nth = stack.risers.iter().take_while(|o| !std::ptr::eq(*o, r)).filter(|o| o.from == r.from).count() as f64;
         let off = gap * 0.25 + nth * size * 1.5;
-        let sheet = margin + (n - 1 - kf) as f64 * rise;
-        let level = if kf < kt { sheet - off } else { sheet + h * DEPTH + off };
+        let level = if kf < kt { top(kf) - off } else { top(kf) + h + off };
         let t = ((level - a.1) / (b.1 - a.1)).clamp(0.08, 0.92);
         let at = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
         captions.push(Item::Text { x: at.0 - crate::clean::measure(text, size) / 2.0, y: at.1 - CELL_H * size / 32.0, text: text.into(), color, font: None, size, bold: false, italic: r.derived, underline: false, band: Some(ground) });
     }
     items.extend(captions);
-    let width = (2.0 * margin + w + h * LEAN).ceil() as u32;
-    let height = (2.0 * margin + n as f64 * h * DEPTH + n.saturating_sub(1) as f64 * gap).ceil() as u32;
+    let width = (2.0 * margin + w + 2.0 * lean).ceil() as u32;
+    let height = (2.0 * margin + n as f64 * h + n.saturating_sub(1) as f64 * gap).ceil() as u32;
     Picture { width, height, ground: if o.transparent { None } else { Some(ground) }, items }
 }
 
@@ -261,20 +281,26 @@ mod tests {
     }
 
     #[test]
-    fn the_database_stores_its_entities_and_embodies_the_object_types_they_back() {
+    fn what_skips_a_layer_is_derived_down_the_chain_and_reads_back_from_its_far_end() {
         let tab = stack_idiom();
         let layers: Vec<&Document> = tab.layers.iter().collect();
         let s = compose(&layers);
-        let derived: Vec<&Riser> = s.risers.iter().filter(|r| r.derived).collect();
-        assert_eq!(derived.len(), 2, "Customer and Order, through customer and order, in the one database");
-        for r in &derived {
-            assert_eq!((r.from.layer, r.to.layer, r.says), (Layer::Infrastructure, Layer::Ontology, Ok("embodies")));
-            assert!(s.planes[1].1.element(r.from.id).unwrap().refs.is_empty(), "and the infrastructure still refers to nothing");
+        // What was said goes one layer down, every time; what is derived goes further.
+        for r in &s.risers {
+            let steps = Layer::FIVE.iter().position(|l| *l == r.from.layer).unwrap() as i64 - Layer::FIVE.iter().position(|l| *l == r.to.layer).unwrap() as i64;
+            assert_eq!(steps > 1, r.derived, "{r:?}");
+            assert!(steps >= 1, "a riser goes down: {r:?}");
         }
+        let said = |verb: &str, from: &str, to: &str| s.risers.iter().any(|r| r.says == Ok(verb) && r.derived && s.name(r.from).as_deref() == Some(from) && s.name(r.to).as_deref() == Some(to));
+        assert!(said("is backed by", "Customer", "customer"), "an object type, two layers down");
+        assert!(said("uses", "Orders API", "orders-pg"), "software, two layers down");
+        assert!(said("concerns", "Fulfil order", "Order"), "work, two layers down");
+        assert!(said("reads and writes", "Orders service", "order"), "and three: derived from what was derived");
+        assert!(tab.layers[0].elements.iter().all(|e| e.refs.is_empty()), "and the data still refers to nothing");
         let words = s.listing();
-        assert!(words.contains("stores customer (data)") && words.contains("stores order (data)"), "{words}");
-        assert!(words.contains("embodies Customer (ontology) — derived"), "{words}");
-        assert!(words.contains("is stored in"), "{words}");
+        assert!(words.contains("stores customer (data)") && words.contains("is stored in orders-pg (infrastructure)"), "{words}");
+        assert!(words.contains("is backed by customer (data) — derived") && words.contains("backs Customer (ontology) — derived"), "{words}");
+        assert!(words.contains("embodies Customer (ontology)"), "{words}");
     }
 
     /// `cargo test eyeball_the_stack -- --ignored --nocapture`: the cross-layer idiom, in words.
@@ -293,22 +319,23 @@ mod tests {
     fn eyeball_the_planes() {
         let tab = stack_idiom();
         let layers: Vec<&Document> = tab.layers.iter().collect();
-        let p = picture(&compose(&layers), &layers, &crate::export::Options::preview());
+        let p = picture(&compose(&layers), &layers, true, &crate::export::Options::preview());
         let mut path = std::env::temp_dir();
         path.push("shapes-planes.png");
         println!("{}", crate::export::write_picture(&p, "stack", &path).unwrap());
     }
 
     #[test]
-    fn a_broken_reference_is_a_riser_that_says_so_and_embodies_nothing() {
+    fn a_broken_reference_is_a_riser_that_says_so_and_nothing_is_derived_through_it() {
         let mut tab = stack_idiom();
-        // Take the database away: the entities' references are to nothing now.
-        let db = tab.layers[0].elements.iter().find_map(|e| e.refs.first().copied()).unwrap();
+        // Take the database away: the object types' references are to nothing now.
+        let db = tab.layers[2].elements.iter().find_map(|e| e.refs.first().copied()).unwrap();
         tab.layers[1].elements.retain(|e| e.id != db.id);
         let layers: Vec<&Document> = tab.layers.iter().collect();
         let s = compose(&layers);
         assert!(s.risers.iter().any(|r| r.to == db && r.says.is_err()), "kept, and marked");
-        assert!(s.risers.iter().all(|r| !r.derived), "nothing is derived through a reference that does not hold");
+        // The chain is cut at the ontology: work still concerns it, and nothing reaches below.
+        assert!(s.risers.iter().filter(|r| r.derived).all(|r| r.says == Ok("concerns")), "nothing is derived through a reference that does not hold: {:?}", s.risers.iter().filter(|r| r.derived).collect::<Vec<_>>());
         assert!(s.listing().contains("✗ refers to ? (infrastructure)"));
     }
 }

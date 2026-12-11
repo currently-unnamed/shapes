@@ -58,6 +58,8 @@ pub enum Unit {
     EndSize,
     /// Dots or lines.
     GridStyle,
+    /// One of the ends that say how many — a relationship's or a link type's.
+    Cardinality,
     /// Active, experimental or deprecated.
     Status,
     /// Prominent, normal or hidden.
@@ -73,6 +75,7 @@ impl Unit {
             Unit::RelationKind => "kind of relation",
             Unit::Line => "line",
             Unit::End => "end",
+            Unit::Cardinality => "how many at this end — one, many, and how few",
             Unit::Font => "font on this machine",
             Unit::Px => "px in the rendering",
             Unit::Align => "left / centre / right",
@@ -103,6 +106,7 @@ impl Unit {
             Unit::RelationKind => RelationKind::ALL.iter().map(|k| k.name().to_string()).collect(),
             Unit::Line => LineStyle::ALL.iter().map(|l| l.name().to_string()).collect(),
             Unit::End => End::ALL.iter().map(|e| e.name().to_string()).collect(),
+            Unit::Cardinality => End::CARDINALITIES.iter().map(|e| e.name().to_string()).collect(),
             // The rendering's own font first, so cycling back lands on "no preference".
             Unit::Font => std::iter::once(String::new()).chain(fonts::families().iter().map(|f| f.name.clone())).collect(),
             Unit::Align => Align::ALL.iter().map(|a| a.name().to_string()).collect(),
@@ -275,7 +279,8 @@ pub fn fields_for(doc: &Document, target: Target, picked: &[ElementId]) -> Optio
         }
         Target::Relation(id, _) => {
             let r = doc.relation(id)?;
-            let mut v = relation_fields(r);
+            // What the grammar decides is not on the sheet: the sheet lists what can be set.
+            let mut v: Vec<Field> = relation_fields(r).into_iter().filter(|f| grammar_s(doc, r, f.name).is_none()).collect();
             v.extend(arrange_tail(doc, r.layer, r.locked));
             v
         }
@@ -532,6 +537,25 @@ fn element_fields(e: &Element) -> Vec<Field> {
     v
 }
 
+/// Why a field of a relation's look is not the user's to set, if it is not: it is the
+/// grammar's. The one place that is decided — the sheet leaves such a field out, and `apply`
+/// refuses it with this reason.
+///
+/// A relation of a kind is drawn as that kind: its line, its colour and its ends are how a
+/// `creates` is told from a `calls`, and are no more a choice than the word is. On a layer
+/// that holds for the plain link too — it is the one line the rules always allow, and it is
+/// allowed as itself. Only a plain link on a freeform sketch, where a line means nothing but
+/// what its drawer intends, has a look to set. The ends of a relationship or a link type are
+/// the exception that is not one: they are the cardinality, and are set — as a cardinality.
+fn grammar_s(doc: &Document, r: &Relation, field: &str) -> Option<&'static str> {
+    let free = r.kind == RelationKind::Link && doc.metadata.view.layer().is_none();
+    match field {
+        "look" | "line" | "colour" | "color" if !free => Some("a line's look is its kind's — how it is drawn is what says which kind it is; change the kind to change the line"),
+        "tail" | "head" if !free && !r.kind.ends_are_cardinality() => Some("this kind of line has the ends it has — they are what says which kind it is; change the kind to change them"),
+        _ => None,
+    }
+}
+
 fn relation_fields(r: &Relation) -> Vec<Field> {
     let f = |tab, name, unit, value: String| Field { name, unit, value, tab, mixed: false };
     use Tab::*;
@@ -544,8 +568,9 @@ fn relation_fields(r: &Relation) -> Vec<Field> {
         f(Style, "route", Unit::Route, n.route.name().to_string()),
         f(Style, "line", Unit::Line, n.line.name().to_string()),
         f(Style, "width", Unit::Width, n.width.to_string()),
-        f(Style, "tail", Unit::End, n.tail.name().to_string()),
-        f(Style, "head", Unit::End, n.head.name().to_string()),
+        // A relationship's ends are its cardinality: only those ends, and said as such.
+        f(Style, "tail", if r.kind.ends_are_cardinality() { Unit::Cardinality } else { Unit::End }, n.tail.name().to_string()),
+        f(Style, "head", if r.kind.ends_are_cardinality() { Unit::Cardinality } else { Unit::End }, n.head.name().to_string()),
         f(Style, "end size", Unit::EndSize, n.end_size.name().to_string()),
         f(Style, "colour", Unit::Colour, n.color.map(|p| p.name().to_string()).unwrap_or_default()),
         f(Style, "opacity", Unit::Percent, n.opacity.to_string()),
@@ -711,6 +736,9 @@ pub fn apply(doc: &mut Document, target: Target, name: &str, value: &str) -> Res
             }
         }
         Target::Relation(id, _) => {
+            if let Some(why) = doc.relation(id).and_then(|r| grammar_s(doc, r, name)) {
+                return Err(why.into());
+            }
             let r = doc.relation_mut(id).ok_or("no such relation")?;
             // A look of its own starts from what the link draws now, so changing one end
             // leaves the other two settings as they were.
@@ -752,8 +780,13 @@ pub fn apply(doc: &mut Document, target: Target, name: &str, value: &str) -> Res
                     r.elbow = if value.is_empty() { None } else { Some(value.parse().map_err(|_| format!("elbow is cells from the tail along the first leg, not {value:?} — blank for half way"))?) };
                     return Ok(());
                 }
-                "tail" => look.tail = End::parse(value).ok_or_else(|| format!("no end called {value:?} — {}", End::names()))?,
-                "head" => look.head = End::parse(value).ok_or_else(|| format!("no end called {value:?} — {}", End::names()))?,
+                "tail" | "head" => {
+                    let end = End::parse(value).ok_or_else(|| format!("no end called {value:?} — {}", End::names()))?;
+                    if r.kind.ends_are_cardinality() && !end.is_cardinality() {
+                        return Err(format!("the end of a {} is a cardinality — {}", r.kind.name(), End::CARDINALITIES.map(|e| e.name()).join(", ")));
+                    }
+                    if name == "tail" { look.tail = end } else { look.head = end }
+                }
                 "from port" => {
                     r.from_port = parse_port(value)?;
                     return Ok(());
@@ -893,32 +926,73 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_link_exposes_its_look_and_a_typed_relation_does_not() {
-        let mut doc = Document::default();
+    fn a_plain_link_on_a_sketch_has_a_look_to_set_and_a_line_of_a_kind_is_drawn_as_its_kind() {
+        use crate::ontology::View;
+        let mut doc = Document::on(View::Freeform);
         let a = doc.add(ShapeKind::Box, "", 0.0, 0.0);
         let b = doc.add(ShapeKind::Box, "", 30.0, 0.0);
         let r = doc.connect(RelationKind::Link, a, b).unwrap();
-        let fs = fields(&doc, Target::Relation(r, Node::Head)).unwrap();
-        let names: Vec<&str> = fs.iter().map(|f| f.name).collect();
-        assert_eq!(&names[..10], ["kind", "look", "route", "line", "width", "tail", "head", "end size", "colour", "opacity"]);
-        assert_eq!(&names[10..20], ["tail label", "label", "head label", "font", "size", "bold", "italic", "text colour", "label band", "label at"]);
-        assert_eq!(&names[20..24], ["from port", "to port", "elbow", "reverse"]);
+        let t = Target::Relation(r, Node::Centre);
+        let names = |doc: &Document| fields(doc, t).unwrap().iter().map(|f| f.name).collect::<Vec<_>>();
+        // On a sketch a line means what its drawer intends, and every part of its look is there.
+        let all = names(&doc);
+        assert_eq!(&all[..10], ["kind", "look", "route", "line", "width", "tail", "head", "end size", "colour", "opacity"]);
+        assert_eq!(&all[10..20], ["tail label", "label", "head label", "font", "size", "bold", "italic", "text colour", "label band", "label at"]);
+        assert_eq!(&all[20..24], ["from port", "to port", "elbow", "reverse"]);
         assert_eq!(node_field(Node::Head), "head label");
-        assert!(apply(&mut doc, Target::Relation(r, Node::Centre), "head", "crow").is_ok());
-        assert!(apply(&mut doc, Target::Relation(r, Node::Centre), "line", "dash").is_ok());
+        assert!(apply(&mut doc, t, "head", "crow").is_ok());
+        assert!(apply(&mut doc, t, "line", "dash").is_ok());
         let n = doc.relation(r).unwrap().notation();
         assert_eq!((n.line, n.tail, n.head), (LineStyle::Dashed, End::None, End::Crow), "each setting kept the others");
-        assert!(apply(&mut doc, Target::Relation(r, Node::Centre), "kind", "trigger").is_ok());
-        assert!(doc.relation(r).unwrap().style.is_none(), "a typed relation's look is its kind's until it is set");
-        let fs = fields(&doc, Target::Relation(r, Node::Centre)).unwrap();
-        assert_eq!(fs.iter().find(|f| f.name == "line").unwrap().value, "dashed", "and the sheet shows the kind's look");
-        assert!(apply(&mut doc, Target::Relation(r, Node::Centre), "width", "3").is_ok());
-        assert!(apply(&mut doc, Target::Relation(r, Node::Centre), "colour", "pur").is_ok());
+        // Of a kind, it is drawn as the kind: the look is off the sheet, and refused by name.
+        assert!(apply(&mut doc, t, "kind", "trigger").is_ok());
+        assert!(doc.relation(r).unwrap().style.is_none(), "a typed relation's look is its kind's");
+        assert_eq!(&names(&doc)[..5], ["kind", "route", "width", "end size", "opacity"], "what is left is how it is laid, not what it is");
+        for field in ["look", "line", "colour", "tail", "head"] {
+            assert!(apply(&mut doc, t, field, "red").unwrap_err().contains("which kind it is"), "{field} is the grammar's");
+        }
+        let kind = RelationKind::Trigger.notation();
+        assert!(apply(&mut doc, t, "width", "3").is_ok());
+        assert!(apply(&mut doc, t, "route", "orth").is_ok());
         let n = doc.relation(r).unwrap().notation();
-        assert_eq!((n.line, n.width, n.color), (LineStyle::Dashed, 3, Some(Paint::Purple.into())), "set on a typed relation, its kind's line survives");
-        assert!(apply(&mut doc, Target::Relation(r, Node::Centre), "width", "9").unwrap_err().contains("1, 2 or 3"));
-        assert!(apply(&mut doc, Target::Relation(r, Node::Centre), "colour", "").is_ok());
-        assert_eq!(doc.relation(r).unwrap().notation().color, None, "blank is the default grey");
+        assert_eq!((n.width, n.route), (3, Route::Orthogonal), "its weight and its route are its own");
+        assert_eq!((n.line, n.color, n.tail, n.head), (kind.line, kind.color, kind.tail, kind.head), "its line, colour and ends are its kind's");
+        assert!(apply(&mut doc, t, "width", "9").unwrap_err().contains("1, 2 or 3"));
+        // A look saved on a typed line from before is still in the file, and is not drawn.
+        let mut old = doc.relation(r).unwrap().style.unwrap();
+        old.color = Some(Paint::Purple.into());
+        old.line = LineStyle::Dotted;
+        old.head = End::Diamond;
+        doc.relation_mut(r).unwrap().style = Some(old);
+        let n = doc.relation(r).unwrap().notation();
+        assert_eq!((n.line, n.color, n.head, n.width), (kind.line, kind.color, kind.head, 3));
+    }
+
+    #[test]
+    fn a_plain_link_on_a_layer_is_drawn_as_itself_and_a_relationship_s_ends_are_its_cardinality() {
+        use crate::ontology::View;
+        let mut doc = Document::on(View::Data);
+        let a = doc.add(ShapeKind::Entity, "customer", 0.0, 0.0);
+        let b = doc.add(ShapeKind::Entity, "order", 40.0, 0.0);
+        // The plain link: always allowed on a layer, and allowed as itself.
+        let link = doc.connect(RelationKind::Link, a, b).unwrap();
+        let t = Target::Relation(link, Node::Centre);
+        let names: Vec<&str> = fields(&doc, t).unwrap().iter().map(|f| f.name).collect();
+        assert_eq!(&names[..5], ["kind", "route", "width", "end size", "opacity"]);
+        assert!(apply(&mut doc, t, "colour", "red").is_err() && apply(&mut doc, t, "head", "crow").is_err());
+        // A relationship: its ends are on the sheet, as a cardinality, and take nothing else.
+        let rel = doc.connect(RelationKind::NonIdentifying, a, b).unwrap();
+        let t = Target::Relation(rel, Node::Centre);
+        let fs = fields(&doc, t).unwrap();
+        let names: Vec<&str> = fs.iter().map(|f| f.name).collect();
+        assert_eq!(&names[..7], ["kind", "route", "width", "tail", "head", "end size", "opacity"]);
+        let head = fs.iter().find(|f| f.name == "head").unwrap();
+        assert_eq!(head.unit, Unit::Cardinality);
+        assert_eq!(head.unit.choices().unwrap(), End::CARDINALITIES.map(|e| e.name().to_string()));
+        apply(&mut doc, t, "head", End::OneOrMany.name()).unwrap();
+        assert_eq!(doc.relation(rel).unwrap().notation().head, End::OneOrMany, "one or many: said, and drawn");
+        assert!(apply(&mut doc, t, "head", "arrow").unwrap_err().contains("cardinality"), "an arrow is not how many");
+        assert!(apply(&mut doc, t, "line", "dotted").is_err(), "and whether it is dashed is whether it is identifying");
     }
 
     #[test]
@@ -1143,7 +1217,7 @@ mod tests {
 
     #[test]
     fn a_link_has_a_route_an_end_size_an_opacity_a_look_and_an_elbow() {
-        let mut doc = Document::default();
+        let mut doc = Document::on(crate::ontology::View::Freeform);
         let a = doc.add(ShapeKind::Box, "", 0.0, 0.0);
         let b = doc.add(ShapeKind::Box, "", 40.0, 20.0);
         let r = doc.connect(RelationKind::Link, a, b).unwrap();

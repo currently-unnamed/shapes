@@ -211,7 +211,7 @@ pub static IDIOMS: &[Idiom] = &[
         name: "stack",
         view: View::Business,
         tagline: "one order, seen on all five layers, each referring to what it rests on",
-        story: "The model in miniature. On the business layer an event triggers a task; on the                 application layer an API stands in front of a service; on the ontology layer a                 Customer is linked to its Orders; on the data layer two entities are related; on                 the infrastructure a cluster is routed to a database. No line crosses a layer.                 What joins them is that each thing refers to what it rests on: the task to the                 API that supports it and the object type it concerns, the API to the object                 type, each object type to the entity that backs it, the service to the node it                 runs on — and both entities to the one database they are stored in. Turn                 through the layers with gl, and follow a reference with gr.",
+        story: "The model in miniature. On the business layer an event triggers a task; on the                 application layer an API stands in front of a service; on the ontology layer a                 Customer is linked to its Orders; on the data layer two entities are related; on                 the infrastructure a cluster is routed to a database. No line crosses a layer.                 What joins them is that each thing refers to what it rests on, one layer down: the task to the API that realizes it, the API and the service to the object type they apply, each object type to the database that embodies it, and the database to the two entities it stores. The rest — that an object type is backed by its entity, that the service reads and writes it — follows from those. Turn through the layers with gl, and follow a reference with gr.",
         elements: &[
             ("customer", Entity, "customer"),
             ("order", Entity, "order"),
@@ -232,15 +232,13 @@ pub static IDIOMS: &[Idiom] = &[
             (Trigger, "received", "fulfil"),
         ],
         refs: &[
-            ("customer", "db"),
-            ("order", "db"),
-            ("Customer", "customer"),
-            ("Order", "order"),
-            ("service", "cluster"),
-            ("service", "order"),
+            ("db", "customer"),
+            ("db", "order"),
+            ("Customer", "db"),
+            ("Order", "db"),
             ("api", "Order"),
+            ("service", "Order"),
             ("fulfil", "api"),
-            ("fulfil", "Order"),
         ],
     },
 ];
@@ -264,6 +262,22 @@ pub fn build(idiom: &Idiom) -> crate::model::Tab {
     }
     for doc in &mut tab.layers {
         refer(doc, idiom, &placed);
+    }
+    // Each thing that refers is given the room to say so, as it is when `R` makes one.
+    let called: Vec<Vec<(ElementId, Vec<String>)>> = {
+        let layers: Vec<&Document> = tab.layers.iter().collect();
+        layers
+            .iter()
+            .map(|d| {
+                let said = d.referred(&layers);
+                d.elements.iter().filter(|e| !e.refs.is_empty()).map(|e| (e.id, said.iter().filter(|r| r.from == e.id).map(|r| r.name.clone().unwrap_or_default()).collect())).collect()
+            })
+            .collect()
+    };
+    for (doc, rooms) in tab.layers.iter_mut().zip(called) {
+        for (id, names) in rooms {
+            doc.make_room(id, &names);
+        }
     }
     tab
 }

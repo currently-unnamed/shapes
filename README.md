@@ -120,26 +120,33 @@ Turning to a layer says what it is, on the footer, in that layer's own colour. `
 
 ## References
 
-What a thing on one layer has to do with a thing on another is a **reference**. Two entities are joined by a relationship, and both refer to the one database they are stored in. Two services call each other, and both refer to the node they run on. That is what makes the five layers one model rather than five pictures.
+What a thing on one layer rests on, on the layer directly beneath it, is a **reference** — and a thing refers to that layer only. Work realizes software; software applies the ontology; an object type is embodied by the database that keeps it; the database stores the entities. Four steps down, the data at the bottom referring to nothing. Whatever a thing has to do with a layer further down is *derived* from those steps and never stored: a service applies an object type that a database embodies, so the service uses the database. That is what makes the five layers one model rather than five pictures.
 
 `R` on a shape (or `:refer`) opens the **reference picker**: everything on the tab's other layers, layer by layer — what this shape may refer to first and lit, with what the reference would say; the rest dimmed with the reason. `Enter` makes a reference or takes it away, and the list stays open, since a service refers to several things. Its last lines are the other direction, which is never stored and always asked: what refers to *this*. Stand on a database and press `R` to see every entity stored in it and every service that uses it.
 
 A reference is written under the shape that makes it — `⇢ orders-pg`, in the colour of the layer it points at — and never drawn as a line. `gr` follows one to its layer and puts the cursor on its target (`2gr` the second); `gR` comes back.
 
-| from | may refer to | and it says |
+| from | may refer to, one layer down | and it says |
 |---|---|---|
-| entity | database, storage | is stored in |
-| object type | entity | is backed by |
-| service, microservice, topic | node | runs on |
-| service, microservice | database, storage | uses |
-| micro UI | node, storage | is served from |
-| service, microservice, API | entity | reads and writes |
-| service, microservice, micro UI, API | object type, action type, function | applies |
 | process, task | service, microservice, micro UI, API, external system | realizes |
-| task | action type | is carried out by |
-| process, task | object type | concerns |
+| service, microservice, micro UI, API | object type, action type, function | applies |
+| object type | database, storage | is embodied by |
+| object type | transform | is constructed by |
+| database, storage | entity | stores |
+| transform | entity | outputs |
 
-References point at what a thing rests on, never back — the infrastructure refers to nothing. Like the rules for lines they are advisory: one the table refuses is kept, written in red, counted in the header and listed by `:lint`. So is one whose target has since been deleted: deleting a database does not reach into the data layer to tidy up — the entities that referred to it say so, and undo on the infrastructure layer mends it. `:help references` has the table as the app knows it.
+A **transform** is infrastructure: the code that builds data from data, Foundry's word for a step of a pipeline. Its inputs reach it along **input** lines on the infrastructure layer — from the database or storage that keeps the raw data, or from the transform before it — and it is not on the network, so nothing is cabled or routed to it. The dataset it writes is the entity it outputs; the object type it builds refers to it. An object type that is only ever edited has a transform and no dataset.
+
+What follows from two of those in a row is derived, shown in the trace (`gs`) and by `--planes`, and drawn only when asked (`--planes --derived`):
+
+| from | to, further down | derived as | through |
+|---|---|---|---|
+| process, task | object type, action type, function | concerns | the software it realizes |
+| service, microservice, micro UI, API | database, storage | uses | the object type it applies, where a database embodies it |
+| object type | entity | is backed by | the database that embodies it, or the transform that constructs it |
+| service, microservice, micro UI, API | entity | reads and writes | the object type it applies, and what backs that |
+
+References point down, at what a thing rests on, never back — the data refers to nothing. Like the rules for lines they are advisory: one the table refuses is kept, written in red, counted in the header and listed by `:lint`. So is one whose target has since been deleted: deleting a database does not reach into the data layer to tidy up — the entities that referred to it say so, and undo on the infrastructure layer mends it. `:help references` has the table as the app knows it.
 
 ---
 

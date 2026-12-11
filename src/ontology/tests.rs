@@ -57,7 +57,7 @@ fn slugs_are_unique_and_resolve_back_to_their_kind() {
 
 #[test]
 fn every_kind_lists_itself_exactly_once() {
-    assert_eq!(ShapeKind::ALL.len(), 60);
+    assert_eq!(ShapeKind::ALL.len(), 61);
     for (i, k) in ShapeKind::ALL.iter().enumerate() {
         assert!(!ShapeKind::ALL[i + 1..].contains(k), "{} appears twice", k.name());
     }
@@ -169,6 +169,38 @@ fn the_infrastructure_layer_is_links_and_routes() {
     no(Routes, Storage, Node);
     assert_eq!(NetworkLink.notation().head, End::None, "a link has no direction");
     assert_eq!(Routes.notation().head, End::Arrow, "a route has one");
+}
+
+#[test]
+fn a_transform_is_infrastructure_fed_by_inputs_and_is_not_on_the_network() {
+    assert_eq!(Transform.layer(), Layer::Infrastructure, "not a layer of its own");
+    // Its inputs: where the data is kept, and the transform before it — a pipeline is that.
+    ok(Input, Database, Transform);
+    ok(Input, Storage, Transform);
+    ok(Input, Transform, Transform);
+    no(Input, Node, Transform);
+    no(Input, Gateway, Transform);
+    no(Input, Transform, Database);
+    no(Input, Node, Database);
+    assert!(allowed(Input, Node, Transform).unwrap_err().contains("keep none"));
+    assert!(allowed(Input, Transform, Database).unwrap_err().contains("into a transform"));
+    // It is code, not a host: nothing is cabled or routed to it.
+    for other in [Node, Gateway, Database, Storage, External] {
+        for line in [NetworkLink, Routes] {
+            no(line, other, Transform);
+            no(line, Transform, other);
+        }
+    }
+    assert!(allowed(Routes, Node, Transform).unwrap_err().contains("not on the network"));
+    assert_eq!(allowed_kinds(Database, Transform), vec![Input, Link]);
+    assert_eq!((Input.tie(), Input.notation().head), (Tie::Holds, End::Arrow), "solid, the way the data goes");
+    // Down: the dataset it writes. Up: the object type it constructs refers to it.
+    assert_eq!(refers(Transform, Entity), Ok("outputs"));
+    assert_eq!(refers(ObjectType, Transform), Ok("is constructed by"));
+    assert!(refers(Transform, ObjectType).is_err(), "a reference is made downward: the object type refers to its transform");
+    assert_eq!(derived("is constructed by", "outputs"), Some("is backed by"), "the object type is backed by the dataset its transform outputs");
+    assert_eq!(derived("applies", "is backed by"), Some("reads and writes"));
+    assert_eq!(refers_to_nothing(Transform), None);
 }
 
 #[test]
@@ -358,23 +390,25 @@ fn every_idiom_builds_and_lints_clean() {
 }
 
 #[test]
-fn the_stack_idiom_is_the_whole_model_two_entities_and_the_one_database_they_refer_to() {
+fn the_stack_idiom_is_the_whole_model_two_entities_and_the_one_database_that_stores_them() {
     let stack = idiom::find("stack").expect("the cross-layer idiom");
     assert_eq!(stack.layers(), Layer::FIVE, "something on every layer");
     let tab = idiom::build(stack);
     let layers: Vec<&crate::model::Document> = tab.layers.iter().collect();
-    // Two entities relate to each other — a line — and both refer to one database.
+    // Two entities relate to each other — a line — and one database stores both.
     let data = &tab.layers[0];
     assert_eq!(data.relations.len(), 1);
-    let stored: Vec<_> = data.referred(&layers).into_iter().filter(|r| r.says == Ok("is stored in")).collect();
+    assert!(data.elements.iter().all(|e| e.refs.is_empty()), "the data is the ground: it refers to nothing");
+    let stored: Vec<_> = tab.layers[1].referred(&layers).into_iter().filter(|r| r.says == Ok("stores")).collect();
     assert_eq!(stored.len(), 2);
-    assert_eq!(stored[0].to, stored[1].to, "the same database");
-    assert_eq!(stored[0].name.as_deref(), Some("orders-pg"));
-    // And it reaches from the business down: a task, by reference, to the database.
+    assert_eq!(stored[0].from, stored[1].from, "the same database");
+    assert_eq!(stored.iter().map(|r| r.name.as_deref().unwrap()).collect::<Vec<_>>(), ["customer", "order"]);
+    // And it reaches from the business down, a layer at a time: every step is taken, and none skipped.
     let says: Vec<&str> = layers.iter().flat_map(|d| d.referred(&layers)).filter_map(|r| r.says.ok()).collect();
-    for verb in ["realizes", "concerns", "applies", "is backed by", "runs on", "reads and writes", "is stored in"] {
+    for verb in ["realizes", "applies", "is embodied by", "stores"] {
         assert!(says.contains(&verb), "nothing in the stack {verb} anything");
     }
+    assert!(layers.iter().flat_map(|d| d.referred(&layers)).all(|r| r.says.is_ok()), "and nothing in it is refused");
     // Every other idiom stays on one layer and refers to nothing: a layer's lines, alone.
     for i in idiom::IDIOMS.iter().filter(|i| i.name != "stack") {
         assert_eq!((i.layers().len(), i.refs.len()), (1, 0), "{}", i.name);
@@ -419,13 +453,13 @@ fn the_spec_tabulates_the_same_rules_the_app_enforces() {
     assert_eq!(link["carries"][0]["essential"], true);
     assert!(rels.iter().find(|r| r["kind"] == "identifying").unwrap()["carries"].as_array().unwrap().is_empty());
     // The references too: the other half of the grammar, by the same function the app asks.
-    assert_eq!(spec["references"]["entity"]["database"], "is stored in");
+    assert_eq!(spec["references"]["database"]["entity"], "stores");
     assert_eq!(spec["references"]["task"]["api"], "realizes");
-    assert!(spec["references"].get("database").is_none(), "the infrastructure refers to nothing");
-    assert!(spec["references"]["entity"].get("node").is_none());
+    assert!(spec["references"].get("entity").is_none(), "the data refers to nothing");
+    assert!(spec["references"]["object_type"].get("entity").is_none(), "nothing skips a layer");
     let stack = spec["idioms"].as_array().unwrap().iter().find(|i| i["name"] == "stack").unwrap();
     assert_eq!(stack["layers"].as_array().unwrap().len(), 5);
-    assert!(stack["references"].as_array().unwrap().iter().any(|r| r["from"] == "order" && r["to"] == "db"));
+    assert!(stack["references"].as_array().unwrap().iter().any(|r| r["from"] == "db" && r["to"] == "order"));
     let rels = spec["relations"].as_array().unwrap();
     let publishes = rels.iter().find(|r| r["kind"] == "publishes").unwrap();
     let targets = publishes["allowed"]["service"].as_array().unwrap();
@@ -509,32 +543,47 @@ fn a_line_s_facts_are_named_once_and_never_shadow_a_field_of_the_sheet() {
 #[test]
 fn references_cross_layers_and_only_layers_and_say_what_they_mean() {
     let says = |a, b| refers(a, b).unwrap_or_else(|why| panic!("{a:?} should refer to {b:?}: {why}"));
-    // The user's own example: two entities relate to each other, and both refer to one database.
+    // Two entities relate to each other — a line — and one database stores them both.
     assert_eq!(allowed(NonIdentifying, Entity, Entity), Ok(()));
-    assert_eq!(says(Entity, Database), "is stored in");
-    assert_eq!(says(Entity, Storage), "is stored in");
-    assert_eq!(says(ObjectType, Entity), "is backed by");
-    assert_eq!(says(Service, Node), "runs on");
-    assert_eq!(says(Topic, Node), "runs on");
-    assert_eq!(says(Service, Database), "uses");
-    assert_eq!(says(Service, Entity), "reads and writes");
-    assert_eq!(says(Api, ObjectType), "applies");
+    // Four steps, each to the layer directly beneath: and that is all of them.
     assert_eq!(says(Task, Service), "realizes");
     assert_eq!(says(Task, MicroUi), "realizes");
-    assert_eq!(says(Microservice, Node), "runs on");
-    assert_eq!(says(Microservice, Database), "uses");
-    assert_eq!(says(Microservice, Entity), "reads and writes");
-    assert_eq!(says(MicroUi, Storage), "is served from");
-    assert_eq!(says(MicroUi, ObjectType), "applies");
-    assert!(refers(MicroUi, Entity).unwrap_err().contains("service behind it"), "a front end does not read the tables");
     assert_eq!(says(Process, Api), "realizes");
-    assert_eq!(says(Task, ActionType), "is carried out by");
-    assert_eq!(says(Process, ObjectType), "concerns");
+    assert_eq!(says(Api, ObjectType), "applies");
+    assert_eq!(says(MicroUi, ObjectType), "applies");
+    assert_eq!(says(Service, ActionType), "applies");
+    assert_eq!(says(ObjectType, Database), "is embodied by");
+    assert_eq!(says(ObjectType, Storage), "is embodied by");
+    assert_eq!(says(Database, Entity), "stores");
+    assert_eq!(says(Storage, Entity), "stores");
+    let mut verbs: Vec<&str> = Vec::new();
+    for a in ShapeKind::ALL {
+        for b in ShapeKind::ALL {
+            if let Ok(verb) = refers(a, b) {
+                assert_eq!(a.layer().beneath(), Some(b.layer()), "{a:?} {verb} {b:?} — and that is not the layer directly beneath it");
+                if !verbs.contains(&verb) {
+                    verbs.push(verb);
+                }
+            }
+        }
+    }
+    verbs.sort();
+    assert_eq!(verbs, ["applies", "is constructed by", "is embodied by", "outputs", "realizes", "stores"], "a verb a step down the stack — and on the two steps a transform is part of, its own");
+    assert_eq!(says(Transform, Entity), "outputs");
+    assert_eq!(says(ObjectType, Transform), "is constructed by");
+    assert_eq!(read_back("is constructed by"), Some("constructs"), "the transform constructs the object type");
+    // What skips a layer was a reference once and is derived now: the reason says which way to go.
+    assert!(refers(Service, Node).unwrap_err().contains("directly beneath"), "a service does not refer to its node");
+    assert!(refers(Service, Entity).unwrap_err().contains("derived"), "nor to its tables");
+    assert!(refers(Task, ObjectType).unwrap_err().contains("derived"), "nor work to the ontology");
+    assert!(refers(ObjectType, Entity).unwrap_err().contains("derived"), "nor an object type to its entity");
+    assert!(refers(Topic, Node).unwrap_err().contains("topic"), "and a topic refers to nothing");
+    // Never within a layer, never from or to a picture or a box, never from the ground up.
     // Never within a layer, never from or to a picture or a box, never from the ground up.
     for a in ShapeKind::ALL {
         for b in ShapeKind::ALL {
             let r = refers(a, b);
-            if a.layer() == b.layer() || a.is_sketch() || b.is_sketch() || a.is_composite() || b.is_composite() || a.layer() == Layer::Infrastructure {
+            if a.layer() == b.layer() || a.is_sketch() || b.is_sketch() || a.is_composite() || b.is_composite() || a.layer() == Layer::Data {
                 assert!(r.is_err(), "{a:?} → {b:?} should be refused");
             }
             match r {
@@ -544,8 +593,8 @@ fn references_cross_layers_and_only_layers_and_say_what_they_mean() {
         }
     }
     assert!(refers(Entity, Entity).unwrap_err().contains("line"), "on one layer, the answer is a line");
-    assert!(refers(Database, Entity).unwrap_err().contains("rest on"), "the reference runs the other way");
-    assert!(refers(Entity, Node).unwrap_err().contains("database"), "a refusal says what it does refer to");
+    assert!(refers(Entity, Database).unwrap_err().contains("ground"), "the reference runs the other way: down");
+    assert!(refers(ObjectType, Node).unwrap_err().contains("database"), "a refusal says what it does refer to");
     // A line and a reference are never both the answer for a pair.
     for a in ShapeKind::ALL {
         for b in ShapeKind::ALL {
@@ -554,9 +603,10 @@ fn references_cross_layers_and_only_layers_and_say_what_they_mean() {
         }
     }
     // A kind that can refer to nothing says so once, in words about itself.
-    assert!(refers_to_nothing(Database).unwrap().contains("rest on"));
+    assert!(refers_to_nothing(Entity).unwrap().contains("ground"));
+    assert!(refers_to_nothing(Node).unwrap().contains("store"));
     assert!(refers_to_nothing(Event).unwrap().contains("event"));
-    assert_eq!(refers_to_nothing(Entity), None);
+    assert_eq!(refers_to_nothing(Database), None);
     assert_eq!(refers_to_nothing(Service), None);
     for k in ShapeKind::ALL {
         assert_eq!(refers_to_nothing(k).is_some(), !ShapeKind::ALL.iter().any(|d| refers(k, *d).is_ok()), "{}", k.name());
@@ -564,7 +614,7 @@ fn references_cross_layers_and_only_layers_and_say_what_they_mean() {
     // Every layer but the ground has something to say about another.
     for l in Layer::FIVE {
         let refers_out = ShapeKind::ALL.iter().any(|a| a.layer() == l && ShapeKind::ALL.iter().any(|b| refers(*a, *b).is_ok()));
-        assert_eq!(refers_out, l != Layer::Infrastructure, "{}", l.name());
+        assert_eq!(refers_out, l != Layer::Data, "{}", l.name());
     }
 }
 
@@ -602,13 +652,53 @@ fn every_verb_a_reference_can_say_reads_back_from_the_other_end() {
             }
         }
     }
-    assert_eq!(read_back("is stored in"), Some("stores"), "infrastructure stores data");
+    assert_eq!(read_back("stores"), Some("is stored in"), "infrastructure stores data: data is stored in infrastructure");
 }
 
 #[test]
-fn embodiment_is_derived_from_the_two_references_it_follows_and_from_nothing_else() {
-    let (backed, stored) = (refers(ShapeKind::ObjectType, ShapeKind::Entity).unwrap(), refers(ShapeKind::Entity, ShapeKind::Database).unwrap());
-    assert_eq!(derived(backed, stored), Some("embodies"));
-    assert_eq!(derived(stored, backed), None, "the chain runs one way");
-    assert!(refers(ShapeKind::Database, ShapeKind::ObjectType).is_err(), "and is never a reference of its own: the infrastructure refers to nothing");
+fn what_skips_a_layer_is_derived_from_the_steps_between_and_from_nothing_else() {
+    let step = |a, b| refers(a, b).unwrap();
+    let (realizes, applies, embodied, stores) = (step(Task, Api), step(Api, ObjectType), step(ObjectType, Database), step(Database, Entity));
+    assert_eq!(derived(embodied, stores), Some("is backed by"), "an object type, and the entity under its database");
+    assert_eq!(derived(applies, embodied), Some("uses"), "software, and the database under its object type");
+    assert_eq!(derived(realizes, applies), Some("concerns"), "work, and the object type under its software");
+    assert_eq!(derived("uses", stores), Some("reads and writes"), "and once more down, from what was derived");
+    assert_eq!(derived(stores, embodied), None, "the chain runs one way: down");
+    // Everything derived reads back from its far end, as a reference does.
+    for verb in ["is backed by", "uses", "concerns", "reads and writes"] {
+        assert!(read_back(verb).is_some(), "{verb}, and from the other end?");
+        assert!(ShapeKind::ALL.iter().all(|a| ShapeKind::ALL.iter().all(|b| refers(*a, *b) != Ok(verb))), "{verb} is derived, and never a reference of its own");
+    }
+}
+
+#[test]
+fn a_line_is_drawn_by_what_kind_of_tie_it_is_and_no_two_kinds_a_pair_may_take_look_alike() {
+    // The line is the tie, for every kind: nothing is dashed or dotted for its own sake.
+    for r in RelationKind::ALL {
+        assert_eq!(r.notation().line, r.tie().line(), "{}", r.name());
+    }
+    assert_eq!((Tie::Holds.line(), Tie::Loose.line(), Tie::Leans.line()), (LineStyle::Solid, LineStyle::Dashed, LineStyle::Dotted));
+    assert_eq!((Request.tie(), Publishes.tie(), Subscribes.tie()), (Tie::Holds, Tie::Loose, Tie::Leans), "it waits; it does not; it depends");
+    assert_eq!((Identifying.tie(), NonIdentifying.tie()), (Tie::Holds, Tie::Loose));
+    assert_eq!((Sequence.tie(), Trigger.tie()), (Tie::Holds, Tie::Loose));
+    // An action's five effects are five ends: filled makes or joins, hollow touches or undoes.
+    let heads: Vec<End> = [Creates, Modifies, Deletes, Links, Unlinks].iter().map(|r| r.notation().head).collect();
+    assert_eq!(heads, [End::Arrow, End::Open, End::Circle, End::Diamond, End::HollowDiamond]);
+    // What carries is heavier; everything else is the fine line.
+    for r in RelationKind::ALL {
+        assert_eq!(r.notation().width, if matches!(r, NetworkLink | Stream) { 2 } else { 1 }, "{}", r.name());
+    }
+    // And the point of it: wherever two specific kinds may both join a pair of things — so
+    // that a reader could be looking at either — they are not drawn the same.
+    let look = |r: RelationKind| { let n = r.notation(); (n.line, n.tail, n.head, n.width) };
+    for a in ShapeKind::ALL {
+        for b in ShapeKind::ALL {
+            let may: Vec<RelationKind> = RelationKind::ALL.into_iter().filter(|r| r.is_specific() && allowed(*r, a, b).is_ok()).collect();
+            for (i, x) in may.iter().enumerate() {
+                for y in &may[i + 1..] {
+                    assert_ne!(look(*x), look(*y), "{} and {} look alike between {} and {}", x.name(), y.name(), a.name(), b.name());
+                }
+            }
+        }
+    }
 }

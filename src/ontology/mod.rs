@@ -100,6 +100,19 @@ impl Layer {
         }
     }
 
+    /// The layer directly beneath this one in the stack, which is the only one its things may
+    /// refer to: business on application on ontology on infrastructure on data. The data is
+    /// the ground and has nothing beneath it; a sketch is in no stack.
+    pub fn beneath(self) -> Option<Layer> {
+        match self {
+            Layer::Business => Some(Layer::Application),
+            Layer::Application => Some(Layer::Ontology),
+            Layer::Ontology => Some(Layer::Infrastructure),
+            Layer::Infrastructure => Some(Layer::Data),
+            Layer::Data | Layer::Sketch => None,
+        }
+    }
+
     /// Palette and switching order: the five, then the plain shapes.
     pub const ALL: [Layer; 6] = [
         Layer::Data,
@@ -301,6 +314,8 @@ pub enum ShapeKind {
     Gateway,
     /// A network that is not yours: the internet, a partner's network, a provider.
     External,
+    /// Code that builds data from data: a transform, in Foundry's word — a step of a pipeline.
+    Transform,
     /// A network of your own — a subnet, a VLAN, a VPC: a box around what is on it.
     Network,
     // ── the ontology layer: a data platform's types ─────────────────────────────
@@ -393,9 +408,9 @@ use ShapeKind::*;
 impl ShapeKind {
     /// Palette order: layer by layer, and within a layer the thing the layer is named for
     /// first and the box around things last.
-    pub const ALL: [ShapeKind; 60] = [
+    pub const ALL: [ShapeKind; 61] = [
         Entity, Schema,
-        Node, Database, Storage, Gateway, External, Network,
+        Node, Database, Storage, Gateway, External, Transform, Network,
         ObjectType, Interface, ActionType, Function, SharedProperty, ValueType, ObjectTypeGroup,
         Service, Microservice, MicroUi, Api, Topic, ExternalSystem, System,
         Process, Task, Event, Decision, Role,
@@ -412,6 +427,7 @@ impl ShapeKind {
             Database => "Database",
             Storage => "Storage",
             Gateway => "Gateway",
+            Transform => "Transform",
             External => "External Network",
             Network => "Network",
             ObjectType => "Object Type",
@@ -479,6 +495,7 @@ impl ShapeKind {
             Database => "database",
             Storage => "storage",
             Gateway => "gateway",
+            Transform => "transform",
             External => "external",
             Network => "network",
             ObjectType => "object",
@@ -545,6 +562,7 @@ impl ShapeKind {
             Database => "database",
             Storage => "storage",
             Gateway => "gateway",
+            Transform => "transform",
             External => "external",
             Network => "network",
             ObjectType => "object_type",
@@ -627,7 +645,7 @@ impl ShapeKind {
     pub fn layer(self) -> Layer {
         match self {
             Entity | Schema => Layer::Data,
-            Node | Database | Storage | Gateway | External | Network => Layer::Infrastructure,
+            Node | Database | Storage | Gateway | External | Transform | Network => Layer::Infrastructure,
             ObjectType | Interface | ActionType | Function | SharedProperty | ValueType | ObjectTypeGroup => Layer::Ontology,
             Service | Microservice | MicroUi | Api | Topic | ExternalSystem | System => Layer::Application,
             Process | Task | Event | Decision | Role => Layer::Business,
@@ -640,7 +658,7 @@ impl ShapeKind {
     pub fn category(self) -> Category {
         match self {
             Node | Gateway | External | Service | Microservice | MicroUi | ExternalSystem => Category::Active,
-            ActionType | Function | Process | Task | Event | Decision => Category::Behaviour,
+            ActionType | Function | Transform | Process | Task | Event | Decision => Category::Behaviour,
             Entity | Database | Storage | ObjectType | Interface | SharedProperty | ValueType | Api | Topic => Category::Passive,
             Schema | Network | ObjectTypeGroup | System | Role | Grouping => Category::Composite,
             Box | RoundedBox | Circle | Diamond | Cylinder | Cloud | Parallelogram | Hexagon | Text => Category::Shape,
@@ -661,6 +679,8 @@ impl ShapeKind {
             Database => Shape::Cylinder,
             Storage => Shape::DataStorage,
             Gateway => Shape::Hexagon,
+            // A step that stands for more inside it: the double-sided box of a routine.
+            Transform => Shape::PredefinedProcess,
             External => Shape::Cloud,
             // Ontology: types are boxes, an action is a step, the small definitions are cards.
             ObjectType | Interface => Shape::Rectangle,
@@ -794,6 +814,7 @@ impl ShapeKind {
             Database => "a database server or managed instance — where entities are stored",
             Storage => "object, file or block storage — a bucket, a share, a volume",
             Gateway => "what traffic passes through — a router, a firewall, a load balancer, a VPN endpoint",
+            Transform => "code that builds data from data — a transform, a step of a pipeline",
             External => "a network that is not yours — the internet, a partner, a provider",
             Network => "a network of your own — a subnet, a VLAN, a VPC — a box around what is on it",
             ObjectType => "the schema of an entity or event — an Airport, an Order — with its properties",
@@ -861,6 +882,7 @@ impl ShapeKind {
             Database => "A database server or a managed instance — the engine, not the tables. The entities stored in it are on the data layer and refer to it, which is how two entities that relate to each other can be seen to live in one place, or in two. Traffic is routed to a database; it does not start any.",
             Storage => "Somewhere bytes are kept that is not a database: an object store, a file share, a block volume. Entities that are files or extracts refer to it. Like a database, it answers traffic rather than starting it.",
             Gateway => "A device or service that traffic passes through and that decides what gets through: a router, a firewall, a load balancer, a VPN endpoint, a NAT. Draw one wherever two networks meet — a route that crosses a boundary without a gateway on it is a hole or an omission.",
+            Transform => "Code that builds data from data: Foundry's transform, the step a pipeline is made of. It is infrastructure — what has to run before there is an ontology at all — and not a layer of its own. Its inputs come to it along input lines, from the database or storage that keeps the raw data or from the transform before it; the dataset it writes is the entity it outputs, on the data layer beneath; and the object type it builds refers to it, on the ontology layer above — the transform constructs the object type. An object type that is only ever edited has a transform and no dataset: draw the transform, and let it output nothing.",
             External => "A network you do not run: the public internet, a partner's network, a cloud provider's backbone. A cloud, because what is inside it is not yours to draw. It is where routes from outside begin and where routes to third parties end.",
             Network => "A network of your own — a subnet, a VLAN, a VPC, a site's LAN. A dashed box: what is drawn inside it is on that network and moves with it. Network links between two networks say how they are joined and how much the join can carry.",
             ObjectType => "The schema definition of a real-world entity or event; an object is one instance, an object set many. Carries its properties — one the primary key, one the title — its API name and status. Joined to other object types by link types, implements interfaces, is edited by action types. It refers to the entity on the data layer that backs it.",
@@ -942,6 +964,9 @@ pub enum RelationKind {
     /// Traffic is allowed from here to there, on this protocol and port — a firewall rule, a
     /// listener, a path through a gateway.
     Routes,
+    /// Data comes into a transform from here — Foundry's Input: where the raw data is kept, or
+    /// the transform before this one.
+    Input,
     // ── the ontology layer's relations ──────────────────────────────────────────
     /// "The schema definition of a relationship between two object types"; its ends carry
     /// the cardinality — a bar for one, a crow's foot for many.
@@ -990,7 +1015,8 @@ pub struct Notation {
     pub line: LineStyle,
     pub tail: End,
     pub head: End,
-    /// In braille dots: 1, 2 or 3. A kind's own notation is always 1.
+    /// In braille dots: 1, 2 or 3. A kind's own is 1, or 2 for a line that carries — see
+    /// [`RelationKind::notation`].
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub width: u8,
     /// A colour, or the relation's default grey.
@@ -1448,6 +1474,15 @@ impl End {
         }
     }
 
+    /// The ends that say how many: a bar for one, a crow's foot for many, and the four that
+    /// say how few as well. On a relationship and a link type these are not a look — they
+    /// are the cardinality, which is the model — and they are the only ends such a line takes.
+    pub const CARDINALITIES: [End; 6] = [End::Bar, End::Crow, End::ExactlyOne, End::ZeroOrOne, End::OneOrMany, End::ZeroOrMany];
+
+    pub fn is_cardinality(self) -> bool {
+        End::CARDINALITIES.contains(&self)
+    }
+
     /// Whether this end says "many" — a crow's foot, alone or with a minimum behind it.
     pub fn is_many(self) -> bool {
         matches!(self, End::Crow | End::OneOrMany | End::ZeroOrMany)
@@ -1516,11 +1551,12 @@ impl RelationKind {
     /// each layer's lines in the order of the layers, and last the plain link, which says
     /// nothing at all. The link must stay last: the picker's default is the first allowed
     /// row, and that has to be the most specific one.
-    pub const ALL: [RelationKind; 21] = [
+    pub const ALL: [RelationKind; 22] = [
         Identifying,
         NonIdentifying,
         NetworkLink,
         Routes,
+        Input,
         LinkType,
         Implements,
         Extends,
@@ -1544,7 +1580,7 @@ impl RelationKind {
     pub fn family(self) -> Family {
         match self {
             Identifying | NonIdentifying => Family::Relationships,
-            NetworkLink | Routes => Family::Networking,
+            NetworkLink | Routes | Input => Family::Networking,
             LinkType | Implements | Extends | Uses => Family::Schema,
             Creates | Modifies | Deletes | Links | Unlinks | Calls => Family::Rules,
             Request | Publishes | Subscribes | Stream => Family::Messaging,
@@ -1578,6 +1614,7 @@ impl RelationKind {
             NonIdentifying => "non-identifying",
             NetworkLink => "network-link",
             Routes => "route",
+            Input => "input",
             LinkType => "link-type",
             Implements => "implements",
             Extends => "extends",
@@ -1605,6 +1642,7 @@ impl RelationKind {
             NonIdentifying => "is referenced by",
             NetworkLink => "is networked with",
             Routes => "routes to",
+            Input => "is an input to",
             LinkType => "is linked to",
             Implements => "implements",
             Extends => "extends",
@@ -1644,6 +1682,7 @@ impl RelationKind {
             NonIdentifying => "parent to child — the child holds the parent's key as a foreign key",
             NetworkLink => "these two are joined, and this much can pass — no direction, a bandwidth",
             Routes => "traffic is allowed from this to that, on a protocol and port",
+            Input => "data comes into this transform from that — where it is kept, or the transform before",
             LinkType => "a link type between two object types — the ends say one or many",
             Implements => "this object type conforms to that interface",
             Extends => "a child interface inheriting its parent's properties",
@@ -1670,14 +1709,15 @@ impl RelationKind {
             NonIdentifying => "A relationship in which the child has an identity of its own and merely points at the parent: an order has a customer, and is still order 1017 without one. The parent's key is a foreign key on the child, not part of its primary key. Drawn dashed, from the parent to the child, with the cardinality at each end — make the parent's end zero-or-one when the foreign key may be empty. Between two entities. If you are unsure which of the two a relationship is, it is this one.",
             NetworkLink => "Connectivity: two pieces of infrastructure are joined and traffic can physically or logically pass — a cable, a peering, a VPN tunnel, an attachment to a subnet. It has no direction and no arrowhead. What it carries is a bandwidth, and a link without one says that two things are joined but not how much can pass — which is the question the layer is there to answer.",
             Routes => "Permission and direction: traffic may go from this to that, on this protocol and port. A firewall rule, a load balancer's listener, a path through a gateway. Drawn dashed with an arrow, from where the traffic starts. A database or a storage service is routed to, never from — it answers. Where a network link says traffic *can* pass, a route says which traffic *may*.",
+            Input => "Lineage: what a transform is built from. From the database or the storage that keeps the data to the transform that reads it, and from one transform to the next — the first one's output is the second one's input, which is all a pipeline is. Solid, with an arrow the way the data goes. It is a line of the infrastructure layer because both its ends are there; the dataset a transform writes is not on this layer, and is what the transform outputs, by reference.",
             LinkType => "The schema definition of a relationship between two object types; a link is one instance. The ends are the cardinality, the way an entity-relationship diagram says it: a bar is one, a crow's foot is many — one-to-many by default, crow to crow for many-to-many (one-to-one is not offered). The centre label is the link type's name; the tail and head labels are the API name on each side. Between object types, or an interface as a link constraint.",
             Implements => "An object type conforms to an interface, mapping its properties to the interface's. Drawn from the object type to the interface, dashed, with a hollow head.",
             Extends => "A child interface inherits its parent's properties and constraints. Interface to interface, solid, hollow head.",
-            Creates => "An action type's create rule: the action makes objects of this type from its parameters. From the action to the type, dotted.",
-            Modifies => "An action type's modify rule: the action changes property values on objects of this type. From the action to the type, dotted.",
-            Deletes => "An action type's delete rule. From the action to the type, dotted.",
-            Links => "An action type's create-link rule: the action links objects of this type. Draw one to each end of the link type it creates.",
-            Unlinks => "An action type's delete-link rule. Draw one to each end of the link type it removes.",
+            Creates => "An action type's create rule: the action makes objects of this type from its parameters. From the action to the type, dotted, with a filled head — it makes.",
+            Modifies => "An action type's modify rule: the action changes property values on objects of this type. From the action to the type, dotted, with an open head — it touches what is there and makes nothing.",
+            Deletes => "An action type's delete rule. From the action to the type, dotted, ending in a ring: none left.",
+            Links => "An action type's create-link rule: the action links objects of this type. Draw one to each end of the link type it creates. Dotted, ending in a filled diamond — it joins.",
+            Unlinks => "An action type's delete-link rule. Draw one to each end of the link type it removes. Dotted, ending in a hollow diamond — the join undone.",
             Calls => "A function-backed action: its edits are computed by the function rather than declared as rules. From the action to the function.",
             Uses => "A type uses a shared property or a value type. An object type's property row already marks the sharing; draw the line when the shared definition itself is on the diagram and the sharing is the point.",
             Request => "A synchronous call: the caller asks and waits for the answer. HTTP, gRPC, a database-style query to another service. From the caller to what it calls — a service, an API, an external system. An API's own request to a service says which service stands behind it. Say the protocol, and the method and path where there is one. If the caller does not wait, it is not a request: publish to a topic.",
@@ -1690,27 +1730,80 @@ impl RelationKind {
         }
     }
 
-    pub fn notation(self) -> Notation {
-        use LineStyle::*;
-        let n = |line, tail, head| Notation { line, tail, head, width: 1, color: None, route: crate::ontology::Route::Straight, end_size: crate::ontology::EndSize::Normal, opacity: 100 };
+    /// What kind of tie this is — which is what its line says, on every layer alike.
+    pub fn tie(self) -> Tie {
         match self {
-            Identifying => n(Solid, End::ExactlyOne, End::ZeroOrMany),
-            NonIdentifying => n(Dashed, End::ExactlyOne, End::ZeroOrMany),
-            NetworkLink => n(Solid, End::None, End::None),
-            Routes => n(Dashed, End::None, End::Arrow),
-            LinkType => n(Solid, End::Bar, End::Crow),
-            Implements => n(Dashed, End::None, End::Triangle),
-            Extends => n(Solid, End::None, End::Triangle),
-            Creates | Modifies | Deletes | Links | Unlinks => n(Dotted, End::None, End::Arrow),
-            Calls => n(Dotted, End::None, End::Open),
-            Uses => n(Dotted, End::None, End::None),
-            Request => n(Solid, End::None, End::Arrow),
-            Publishes => n(Dashed, End::None, End::Open),
-            Subscribes => n(Dotted, End::None, End::Open),
-            Stream => n(Solid, End::Arrow, End::Arrow),
-            Sequence => n(Solid, End::None, End::Arrow),
-            Trigger => n(Dashed, End::None, End::Arrow),
-            Link => n(Solid, End::None, End::Arrow),
+            // Structure, and what waits on the other end.
+            Identifying | NetworkLink | Input | LinkType | Extends | Request | Stream | Sequence | Link => Tie::Holds,
+            // Apart in time, by permission, by conforming, on a condition.
+            NonIdentifying | Routes | Implements | Publishes | Trigger => Tie::Loose,
+            // An action's effect on a type; a dependency.
+            Creates | Modifies | Deletes | Links | Unlinks | Calls | Uses | Subscribes => Tie::Leans,
+        }
+    }
+
+    /// How a line of this kind is drawn. Not a choice per kind but a grammar, the same on all
+    /// five layers, so that a line can be read before its label is:
+    ///
+    /// - **The line** is the tie ([`RelationKind::tie`]). Solid *holds* — structure, and what
+    ///   waits: an identifying relationship, a cable, a transform's input, a link type,
+    ///   inheritance, a request, an open stream, the next task. Dashed is *loose* — the two could be apart: an entity
+    ///   with an identity of its own, a route that is permission and not a cable, a type that
+    ///   conforms, a message sent and not waited on, an event that sets work off. Dotted
+    ///   *leans* — one acts on the other or depends on it: an action's effect on a type, a
+    ///   call, a use, a subscription.
+    /// - **The ends**: a filled end *makes or joins* — a request's arrow, a create, a link.
+    ///   A hollow or open end only *touches, conforms or undoes* — a modify, an unlink, a
+    ///   publish, inheritance's hollow triangle. A ring is none left: a delete. A bar and a
+    ///   crow's foot are how many.
+    /// - **The weight**: heavier is what *carries* — a network link, which is the cable, and
+    ///   a stream, which is held open — against the fine line of everything that is said once.
+    ///
+    /// (An action's five effects were once all the same dotted arrow, told apart only by
+    /// their labels; the ends tell them apart now.)
+    pub fn notation(self) -> Notation {
+        let n = |tail, head| Notation { line: self.tie().line(), tail, head, width: 1, color: None, route: crate::ontology::Route::Straight, end_size: crate::ontology::EndSize::Normal, opacity: 100 };
+        let heavy = |tail, head| Notation { width: 2, ..n(tail, head) };
+        match self {
+            Identifying | NonIdentifying => n(End::ExactlyOne, End::ZeroOrMany),
+            NetworkLink => heavy(End::None, End::None),
+            Routes | Input => n(End::None, End::Arrow),
+            LinkType => n(End::Bar, End::Crow),
+            Implements | Extends => n(End::None, End::Triangle),
+            Creates => n(End::None, End::Arrow),
+            Modifies => n(End::None, End::Open),
+            Deletes => n(End::None, End::Circle),
+            Links => n(End::None, End::Diamond),
+            Unlinks => n(End::None, End::HollowDiamond),
+            Calls => n(End::None, End::Open),
+            Uses => n(End::None, End::None),
+            Request => n(End::None, End::Arrow),
+            Publishes | Subscribes => n(End::None, End::Open),
+            Stream => heavy(End::Arrow, End::Arrow),
+            Sequence | Trigger => n(End::None, End::Arrow),
+            Link => n(End::None, End::Arrow),
+        }
+    }
+}
+
+/// The three ties a line can be, and the line each is drawn with. See
+/// [`RelationKind::notation`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tie {
+    /// Structure, and what waits on the other end. Solid.
+    Holds,
+    /// The two could be apart — in time, by permission, by condition. Dashed.
+    Loose,
+    /// One acts on the other, or depends on it. Dotted.
+    Leans,
+}
+
+impl Tie {
+    pub fn line(self) -> LineStyle {
+        match self {
+            Tie::Holds => LineStyle::Solid,
+            Tie::Loose => LineStyle::Dashed,
+            Tie::Leans => LineStyle::Dotted,
         }
     }
 }
@@ -1730,6 +1823,14 @@ pub struct Fact {
 }
 
 impl RelationKind {
+    /// Whether this kind's two ends are a cardinality — one, many, at least one — and so are
+    /// said by whoever draws it, where every other kind's ends are fixed by what it is: a
+    /// request's arrow, an implements' hollow triangle. A relationship between entities and a
+    /// link type between object types; nothing else.
+    pub fn ends_are_cardinality(self) -> bool {
+        matches!(self, Identifying | NonIdentifying | LinkType)
+    }
+
     /// What a line of this kind carries, in the order it is read aloud. Empty for the kinds
     /// whose ends already say everything — a relationship's cardinality is its ends.
     pub fn facts(self) -> &'static [Fact] {
@@ -1749,7 +1850,7 @@ impl RelationKind {
             Publishes | Subscribes => &[MESSAGE, SCHEMA],
             Stream => &[PROTOCOL],
             Sequence => &[CONDITION],
-            Identifying | NonIdentifying | LinkType | Implements | Extends | Creates | Modifies | Deletes | Links | Unlinks | Calls | Uses | Trigger | Link => &[],
+            Input | Identifying | NonIdentifying | LinkType | Implements | Extends | Creates | Modifies | Deletes | Links | Unlinks | Calls | Uses | Trigger | Link => &[],
         }
     }
 
@@ -1879,7 +1980,7 @@ pub fn allowed(rel: RelationKind, src: ShapeKind, dst: ShapeKind) -> Result<(), 
     }
     match home {
         Layer::Data => allowed_data(src, dst),
-        Layer::Infrastructure => allowed_infrastructure(rel, src),
+        Layer::Infrastructure => allowed_infrastructure(rel, src, dst),
         Layer::Ontology => allowed_ontology(rel, src, dst),
         Layer::Application => allowed_application(rel, src, dst),
         Layer::Business => allowed_business(rel, src, dst),
@@ -1897,14 +1998,23 @@ fn allowed_data(src: ShapeKind, dst: ShapeKind) -> Result<(), &'static str> {
     }
 }
 
-/// The infrastructure layer's grammar: anything can be linked to anything — that is what a
-/// network is — but traffic has a direction, and some things only answer.
-fn allowed_infrastructure(rel: RelationKind, src: ShapeKind) -> Result<(), &'static str> {
+/// The infrastructure layer's grammar: anything on the network can be linked to anything on
+/// it — that is what a network is — but traffic has a direction, and some things only answer.
+/// A transform is not on the network: it is code that runs, and what reaches it is data, as
+/// an input — from where the data is kept, or from the transform before it.
+fn allowed_infrastructure(rel: RelationKind, src: ShapeKind, dst: ShapeKind) -> Result<(), &'static str> {
+    const NOT_NETWORKED: &str = "a transform is not on the network — it is code that runs when its inputs change; what it reads comes to it as an input, from the database or storage that keeps it or from the transform before it";
     match rel {
+        NetworkLink | Routes if src == Transform || dst == Transform => Err(NOT_NETWORKED),
         NetworkLink => Ok(()),
         Routes => match src {
             Database | Storage => Err("a database or a storage service answers traffic, it does not start it — draw the route from the node or gateway that calls it"),
             _ => Ok(()),
+        },
+        Input => match (src, dst) {
+            (Database | Storage | Transform, Transform) => Ok(()),
+            (_, Transform) => Err("a transform's input is data — it comes from the database or the storage that keeps it, or from the transform before this one; a node, a gateway and a network keep none"),
+            _ => Err("an input is into a transform — from where the data is kept, or from the transform before it; between two things on the network the line is a network link or a route"),
         },
         _ => unreachable!("only the infrastructure's relations are routed here"),
     }
@@ -2011,19 +2121,25 @@ fn allowed_business(rel: RelationKind, src: ShapeKind, dst: ShapeKind) -> Result
 /// Whether a `src` may *refer* to a `dst` on another layer — and what the reference says,
 /// or why not.
 ///
-/// A line joins two things on one layer. A reference is how a thing on one layer says it
-/// depends on a thing on another: an entity is stored in a database, an object type is
-/// backed by an entity, a service runs on a node and applies an object type, a task realizes a service. It is
-/// not drawn as a line, because it is not a line of either layer — it has no cardinality,
-/// no bandwidth, no protocol. It is a fact about the model, and it is what makes the five
-/// layers one model: two entities relate to each other, and both refer to the one database.
+/// A line joins two things on one layer. A reference is how a thing on one layer says what
+/// it rests on, on the layer **directly beneath its own**, and on no other: work realizes
+/// software, software applies the ontology, an object type is embodied by the database that
+/// keeps it, and the database stores the entities. Four steps, each one layer down, the data
+/// at the bottom referring to nothing. It is not drawn as a line, because it is not a line of
+/// either layer — it has no cardinality, no bandwidth, no protocol. It is a fact about the
+/// model, and it is what makes the five layers one model.
+///
+/// Everything a thing has to do with a layer further down is *derived* ([`derived`]): a
+/// service applies an object type that a database embodies, so the service uses the
+/// database. It is never kept, so that the picture of what was said and the picture of what
+/// follows from it cannot be confused — and so that a reference which skips a layer cannot
+/// say something the layers between it do not bear out. (A service once referred straight to
+/// its node, its database and its entities, and a task to an object type: four layers of
+/// lines, crossing, where the chain said the same thing once.)
 ///
 /// Like [`allowed`] this is advisory and is the only place the pairing is decided: a
 /// reference the table refuses is kept and marked, and the reason says what the thing
-/// *does* refer to. `Ok` carries the verb — "A *is stored in* B".
-///
-/// References point at what a thing rests on, never back: the database does not refer to
-/// its entities. Ask the other way round — what refers to this — and the model answers.
+/// *does* refer to. `Ok` carries the verb — "A *is embodied by* B".
 pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static str> {
     if src.is_sketch() || src.is_composite() {
         return Err("a note or a boundary refers to nothing — a reference is made by a thing with a kind");
@@ -2034,71 +2150,85 @@ pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static s
     if src.layer() == dst.layer() {
         return Err("that is on the same layer — two things on one layer are joined by a line; a reference is what crosses layers");
     }
+    // The kinds that refer to nothing, whatever is beneath them.
+    match src {
+        Entity => return Err("the data refers to nothing — it is the ground the other layers stand on; the database that stores an entity refers to it"),
+        Node | Gateway | External => return Err("only what keeps data refers to it — a database or a storage service stores entities; a node, a gateway and an external network store nothing"),
+        Interface | ActionType | Function | SharedProperty | ValueType => return Err("on the ontology layer it is the object type that refers — to the database or storage that embodies it, or the transform that constructs it"),
+        Topic => return Err("a topic refers to nothing — it is where messages wait; the services that publish and subscribe to it apply the ontology"),
+        ExternalSystem => return Err("an external system is not yours, so what it rests on is not yours to say — it refers to nothing"),
+        Event | Decision => return Err("an event or a decision refers to nothing — the task that handles it refers to the software that realizes it"),
+        _ => {}
+    }
+    // One layer down, and no further.
+    if src.layer().beneath() != Some(dst.layer()) {
+        return Err(match src.layer() {
+            Layer::Business => "work refers to the software that realizes it, on the application layer directly beneath — what it has to do with anything further down is derived from that",
+            Layer::Application => "software refers to what it applies, on the ontology layer directly beneath — what it has to do with the infrastructure and the data is derived from that",
+            Layer::Ontology => "an object type refers to the database or storage that embodies it or the transform that constructs it, on the infrastructure layer directly beneath — the entity that backs it is derived from that",
+            _ => "a database or a storage service refers to the entities it stores, and a transform to the ones it outputs, on the data layer directly beneath — and to nothing above it",
+        });
+    }
     match (src, dst) {
-        (Entity, Database | Storage) => Ok("is stored in"),
-        (Entity, _) => Err("an entity refers to where it is stored — a database or a storage service on the infrastructure layer"),
-
-        (ObjectType, Entity) => Ok("is backed by"),
-        (ObjectType, _) => Err("an object type refers to the entity that backs it, on the data layer"),
-        (Interface | ActionType | Function | SharedProperty | ValueType, _) => {
-            Err("on the ontology layer it is the object type that refers — to the entity that backs it; the application and business layers refer to actions and functions")
-        }
-
-        (Service | Microservice | Topic, Node) => Ok("runs on"),
-        (Service | Microservice, Database | Storage) => Ok("uses"),
-        (Service | Microservice | Api, Entity) => Ok("reads and writes"),
+        (Database | Storage, Entity) => Ok("stores"),
+        // Foundry's word: a transform has outputs, and each is a dataset.
+        (Transform, Entity) => Ok("outputs"),
+        (ObjectType, Database | Storage) => Ok("is embodied by"),
+        // The transform constructs the object type; said from the object type, which refers.
+        (ObjectType, Transform) => Ok("is constructed by"),
+        (ObjectType, _) => Err("an object type is embodied by what keeps it — a database or a storage service — or constructed by a transform; not by a node, a gateway or a network"),
         (Service | Microservice | Api | MicroUi, ObjectType | ActionType | Function) => Ok("applies"),
-        (Service | Microservice, _) => Err("a service refers to the node it runs on, the database or storage it uses, the entities it reads and writes, and the object types and actions it uses"),
-        (MicroUi, Node | Storage) => Ok("is served from"),
-        (MicroUi, _) => Err("a micro UI refers to the node or storage it is served from, and to the object types and actions it uses — the data it shows, the service behind it reads"),
-        (Api, _) => Err("an API refers to the entities it reads and writes and the object types and actions it uses — the service behind it is what runs on a node"),
-        (Topic, _) => Err("a topic refers to the node it runs on — its broker"),
-        (ExternalSystem, _) => Err("an external system is not yours, so what it rests on is not yours to say — it refers to nothing"),
-
+        (Service | Microservice | Api | MicroUi, _) => Err("software applies the ontology's object types, action types and functions — an interface, a shared property or a value type is applied through the object type that has it"),
         (Process | Task, Service | Microservice | MicroUi | Api | ExternalSystem) => Ok("realizes"),
-        (Task, ActionType) => Ok("is carried out by"),
-        (Process | Task, ObjectType) => Ok("concerns"),
-        (Process | Task, _) => Err("work refers to the software that supports it — a service, a micro UI, an API, an external system — to the action type that carries it out, or to the object type it concerns"),
-        (Event | Decision, _) => Err("an event or a decision refers to nothing — the task that handles it refers to what supports it"),
-
-        // The infrastructure is what everything else rests on.
-        (Node | Database | Storage | Gateway | External, _) => Err("the infrastructure refers to nothing — it is what the other layers rest on; make the reference from the service or the entity that uses it"),
-
-        _ => unreachable!("a plain shape or a boundary was refused above"),
+        (Process | Task, _) => Err("work is realized by software that does something — a service, a micro UI, an API, an external system; a topic only holds messages"),
+        _ => unreachable!("every other kind was refused above"),
     }
 }
 
-/// A reference's verb, read from the other end: an entity *is stored in* a database, so the
-/// database *stores* the entity. Nothing is kept for this — a reference lives on the thing
+/// A reference's verb, read from the other end: a database *stores* an entity, so the entity
+/// *is stored in* the database. Nothing is kept for this — a reference lives on the thing
 /// that makes it, and the thing it points at is asked "what refers to you?" — so the two
-/// readings cannot disagree. A test holds that every verb [`refers`] can say has one.
+/// readings cannot disagree. A test holds that every verb [`refers`] can say, and every one
+/// [`derived`] can, has one.
 pub fn read_back(verb: &str) -> Option<&'static str> {
     Some(match verb {
-        "is stored in" => "stores",
+        "stores" => "is stored in",
+        "outputs" => "is output by",
+        "is embodied by" => "embodies",
+        "is constructed by" => "constructs",
+        "applies" => "is applied by",
+        "realizes" => "is realized by",
+        // What is derived reads back too.
         "is backed by" => "backs",
-        "runs on" => "runs",
         "uses" => "is used by",
         "reads and writes" => "is read and written by",
-        "applies" => "is applied by",
-        "is served from" => "serves",
-        "realizes" => "is realized by",
-        "is carried out by" => "carries out",
         "concerns" => "is the concern of",
-        // What is derived reads back too: the object type is embodied by the database.
-        "embodies" => "is embodied by",
         _ => return None,
     })
 }
 
-/// What two references in a row say together, of their two ends: an object type is backed by
-/// an entity, the entity is stored in a database — so the database *embodies* the object
-/// type. It is derived, never kept: there is no reference from the infrastructure, which
-/// refers to nothing, and so nothing that could say otherwise than the chain does. `first` is
-/// the verb of the reference made by the thing embodied, `second` of the one it leads to;
-/// the answer reads from the far end back — "the database embodies the object type".
+/// What two references in a row say together, of their two ends — the thing that makes the
+/// first, and the thing the second leads to, two layers down:
+///
+/// - an object type is embodied by a database that stores an entity, or constructed by a
+///   transform that outputs one: the object type **is backed by** the entity;
+/// - software applies an object type that a database embodies: the software **uses** the
+///   database;
+/// - work realizes software that applies an object type: the work **concerns** the object type.
+///
+/// And once more, of what is derived and the reference after it: software that uses a
+/// database which stores an entity **reads and writes** the entity. It is never kept: a
+/// thing refers only to the layer directly beneath it ([`refers`]), and so nothing could say
+/// otherwise than the chain does.
 pub fn derived(first: &str, second: &str) -> Option<&'static str> {
     match (first, second) {
-        ("is backed by", "is stored in") => Some("embodies"),
+        ("is embodied by", "stores") | ("is constructed by", "outputs") => Some("is backed by"),
+        // Through a transform there is no database to use: the software reaches the data
+        // by the object type that is backed by it.
+        ("applies", "is backed by") => Some("reads and writes"),
+        ("applies", "is embodied by") => Some("uses"),
+        ("realizes", "applies") => Some("concerns"),
+        ("uses", "stores") => Some("reads and writes"),
         _ => None,
     }
 }
