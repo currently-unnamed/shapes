@@ -744,13 +744,14 @@ impl ShapeKind {
 
     /// The size a fresh element is placed at, in cells. The boxes around things are big
     /// because they are meant to have things inside them; a role is a lane, so it is wide.
+    /// An entity, an object type and an action are the size of everything else: they were
+    /// bigger while their rows were drawn inside them, and a schema is no longer drawn in
+    /// its shape — left big, the data and ontology layers were out of scale with the rest.
     pub fn default_size(self) -> (f64, f64) {
         match self {
             Grouping => (30.0, 12.0),
             Schema | Network | ObjectTypeGroup | System => (36.0, 14.0),
             Role => (60.0, 10.0),
-            Entity | ObjectType | Interface => (22.0, 6.0),
-            ActionType => (20.0, 5.0),
             SharedProperty | ValueType => (16.0, 4.0),
             Database | Storage => (14.0, 5.0),
             Microservice => (18.0, 5.0),

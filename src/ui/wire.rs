@@ -14,7 +14,7 @@
 
 use super::canvas::Scene;
 use super::theme;
-use crate::model::{Element, Node};
+use crate::model::Element;
 use crate::ontology::{End, LineStyle, Shape};
 use crate::shapes::{self, CurvePrimitive, Point};
 use ratatui::prelude::*;
@@ -630,10 +630,6 @@ pub fn paint(scene: &Scene, area: Rect, buf: &mut Buffer) {
         }
         let colour = scene.colour_of(e.id, e.kind.layer());
         shape(&mut g, e, page.shape(e.kind), colour);
-        // The compartment's rule joins the box's sides.
-        if let Some(ry) = e.header_rule() {
-            g.hline(e.x as i64, e.right() as i64, ry as i64, Weight::of(e.drawn_line(), e.stroke), colour);
-        }
     }
 
     // The page's edge, dashed.
@@ -645,10 +641,10 @@ pub fn paint(scene: &Scene, area: Rect, buf: &mut Buffer) {
     // The focused relation's nodes, and the handles inside a shape, as marks.
     if let Some(rid) = scene.focus_rel
         && let Some(r) = doc.relation(rid)
-        && let Some(route) = doc.route(r)
+        && let Some(marks) = doc.node_marks(r)
     {
-        for (node, t) in [(Node::Tail, 0.18), (Node::Centre, 0.5), (Node::Head, 0.82)] {
-            let p = cell(shapes::along(&route, t));
+        for (node, at) in marks {
+            let p = cell(at);
             let on = node == scene.focus_node;
             g.fixed(p.0, p.1, if on { '◆' } else { '◇' }, if on { theme::t().yellow } else { theme::t().bright });
         }

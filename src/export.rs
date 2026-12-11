@@ -345,23 +345,6 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
         for (x, y, line) in canvas::label_lines(e, &e.label) {
             items.push(Item::Text { x: px(x), y: py(y), text: line, color: ink, font: t.font.clone(), size, bold: t.bold, italic: t.italic, underline: t.underline, band });
         }
-        // The compartment, as the screen draws it: a rule, then the rows in the cell font.
-        if let Some(ry) = e.header_rule() {
-            items.push(Item::Line { a: (px(e.x + 1.0), py(ry + 0.5)), b: (px(e.right() - 1.0), py(ry + 0.5)), color, width: s.max(0.5) });
-            let gone = crate::model::Status::Deprecated.mark(false).unwrap_or_default();
-            for (x, y, line) in e.row_lines() {
-                // A row opens with its mark: a deprecated one's ✗ is set apart, in red, and a
-                // space holds its cell so the row's columns do not move.
-                let line = match line.strip_prefix(gone) {
-                    Some(rest) => {
-                        items.push(Item::Text { x: px(x), y: py(y), text: gone.into(), color: paint_rgb(Paint::Red.into(), light), font: None, size: 16.0 * s, bold: true, italic: false, underline: false, band: None });
-                        format!(" {rest}")
-                    }
-                    None => line,
-                };
-                items.push(Item::Text { x: px(x), y: py(y), text: line, color: ink, font: None, size: 16.0 * s, bold: false, italic: false, underline: false, band: None });
-            }
-        }
     }
 
     let (width, height) = o.size_px(doc);

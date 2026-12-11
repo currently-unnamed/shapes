@@ -351,15 +351,6 @@ impl Property {
         }
     }
 
-    /// The row in one breath, for a file that lays it out itself: `⚿ code: string`.
-    pub fn compact(&self) -> String {
-        let r = self.row(200);
-        let (mark, rest) = r.split_at(r.char_indices().nth(2).map_or(r.len(), |(i, _)| i));
-        let name = rest.split_whitespace().next().unwrap_or_default();
-        let ty = rest.trim().strip_prefix(name).unwrap_or_default().trim();
-        format!("{}{name}: {ty}", mark.trim_end().to_string() + if mark.trim().is_empty() { "" } else { " " })
-    }
-
     /// The row's mark: symbols on the screen, letters on paper, where a sans face has no
     /// glyph for a key.
     pub fn mark(&self, plain: bool) -> &'static str {
@@ -401,12 +392,7 @@ impl Property {
         ty
     }
 
-    /// How many cells the row needs to print whole.
-    pub fn natural_width(&self) -> usize {
-        2 + self.name.chars().count() + 1 + 1 + self.type_text().chars().count()
-    }
-
-    /// The row as the box prints it: a mark, the name, and the type at the right edge —
+    /// The row as the schema dialog prints it: a mark, the name, and the type at the right edge —
     /// `⚿ code        string`. `width` is the room in cells.
     pub fn row(&self, width: usize) -> String {
         self.row_marked(width, false)
@@ -600,18 +586,17 @@ impl Visibility {
 }
 
 impl Element {
-    /// Rows above the compartment: the kind's tag, the name, and the rule between.
-    pub const HEADER: f64 = 3.0;
-
     /// Whether this kind carries rows at all — an entity's attributes, an object type's
     /// properties, an interface's, an action's parameters.
+    ///
+    /// The rows are the shape's *schema*: data on it, read and edited in the dialog that
+    /// hangs from its schema marker (`P`), and written out by the documentation exports.
+    /// They are not drawn in the shape, on screen or in any picture — a diagram of a model
+    /// says what there is and how it is joined, and forty columns in a box say neither. (A
+    /// shape with rows was once a compartment box, grown to hold them: a class diagram
+    /// inside every entity, and the diagram around it lost in them.)
     pub fn takes_rows(&self) -> bool {
         matches!(self.kind, ShapeKind::Entity | ShapeKind::ObjectType | ShapeKind::Interface | ShapeKind::ActionType)
-    }
-
-    /// Whether a compartment is drawn: the kind takes rows, and there are some.
-    pub fn has_rows(&self) -> bool {
-        self.takes_rows() && !self.properties.is_empty()
     }
 
     /// What the rows read, in the layer's own word: an entity has attributes, an action
@@ -622,78 +607,6 @@ impl Element {
             ShapeKind::Entity => "attributes",
             _ => "properties",
         }
-    }
-
-    /// The box as tall as its rows need: a border, the header, the rows, a border.
-    pub fn rows_height(&self) -> f64 {
-        if self.has_rows() { 2.0 + Element::HEADER + self.properties.len() as f64 } else { 0.0 }
-    }
-
-    /// Grow the box to hold its rows; never shrink it.
-    pub fn fit_rows(&mut self) {
-        let need = self.rows_height();
-        if self.h < need {
-            self.h = need;
-        }
-        let widest = self.properties.iter().map(|p| p.natural_width()).max().unwrap_or(0) as f64 + 4.0;
-        if self.has_rows() && self.w < widest.min(60.0) {
-            self.w = widest.min(60.0);
-        }
-    }
-
-    /// The rows the box prints, each with the cell it starts on, top to bottom.
-    pub fn row_lines(&self) -> Vec<(f64, f64, String)> {
-        self.row_lines_marked(false)
-    }
-
-    /// The same, with letters for marks — for a picture set in a face without the symbols.
-    pub fn row_lines_marked(&self, plain: bool) -> Vec<(f64, f64, String)> {
-        if !self.has_rows() {
-            return Vec::new();
-        }
-        let width = (self.w as usize).saturating_sub(4).max(6);
-        let room = (self.h as usize).saturating_sub(1 + Element::HEADER as usize + 1);
-        let mut out: Vec<(f64, f64, String)> = Vec::new();
-        for (i, p) in self.properties.iter().enumerate() {
-            let y = self.y + 1.0 + Element::HEADER + i as f64;
-            if i + 1 == room && self.properties.len() > room {
-                out.push((self.x + 2.0, y, format!("  … {} more", self.properties.len() - i)));
-                break;
-            }
-            if i >= room {
-                break;
-            }
-            out.push((self.x + 2.0, y, p.row_marked(width, plain)));
-        }
-        out
-    }
-
-    /// The rows as parts — the marked name and the type — for a picture that sets them
-    /// against opposite edges itself. The overflow row has no type.
-    pub fn row_parts(&self, plain: bool) -> Vec<(f64, f64, String, String)> {
-        if !self.has_rows() {
-            return Vec::new();
-        }
-        let room = (self.h as usize).saturating_sub(1 + Element::HEADER as usize + 1);
-        let mut out = Vec::new();
-        for (i, p) in self.properties.iter().enumerate() {
-            let y = self.y + 1.0 + Element::HEADER + i as f64;
-            if i + 1 == room && self.properties.len() > room {
-                out.push((self.x + 2.0, y, format!("… {} more", self.properties.len() - i), String::new()));
-                break;
-            }
-            if i >= room {
-                break;
-            }
-            let name = if p.required { format!("{}*", p.name) } else { p.name.clone() };
-            out.push((self.x + 2.0, y, format!("{}{name}", p.mark(plain).trim_end().to_string() + if p.mark(plain).trim().is_empty() { "" } else { " " }), p.type_text()));
-        }
-        out
-    }
-
-    /// The header rule's row: where the compartment begins.
-    pub fn header_rule(&self) -> Option<f64> {
-        self.has_rows().then_some(self.y + Element::HEADER)
     }
 
     /// The line the outline is drawn with: an experimental type is dashed, whatever it asked.
@@ -969,7 +882,8 @@ pub struct Element {
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub stroke: u8,
     /// An ontology type's rows: an object type's properties, an interface's, an action
-    /// type's parameters. Drawn as a compartment under the header; the box grows to hold them.
+    /// type's parameters — and an entity's attributes. Its schema: data, read in the dialog
+    /// its schema marker opens, and never drawn in the shape.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub properties: Vec<Property>,
     /// The name code reads this type by.
@@ -1576,6 +1490,14 @@ impl Document {
         let (x, y) = crate::shapes::along(&pts, t);
         let (dx, dy) = r.offset_at(node);
         Some((x + dx, y + dy))
+    }
+
+    /// Where a relation's three nodes are marked while it is focused: on the line itself,
+    /// wherever their labels have been dragged to. The one place the marks are put — both
+    /// renderers draw them from here, and a double click reads back which one it landed on.
+    pub fn node_marks(&self, r: &Relation) -> Option<[(Node, (f64, f64)); 3]> {
+        let pts = self.route(r)?;
+        Some([(Node::Tail, 0.18), (Node::Centre, 0.5), (Node::Head, 0.82)].map(|(node, t)| (node, crate::shapes::along(&pts, t))))
     }
 
     /// The line a relation is drawn along, end to end: two points for a straight one, the

@@ -15,7 +15,7 @@
 //! `shapes --mock <file> order` writes the other one here: a single object type, the Order,
 //! and only what it touches on each layer — the stack read as one story.
 
-use crate::model::{Tab, Workspace};
+use crate::model::{BaseType, Property, Tab, Workspace};
 use crate::ontology::idiom::{self, Idiom};
 use crate::ontology::{RelationKind::*, ShapeKind::*, View};
 
@@ -186,9 +186,89 @@ pub fn named(name: &str) -> Option<&'static Idiom> {
     ALL.iter().copied().find(|i| i.name == want).or_else(|| ALL.iter().copied().find(|i| i.name.starts_with(&want)))
 }
 
-/// An example, as a tab: every layer drawn, every reference made.
+/// A row of a schema: its name, its type, and what it is — each letter a mark: `p` a
+/// primary key, `f` a foreign key, `u` unique, `t` the title, `r` required, `a` an array.
+type Row = (&'static str, BaseType, &'static str);
+
+/// The schemas of an example's things, by the alias its table gives them: an entity's
+/// attributes, an object type's properties, an action type's parameters. An idiom is shapes
+/// and lines and has no rows; a model has, and one without them shows a schema marker under
+/// every entity with nothing behind it. They are data: nothing of them is drawn in a shape.
+fn schemas(example: &Idiom) -> &'static [(&'static str, &'static [Row])] {
+    use BaseType::*;
+    const ORDER_TABLE: &[Row] = &[("id", Long, "p"), ("customer_id", Long, "f"), ("placed_at", Timestamp, ""), ("status", String, "")];
+    const ORDER_LINE_TABLE: &[Row] = &[("order_id", Long, "pf"), ("line_no", Integer, "p"), ("product_id", Long, "f"), ("quantity", Integer, "")];
+    const ORDER_TYPE: &[Row] = &[("orderId", String, "p"), ("reference", String, "t"), ("placedAt", Timestamp, ""), ("status", String, ""), ("total", Decimal, "")];
+    const PLACE: &[Row] = &[("customerId", String, "r"), ("lines", Struct, "ra")];
+    match example.name {
+        "order" => &[
+            ("order_raw", ORDER_TABLE),
+            ("order_line_raw", ORDER_LINE_TABLE),
+            ("order", &[("order_id", String, "p"), ("reference", String, "u"), ("customer_id", Long, "f"), ("placed_at", Timestamp, ""), ("status", String, ""), ("total", Decimal, "")]),
+            ("Order", ORDER_TYPE),
+            ("place", PLACE),
+            ("cancel", &[("orderId", String, "r"), ("reason", String, "")]),
+        ],
+        _ => &[
+            ("customer", &[("id", Long, "p"), ("name", String, ""), ("email", String, "u")]),
+            ("order", ORDER_TABLE),
+            ("order_line", ORDER_LINE_TABLE),
+            ("product", &[("id", Long, "p"), ("name", String, ""), ("price", Decimal, "")]),
+            ("invoice", &[("id", Long, "p"), ("order_id", Long, "f"), ("total", Decimal, ""), ("issued_on", Date, "")]),
+            ("Customer", &[("customerId", String, "p"), ("name", String, "t"), ("email", String, "")]),
+            ("Order", ORDER_TYPE),
+            ("Product", &[("productId", String, "p"), ("name", String, "t"), ("price", Decimal, "")]),
+            ("Invoice", &[("invoiceId", String, "p"), ("number", String, "t"), ("total", Decimal, ""), ("issuedOn", Date, "")]),
+            ("place", PLACE),
+        ],
+    }
+}
+
+/// What an example's lines are called, where a line is not finished without a name: a link
+/// type's, which is what an object's links are asked for by. `(from, to, name)`, by alias.
+fn names(example: &Idiom) -> &'static [(&'static str, &'static str, &'static str)] {
+    match example.name {
+        "order" => &[],
+        _ => &[("Customer", "Order", "places"), ("Order", "Product", "contains"), ("Order", "Invoice", "is billed by")],
+    }
+}
+
+/// An example, as a tab: every layer drawn, every reference made, and every schema written
+/// — as data on its shape, to be read in the dialog its schema marker opens, and not drawn.
 pub fn tab(example: &Idiom) -> Tab {
-    idiom::build(example)
+    let mut tab = idiom::build(example);
+    for (alias, rows) in schemas(example) {
+        let Some((_, kind, label)) = example.elements.iter().find(|(a, ..)| a == alias) else { continue };
+        for doc in &mut tab.layers {
+            if let Some(e) = doc.elements.iter_mut().find(|e| e.kind == *kind && e.label == *label) {
+                e.properties = rows
+                    .iter()
+                    .map(|(name, base_type, marks)| Property {
+                        base_type: *base_type,
+                        primary_key: marks.contains('p'),
+                        foreign_key: marks.contains('f'),
+                        unique: marks.contains('u'),
+                        title: marks.contains('t'),
+                        required: marks.contains('r'),
+                        array: marks.contains('a'),
+                        ..Property::new(*name)
+                    })
+                    .collect();
+            }
+        }
+    }
+    let label_of = |alias: &str| example.elements.iter().find(|(a, ..)| *a == alias).map(|(_, kind, label)| (*kind, *label));
+    for (from, to, name) in names(example) {
+        let (Some(f), Some(t)) = (label_of(from), label_of(to)) else { continue };
+        for doc in &mut tab.layers {
+            let id = |(kind, label): (crate::ontology::ShapeKind, &str)| doc.elements.iter().find(|e| e.kind == kind && e.label == label).map(|e| e.id);
+            let (Some(a), Some(b)) = (id(f), id(t)) else { continue };
+            if let Some(r) = doc.relations.iter_mut().find(|r| r.from == a && r.to == b) {
+                r.label = Some((*name).to_string());
+            }
+        }
+    }
+    tab
 }
 
 /// An example, as a file's worth: one architecture tab.
@@ -261,6 +341,35 @@ mod tests {
         let words = crate::planes::compose(&layers).listing();
         for said in ["stores invoice (data)", "is stored in billing-pg (infrastructure)", "is embodied by billing-pg (infrastructure)", "is backed by invoice (data) — derived", "applies Order", "realizes Billing service"] {
             assert!(words.contains(said), "nothing {said}:\n{words}");
+        }
+    }
+
+    #[test]
+    fn every_entity_and_object_type_in_an_example_has_a_schema_that_the_checks_pass() {
+        use crate::ontology::ShapeKind;
+        for example in ALL {
+            let tab = tab(example);
+            for d in &tab.layers {
+                for e in d.elements.iter().filter(|e| matches!(e.kind, ShapeKind::Entity | ShapeKind::ObjectType)) {
+                    assert!(e.properties.len() >= 3, "{}: {} has no schema to speak of", example.name, e.display());
+                    assert!(e.properties.iter().any(|p| p.primary_key), "{}: {} has no key", example.name, e.display());
+                }
+                // Every alias in the schema table named something: none was mistyped.
+                assert!(crate::ontology::doc::check(d).is_empty(), "{}: {}: {:?}", example.name, d.metadata.view.name(), crate::ontology::doc::check(d));
+                // And nothing is on top of anything else, now that the shapes have grown.
+                for (i, a) in d.elements.iter().enumerate() {
+                    for b in &d.elements[i + 1..] {
+                        let apart = a.right() < b.x || b.right() < a.x || a.bottom() < b.y || b.bottom() < a.y;
+                        assert!(apart, "{}: {} and {} overlap on {}", example.name, a.display(), b.display(), d.metadata.view.name());
+                    }
+                }
+            }
+            for (alias, _) in schemas(example) {
+                assert!(example.elements.iter().any(|(a, ..)| a == alias), "{}: no {alias} to give a schema to", example.name);
+            }
+            for (from, to, name) in names(example) {
+                assert!(tab.layers.iter().any(|d| d.relations.iter().any(|r| r.label.as_deref() == Some(*name))), "{}: no line from {from} to {to} to call {name}", example.name);
+            }
         }
     }
 

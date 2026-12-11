@@ -17,45 +17,137 @@
               "label": "customer",
               "x": 0.0,
               "y": 0.0,
-              "w": 22.0,
-              "h": 6.0
+              "w": 16.0,
+              "h": 5.0,
+              "properties": [
+                {
+                  "name": "id",
+                  "type": "long",
+                  "primary_key": true
+                },
+                {
+                  "name": "name",
+                  "type": "string"
+                },
+                {
+                  "name": "email",
+                  "type": "string",
+                  "unique": true
+                }
+              ]
             },
             {
               "id": 1,
               "kind": "entity",
               "label": "order",
-              "x": 36.0,
+              "x": 30.0,
               "y": 0.0,
-              "w": 22.0,
-              "h": 6.0
+              "w": 16.0,
+              "h": 5.0,
+              "properties": [
+                {
+                  "name": "id",
+                  "type": "long",
+                  "primary_key": true
+                },
+                {
+                  "name": "customer_id",
+                  "type": "long",
+                  "foreign_key": true
+                },
+                {
+                  "name": "placed_at",
+                  "type": "timestamp"
+                },
+                {
+                  "name": "status",
+                  "type": "string"
+                }
+              ]
             },
             {
               "id": 2,
               "kind": "entity",
               "label": "order_line",
-              "x": 72.0,
+              "x": 60.0,
               "y": 0.0,
-              "w": 22.0,
-              "h": 6.0
+              "w": 16.0,
+              "h": 5.0,
+              "properties": [
+                {
+                  "name": "order_id",
+                  "type": "long",
+                  "primary_key": true,
+                  "foreign_key": true
+                },
+                {
+                  "name": "line_no",
+                  "type": "integer",
+                  "primary_key": true
+                },
+                {
+                  "name": "product_id",
+                  "type": "long",
+                  "foreign_key": true
+                },
+                {
+                  "name": "quantity",
+                  "type": "integer"
+                }
+              ]
             },
             {
               "id": 3,
               "kind": "entity",
               "label": "product",
               "x": 0.0,
-              "y": 12.0,
-              "w": 22.0,
-              "h": 6.0,
-              "skew": -1.0
+              "y": 11.0,
+              "w": 16.0,
+              "h": 5.0,
+              "properties": [
+                {
+                  "name": "id",
+                  "type": "long",
+                  "primary_key": true
+                },
+                {
+                  "name": "name",
+                  "type": "string"
+                },
+                {
+                  "name": "price",
+                  "type": "decimal"
+                }
+              ]
             },
             {
               "id": 4,
               "kind": "entity",
               "label": "invoice",
-              "x": 72.0,
-              "y": 12.0,
-              "w": 22.0,
-              "h": 6.0
+              "x": 60.0,
+              "y": 11.0,
+              "w": 16.0,
+              "h": 5.0,
+              "properties": [
+                {
+                  "name": "id",
+                  "type": "long",
+                  "primary_key": true
+                },
+                {
+                  "name": "order_id",
+                  "type": "long",
+                  "foreign_key": true
+                },
+                {
+                  "name": "total",
+                  "type": "decimal"
+                },
+                {
+                  "name": "issued_on",
+                  "type": "date"
+                }
+              ]
             }
           ],
           "relations": [
@@ -75,17 +167,7 @@
               "id": 2,
               "kind": "non_identifying",
               "from": 3,
-              "to": 2,
-              "bends": [
-                [
-                  56.0,
-                  12.0
-                ],
-                [
-                  67.0,
-                  8.0
-                ]
-              ]
+              "to": 2
             },
             {
               "id": 3,
@@ -153,7 +235,7 @@
               "kind": "database",
               "label": "billing-pg",
               "x": 60.0,
-              "y": 14.0,
+              "y": 11.0,
               "w": 14.0,
               "h": 5.0,
               "refs": [
@@ -208,8 +290,24 @@
               "label": "Customer",
               "x": 0.0,
               "y": 0.0,
-              "w": 22.0,
-              "h": 6.0,
+              "w": 16.0,
+              "h": 5.0,
+              "properties": [
+                {
+                  "name": "customerId",
+                  "type": "string",
+                  "primary_key": true
+                },
+                {
+                  "name": "name",
+                  "type": "string",
+                  "title": true
+                },
+                {
+                  "name": "email",
+                  "type": "string"
+                }
+              ],
               "refs": [
                 {
                   "layer": "infrastructure",
@@ -221,10 +319,34 @@
               "id": 1,
               "kind": "object_type",
               "label": "Order",
-              "x": 36.0,
+              "x": 30.0,
               "y": 0.0,
-              "w": 22.0,
-              "h": 6.0,
+              "w": 16.0,
+              "h": 5.0,
+              "properties": [
+                {
+                  "name": "orderId",
+                  "type": "string",
+                  "primary_key": true
+                },
+                {
+                  "name": "reference",
+                  "type": "string",
+                  "title": true
+                },
+                {
+                  "name": "placedAt",
+                  "type": "timestamp"
+                },
+                {
+                  "name": "status",
+                  "type": "string"
+                },
+                {
+                  "name": "total",
+                  "type": "decimal"
+                }
+              ],
               "refs": [
                 {
                   "layer": "infrastructure",
@@ -236,10 +358,26 @@
               "id": 2,
               "kind": "object_type",
               "label": "Product",
-              "x": 72.0,
+              "x": 60.0,
               "y": 0.0,
-              "w": 22.0,
-              "h": 6.0,
+              "w": 16.0,
+              "h": 5.0,
+              "properties": [
+                {
+                  "name": "productId",
+                  "type": "string",
+                  "primary_key": true
+                },
+                {
+                  "name": "name",
+                  "type": "string",
+                  "title": true
+                },
+                {
+                  "name": "price",
+                  "type": "decimal"
+                }
+              ],
               "refs": [
                 {
                   "layer": "infrastructure",
@@ -251,10 +389,30 @@
               "id": 3,
               "kind": "object_type",
               "label": "Invoice",
-              "x": 72.0,
-              "y": 12.0,
-              "w": 22.0,
-              "h": 6.0,
+              "x": 60.0,
+              "y": 11.0,
+              "w": 16.0,
+              "h": 5.0,
+              "properties": [
+                {
+                  "name": "invoiceId",
+                  "type": "string",
+                  "primary_key": true
+                },
+                {
+                  "name": "number",
+                  "type": "string",
+                  "title": true
+                },
+                {
+                  "name": "total",
+                  "type": "decimal"
+                },
+                {
+                  "name": "issuedOn",
+                  "type": "date"
+                }
+              ],
               "refs": [
                 {
                   "layer": "infrastructure",
@@ -267,9 +425,22 @@
               "kind": "action_type",
               "label": "Place order",
               "x": 0.0,
-              "y": 12.0,
-              "w": 20.0,
-              "h": 5.0
+              "y": 11.0,
+              "w": 16.0,
+              "h": 5.0,
+              "properties": [
+                {
+                  "name": "customerId",
+                  "type": "string",
+                  "required": true
+                },
+                {
+                  "name": "lines",
+                  "type": "struct",
+                  "array": true,
+                  "required": true
+                }
+              ]
             }
           ],
           "relations": [
@@ -277,19 +448,22 @@
               "id": 0,
               "kind": "link_type",
               "from": 0,
-              "to": 1
+              "to": 1,
+              "label": "places"
             },
             {
               "id": 1,
               "kind": "link_type",
               "from": 1,
-              "to": 2
+              "to": 2,
+              "label": "contains"
             },
             {
               "id": 2,
               "kind": "link_type",
               "from": 1,
-              "to": 3
+              "to": 3,
+              "label": "is billed by"
             },
             {
               "id": 3,
@@ -480,7 +654,7 @@
           "next_relation_id": 3
         }
       ],
-      "layer": 2
+      "layer": 4
     }
   ]
 }

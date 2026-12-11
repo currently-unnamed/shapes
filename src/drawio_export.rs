@@ -138,49 +138,6 @@ fn element_cell(e: &Element, looks: &str) -> String {
         (true, false) => format!("<i>{}</i>", escape(e.kind.short())),
         (false, false) => format!("{}<br><font style=\"font-size:9px\"><i>{}</i></font>", escape(&e.label), escape(e.kind.short())),
     };
-    // A type with rows is the desktop tool's own UML class: a swimlane with a header and one
-    // stacked child cell per property, which draw.io lays out and resizes itself.
-    if e.has_rows() {
-        let head = match e.kind {
-            ShapeKind::Interface => format!("«interface» {}", escape(&e.label)),
-            ShapeKind::ActionType => format!("«action» {}", escape(&e.label)),
-            _ => escape(&e.label),
-        };
-        let (w, row_h) = (e.w * CELL_W, CELL_H);
-        let shade = format!(
-            "{}{}",
-            if e.kind == ShapeKind::Interface || e.drawn_line() == LineStyle::Dashed { "dashed=1;" } else { "" },
-            if e.drawn_opacity() < 100 { format!("opacity={};", e.drawn_opacity()) } else { String::new() }
-        );
-        let mut s = format!(
-            "        <mxCell id=\"e{}\" value=\"{}\" style=\"swimlane;fontStyle=1;childLayout=stackLayout;horizontal=1;startSize={};horizontalStack=0;resizeParent=1;resizeParentMax=0;resizeLast=0;collapsible=1;marginBottom=0;whiteSpace=wrap;html=1;fillColor={};strokeColor={};{}{}\" vertex=\"1\" parent=\"1\">\n          <mxGeometry x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" as=\"geometry\"/>\n        </mxCell>\n",
-            e.id,
-            head,
-            CELL_H * crate::model::Element::HEADER,
-            fill,
-            stroke,
-            shade,
-            looks,
-            e.x * CELL_W,
-            e.y * CELL_H,
-            w,
-            CELL_H * crate::model::Element::HEADER + row_h * e.properties.len() as f64
-        );
-        for (i, p) in e.properties.iter().enumerate() {
-            let text = p.compact();
-            s.push_str(&format!(
-                "        <mxCell id=\"e{}.p{}\" value=\"{}\" style=\"text;strokeColor=none;fillColor=none;align=left;verticalAlign=top;spacingLeft=4;spacingRight=4;overflow=hidden;rotatable=0;points=[[0,0.5],[1,0.5]];portConstraint=eastwest;whiteSpace=wrap;html=1;\" vertex=\"1\" parent=\"e{}\">\n          <mxGeometry y=\"{}\" width=\"{}\" height=\"{}\" as=\"geometry\"/>\n        </mxCell>\n",
-                e.id,
-                i,
-                escape(&text),
-                e.id,
-                CELL_H * crate::model::Element::HEADER + row_h * i as f64,
-                w,
-                row_h
-            ));
-        }
-        return s;
-    }
     format!(
         "        <mxCell id=\"e{}\" value=\"{}\" style=\"{}\" vertex=\"1\" parent=\"1\">\n          <mxGeometry x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" as=\"geometry\"/>\n        </mxCell>\n",
         e.id,

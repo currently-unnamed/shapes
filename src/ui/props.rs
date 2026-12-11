@@ -4,8 +4,9 @@
 //! An object type is its properties and an entity is its attributes: its schema. Under every
 //! shape that has one there is a marker — `▸ schema · 3` — and this is what it opens: a
 //! dialog hanging from the shape, the whole of the schema in it, one row per property, a key
-//! per thing a row can be. A click on the marker opens it and another closes it. Every change is one undo step and redraws the box
-//! at once, grown to hold its rows.
+//! per thing a row can be. A click on the marker opens it and another closes it. Every change is one undo step. The
+//! rows are data on the shape and are read here: they are not drawn in the shape, on screen or
+//! in any picture, and the shape does not grow for them.
 //!
 //! The two layers' rows are the same rows with different things to say about them: an
 //! ontology property has a title, a value type, an API name; an entity's attribute has keys
@@ -323,12 +324,12 @@ mod tests {
     }
 
     #[test]
-    fn rows_are_added_marked_typed_and_removed_and_the_box_grows_to_hold_them() {
+    fn rows_are_added_marked_typed_and_removed_and_the_box_stays_the_size_it_was() {
         let mut doc = Document::default();
         let id = doc.add(ShapeKind::ObjectType, "Airport", 0.0, 0.0);
         let e = doc.element_mut(id).unwrap();
         let h0 = e.h;
-        assert!(e.takes_rows() && !e.has_rows());
+        assert!(e.takes_rows() && e.properties.is_empty());
         assert_eq!(typed(e, 0, Typing::New, "code").unwrap(), 0);
         assert_eq!(typed(e, 0, Typing::New, "name").unwrap(), 1);
         assert_eq!(typed(e, 0, Typing::New, "country").unwrap(), 1, "below the selection");
@@ -347,14 +348,7 @@ mod tests {
         let r = e.properties[2].row(30);
         assert!(r.starts_with("✎ name") && r.ends_with(" string ‹Name›") && r.chars().count() == 30, "{r:?}");
         assert!(e.properties[2].row(12).contains('…'), "a long row is cut");
-        assert_eq!(e.properties[1].compact(), "⚿ country: geopoint[]");
-        assert_eq!(e.properties[2].compact(), "✎ name: string ‹Name›");
-        assert_eq!(Property::new("plain").compact(), "plain: string");
-        e.fit_rows();
-        assert_eq!(e.h, 2.0 + Element::HEADER + 3.0);
-        assert!(e.h > h0);
-        assert_eq!(e.row_lines().len(), 3);
-        assert_eq!(e.header_rule(), Some(Element::HEADER));
+        assert_eq!(e.h, h0, "a schema is data on the shape: it is not drawn in it, and the shape does not grow");
         assert_eq!(apply(e, 0, 'd').unwrap().as_deref(), Some("code removed"));
         assert_eq!(e.properties.len(), 2);
         let json = serde_json::to_string(&doc).unwrap();

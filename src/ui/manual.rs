@@ -407,10 +407,13 @@ fn build_pages() -> Vec<Page> {
              >  click an arrow a NEW shape that way, already related — as o does\n\
              >  drag an arrow  a line in hand, following the pointer: let go on another\n\
              >                 shape to join the two (the picker asks which kind)\n\
-             >  double click   type the shape's label, as t does\n\
+             >  double click   type the shape's label, as t does; on a line, the label\n\
+             >                 of the node nearest the pointer — its tail, middle or head\n\
              >  drag a shape   move it, and whatever is drawn inside it\n\
              >  drag a corner  resize it: the corner follows the pointer, and the\n\
              >                 opposite corner stays where it is\n\
+             >  drag a label   a line's label, by its words: it goes where the pointer\n\
+             >                 does, as T and hjkl take it, and the line stays put\n\
              >  drag a line    bend it — see |relations|: a right-angled line's middle\n\
              >                 leg slides across; anywhere else a bend is made and\n\
              >                 follows the pointer; a bend already there is moved\n\
@@ -422,8 +425,9 @@ fn build_pages() -> Vec<Page> {
              >                 the diagram comes with the pointer\n\
              >  the wheel      pan the view\n\
              \n\
-             While a label is being typed, a click anywhere off that shape finishes it,\n\
-             as esc does — so a shape just added can be left unnamed by clicking away.\n\
+             While a label is being typed, a click anywhere off that shape — or, for\n\
+             a line's label, off that line — finishes it and keeps what was typed, as\n\
+             esc does — so a shape just added can be left unnamed by clicking away.\n\
              In the palette the wheel moves through the list, a click picks a row and a\n\
              double click adds it. In the start dialog a click picks the kind of\n\
              diagram and a double click submits the form. A whole drag is one undo step.\n\

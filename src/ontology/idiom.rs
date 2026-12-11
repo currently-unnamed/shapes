@@ -121,8 +121,8 @@ pub static IDIOMS: &[Idiom] = &[
         view: View::Ontology,
         tagline: "an action type and the object type it modifies",
         story: "An action is a node of its own: Assign driver takes parameters and, by its rule, \
-                modifies a Delivery. Drawn as a shape joined by its verb, its parameters have a \
-                compartment and every other type it touches gets a verb of its own.",
+                modifies a Delivery. Drawn as a shape joined by its verb, its parameters are its \
+                schema and every other type it touches gets a verb of its own.",
         elements: &[("action", ActionType, "Assign driver"), ("delivery", ObjectType, "Delivery")],
         refs: &[],
         relations: &[(Modifies, "action", "delivery")],
@@ -263,7 +263,14 @@ pub fn build(idiom: &Idiom) -> crate::model::Tab {
     for doc in &mut tab.layers {
         refer(doc, idiom, &placed);
     }
-    // Each thing that refers is given the room to say so, as it is when `R` makes one.
+    make_rooms(&mut tab);
+    tab
+}
+
+/// Give every thing on a tab that refers the room to say so, as it is given when `R` makes
+/// a reference: after a tab is built, and again after anything else has changed what its
+/// shapes must hold.
+pub fn make_rooms(tab: &mut crate::model::Tab) {
     let called: Vec<Vec<(ElementId, Vec<String>)>> = {
         let layers: Vec<&Document> = tab.layers.iter().collect();
         layers
@@ -279,7 +286,6 @@ pub fn build(idiom: &Idiom) -> crate::model::Tab {
             doc.make_room(id, &names);
         }
     }
-    tab
 }
 
 /// The diagram an idiom is named for: the layer of its tab that it opens on.

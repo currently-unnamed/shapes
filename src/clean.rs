@@ -421,7 +421,7 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
             // Down: a name set in the middle is in the middle of the shape, as draw.io sets
             // it. The screen puts it half a row lower, to clear the type's row — which on
             // paper is a small text in the corner and takes no row.
-            let middle = t.valign == crate::model::VAlign::Middle && !e.has_rows();
+            let middle = t.valign == crate::model::VAlign::Middle;
             let y = if middle { e.y + e.h / 2.0 - count / 2.0 + i as f64 } else { y };
             // Across: where the screen put it, taken as an anchor — its left edge, its middle
             // or its right — and the line set against that by its measured width.
@@ -431,28 +431,7 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
                 crate::model::Align::Centre => px(x + cells / 2.0) - measure(&line, size) / 2.0,
                 crate::model::Align::Right => px(x + cells) - measure(&line, size),
             };
-            items.push(Item::Text { x, y: in_row(py(y), size, s) - if middle { lift } else { 0.0 }, text: line, color: text_ink, font: t.font.clone(), size, bold: t.bold || e.has_rows(), italic: t.italic, underline: t.underline, band: t.band.then_some(paper) });
-        }
-        // The compartment: a rule under the header, a row per property in a smaller sans,
-        // the type set against the right edge the way a class diagram does it.
-        if let Some(ry) = e.header_rule() {
-            items.push(Item::Polyline { pts: vec![(px(e.x), py(ry)), (px(e.right()), py(ry))], color, width, dash: None });
-            let row_size = 14.0 * s;
-            // The parts run in property order; the overflow row, last, has no property of its
-            // own. A deprecated row's letter is set apart in red, and the name where it stood.
-            let gone = crate::model::Status::Deprecated.mark(true).unwrap_or_default();
-            for (i, (x, y, head, ty)) in e.row_parts(true).into_iter().enumerate() {
-                let (x, head) = match head.strip_prefix(gone).filter(|_| e.properties.get(i).is_some_and(|p| p.mark(true).trim() == gone)) {
-                    Some(rest) => {
-                        items.push(Item::Text { x: px(x), y: py(y) + 2.0 * s, text: gone.into(), color: paint_rgb(Paint::Red.into(), !dark), font: None, size: row_size, bold: true, italic: false, underline: false, band: None });
-                        (px(x) + (gone.chars().count() as f64) * row_size * 0.55, rest.to_string())
-                    }
-                    None => (px(x), head),
-                };
-                items.push(Item::Text { x, y: py(y) + 2.0 * s, text: head, color: ink, font: None, size: row_size, bold: false, italic: false, underline: false, band: None });
-                let tw = measure(&ty, row_size);
-                items.push(Item::Text { x: px(e.right() - 2.0) - tw, y: py(y) + 2.0 * s, text: ty, color: [120, 120, 120], font: None, size: row_size, bold: false, italic: false, underline: false, band: None });
-            }
+            items.push(Item::Text { x, y: in_row(py(y), size, s) - if middle { lift } else { 0.0 }, text: line, color: text_ink, font: t.font.clone(), size, bold: t.bold, italic: t.italic, underline: t.underline, band: t.band.then_some(paper) });
         }
     }
 
@@ -1310,26 +1289,6 @@ mod tests {
     }
 
     #[test]
-    fn an_object_type_s_rows_are_set_under_a_rule_with_the_type_against_the_right_edge() {
-        let o = Options { style: crate::export::Style::Clean, appearance: Appearance::Light, grid: false, ..Options::default() };
-        let mut d = Document::default();
-        d.metadata.view = crate::ontology::View::Ontology;
-        let id = d.add(ShapeKind::ObjectType, "Airport", 2.0, 2.0);
-        let mut code = crate::model::Property::new("code");
-        code.primary_key = true;
-        let mut loc = crate::model::Property::new("location");
-        loc.base_type = crate::model::BaseType::Geopoint;
-        d.element_mut(id).unwrap().properties = vec![code, loc];
-        d.element_mut(id).unwrap().fit_rows();
-        let p = picture(&d, &o);
-        let texts: Vec<&str> = p.items.iter().filter_map(|i| match i { Item::Text { text, .. } => Some(text.as_str()), _ => None }).collect();
-        assert!(texts.contains(&"PK code") && texts.contains(&"string") && texts.contains(&"location") && texts.contains(&"geopoint"), "{texts:?}");
-        assert!(texts.contains(&"Airport"));
-        let rules = p.items.iter().filter(|i| matches!(i, Item::Polyline { pts, .. } if pts.len() == 2 && (pts[0].1 - pts[1].1).abs() < 1e-9)).count();
-        assert!(rules >= 1, "a horizontal rule under the header");
-    }
-
-    #[test]
     fn the_clean_grid_follows_the_diagram_s_style_and_density() {
         let o = Options { style: crate::export::Style::Clean, appearance: Appearance::Light, grid: true, ..Options::default() };
         let mut d = doc();
@@ -1418,7 +1377,6 @@ mod tests {
         let mut email = row("email", BaseType::String);
         email.shared = true;
         e.properties = vec![code, name, row("location", BaseType::Geopoint), email];
-        e.fit_rows();
         let e = d.element_mut(flight).unwrap();
         let mut id = row("id", BaseType::String);
         id.primary_key = true;
@@ -1426,15 +1384,12 @@ mod tests {
         dep.title = true;
         e.properties = vec![id, dep, row("delayed", BaseType::Boolean)];
         e.status = Status::Experimental;
-        e.fit_rows();
         let e = d.element_mut(place).unwrap();
         e.properties = vec![row("location", BaseType::Geopoint)];
-        e.fit_rows();
         let e = d.element_mut(delay).unwrap();
         let mut m = row("minutes", BaseType::Integer);
         m.required = true;
         e.properties = vec![row("flight", BaseType::ObjectReference), m];
-        e.fit_rows();
         let l = d.connect(RelationKind::LinkType, airport, flight).unwrap();
         let r = d.relation_mut(l).unwrap();
         r.label = Some("departures".into());

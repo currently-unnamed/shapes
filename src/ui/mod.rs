@@ -141,6 +141,9 @@ enum Drag {
     Shape { last: (f64, f64), moved: bool },
     /// A line, by one of its grips.
     Line { rel: RelationId, grip: Grip, moved: bool },
+    /// The label at one node of a line, by its words: it goes where the pointer goes, as
+    /// `T` and hjkl take it, and the line stays where it is.
+    Label { last: (f64, f64), moved: bool },
     /// One of the arrows a hovered shape wears, on the side `dir` (a handle index). Let go
     /// where it was pressed, it opens a new shape that way, already related; dragged, it
     /// is a relation in hand, to be dropped on another shape.
@@ -2485,6 +2488,33 @@ impl App {
         best.map(|(_, id, leg)| (id, leg))
     }
 
+    /// Whether a place on the diagram is on the words written at a node of a line, `width`
+    /// cells of them, where `canvas::line_label_at` puts them.
+    fn on_line_label(&self, rel: RelationId, node: Node, width: f64, at: (f64, f64)) -> bool {
+        let Some(p) = self.doc.relation(rel).and_then(|r| self.doc.label_point(r, node)) else { return false };
+        let (x, y) = canvas::line_label_at(p, width);
+        at.0 >= x - 0.5 && at.0 <= x + width + 0.5 && (at.1 - y).abs() <= 1.0
+    }
+
+    /// The line label under a place on the diagram: the one drawn last, as the eye has it.
+    fn line_label_at(&self, at: (f64, f64)) -> Option<(RelationId, Node)> {
+        self.doc.relations_in_order().into_iter().rev().filter(|r| self.doc.relation_visible(r.id)).find_map(|r| {
+            Node::ALL.into_iter().find(|&node| {
+                r.caption(node).filter(|t| !t.is_empty()).is_some_and(|t| self.on_line_label(r.id, node, t.chars().count() as f64, at))
+            }).map(|node| (r.id, node))
+        })
+    }
+
+    /// A double click types the label of what the cursor is on: it is `t`, and is refused
+    /// where `t` is — on a locked shape, say — with the same reason.
+    fn type_label_by_click(&mut self) {
+        self.drag = None;
+        match keymap::COMMANDS.iter().find(|c| c.keys == "t").map(|c| (c.avail)(&self.whereami())) {
+            Some(Avail::No(why)) => self.say(why, Tone::Bad),
+            _ => self.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE)),
+        }
+    }
+
     /// The left button went down on a line: stand on it, and take hold of it by whatever
     /// is under the pointer — a bend, the middle leg of a right-angled line, or the line
     /// itself, where a bend will be made if the pointer then moves.
@@ -2529,6 +2559,24 @@ impl App {
                 }
                 self.shift(&ids, dx, dy);
                 self.drag = Some(Drag::Shape { last: (last.0 + dx, last.1 + dy), moved: true });
+            }
+            // A line's label follows the pointer. `nudge_label` is the one place a label is
+            // moved, from `T` or from here; a locked line's is refused as `T` refuses it.
+            Some(Drag::Label { last, moved }) => {
+                let (dx, dy) = (to.0 - last.0, to.1 - last.1);
+                if dx == 0.0 && dy == 0.0 {
+                    return;
+                }
+                if self.target().is_some_and(|t| form::locked(&self.doc, t)) {
+                    self.say(form::LOCKED, Tone::Bad);
+                    self.drag = None;
+                    return;
+                }
+                if !moved {
+                    self.checkpoint();
+                }
+                self.nudge_label(dx, dy);
+                self.drag = Some(Drag::Label { last: to, moved: true });
             }
             // An arrow pulled off its shape is a relation in hand: it follows the pointer
             // from shape to shape, as it follows the cursor when `enter` took hold of it.
@@ -2780,9 +2828,20 @@ impl App {
             }
             return;
         }
-        // A label being typed: a click off its shape is done with it, and then is a click.
-        if left && let Some(Target::Element(id)) = self.insert.as_ref().map(|i| i.target) {
-            let on_it = self.world_at(m.column, m.row).and_then(|at| self.element_at(at)) == Some(id);
+        // A label being typed: a click off what it is on is done with it — what was typed
+        // is kept, as enter keeps it — and then is a click. A line's label is "on" its line
+        // and on the words themselves, which may have been dragged well away from it. A title is on nothing, so any click ends it.
+        if left && let Some(ins) = self.insert.as_ref() {
+            let at = self.world_at(m.column, m.row);
+            let over = at.and_then(|at| self.element_at(at));
+            let on_it = match ins.target {
+                Target::Element(id) => over == Some(id),
+                Target::Relation(rid, node) => at.is_some_and(|at| {
+                    self.on_line_label(rid, node, ins.buf.chars().count() as f64 + 1.0, at) || self.relation_at(at).is_some_and(|(r, _)| r == rid)
+                }),
+                Target::Diagram => false,
+                Target::Picked => return,
+            };
             if on_it {
                 return;
             }
@@ -2874,11 +2933,36 @@ impl App {
                     }
                     return;
                 }
+                // The words of a line's label, before the shape they may have been dragged
+                // over: stand on the line at that node, and hold the label to be dragged —
+                // or, on a double click, type it.
+                if let Some((rel, node)) = self.line_label_at(at) {
+                    self.grab_line(rel, 0, at);
+                    self.node = node;
+                    if double {
+                        self.type_label_by_click();
+                    } else {
+                        self.drag = Some(Drag::Label { last: at, moved: false });
+                    }
+                    return;
+                }
                 let Some(id) = self.element_at(at) else {
                     // Not a shape: a line, perhaps — stood on, and held by where it was
                     // pressed, to be dragged.
                     if let Some((rel, leg)) = self.relation_at(at) {
                         self.grab_line(rel, leg, at);
+                        // A double click on a line types a label on it: on the node whose
+                        // mark is nearest the pointer, so the diamond clicked is the one
+                        // written on. It is `t`, and is refused where `t` is.
+                        if double {
+                            let far = |p: (f64, f64)| (p.0 - at.0).powi(2) + (p.1 - at.1).powi(2);
+                            if let Some(marks) = self.doc.relation(rel).and_then(|r| self.doc.node_marks(r))
+                                && let Some(&(node, _)) = marks.iter().min_by(|a, b| far(a.1).total_cmp(&far(b.1)))
+                            {
+                                self.node = node;
+                            }
+                            return self.type_label_by_click();
+                        }
                         // Ctrl held: not to drag it but to put it back — `0`, by that key's
                         // path, so the table gates it and says why when there is nothing to reset.
                         if m.modifiers.contains(KeyModifiers::CONTROL) {
@@ -2907,14 +2991,10 @@ impl App {
                         None => Drag::Shape { last: at, moved: false },
                     });
                 }
-                // A double click on a shape types its label: it is `t`, and is refused
-                // where `t` is — on a locked shape, say — with the same reason.
+                // A double click on a shape types its label.
                 if double {
                     self.focus = 0;
-                    match keymap::COMMANDS.iter().find(|c| c.keys == "t").map(|c| (c.avail)(&self.whereami())) {
-                        Some(Avail::No(why)) => self.say(why, Tone::Bad),
-                        _ => self.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE)),
-                    }
+                    self.type_label_by_click();
                 }
             }
             MouseEventKind::Down(MouseButton::Right) => {
@@ -3482,7 +3562,6 @@ impl App {
                     let Some(e) = self.doc.element_mut(target) else { return };
                     match props::typed(e, sel, what, &text) {
                         Ok(at) => {
-                            e.fit_rows();
                             if let Some(st) = &mut self.props {
                                 st.sel = at;
                             }
@@ -3551,7 +3630,6 @@ impl App {
                 let Some(e) = self.doc.element_mut(target) else { return };
                 match props::apply(e, sel, c) {
                     Ok(said) => {
-                        e.fit_rows();
                         let left = e.properties.len();
                         if let Some(st) = &mut self.props {
                             st.sel = st.sel.min(left.saturating_sub(1));
@@ -7119,6 +7197,75 @@ mod tests {
     }
 
     #[test]
+    fn a_double_click_on_a_line_s_node_types_that_node_s_label() {
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        let r = a.doc.connect(RelationKind::Request, x, y).unwrap();
+        let marks = a.doc.node_marks(a.doc.relation(r).unwrap()).unwrap();
+        for (node, at) in marks {
+            a.last_click = None;
+            let (c, row) = cell(&a, (at.0.round(), at.1.round()));
+            click(&mut a, c, row);
+            assert!(a.insert.is_none() && a.focused_relation() == Some(r), "one click stands on the line");
+            click(&mut a, c, row);
+            assert_eq!(a.insert.as_ref().map(|i| i.target), Some(Target::Relation(r, node)), "the second types on the node clicked");
+            assert!(a.drag.is_none(), "and holds nothing to drag");
+            press(&mut a, node.name());
+            key(&mut a, KeyCode::Enter);
+            assert_eq!(a.doc.relation(r).unwrap().label_at(node), Some(node.name()));
+        }
+        // A click off the line while typing keeps what was typed, and then is a click:
+        // here on the other shape, which the cursor goes to.
+        a.last_click = None;
+        let (c, row) = cell(&a, (marks[1].1.0.round(), marks[1].1.1.round()));
+        click(&mut a, c, row);
+        click(&mut a, c, row);
+        press(&mut a, " more");
+        click(&mut a, c, row);
+        assert!(a.insert.is_some(), "a click on the line itself is not a click off it");
+        click(&mut a, 36, 5);
+        assert!(a.insert.is_none());
+        assert!(a.doc.relation(r).unwrap().label_at(LinkNode::Centre).unwrap().ends_with(" more"), "what was typed is kept");
+        assert_eq!(a.cursor, Some(y));
+        press(&mut a, "u");
+        assert!(!a.doc.relation(r).unwrap().label_at(LinkNode::Centre).unwrap().ends_with(" more"), "and is one undo step");
+        // What is there already is what the typing starts from.
+        a.last_click = None;
+        let (c, row) = cell(&a, (marks[1].1.0.round(), marks[1].1.1.round()));
+        click(&mut a, c, row);
+        click(&mut a, c, row);
+        assert_eq!(a.insert.as_ref().map(|i| i.buf.as_str()), Some(LinkNode::Centre.name()));
+    }
+
+    #[test]
+    fn a_line_s_label_is_dragged_by_its_words_and_the_line_stays_where_it_is() {
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        let r = a.doc.connect(RelationKind::Request, x, y).unwrap();
+        a.doc.relation_mut(r).unwrap().set_label_at(LinkNode::Head, "reads");
+        let route = a.doc.route(a.doc.relation(r).unwrap()).unwrap();
+        let was = a.doc.label_point(a.doc.relation(r).unwrap(), LinkNode::Head).unwrap();
+        // The words sit a row above their point on the line; take them by their middle.
+        let words = canvas::line_label_at(was, 5.0);
+        let from = ((words.0 + 2.0).round(), words.1.round());
+        drag(&mut a, from, (from.0 + 6.0, from.1 + 9.0));
+        assert_eq!(a.target(), Some(Target::Relation(r, LinkNode::Head)), "standing on the line, at the node whose label it is");
+        assert_eq!(a.doc.label_point(a.doc.relation(r).unwrap(), LinkNode::Head).unwrap(), (was.0 + 6.0, was.1 + 9.0), "the label went with the pointer");
+        assert_eq!(a.doc.route(a.doc.relation(r).unwrap()).unwrap(), route, "and the line did not bend");
+        // Where it is now is where it is taken hold of next — well off the line.
+        let from = (from.0 + 6.0, from.1 + 9.0);
+        drag(&mut a, from, (from.0 - 2.0, from.1));
+        assert_eq!(a.doc.label_point(a.doc.relation(r).unwrap(), LinkNode::Head).unwrap(), (was.0 + 4.0, was.1 + 9.0));
+        press(&mut a, "uu");
+        assert_eq!(a.doc.label_point(a.doc.relation(r).unwrap(), LinkNode::Head).unwrap(), was, "each drag is one undo step");
+        // A locked line's label stays put, and says why.
+        a.doc.relation_mut(r).unwrap().locked = true;
+        let from = ((words.0 + 2.0).round(), words.1.round());
+        drag(&mut a, from, (from.0 + 3.0, from.1));
+        assert_eq!(a.doc.label_point(a.doc.relation(r).unwrap(), LinkNode::Head).unwrap(), was);
+    }
+
+    #[test]
     fn b_bends_a_line_and_hjkl_drag_the_bend() {
         let mut a = app();
         let (x, y) = two(&mut a);
@@ -8258,27 +8405,20 @@ mod tests {
         assert_eq!(e.properties.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["code", "name", "location"]);
         assert!(e.properties[0].primary_key && e.properties[1].title);
         assert_eq!(e.properties[2].base_type, crate::model::BaseType::Integer, "t cycles the type once");
-        assert_eq!(e.h, 2.0 + Element::HEADER + 3.0, "the box grew to hold three rows");
-        assert!(e.h > h0);
+        assert_eq!(e.h, h0, "the shape is the size it was: its schema is data, and is not drawn in it");
         press(&mut a, "K");
         assert_eq!(a.doc.element(x).unwrap().properties[1].name, "location", "K moves the row up");
         use ratatui::{backend::TestBackend, Terminal};
         let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
         term.draw(|f| a.draw(f)).unwrap();
         let out: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
-        assert!(out.contains("Airport — schema: 3 properties") && out.contains("▾ schema · 3") && out.contains("⚿ code") && out.contains("✎ name"), "the schema dialog and the box both show the rows, and the marker points down at the dialog: {out}");
-        // The rows on the cursor's shape are the ink on the tint, in either palette.
-        for mode in [theme::Mode::Light, theme::Mode::Dark] {
-            theme::set_mode(mode, theme::Source::Default);
-            term.draw(|f| a.draw(f)).unwrap();
-            let buf = term.backend().buffer();
-            let row = buf.content.iter().find(|c| c.bg == theme::t().hilite && c.symbol() == "⚿").expect("a row on the tint");
-            assert_eq!(row.fg, theme::t().ink, "{} palette", mode.name());
-        }
-        theme::set_mode(theme::Mode::Dark, theme::Source::Default);
-        assert!(out.contains("───"), "the header rule is drawn");
+        assert!(out.contains("Airport — schema: 3 properties") && out.contains("▾ schema · 3") && out.contains("⚿ code") && out.contains("✎ name"), "the schema dialog shows the rows, and the marker points down at it: {out}");
+        // The rows are in the dialog and nowhere else: closed, none of them is on the screen.
         key(&mut a, KeyCode::Esc);
         assert!(a.props.is_none());
+        term.draw(|f| a.draw(f)).unwrap();
+        let closed: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(closed.contains("▸ schema · 3") && !closed.contains("⚿ code") && !closed.contains("location"), "the marker says there is a schema; the shape does not spell it out: {closed}");
         press(&mut a, "u");
         assert_eq!(a.doc.element(x).unwrap().properties[1].name, "name", "each change is one undo step");
         a.run_excmd("props".into());
@@ -8292,7 +8432,7 @@ mod tests {
     }
 
     #[test]
-    fn an_ontology_exports_its_reference_and_its_definition_and_lands_in_draw_io_as_classes() {
+    fn an_ontology_exports_its_reference_and_its_definition_and_lands_in_draw_io_as_its_shapes() {
         let mut a = app();
         on_layer(&mut a, View::Ontology);
         let x = a.doc.add(ShapeKind::ObjectType, "Airport", 2.0, 2.0);
@@ -8313,8 +8453,10 @@ mod tests {
         assert_eq!(v["objectTypes"][0]["primaryKey"], "code");
         assert_eq!(v["interfaces"][0]["status"], "experimental");
         let xml = crate::drawio_export::to_xml(&a.doc);
-        assert!(xml.contains("swimlane;fontStyle=1;childLayout=stackLayout") && xml.contains("value=\"⚿ code: string\"") && xml.contains("parent=\"e0\""), "{xml}");
-        assert!(xml.contains("«interface» Place") && xml.contains("dashed=1;"), "an interface is a dashed class: {xml}");
+        // In a picture — draw.io's too — a type is its shape: the schema is in the reference
+        // and the definition above, not spelled out in the box.
+        assert!(!xml.contains("swimlane") && !xml.contains("code: string") && !xml.contains("parent=\"e0\""), "{xml}");
+        assert!(xml.contains("Airport") && xml.contains("Place") && xml.contains("dashed=1;"), "the types are there, an experimental one dashed: {xml}");
         assert!(xml.contains("opacity=50;"), "a deprecated type fades");
         let e = a.doc.element(x).unwrap();
         assert_eq!((e.tag(), e.tag_marked(true)), ("object ✗".into(), "object x".into()));
@@ -8339,9 +8481,17 @@ mod tests {
         term.draw(|f| a.draw(f)).unwrap();
         let buf = term.backend().buffer();
         let marks: Vec<_> = buf.content.iter().filter(|c| c.symbol() == "✗").collect();
-        assert_eq!(marks.len(), 2, "one on the tag, one on the row");
-        assert!(marks.iter().all(|c| c.fg == theme::t().red), "both red");
+        assert_eq!(marks.len(), 1, "on the diagram: one, on the type's tag — its rows are not drawn there");
+        assert!(marks.iter().all(|c| c.fg == theme::t().red), "and red");
         assert!(!buf.content.iter().any(|c| c.symbol() == "†"), "the dagger is gone");
+        // The deprecated row wears its own in the schema dialog, which is where rows are.
+        a.set_cursor(x);
+        press(&mut a, "P");
+        term.draw(|f| a.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        let marks: Vec<_> = buf.content.iter().filter(|c| c.symbol() == "✗").collect();
+        assert!(marks.len() >= 2, "the tag's, and the row's in the dialog: {}", marks.len());
+        assert!(marks.iter().all(|c| c.fg == theme::t().red), "all red");
     }
 
     #[test]

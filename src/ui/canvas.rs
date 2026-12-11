@@ -286,13 +286,11 @@ impl Scene<'_> {
         // and see, not a character in a block.
         if let Some(rid) = self.focus_rel
             && let Some(r) = self.doc.relation(rid)
-            && let Some((p1, p2)) = self.doc.end_points(r)
+            && let Some(marks) = self.doc.node_marks(r)
         {
-            let route = self.doc.route(r).unwrap_or_else(|| vec![p1, p2]);
-            let at = |t: f64| shapes::along(&route, t);
-            for (node, t) in [(Node::Tail, 0.18), (Node::Centre, 0.5), (Node::Head, 0.82)] {
+            for (node, at) in marks {
                 let on = node == self.focus_node;
-                paint_mark(ctx, at(t), if on { Mark::Focused(theme::t().yellow) } else { Mark::Plain(theme::t().bright) }, flip);
+                paint_mark(ctx, at, if on { Mark::Focused(theme::t().yellow) } else { Mark::Plain(theme::t().bright) }, flip);
             }
         }
         // Inside a shape, its eight handles the same way: a diamond at each, a ring where a
@@ -438,25 +436,6 @@ impl Scene<'_> {
                         put(buf, x, y, &l, label_style);
                     }
                 }
-                // The compartment: a rule under the header, then a row per property, in
-                // the kind's colour dimmed — the shape's own text, not its label.
-                if let Some(ry) = e.header_rule() {
-                    if self.ink == super::wire::Ink::Braille {
-                        let rule: String = "─".repeat((e.w as usize).saturating_sub(2));
-                        put(buf, e.x + 1.0, ry, &rule, Style::new().fg(self.colour_of(e.id, e.kind.layer())));
-                    }
-                    // On the cursor's tint the rows are the ink: the inverse is the label's
-                    // colour on the saturated yellow, and unreadable on the pale tint.
-                    let row_style = if on && self.focus_rel.is_none() { Style::new().fg(theme::t().ink).bg(theme::t().hilite) } else { Style::new().fg(theme::t().ink) };
-                    let gone = crate::model::Status::Deprecated.mark(false).unwrap_or_default();
-                    for (x, y, l) in e.row_lines() {
-                        put(buf, x, y, &l, row_style);
-                        // A row opens with its mark, so a row that opens with ✗ wears it.
-                        if l.starts_with(gone) {
-                            put(buf, x, y, gone, row_style.fg(theme::t().red));
-                        }
-                    }
-                }
             }
             if let Some(letters) = self.letters
                 && let Some((_, c)) = letters.iter().find(|(id, _)| *id == e.id)
@@ -524,11 +503,18 @@ impl Scene<'_> {
                     Style::new().fg(theme::t().structure)
                 };
                 let style = dress(style, &r.text, plain, self.ground());
-                let bw = badge.chars().count() as f64;
-                put(buf, px - bw / 2.0, py - 1.5, &badge, style);
+                let (x, y) = line_label_at((px, py), badge.chars().count() as f64);
+                put(buf, x, y, &badge, style);
             }
         }
     }
+}
+
+/// Where the words of a line's label start, given the node's `label_point` and how wide
+/// the words are: centred on the point and a row above it. Here so that the draw and the
+/// mouse — which has to know whether it came down on the words — cannot disagree.
+pub fn line_label_at(point: Point, width: f64) -> Point {
+    (point.0 - width / 2.0, point.1 - 1.5)
 }
 
 /// Where a label's lines sit inside a shape: wrapped to the box, placed by its alignment.
@@ -555,13 +541,8 @@ pub fn label_lines(e: &Element, label: &str) -> Vec<(f64, f64, String)> {
             last.push('…');
         }
     }
-    // A box with rows keeps its name in the header, on one line, whatever the alignment.
-    if e.has_rows() {
-        lines.truncate(1);
-    }
     let n = lines.len() as f64;
     let top = match e.text.valign {
-        _ if e.has_rows() => e.y + 1.0 + tag_rows,
         VAlign::Top => e.y + 1.0 + tag_rows + pad,
         VAlign::Middle => (e.y + e.h / 2.0 - n / 2.0 + 0.5).max(e.y + 1.0),
         VAlign::Bottom => (e.bottom() - 1.0 - n - pad).max(e.y + 1.0),
@@ -890,6 +871,8 @@ mod tests {
     fn what_a_shape_refers_to_is_written_under_it_in_the_other_layer_s_colour() {
         let mut doc = Document::on(crate::ontology::View::Data);
         let order = doc.add(ShapeKind::Entity, "order", 2.0, 2.0);
+        // Wide enough for both on one row: references wrap to the width of their shape.
+        doc.element_mut(order).unwrap().w = 22.0;
         let chips = [
             Chip { on: order, layer: Layer::Infrastructure, text: "orders-pg".into(), broken: false },
             Chip { on: order, layer: Layer::Infrastructure, text: "(gone)".into(), broken: true },
