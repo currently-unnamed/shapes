@@ -14,6 +14,7 @@ pub enum Op {
     Write,
     Wq,
     Open,
+    Import,
     New,
     Quit,
     Add,
@@ -37,12 +38,15 @@ pub enum Op {
     Grid,
     Theme,
     Ink,
+    Glyphs,
     Render,
     Debug,
     Sheet,
     Stack,
     Props,
     Diagram,
+    Workbench,
+    Tree,
 }
 
 /// What shape a command's argument takes — enough for Tab to complete helpfully.
@@ -75,6 +79,7 @@ pub struct ExCmd {
 pub static COMMANDS: &[ExCmd] = &[
     ExCmd { name: "write", aliases: &["w"], op: Op::Write, arg: Arg::Path, what: "save — to the file opened, or to the path given" },
     ExCmd { name: "wq", aliases: &["x"], op: Op::Wq, arg: Arg::Path, what: "save and quit" },
+    ExCmd { name: "import", aliases: &[], op: Op::Import, arg: Arg::Path, what: "import a draw.io file as a new workspace — best-effort: a shape it does not know is a box, a line with a loose end is left out and counted — or a Foundry ontology export, which draws nothing and opens :tree to pick from (it needs a workbench open: what it defines goes into the workbench's elements); bare, opens a folder to find the file in" },
     ExCmd { name: "open", aliases: &["o", "e", "edit"], op: Op::Open, arg: Arg::Path, what: "open a diagram file" },
     ExCmd { name: "new", aliases: &["n"], op: Op::New, arg: Arg::None, what: "start an empty diagram" },
     ExCmd { name: "quit", aliases: &["q"], op: Op::Quit, arg: Arg::None, what: "quit — asks if there is unsaved work; :q! does not" },
@@ -99,12 +104,15 @@ pub static COMMANDS: &[ExCmd] = &[
     ExCmd { name: "tabs", aliases: &[], op: Op::Tabs, arg: Arg::None, what: "list the tabs" },
     ExCmd { name: "grid", aliases: &["g"], op: Op::Grid, arg: Arg::Verb(&["on", "off"]), what: "the dots that mark the canvas — toggle, or on / off" },
     ExCmd { name: "ink", aliases: &[], op: Op::Ink, arg: Arg::Verb(&["lines", "braille"]), what: "how the diagram is drawn: lines (box drawing — reads on a screenshare) or braille (dots) — kept in the config file" },
+    ExCmd { name: "glyphs", aliases: &[], op: Op::Glyphs, arg: Arg::Verb(&["basic", "rich", "auto"]), what: "which characters the line ink may use: basic (what every terminal draws), rich (adds diagonal segments, so a slanted line is one line — only some terminals draw them), or auto (ask the terminal) — kept in the config file" },
     ExCmd { name: "theme", aliases: &[], op: Op::Theme, arg: Arg::Verb(&["dark", "light", "auto"]), what: "the palette: dark, light, or auto (the terminal's hint) — kept in the config file; bare, says which and why" },
     ExCmd { name: "render", aliases: &["r"], op: Op::Render, arg: Arg::Path, what: "write this tab as a PNG, its cells drawn through a monospace font (:render <out.png> [px] [font])" },
     ExCmd { name: "debug", aliases: &["dbg"], op: Op::Debug, arg: Arg::None, what: "the debugging panel — the app's state, live, and what the last keys did" },
     ExCmd { name: "sheet", aliases: &[], op: Op::Sheet, arg: Arg::None, what: "the properties dialog, beside whatever the cursor is on — as c opens it; again closes it" },
     ExCmd { name: "diagram", aliases: &["dia", "page"], op: Op::Diagram, arg: Arg::None, what: "the properties of the diagram itself: rounded, sketch, shadow, background, grid, paper" },
     ExCmd { name: "props", aliases: &["properties", "params"], op: Op::Props, arg: Arg::None, what: "the property browser on the cursor's object type, interface or action type (P): its rows, typed" },
+    ExCmd { name: "workbench", aliases: &["wb"], op: Op::Workbench, arg: Arg::Path, what: "the architecture workbench, docked on the left: a live folder of diagrams — open, new, rename, move, delete; bare, shows or hides it, or offers the folders opened before (W)" },
+    ExCmd { name: "tree", aliases: &[], op: Op::Tree, arg: Arg::None, what: "the model tree: what a Foundry ontology export holds, by type group — fold, search, enter starts a tab from an object type or an action, or from a link with both its ends" },
     ExCmd { name: "stack", aliases: &[], op: Op::Stack, arg: Arg::None, what: "the drawing-layer browser: show, hide, lock, reorder and rename the drawing layers of this diagram, and move things between them" },
 ];
 
@@ -193,6 +201,8 @@ mod tests {
     fn an_alias_wins_and_a_unique_prefix_resolves() {
         assert_eq!(resolve("w").map(|c| c.op), Some(Op::Write));
         assert_eq!(resolve("wr").map(|c| c.op), Some(Op::Write));
+        assert_eq!(resolve("wb").map(|c| c.op), Some(Op::Workbench), "and wb is the workbench's, not a prefix to guess at");
+        assert_eq!(resolve("wo").map(|c| c.op), Some(Op::Workbench));
         assert_eq!(resolve("lay").map(|c| c.op), Some(Op::Layout));
         assert_eq!(resolve("l").map(|c| c.op), Some(Op::Layout), "l is layout's own alias");
         assert!(resolve("zz").is_none());

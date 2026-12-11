@@ -1,8 +1,10 @@
 mod clean;
 mod config;
 mod drawio_export;
+mod drawio_import;
 mod export;
 mod fonts;
+mod foundry_import;
 mod gallery;
 mod layout;
 mod legacy;
@@ -11,9 +13,12 @@ mod model;
 mod ontology;
 mod persistence;
 mod planes;
+mod registry;
 mod render;
 mod shapes;
+mod tree;
 mod ui;
+mod workbench;
 
 use std::io::{self, Stdout};
 
@@ -272,6 +277,8 @@ fn main() -> io::Result<()> {
     if let Some(i) = config.ink.as_deref().and_then(ui::wire::Ink::parse) {
         ui::wire::set_ink(i);
     }
+    let (glyphs, said) = ui::wire::choose_glyphs(config.glyphs.as_deref(), |k| std::env::var(k).ok());
+    ui::wire::set_glyphs(glyphs, said);
     let args: Vec<String> = args.into_iter().filter(|a| a != "--light" && a != "--dark").collect();
 
     install_panic_hook();
@@ -279,6 +286,7 @@ fn main() -> io::Result<()> {
 
     let mut app = App::new();
     app.enhanced_keys = ENHANCED.load(Ordering::Relaxed);
+    app.remember_workbenches(config.workbenches);
     if let Some(path) = args.first() {
         // A file on the command line skips the title screen and the start dialog: you asked
         // for the diagram.
@@ -304,6 +312,7 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
             _ => {}
         }
         if app.should_quit {
+            app.persist_workbench_session();
             return Ok(());
         }
     }

@@ -58,6 +58,13 @@ fn dirs() -> Vec<PathBuf> {
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         out.extend([home.join("Library/Fonts"), home.join(".local/share/fonts"), home.join(".fonts")]);
     }
+    // Windows: the system's fonts, and the ones a user installed for themselves alone.
+    if let Some(win) = std::env::var_os("WINDIR").map(PathBuf::from) {
+        out.push(win.join("Fonts"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        out.push(local.join("Microsoft").join("Windows").join("Fonts"));
+    }
     out
 }
 

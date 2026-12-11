@@ -107,9 +107,14 @@ impl State {
         State { sel: 0, filter: String::new(), view, purpose: Purpose::Add, dir: None, compass: false, drawn: Default::default() }
     }
 
+    /// The pickable row at a screen cell, and where it is.
+    pub fn hovered(&self, col: u16, row: u16) -> Option<(Rect, usize)> {
+        chrome::hit(&self.drawn.borrow(), col, row)
+    }
+
     /// The entry drawn at a screen cell, if a pickable row is there.
     pub fn entry_at(&self, col: u16, row: u16) -> Option<usize> {
-        self.drawn.borrow().iter().find(|(r, _)| col >= r.x && col < r.right() && row == r.y).map(|(_, i)| *i)
+        self.hovered(col, row).map(|(_, i)| i)
     }
 
     pub fn relating(view: View, from: ShapeKind, dir: Option<usize>) -> State {

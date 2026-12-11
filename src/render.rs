@@ -66,6 +66,9 @@ pub fn cells(doc: &Document, grid: bool, labels: bool, border: f64) -> Buffer {
         labels,
         grid,
         ink: crate::ui::wire::ink(),
+        // A picture is drawn through a font, and the fonts do not have the rich tier's
+        // glyphs: only a terminal that draws them itself does. Basic, whatever the screen is.
+        glyphs: crate::ui::wire::Glyphs::Basic,
         // A picture is of one layer, and what it refers to is on the others.
         refs: &[],
         open_schema: None,

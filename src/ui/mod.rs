@@ -6,16 +6,21 @@
 //! None of them can change anything. Everything that changes the document goes through a
 //! method here, after a `checkpoint`, so that every edit is one undo step.
 
+pub mod browse;
 pub mod canvas;
 pub mod chrome;
 pub mod cmdline;
 pub mod colour;
+pub mod conflictpick;
 pub mod ctxmenu;
 pub mod debug;
 pub mod excmd;
+pub mod expandpick;
 pub mod exportdlg;
 pub mod form;
+pub mod grep;
 pub mod help;
+pub mod importdlg;
 pub mod keymap;
 pub mod layers;
 pub mod legend;
@@ -30,16 +35,20 @@ pub mod splash;
 pub mod start;
 pub mod tabpick;
 pub mod trace;
+pub mod tree;
 pub mod theme;
 pub mod wildmenu;
 pub mod wire;
+pub mod workbench;
 
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
 
+use crate::foundry_import::{Edge, Via};
 use crate::layout;
 use crate::model::{Ref, Referred, Document, Element, ElementId, Node, Relation, RelationId, Tab, Workspace};
 use crate::ontology::{idiom, Colour, RelationKind, ShapeKind, View};
@@ -49,6 +58,25 @@ use crate::persistence;
 fn exportdlg_slug(name: &str) -> String {
     name.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect()
 }
+/// The first few kilobytes of a file, to tell what format it is by what it holds rather than
+/// by its name — a draw.io file's root is always `<mxfile` — without reading a large one twice.
+fn sniff_prefix(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut buf = [0u8; 4096];
+    let n = f.read(&mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
+}
+
+/// A Foundry ontology export, by what it holds: JSON, with `"objectTypes"` — the second key
+/// Foundry itself writes, right after `"version"` — inside the first few kilobytes.
+/// `"actionTypes"` is a later top-level key, written only after the whole (often
+/// many-megabyte) array of object types, so it is never in reach of a cheap read of the
+/// start of the file and cannot be part of this check.
+fn sniff_is_foundry_ontology(prefix: &str) -> bool {
+    prefix.trim_start().starts_with('{') && prefix.contains("\"objectTypes\"")
+}
+
 use canvas::Target;
 use keymap::{Avail, Focus, Mode, Prefix, Resolved, Spot, Where};
 
@@ -64,6 +92,8 @@ enum Confirm {
     CloseTab,
     /// Throw away unsaved work, and then…
     Discard(Pending),
+    /// `d` in the workbench panel — a real `rm`, of a file or of a folder and all in it.
+    DeleteWorkbenchEntry(crate::workbench::Entry),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,6 +101,7 @@ enum Pending {
     Quit,
     New,
     Open(PathBuf),
+    Import(PathBuf),
 }
 
 impl Pending {
@@ -79,6 +110,7 @@ impl Pending {
             Pending::Quit => "quit",
             Pending::New => "start a new diagram",
             Pending::Open(_) => "open another",
+            Pending::Import(_) => "import another",
         }
     }
 }
@@ -183,6 +215,13 @@ struct Parked {
     redo: Vec<Document>,
     back: Vec<ElementId>,
     forward: Vec<ElementId>,
+    /// Which of this diagram's elements came out of the resident ontology export, or out of
+    /// the workbench's registry, and what each is known as there — a raw Foundry id, or a
+    /// registry `Key`'s token. It is how `e` (expand) knows what a placed element really is,
+    /// and how far its neighbourhood has already grown. An element drawn by hand has no
+    /// entry. Per diagram, because an id is a diagram's own; and in memory only — the file
+    /// has no notion of where a thing came from.
+    ontology_ids: HashMap<ElementId, String>,
 }
 
 /// A tab: its name, its diagrams, and which of them is showing. A freeform tab has one
@@ -196,12 +235,32 @@ struct TabSlot {
     name: String,
     layers: Vec<Parked>,
     layer: usize,
+    /// The workbench file this tab was opened from — it, and every other tab that came out
+    /// of the same file. It is how a second `enter` on that file's row finds the family
+    /// already open, and where a bare `:w` puts the family back. By the file's path and not
+    /// the tab's name: a file's first tab can be called anything, the "diagram 1" every
+    /// fresh session starts with included, and matching on that once landed a real file on
+    /// an unrelated blank tab, looking exactly as if the file had nothing in it.
+    source: Option<PathBuf>,
 }
 
 impl TabSlot {
     fn of(tab: Tab) -> TabSlot {
         let layer = tab.layer.min(tab.layers.len().saturating_sub(1));
-        TabSlot { name: tab.name, layers: tab.layers.into_iter().map(|doc| Parked { doc, ..Default::default() }).collect(), layer }
+        TabSlot { name: tab.name, layers: tab.layers.into_iter().map(|doc| Parked { doc, ..Default::default() }).collect(), layer, source: None }
+    }
+
+    /// A workspace's tabs, as the app keeps them — whether they are about to be all the
+    /// tabs there are (`:open`) or more beside the ones already here (the workbench).
+    fn all_of(ws: Workspace) -> Vec<TabSlot> {
+        let mut slots: Vec<TabSlot> = ws.tabs.into_iter().map(TabSlot::of).collect();
+        // An older file kept one grid switch for the whole workspace: honour it everywhere.
+        if !ws.grid {
+            for p in slots.iter_mut().flat_map(|t| &mut t.layers) {
+                p.doc.metadata.page.grid = false;
+            }
+        }
+        slots
     }
 
     /// The views of its diagrams, in order. Read off how many there are rather than off the
@@ -269,6 +328,18 @@ pub struct App {
     problems_at: std::cell::Cell<Option<Rect>>,
     sheet: Option<sheet::State>,
     layers: Option<layers::State>,
+    /// The model tree — the type groups a Foundry ontology export came in, each holding its
+    /// object types. Empty unless the workspace is one. It lives only as long as the import
+    /// that made it: opening or starting anything else drops it.
+    model_tree: Vec<crate::tree::ModelNode>,
+    /// The whole of a Foundry ontology export, resident but never drawn in full — the same
+    /// life as `model_tree`, and set beside it.
+    ontology: Option<crate::foundry_import::Index>,
+    /// The diagram on screen's own `Parked::ontology_ids`, live — parked and taken out with
+    /// the rest of what is kept per diagram.
+    ontology_ids: HashMap<ElementId, String>,
+    /// `:tree`, while it is up.
+    tree: Option<tree::State>,
     /// The property browser, on an ontology type's rows, while one is up.
     props: Option<props::State>,
     /// The colour picker, over the sheet, while one is up.
@@ -291,6 +362,38 @@ pub struct App {
     ctx: Option<ctxmenu::State>,
     /// Where the properties dialog was last drawn: a click outside it closes it.
     sheet_area: Option<Rect>,
+    /// The architecture workbench — a live folder of diagrams, docked on the left — while
+    /// its panel is up.
+    workbench: Option<workbench::State>,
+    /// The workbench this session is in, if any: set by `open_workbench`, and kept when the
+    /// panel closes. One session, one workbench — closing the panel only hides it, and a
+    /// bare `:workbench` or `W` comes straight back to this folder instead of asking.
+    workbench_root: Option<PathBuf>,
+    /// The panel as it was when it was last hidden — cursor, open folders, filter — so that
+    /// coming back is coming back to where you were, not to the top of the tree.
+    workbench_parked: Option<workbench::State>,
+    /// Where the workbench panel was last drawn: a page of it is as many rows as fit there.
+    workbench_area: Option<Rect>,
+    /// Every distinct element drawn in any diagram under the workbench's root, compiled when
+    /// it is opened and whenever the folder is read again ([`App::compile_registry`]). The
+    /// app's, not the panel's: the panel is hidden for most of a session — opening a diagram
+    /// from it hides it — and `e` on the diagram needs this all the while.
+    registry: Option<crate::registry::Registry>,
+    /// `g/` in the workbench: the search of what is drawn inside every diagram. It lies over
+    /// the panel rather than taking its place — esc comes back to the tree, not the diagram.
+    grep: Option<grep::State>,
+    /// `:import` with no path: the folder browser.
+    importdlg: Option<importdlg::State>,
+    /// `e` (expand), while its list is showing.
+    expandpick: Option<expandpick::State>,
+    /// What a Foundry import just read defines differently from what the registry already
+    /// knew — one conflict at a time, until they are answered.
+    conflictpick: Option<conflictpick::State>,
+    /// Every workbench opened before, most recent first: what the config file held when the
+    /// app started ([`App::remember_workbenches`]) and what this session has opened since.
+    /// Kept here rather than read from the file each time it is shown, so that raising the
+    /// start dialog or pressing `W` reads nothing from disk.
+    workbenches: Vec<PathBuf>,
     /// What the mouse is dragging, while the left button is down.
     drag: Option<Drag>,
     /// The shape the cursor was on when a click on the empty canvas took it off everything.
@@ -300,6 +403,10 @@ pub struct App {
     /// The shape the pointer is over — or was, and has not strayed far from. It wears an
     /// arrow on each side, to click for a connected shape or drag to another.
     hover: Option<ElementId>,
+    /// Where the pointer last was on the screen. What it is resting on in a dialog is not
+    /// kept: it is asked of the dialog's `drawn` at each draw ([`App::pointed`]), so a list
+    /// that scrolls under a still pointer tints the row that is under it now.
+    pointer: Option<(u16, u16)>,
     /// When and where the left button last went down, to notice a double click.
     last_click: Option<(std::time::Instant, u16, u16)>,
     /// Where the legend was last drawn, so a click can be measured against it; `None` when
@@ -382,6 +489,10 @@ impl App {
             problems_at: Default::default(),
             sheet: None,
             layers: None,
+            model_tree: Vec::new(),
+            ontology: None,
+            ontology_ids: HashMap::new(),
+            tree: None,
             props: None,
             colour: None,
             recent_colours: Vec::new(),
@@ -399,9 +510,20 @@ impl App {
             last_click: None,
             ctx: None,
             sheet_area: None,
+            workbench: None,
+            workbench_root: None,
+            workbench_parked: None,
+            workbench_area: None,
+            registry: None,
+            grep: None,
+            importdlg: None,
+            expandpick: None,
+            conflictpick: None,
+            workbenches: Vec::new(),
             drag: None,
             rested: None,
             hover: None,
+            pointer: None,
             legend_area: None,
             view_origin: (0, 1),
             add_at: None,
@@ -444,13 +566,13 @@ impl App {
 
     /// Replace everything with a workspace — what opening a file and `:new` both do.
     fn load_workspace(&mut self, ws: Workspace) {
-        self.tabs = ws.tabs.into_iter().map(TabSlot::of).collect();
-        // An older file kept one grid switch for the whole workspace: honour it everywhere.
-        if !ws.grid {
-            for p in self.tabs.iter_mut().flat_map(|t| &mut t.layers) {
-                p.doc.metadata.page.grid = false;
-            }
-        }
+        // A model tree is of the import that made it. The caller sets it — and the export it
+        // lists — again straight after, if this workspace is one.
+        self.model_tree = Vec::new();
+        self.ontology = None;
+        self.tree = None;
+        let current = ws.current;
+        self.tabs = TabSlot::all_of(ws);
         self.holding = None;
         self.visual = false;
         self.selection.clear();
@@ -458,7 +580,7 @@ impl App {
         self.trail.clear();
         // Park nothing: the app's fields are about to be filled from the slot we switch to.
         self.tab = usize::MAX;
-        self.switch_tab(ws.current.min(self.tabs.len() - 1));
+        self.switch_tab(current.min(self.tabs.len() - 1));
     }
 
     /// Put the diagram on screen away in its slot. Leaving a diagram drops whatever was half
@@ -474,6 +596,7 @@ impl App {
             slot.redo = std::mem::take(&mut self.redo);
             slot.back = std::mem::take(&mut self.back);
             slot.forward = std::mem::take(&mut self.forward);
+            slot.ontology_ids = std::mem::take(&mut self.ontology_ids);
         }
         self.holding = None;
         self.visual = false;
@@ -492,6 +615,7 @@ impl App {
         self.redo = std::mem::take(&mut slot.redo);
         self.back = std::mem::take(&mut slot.back);
         self.forward = std::mem::take(&mut slot.forward);
+        self.ontology_ids = std::mem::take(&mut slot.ontology_ids);
         self.ensure_cursor();
         self.follow_camera();
     }
@@ -664,13 +788,7 @@ impl App {
             KeyCode::Enter | KeyCode::Char(' ') => {
                 let (from, Some((to, name, says))) = (p.from, p.picked().map(|r| (r.to, r.name.clone(), r.says))) else { return };
                 self.checkpoint();
-                let now = self.doc.toggle_ref(from, to);
-                // A reference made is a name more inside the shape: it is given the room, in
-                // the same step, so that undo takes both back.
-                let grew = now && {
-                    let names: Vec<String> = self.referred().into_iter().filter(|r| r.from == from).map(|r| r.name.unwrap_or_else(|| "?".into())).collect();
-                    self.doc.make_room(from, &names)
-                };
+                let (now, grew) = self.toggle_reference(from, to);
                 let who = self.doc.element(from).map(|e| e.display()).unwrap_or_default();
                 // The list stays up — a service refers to several things — rebuilt, with
                 // the selection where it was.
@@ -691,6 +809,21 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Make `from`, a shape of the diagram on screen, refer to `to` — or stop it, if it
+    /// already does. Returns whether it now refers, and whether it grew to hold the name.
+    /// The one way a reference is made: `R`'s picker comes through here, and so does `e`
+    /// when what it adds is on the layer beneath. The caller has taken the checkpoint.
+    fn toggle_reference(&mut self, from: ElementId, to: Ref) -> (bool, bool) {
+        let now = self.doc.toggle_ref(from, to);
+        // A reference made is a name more inside the shape: it is given the room, in the
+        // same step, so that undo takes both back.
+        let grew = now && {
+            let names: Vec<String> = self.referred().into_iter().filter(|r| r.from == from).map(|r| r.name.unwrap_or_else(|| "?".into())).collect();
+            self.doc.make_room(from, &names)
+        };
+        (now, grew)
     }
 
     /// `0` on a line, ctrl+click on one: put it back where it puts itself. Everything that
@@ -906,6 +1039,479 @@ impl App {
         self.say(format!("closed {name}"), Tone::Note);
     }
 
+    /// A tab with nothing drawn on any of its layers and no file of its own — the tab the
+    /// app starts with, or one `:new` just made, before anything has touched it.
+    fn tab_is_blank(&self, idx: usize) -> bool {
+        let tab = &self.tabs[idx];
+        tab.source.is_none()
+            && tab.layers.iter().enumerate().all(|(j, p)| {
+                let doc = if idx == self.tab && j == tab.layer { &self.doc } else { &p.doc };
+                doc.elements.is_empty() && doc.relations.is_empty()
+            })
+    }
+
+    /// Take the tab at `idx` away without asking, if it is still blank and is not the one
+    /// on screen. Called right after something was opened into new tabs, with `idx` the tab
+    /// that was standing empty when that happened: there is somewhere better to be now, and
+    /// it need not linger. Never called for a tab made on purpose with `^t` or `:tabnew` —
+    /// there the emptiness is the point.
+    fn drop_if_still_blank(&mut self, idx: usize) {
+        if idx == self.tab || self.tabs.len() <= 1 || !self.tab_is_blank(idx) {
+            return;
+        }
+        // The trail names tabs by their place, and the places are about to shift.
+        self.trail.clear();
+        self.tabs.remove(idx);
+        if idx < self.tab {
+            self.tab -= 1;
+        }
+    }
+
+    // ─── what an import and the registry know, drawn a piece at a time ───────
+
+    /// Go to another layer of this tab, do something there, and come back: the view is
+    /// where it was, and what was done there is that layer's own — drawn by its own paths,
+    /// on its own undo. (Leaving a layer lets go of a line in hand and a pick, as turning to
+    /// another always does; nothing that comes through here has either.)
+    fn visiting<T>(&mut self, at: usize, f: impl FnOnce(&mut App) -> T) -> T {
+        let here = self.tabs[self.tab].layer;
+        self.switch_layer(at);
+        let out = f(self);
+        self.switch_layer(here);
+        out
+    }
+
+    /// Which of this tab's diagrams a thing of `kind` belongs on — `None` on a freeform tab,
+    /// which has no layers, and for a plain shape, which is on none.
+    fn layer_of_kind(&self, kind: ShapeKind) -> Option<usize> {
+        let view = View::of(kind.layer());
+        view.is_architecture().then(|| self.tabs[self.tab].views().iter().position(|v| *v == view)).flatten()
+    }
+
+    /// The element of the diagram on screen that is known as `raw`, if it is still there.
+    fn placed_as(&self, raw: &str) -> Option<ElementId> {
+        self.ontology_ids.iter().find(|(id, known)| known.as_str() == raw && self.doc.element(**id).is_some()).map(|(id, _)| *id)
+    }
+
+    /// What `raw` names — its kind, and what it is called — wherever it is known: in the
+    /// workbench's registry, if that is one of its tokens, and otherwise in the resident
+    /// export. An id the export only points at (a function's, a datasource's) is told apart
+    /// by how the edge to it crosses.
+    fn known_as(&self, raw: &str, via: Via) -> Option<(ShapeKind, String)> {
+        if let Some(entry) = self.registry.as_ref().and_then(|r| r.by_token(raw)) {
+            return Some((entry.key.kind, entry.name.clone()));
+        }
+        self.ontology.as_ref().map(|index| (index.kind_of(raw, via), index.display_name(raw)))
+    }
+
+    /// Draw what `raw` names on the diagram on screen — or find it, if it is drawn already —
+    /// and remember what it is known as. Where it goes is the caller's to say.
+    fn place_known(&mut self, raw: &str, via: Via) -> Option<ElementId> {
+        if let Some(existing) = self.placed_as(raw) {
+            return Some(existing);
+        }
+        let id = match (self.registry.as_ref().and_then(|r| r.by_token(raw)), &self.ontology) {
+            (Some(entry), _) => crate::registry::Registry::place(&mut self.doc, entry),
+            (None, Some(index)) => match index.place(&mut self.doc, raw) {
+                Some(id) => id,
+                None => crate::foundry_import::add_opaque(&mut self.doc, index.kind_of(raw, via), raw),
+            },
+            (None, None) => return None,
+        };
+        self.ontology_ids.insert(id, raw.to_string());
+        Some(id)
+    }
+
+    /// A tab opened around one element just drawn in it: named after it, the cursor on it,
+    /// and the tab that was standing blank — if one was — given way to it.
+    fn settle_fresh_tab(&mut self, id: ElementId, blank: Option<usize>) {
+        self.cursor = Some(id);
+        self.center_camera();
+        let name = self.doc.element(id).map(|e| e.display()).unwrap_or_default();
+        self.tabs[self.tab].name = name.clone();
+        if let Some(idx) = blank {
+            self.drop_if_still_blank(idx);
+        }
+        self.say(format!("{name} — e to expand what it connects to"), Tone::Good);
+    }
+
+    /// A resource picked in the tree: a fresh architecture tab, on the ontology layer —
+    /// where a Foundry export's object types and actions belong — holding just this one
+    /// element, ready to `e`xpand. Does nothing more than make the tab if the id is somehow
+    /// not in the export: the tree is only ever built from it, so that should not happen,
+    /// but a stale row is not worth a panic.
+    fn place_ontology_resource(&mut self, id: &str) {
+        let blank = self.tab_is_blank(self.tab).then_some(self.tab);
+        self.new_tab(View::Ontology);
+        self.checkpoint();
+        let Some(new_id) = self.ontology.as_ref().and_then(|index| index.place(&mut self.doc, id)) else { return };
+        self.ontology_ids.insert(new_id, id.to_string());
+        self.settle_fresh_tab(new_id, blank);
+    }
+
+    /// A link picked in the tree: the tree's shortcut for what picking `from`, then `e`,
+    /// then this same connection, would otherwise take three moves to do — one undo step,
+    /// since `place_ontology_resource`'s checkpoint already covers everything after it.
+    fn place_ontology_link(&mut self, from: &str, to: &str) {
+        self.place_ontology_resource(from);
+        let Some(source) = self.cursor else { return };
+        let Some(edge) = self.ontology.as_ref().and_then(|index| index.find_link(from, to)) else { return };
+        self.add_ontology_connection(source, &edge);
+    }
+
+    /// `enter` on an element in the workbench: a fresh tab holding just this one thing — an
+    /// architecture tab showing the layer it is on, or a freeform one for a plain shape,
+    /// which is on none — ready to `e` (expand) into whatever it is really connected to
+    /// anywhere in the workbench. `i` puts it in the tab already open instead.
+    fn open_registry_resource(&mut self, key: &crate::registry::Key) {
+        let Some(entry) = self.registry.as_ref().and_then(|r| r.entries.get(key)).cloned() else { return };
+        let blank = self.tab_is_blank(self.tab).then_some(self.tab);
+        self.new_tab(View::of(key.kind.layer()));
+        self.checkpoint();
+        let new_id = crate::registry::Registry::place(&mut self.doc, &entry);
+        self.ontology_ids.insert(new_id, key.token());
+        self.settle_fresh_tab(new_id, blank);
+    }
+
+    /// `i` on an element in the workbench: into the tab already open, beside what is being
+    /// drawn there, rather than a tab of its own. On an architecture tab that is the layer
+    /// the element is on, turned to first — a layer is its kinds, and an object type put on
+    /// the data layer because that was the one showing would be a stranger there. A plain
+    /// shape, and anything on a freeform tab, goes on the diagram that is showing.
+    fn place_registry_resource(&mut self, key: &crate::registry::Key) {
+        let Some(entry) = self.registry.as_ref().and_then(|r| r.entries.get(key)).cloned() else { return };
+        if let Some(at) = self.layer_of_kind(key.kind) {
+            self.switch_layer(at);
+        }
+        let (w, h) = key.kind.default_size();
+        let (x, y) = self.free_spot(w, h);
+        self.checkpoint();
+        let new_id = crate::registry::Registry::place(&mut self.doc, &entry);
+        if let Some(e) = self.doc.element_mut(new_id) {
+            (e.x, e.y) = (x, y);
+        }
+        self.ontology_ids.insert(new_id, key.token());
+        self.set_cursor(new_id);
+        self.follow_camera();
+        self.say(format!("{} — e to expand what it connects to", entry.name), Tone::Good);
+    }
+
+    /// `e` — expand: every real connection `source` has, in the export it came out of or in
+    /// the workbench's registry, that is not on this tab yet — each with the verb it is read
+    /// aloud by. Nothing if `source` came from neither, or has none left. The one list: the
+    /// command table's `can_expand` asks whether it is empty, and the picker shows it.
+    ///
+    /// A connection is a line to something on this layer, or a reference to (or from)
+    /// something on another. A line is "already here" when its far end is drawn on this
+    /// diagram; a reference, when it has been made — the far end being on its layer is not
+    /// enough, since two object types may rest on one storage. A reference's verb is the
+    /// ontology's (`refers`), read back from the far end when `source` is what is referred
+    /// to; one the rules refuse is not offered, having no verb to be offered by, and neither
+    /// is one on a freeform tab, which has no layer for the far end to go on.
+    fn expand_rows(&self, source: ElementId) -> Vec<expandpick::Row> {
+        let (Some(raw), Some(here)) = (self.ontology_ids.get(&source), self.doc.element(source)) else { return Vec::new() };
+        let mut placed: HashSet<&str> = self.ontology_ids.iter().filter(|(id, _)| self.doc.element(**id).is_some()).map(|(_, known)| known.as_str()).collect();
+        let tab = &self.tabs[self.tab];
+        let this_layer = self.doc.metadata.view.layer();
+        for parked in tab.layers.iter().enumerate().filter(|(at, _)| *at != tab.layer).map(|(_, p)| p) {
+            let Some(layer) = parked.doc.metadata.view.layer() else { continue };
+            for (id, known) in &parked.ontology_ids {
+                let Some(there) = parked.doc.element(*id) else { continue };
+                let referred_to = here.refs.contains(&Ref { layer, id: *id });
+                let refers_here = this_layer.is_some_and(|l| there.refs.contains(&Ref { layer: l, id: source }));
+                if referred_to || refers_here {
+                    placed.insert(known.as_str());
+                }
+            }
+        }
+        let edges: Vec<Edge> = match (self.registry.as_ref().filter(|r| r.by_token(raw).is_some()), &self.ontology) {
+            (Some(reg), _) => reg.connections(raw, &placed),
+            (None, Some(index)) => index.connections(raw, &placed).into_iter().cloned().collect(),
+            (None, None) => Vec::new(),
+        };
+        edges
+            .into_iter()
+            .filter_map(|edge| {
+                let outward = edge.from == *raw;
+                let (other_kind, other_label) = self.known_as(if outward { &edge.to } else { &edge.from }, edge.via)?;
+                let verb = match edge.via {
+                    Via::Line(kind) => kind.verb(),
+                    Via::Reference => {
+                        self.layer_of_kind(other_kind)?;
+                        match outward {
+                            true => crate::ontology::refers(here.kind, other_kind).ok()?,
+                            false => crate::ontology::read_back(crate::ontology::refers(other_kind, here.kind).ok()?)?,
+                        }
+                    }
+                };
+                Some(expandpick::Row { edge, verb, other_kind, other_label })
+            })
+            .collect()
+    }
+
+    /// The link a foreign-key row in the property browser backs, if any — `e` there expands
+    /// it, the same connection `e` on the diagram would offer for the object type it belongs
+    /// to. `None` for a row that is not a foreign key, or an element the export does not know.
+    fn props_fk_edge(&self) -> Option<Edge> {
+        let st = self.props.as_ref()?;
+        let raw = self.ontology_ids.get(&st.target)?;
+        let api_name = self.doc.element(st.target)?.properties.get(st.sel)?.api_name.as_deref()?;
+        self.ontology.as_ref()?.foreign_key_edge(raw, api_name)
+    }
+
+    /// Add one connection `source` has: a line, with its far end drawn here (or found, if
+    /// something else already drew it) in the direction the edge itself means and — for a
+    /// link type — with its cardinality and labels; or a reference, with its far end on the
+    /// layer it belongs on. The caller has taken the checkpoint, so this is one undo step
+    /// whether it is called once or, from "add all", many times. Returns the far end when it
+    /// is on this diagram, so a caller can move the cursor there (`e` in the property
+    /// browser does).
+    fn add_ontology_connection(&mut self, source: ElementId, edge: &Edge) -> Option<ElementId> {
+        let source_raw = self.ontology_ids.get(&source).cloned()?;
+        let outward = edge.from == source_raw;
+        let other_raw = if outward { &edge.to } else { &edge.from };
+        match edge.via {
+            Via::Line(kind) => {
+                let other = self.place_known(other_raw, edge.via)?;
+                let (from, to) = if outward { (source, other) } else { (other, source) };
+                let Ok(rel) = self.doc.connect(kind, from, to) else { return Some(other) };
+                if kind == RelationKind::LinkType {
+                    crate::foundry_import::apply_link_notation(&mut self.doc, rel, edge);
+                }
+                self.place_expanded(source, other, edge.prefers_vertical());
+                Some(other)
+            }
+            Via::Reference => {
+                self.add_ontology_reference(source, other_raw, outward);
+                None
+            }
+        }
+    }
+
+    /// The reference half of `add_ontology_connection`. Nothing is drawn between the two:
+    /// what an object type has to do with the storage that embodies it is a reference, on
+    /// the object type, and the storage is on the layer beneath. So the far end is put on
+    /// its own layer — visited for it, the view left where it is — as that layer's own undo
+    /// step, and the reference is made by the path `R` makes one by, on whichever of the two
+    /// it is that refers.
+    fn add_ontology_reference(&mut self, source: ElementId, other_raw: &str, outward: bool) {
+        let Some((other_kind, other_name)) = self.known_as(other_raw, Via::Reference) else { return };
+        let (Some(at), Some(here)) = (self.layer_of_kind(other_kind), self.doc.metadata.view.layer()) else { return };
+        let Some((kind, who)) = self.doc.element(source).map(|e| (e.kind, e.display())) else { return };
+        let (w, h) = other_kind.default_size();
+        let other = self.visiting(at, |app| {
+            app.checkpoint();
+            let id = match app.placed_as(other_raw) {
+                Some(id) => id,
+                None => {
+                    let (x, y) = app.free_spot(w, h);
+                    let id = app.place_known(other_raw, Via::Reference)?;
+                    if let Some(e) = app.doc.element_mut(id) {
+                        (e.x, e.y) = (x, y);
+                    }
+                    id
+                }
+            };
+            // When it is the far end that refers, the reference is its, made where it is.
+            let back = Ref { layer: here, id: source };
+            if !outward && !app.doc.element(id).is_some_and(|e| e.refs.contains(&back)) {
+                app.toggle_reference(id, back);
+            }
+            Some(id)
+        });
+        let Some(other) = other else { return };
+        let to = Ref { layer: other_kind.layer(), id: other };
+        if outward && !self.doc.element(source).is_some_and(|e| e.refs.contains(&to)) {
+            self.toggle_reference(source, to);
+        }
+        // Said, because nothing appears on this layer but, at most, a name under the shape.
+        let on = format!("{other_name} is on the {} layer", other_kind.layer().name());
+        let (referrer, referred, says) = match outward {
+            true => (who, other_name, crate::ontology::refers(kind, other_kind)),
+            false => (other_name, who, crate::ontology::refers(other_kind, kind)),
+        };
+        if let Ok(verb) = says {
+            self.say(format!("{referrer} {verb} {referred} — a reference, not a line: {on}"), Tone::Good);
+        }
+    }
+
+    /// Where a freshly expanded neighbour lands. Side by side by default — a column to the
+    /// right of the element being expanded, stacked downward if more than one lands there.
+    /// But a line drawn straight across to it carries this edge's own label, and a label too
+    /// long for that gutter (`Edge::prefers_vertical`) bleeds into the boxes on either side of
+    /// it, or — once elements stop lining up — smears across a diagonal. So a long label gets
+    /// a straight line under the element instead, where it has the room a sentence needs.
+    /// Neither is a general layout, just enough that expanding one element's neighbourhood
+    /// never has to fight the rest of the diagram for space.
+    fn place_expanded(&mut self, source: ElementId, new_el: ElementId, vertical: bool) {
+        let Some(src) = self.doc.element(source) else { return };
+        let (sx, sy, sw, sh) = (src.x, src.y, src.w, src.h);
+        let others = || self.ontology_ids.keys().filter_map(|&id| self.doc.element(id)).filter(|e| e.id != new_el);
+        let (x, y) = if vertical {
+            let below: f64 = others().filter(|e| e.x < sx + sw && e.x + e.w > sx).map(|e| e.y + e.h + layout::GUT_Y).fold(sy + sh + layout::GUT_Y, f64::max);
+            (sx, below)
+        } else {
+            let below: f64 = others().filter(|e| e.x >= sx + sw).map(|e| e.y + e.h + layout::GUT_Y).fold(sy, f64::max);
+            (sx + sw + layout::GUT_X, below)
+        };
+        if let Some(e) = self.doc.element_mut(new_el) {
+            e.x = x;
+            e.y = y;
+        }
+    }
+
+    /// `e`: open the list of what the cursor's element really connects to. The command
+    /// table (`Where::can_expand`) already refused the key if there is nothing to show, so
+    /// this is never opened empty.
+    fn open_expand(&mut self) {
+        let Some(source) = self.cursor else { return };
+        self.expandpick = Some(expandpick::State::new(self.expand_rows(source)));
+    }
+
+    /// What the expand picker decided, carried out — whether a key decided it or a click.
+    /// One undo step on this diagram, however many were added; none at all if everything
+    /// added went on other layers, which keep their own.
+    fn expand_decided(&mut self, outcome: expandpick::Outcome) {
+        let Some(st) = &self.expandpick else { return };
+        let edges: Vec<Edge> = match outcome {
+            expandpick::Outcome::Nothing => return,
+            expandpick::Outcome::Cancel => Vec::new(),
+            expandpick::Outcome::One(i) => st.rows.get(i).map(|r| r.edge.clone()).into_iter().collect(),
+            expandpick::Outcome::All => st.rows.iter().map(|r| r.edge.clone()).collect(),
+        };
+        self.expandpick = None;
+        let Some(source) = self.cursor.filter(|_| !edges.is_empty()) else { return };
+        self.checkpoint();
+        for edge in &edges {
+            self.add_ontology_connection(source, edge);
+        }
+        if self.undo.last() == Some(&self.doc) {
+            self.undo.pop();
+        }
+        self.follow_camera();
+    }
+
+    /// The conflict resolver's keys: one conflict answered, or all that are left.
+    fn conflict_key(&mut self, k: KeyEvent) {
+        let Some(st) = &mut self.conflictpick else { return };
+        let take: Vec<crate::registry::Conflict> = match st.key(k) {
+            conflictpick::Outcome::Nothing => return,
+            conflictpick::Outcome::Resolve { take_incoming } => {
+                let one = st.current().filter(|_| take_incoming).cloned();
+                st.advance();
+                one.into_iter().collect()
+            }
+            conflictpick::Outcome::ResolveAll { take_incoming } => {
+                let rest = if take_incoming { st.conflicts[st.i.min(st.conflicts.len())..].to_vec() } else { Vec::new() };
+                st.i = st.conflicts.len();
+                rest
+            }
+            // Stopped early: whatever is left is kept as the workbench had it.
+            conflictpick::Outcome::Done => {
+                self.conflictpick = None;
+                return;
+            }
+        };
+        let done = st.current().is_none();
+        if let Some(reg) = &mut self.registry {
+            for c in take {
+                reg.apply_incoming(&c.key, c.incoming);
+            }
+        }
+        if done {
+            self.conflictpick = None;
+            self.say("conflicts resolved", Tone::Note);
+        }
+    }
+
+    /// What the import browser decided, carried out — whether a key decided it or a click.
+    fn import_decided(&mut self, outcome: importdlg::Outcome) {
+        match outcome {
+            importdlg::Outcome::Nothing => {}
+            importdlg::Outcome::Cancel => self.importdlg = None,
+            importdlg::Outcome::Import(path) => {
+                self.importdlg = None;
+                if self.dirty() {
+                    self.confirm = Some(Confirm::Discard(Pending::Import(path)));
+                } else if let Err(e) = self.import_path(path) {
+                    self.say(e, Tone::Bad);
+                }
+            }
+        }
+    }
+
+    /// The model tree's keys — arrows move and fold, like the add palette, so every letter
+    /// can go to the search instead.
+    fn tree_key(&mut self, k: KeyEvent) {
+        let Some(st) = &mut self.tree else { return };
+        match k.code {
+            KeyCode::Esc => self.tree = None,
+            KeyCode::Char(':') => {
+                self.tree = None;
+                self.cmdline = Some(cmdline::State::new(':'));
+            }
+            KeyCode::Down => st.move_by(1, &tree::rows(&self.model_tree, &st.filter)),
+            KeyCode::Up => st.move_by(-1, &tree::rows(&self.model_tree, &st.filter)),
+            KeyCode::Backspace => st.retype(|f| {
+                f.pop();
+            }),
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => st.retype(|f| f.push(c)),
+            KeyCode::Right => {
+                let rows = tree::rows(&self.model_tree, &st.filter);
+                if let Some(path) = rows.get(st.sel).map(|r| r.path.clone()) {
+                    tree::expand(&mut self.model_tree, &path);
+                }
+            }
+            KeyCode::Left => {
+                let rows = tree::rows(&self.model_tree, &st.filter);
+                if let Some(path) = rows.get(st.sel).map(|r| r.path.clone()) {
+                    tree::collapse(&mut self.model_tree, &path);
+                }
+            }
+            KeyCode::Enter => {
+                let rows = tree::rows(&self.model_tree, &st.filter);
+                let Some(row) = rows.get(st.sel).cloned() else { return };
+                match row.kind {
+                    tree::RowKind::Folder { .. } => tree::toggle(&mut self.model_tree, &row.path),
+                    tree::RowKind::Resource { id, .. } => {
+                        self.tree = None;
+                        self.place_ontology_resource(&id);
+                    }
+                    tree::RowKind::Link { from, to } => {
+                        self.tree = None;
+                        self.place_ontology_link(&from, &to);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The content search's keys — a query and a flat list of hits; `enter` on one opens
+    /// that file and drops both the search and the workbench under it, as `enter` on a
+    /// diagram's row in the workbench does: go and look at it.
+    fn grep_key(&mut self, k: KeyEvent) {
+        let Some(st) = &mut self.grep else { return };
+        let hits = self.registry.as_ref().map(|r| grep::results(&st.query, r)).unwrap_or_default();
+        match k.code {
+            KeyCode::Esc => self.grep = None,
+            KeyCode::Backspace => st.retype(|q| {
+                q.pop();
+            }),
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => st.retype(|q| q.push(c)),
+            KeyCode::Up => st.move_by(-1, hits.len()),
+            KeyCode::Down => st.move_by(1, hits.len()),
+            KeyCode::Enter => {
+                if let Some(hit) = hits.into_iter().nth(st.sel) {
+                    self.grep = None;
+                    self.close_workbench();
+                    self.workbench_open_diagram(hit.path);
+                }
+            }
+            _ => {}
+        }
+    }
+
     // ─── the document ───────────────────────────────────────────────────────
 
     /// Open a file, replacing whatever is here. The caller has already decided that is fine.
@@ -914,10 +1520,73 @@ impl App {
         self.load_workspace(ws);
         self.saved = self.serialized();
         self.path = Some(path.clone());
+        let (said, tone) = Self::opened(&path, converted);
+        self.say(said, tone);
+        Ok(())
+    }
+
+    /// What to say of a file just opened, given how many of its shapes and lines were drawn
+    /// in the vocabulary from before the five layers and have been made plain.
+    fn opened(path: &Path, converted: usize) -> (String, Tone) {
         match converted {
-            0 => self.say(format!("opened {}", path.display()), Tone::Good),
+            0 => (format!("opened {}", path.display()), Tone::Good),
             // Said once, at the moment it happened: the file on disk is untouched until :w.
-            n => self.say(format!("opened {} — drawn before the five layers: {n} shapes and lines are now plain ones, the picture kept; :help layers", path.display()), Tone::Note),
+            n => (format!("opened {} — drawn before the five layers: {n} shapes and lines are now plain ones, the picture kept; :help layers", path.display()), Tone::Note),
+        }
+    }
+
+    /// `:import`: a file in someone else's format — a draw.io file, read into a workspace
+    /// of one tab named after it, or a Foundry ontology export, which is kept and not drawn
+    /// ([`App::import_ontology`]). Which format is told by what the file holds, not by what
+    /// it is called. The workspace has no path of its own — the file imported is not ours to
+    /// write back to — so the first `:w` asks where.
+    pub fn import_path(&mut self, path: PathBuf) -> Result<(), String> {
+        let prefix = sniff_prefix(&path)?;
+        if sniff_is_foundry_ontology(&prefix) {
+            return self.import_ontology(path);
+        }
+        if !prefix.contains("<mxfile") {
+            return Err(format!("{}: not a draw.io file or a Foundry ontology export — :import reads those; :open reads this app's own", path.display()));
+        }
+        let crate::drawio_import::Imported { doc, loose } = crate::drawio_import::import(&path).map_err(|e| e.to_string())?;
+        persistence::validate(&doc).map_err(|why| format!("{}: {why}", path.display()))?;
+        let (shapes, lines) = (doc.elements.len(), doc.relations.len());
+        let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "diagram 1".into());
+        self.load_workspace(Workspace::single(name, doc));
+        self.saved = self.serialized();
+        self.path = None;
+        let came = format!("imported {} — {shapes} shapes, {lines} lines", path.display());
+        match loose {
+            0 => self.say(came, Tone::Good),
+            n => self.say(format!("{came}; {n} with a loose end left out"), Tone::Note),
+        }
+        Ok(())
+    }
+
+    /// A Foundry ontology export. Everything a real one holds is a tangle if drawn at once,
+    /// so nothing is: the workspace starts empty, the export is kept resident, and the tree
+    /// opens on its own — there is nothing else to do yet but pick the first resource to
+    /// grow a diagram from.
+    ///
+    /// It is the one import refused without a workbench: what it defines goes into the
+    /// workbench's registry at once (`Registry::absorb`), and with no workbench there is no
+    /// registry for it to go into. What the registry already knew differently is asked
+    /// about, a conflict at a time.
+    fn import_ontology(&mut self, path: PathBuf) -> Result<(), String> {
+        if self.registry.is_none() {
+            return Err("a Foundry ontology import registers into the workbench's elements — :workbench <dir> first, then :import that export again".into());
+        }
+        let index = crate::foundry_import::import(&path).map_err(|e| e.to_string())?;
+        self.load_workspace(Workspace::new());
+        self.model_tree = index.tree();
+        self.saved = self.serialized();
+        self.path = None;
+        self.say(format!("imported {} — nothing is drawn yet: pick a resource to start from", path.display()), Tone::Good);
+        self.tree = Some(tree::State::new());
+        let conflicts = self.registry.as_mut().map(|reg| reg.absorb(&index)).unwrap_or_default();
+        self.ontology = Some(index);
+        if !conflicts.is_empty() {
+            self.conflictpick = Some(conflictpick::State::new(conflicts));
         }
         Ok(())
     }
@@ -1196,6 +1865,7 @@ impl App {
             rerouted: self.focused_relation().and_then(|id| self.doc.relation(id)).is_some_and(|r| !r.bends.is_empty() || r.from_port.is_some() || r.to_port.is_some() || r.elbow.is_some()),
             plain_keys: !self.enhanced_keys,
             in_group: self.cursor.is_some_and(|id| self.parent_group(id).is_some()),
+            can_expand: self.cursor.is_some_and(|id| !self.expand_rows(id).is_empty()),
             held: self.reshape.is_some_and(|r| r.held),
             patched: self.reshape.zip(self.cursor).is_some_and(|(r, id)| !self.doc.at_port(id, r.handle).is_empty()),
             moving_end: self.reshape.is_some_and(|r| r.moving.is_some()),
@@ -2244,6 +2914,533 @@ impl App {
                     self.say(e, Tone::Bad);
                 }
             }
+            start::Outcome::Workbench(path) => {
+                self.start = None;
+                self.open_workbench(path);
+            }
+        }
+    }
+
+    // ─── the workbench ──────────────────────────────────────────────────────
+
+    /// The workbenches the config file remembers, handed over once at start. `main` reads
+    /// the file anyway, for the theme; the app keeps the list from there on.
+    pub fn remember_workbenches(&mut self, remembered: Vec<String>) {
+        self.workbenches = remembered.into_iter().map(PathBuf::from).collect();
+    }
+
+    /// `:workbench <path>` — make the folder if it is not there yet (a team's brand-new
+    /// folder is the ordinary case, not an error), remember it as just opened, and raise
+    /// the panel on it.
+    fn open_workbench(&mut self, path: PathBuf) {
+        if path.is_file() {
+            self.say(format!("{} is a file — :workbench wants a folder; :open it instead, or :workbench the folder it is in", path.display()), Tone::Bad);
+            return;
+        }
+        if let Err(e) = std::fs::create_dir_all(&path) {
+            self.say(format!("{}: {e}", path.display()), Tone::Bad);
+            return;
+        }
+        // Made absolute, now that it is sure to exist: `:workbench .` would otherwise be
+        // remembered as ".", which is a different folder every time the app is started
+        // somewhere else.
+        let path = path.canonicalize().unwrap_or(path);
+        // Only a workbench other than the one this session is already in restores what was
+        // left open. Coming back to the same one — `W`, a bare `:workbench` — must not: every
+        // toggle would put the tab that was in front at the last quit back in front, over
+        // whichever one had been turned to since.
+        let switching = self.workbench_root.as_deref() != Some(path.as_path());
+        // The same workbench again takes the panel up as it was hidden — cursor, folds and
+        // filter — and reads the folder again for what changed on disk meanwhile.
+        self.workbench = Some(match self.workbench_parked.take() {
+            Some(mut st) if !switching && st.root.as_deref() == Some(path.as_path()) => {
+                st.rescan();
+                st
+            }
+            _ => workbench::State::opened(path.clone()),
+        });
+        self.workbench_root = Some(path.clone());
+        // What is drawn under the root, compiled with the folder's listing: both are what is
+        // on disk now, and the cursor is kept on a row of the two together.
+        self.compile_registry();
+        if let Some(st) = &mut self.workbench {
+            st.keep_in_range(self.registry.as_ref());
+        }
+        let unremembered = match crate::config::touch_workbench(&path) {
+            Ok(now) => {
+                self.workbenches = now.into_iter().map(PathBuf::from).collect();
+                String::new()
+            }
+            Err(e) => format!(" — not remembered: {e}"),
+        };
+        if switching {
+            self.restore_workbench_session(&path, &unremembered);
+        } else if unremembered.is_empty() {
+            self.say(format!("workbench: {}", path.display()), Tone::Good);
+        } else {
+            self.say(format!("workbench: {}{unremembered}", path.display()), Tone::Note);
+        }
+    }
+
+    /// Open again whichever of this workbench's diagrams were still open the last time the
+    /// app quit. The one place that happens, and only ever from `open_workbench` choosing a
+    /// workbench the session was not in — typing `:workbench <path>`, picking one off the
+    /// start dialog — never by itself. The status line says what came back.
+    fn restore_workbench_session(&mut self, path: &Path, unremembered: &str) {
+        let session = crate::config::workbench_session(path).unwrap_or_default();
+        // Coming back to where the last session left off is not work done in this one: if
+        // there was nothing unsaved before, there is nothing unsaved after — the tab it
+        // lands on included, which is otherwise a difference from what any file holds.
+        let clean = !self.dirty();
+        for p in &session.tabs {
+            self.workbench_open_diagram(PathBuf::from(p));
+        }
+        // What is open now, not what was asked for: a file deleted since does not come back,
+        // and saying it had would be saying something untrue.
+        let open = |p: &str| self.tabs.iter().any(|t| t.source.as_deref() == Some(Path::new(p)));
+        let n = session.tabs.iter().filter(|p| open(p)).count();
+        if n == 0 {
+            let gone = if session.tabs.is_empty() { "" } else { " — what was open last time is no longer there" };
+            self.say(format!("workbench: {}{gone}{unremembered}", path.display()), Tone::Good);
+            return;
+        }
+        if let Some(i) = session.current.as_deref().and_then(|cur| self.tabs.iter().position(|t| t.source.as_deref() == Some(Path::new(cur)))) {
+            self.switch_tab(i);
+        }
+        // Landing on the diagrams, the panel closed, is what picking one row does — here
+        // there may be several to land among.
+        self.close_workbench();
+        if clean {
+            self.saved = self.serialized();
+        }
+        self.say(format!("workbench: {} — restored {n} diagram{}{unremembered}", path.display(), if n == 1 { "" } else { "s" }), Tone::Good);
+    }
+
+    /// Hide the panel. Every way out of it — `esc`, `q`, `W`, opening a diagram, dropping
+    /// into `:` — comes through here rather than setting it to `None`, so that the cursor,
+    /// the folds and the filter are where they were the next time it is raised.
+    fn close_workbench(&mut self) {
+        self.workbench_parked = self.workbench.take();
+    }
+
+    /// `W` and a bare `:workbench`: hide the panel if it is up (the session stays in its
+    /// workbench, so the next one comes straight back); raise it on the session's workbench
+    /// if it has one; and the first time in a session, offer every folder opened before,
+    /// most recent first.
+    fn toggle_workbench(&mut self) {
+        if self.workbench.is_some() {
+            self.close_workbench();
+        } else if let Some(root) = self.workbench_root.clone() {
+            self.open_workbench(root);
+        } else if self.workbenches.is_empty() {
+            self.say("usage: :workbench <path> — no workbench opened before to pick from", Tone::Bad);
+        } else {
+            // A list of them hidden earlier keeps its cursor; the list itself is put to it
+            // again, in case one has been opened since.
+            let recents = self.workbenches.clone();
+            self.workbench = Some(match self.workbench_parked.take() {
+                Some(mut st) if st.root.is_none() => {
+                    st.recents = recents;
+                    st.keep_in_range(None);
+                    st
+                }
+                _ => workbench::State::recents(recents),
+            });
+        }
+    }
+
+    /// Called once, as the app quits: the workbench this session was in remembers which of
+    /// its diagrams were open, and which was in front, for `restore_workbench_session` the
+    /// next time it is opened. Nothing to do with no workbench this session. Quitting with
+    /// none of its diagrams open overwrites what an earlier quit remembered — nothing open
+    /// is what there was.
+    pub fn persist_workbench_session(&self) {
+        let Some(root) = &self.workbench_root else { return };
+        // Only what is under this workbench: a tab from another one, opened earlier in the
+        // session, is not this one's to bring back.
+        let of_this = |t: &TabSlot| t.source.as_ref().filter(|p| p.starts_with(root)).map(|p| p.to_string_lossy().to_string());
+        let mut tabs: Vec<String> = Vec::new();
+        for s in self.tabs.iter().filter_map(of_this) {
+            if !tabs.contains(&s) {
+                tabs.push(s);
+            }
+        }
+        let current = of_this(&self.tabs[self.tab]);
+        // Quitting does not wait on this, and has nowhere left to say it failed.
+        let _ = crate::config::save_workbench_session(root, tabs, current);
+    }
+
+    /// Read the workbench's folder again — after every create, rename, move or delete, and
+    /// after a save into it. This is the one place that knows the disk has changed: the
+    /// panel's listing is read again, if the panel is up (hidden, it reads when it comes
+    /// back), and the registry is compiled again either way — `e` on the diagram reads it
+    /// with the panel hidden, and an element just deleted from the last diagram that drew it
+    /// has to stop being offered at once, not the next time the panel happens to be raised.
+    fn rescan_workbench(&mut self) {
+        if let Some(st) = &mut self.workbench {
+            st.rescan();
+        }
+        self.compile_registry();
+        if let Some(st) = &mut self.workbench {
+            st.keep_in_range(self.registry.as_ref());
+        }
+    }
+
+    /// The registry, compiled from what is on disk under the workbench's root. What a
+    /// resident ontology export defines and nothing draws yet is put back after: it was
+    /// registered when the export was read, and reading the folder again — a diagram made,
+    /// a file saved — is no reason for it to drop out of the elements while `:tree` still
+    /// offers it. (A conflict answered "take the import's" is in memory only, and is not
+    /// kept across this: the disk is what the registry is compiled from.)
+    fn compile_registry(&mut self) {
+        let Some(root) = &self.workbench_root else { return };
+        let mut registry = crate::registry::build(root);
+        if let Some(index) = &self.ontology {
+            registry.absorb(index);
+        }
+        self.registry = Some(registry);
+    }
+
+    /// A diagram's row picked in the workbench: every tab of that file, added — not only
+    /// the one that was showing when it was saved — since a row is one file, and a file may
+    /// hold a whole family of diagrams. Nothing here is replaced, so unlike `:open` this
+    /// never has to ask about unsaved work.
+    fn workbench_open_diagram(&mut self, path: PathBuf) {
+        // Whether there was unsaved work before: what is added below is what is on disk,
+        // so a session that was clean is still clean after — and one that was not, is not.
+        let clean = !self.dirty();
+        // Noted before anything changes: if the tab on screen is still blank (the one the
+        // app started with, most often), the diagram opened takes its place rather than
+        // piling up beside a tab nobody was going to use.
+        let blank = self.tab_is_blank(self.tab).then_some(self.tab);
+        if let Some(i) = self.tabs.iter().position(|t| t.source.as_deref() == Some(path.as_path())) {
+            self.switch_tab(i);
+            self.say(format!("{} — already open", path.display()), Tone::Note);
+        } else {
+            let (ws, converted) = match persistence::load_noting(&path) {
+                Ok(read) => read,
+                Err(e) => return self.say(e.to_string(), Tone::Bad),
+            };
+            // A file of one tab is named after the file, whatever name it carries inside:
+            // `new_diagram` writes that name anyway, and a file made elsewhere might not.
+            let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string());
+            let single = ws.tabs.len() == 1;
+            // On the tab that was showing when the file was saved, as `:open` lands — not
+            // the first of them, which for a file saved from its third tab might be an
+            // empty one, and look as if the file had nothing in it.
+            let land_on = self.tabs.len() + ws.current.min(ws.tabs.len().saturating_sub(1));
+            for slot in TabSlot::all_of(ws) {
+                let name = if single { stem.clone() } else { slot.name };
+                self.tabs.push(TabSlot { name, source: Some(path.clone()), ..slot });
+            }
+            self.switch_tab(land_on);
+            let (said, tone) = Self::opened(&path, converted);
+            self.say(said, tone);
+        }
+        if let Some(idx) = blank {
+            self.drop_if_still_blank(idx);
+        }
+        if clean {
+            self.saved = self.serialized();
+        }
+    }
+
+    /// `d`, answered yes: a real `rm`, and the panel reads the folder again.
+    fn workbench_delete(&mut self, entry: crate::workbench::Entry) {
+        let name = entry.name.clone();
+        if let Err(e) = crate::workbench::delete(&entry) {
+            self.say(format!("{name}: {e}"), Tone::Bad);
+            return;
+        }
+        self.rescan_workbench();
+        if let Some(st) = &mut self.workbench
+            && st.grabbed.as_ref().is_some_and(|g| g.path == entry.path)
+        {
+            st.grabbed = None;
+        }
+        self.say(format!("{name} deleted"), Tone::Note);
+    }
+
+    /// `n`, `N` or `r`, typed and entered: make a diagram or a folder in `dir`, or rename
+    /// `selected` — whichever `what` says.
+    fn workbench_commit_name(&mut self, what: workbench::Typing, text: String, dir: Option<PathBuf>, selected: Option<crate::workbench::Entry>) {
+        let made = match (what, dir, selected) {
+            (workbench::Typing::NewDiagram, Some(d), _) => crate::workbench::new_diagram(&d, &text),
+            (workbench::Typing::NewFolder, Some(d), _) => crate::workbench::new_folder(&d, &text),
+            (workbench::Typing::Rename, _, Some(entry)) => crate::workbench::rename(&entry, &text),
+            (workbench::Typing::Rename, ..) => return self.say("nothing selected", Tone::Bad),
+            _ => return self.say("no folder to add it to", Tone::Bad),
+        };
+        let path = match made {
+            Ok(path) => path,
+            Err(e) => return self.say(e.to_string(), Tone::Bad),
+        };
+        self.rescan_workbench();
+        match what {
+            // A new diagram is opened at once, not left for a second enter on its row:
+            // making one from here and having it in front, ready to draw on, is the point
+            // of making it from here.
+            workbench::Typing::NewDiagram => {
+                self.close_workbench();
+                self.workbench_open_diagram(path);
+            }
+            workbench::Typing::NewFolder => self.say(format!("{text} added"), Tone::Good),
+            workbench::Typing::Rename => self.say(format!("renamed to {text}"), Tone::Good),
+        }
+    }
+
+    /// `p`: put whatever `m` grabbed into the folder under the cursor.
+    fn workbench_put(&mut self) {
+        let Some(st) = &mut self.workbench else { return };
+        let Some(grabbed) = st.grabbed.clone() else {
+            self.say("nothing grabbed — m on a row first", Tone::Bad);
+            return;
+        };
+        let dest = match st.selected(self.registry.as_ref()) {
+            Some(row) if matches!(row.kind, workbench::RowKind::Folder { .. }) => row.path,
+            _ => {
+                self.say("p lands on a folder", Tone::Bad);
+                return;
+            }
+        };
+        if dest.starts_with(&grabbed.path) {
+            self.say("a folder cannot be moved into itself", Tone::Bad);
+            return;
+        }
+        match crate::workbench::move_to(&grabbed, &dest) {
+            Ok(_) => {
+                st.grabbed = None;
+                st.expand(&dest);
+                // A file moved is the same diagrams at another path: the registry names
+                // the files an element is drawn in, so it is compiled again with the list.
+                self.rescan_workbench();
+                self.say(format!("{} moved", grabbed.name), Tone::Good);
+            }
+            Err(e) => self.say(format!("{}: {e}", grabbed.name), Tone::Bad),
+        }
+    }
+
+    /// The workbench panel's keys — picking a folder opened before when none is chosen yet,
+    /// typing a name or a search, or walking the tree and acting on it.
+    fn workbench_key(&mut self, k: KeyEvent) {
+        let Some(st) = &mut self.workbench else { return };
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let page = self.workbench_area.map_or(1, |a| st.page_size(a)).max(1) as isize;
+
+        if st.root.is_none() {
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('W') => self.close_workbench(),
+                KeyCode::Char('j') | KeyCode::Down => st.move_by(1, None),
+                KeyCode::Char('k') | KeyCode::Up => st.move_by(-1, None),
+                KeyCode::Char('d') if ctrl => st.page_by(page, None),
+                KeyCode::Char('u') if ctrl => st.page_by(-page, None),
+                KeyCode::Enter => {
+                    if let Some(path) = st.recents.get(st.sel).cloned() {
+                        self.open_workbench(path);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Read before `st.editing` is borrowed below.
+        let registry = self.registry.as_ref();
+        let dir = st.current_dir(registry);
+        let sel = st.selected(registry);
+
+        if let Some((what, buf)) = &mut st.editing {
+            match k.code {
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char(c) if !ctrl => buf.push(c),
+                KeyCode::Esc => st.editing = None,
+                KeyCode::Enter => {
+                    let what = *what;
+                    let text = buf.trim().to_string();
+                    st.editing = None;
+                    if text.is_empty() {
+                        self.say("needs a name", Tone::Bad);
+                        return;
+                    }
+                    self.workbench_commit_name(what, text, dir, sel.and_then(|row| row.entry()));
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if st.filtering {
+            match k.code {
+                KeyCode::Backspace => st.retype(|f| {
+                    f.pop();
+                }),
+                KeyCode::Char(c) if !ctrl => st.retype(|f| f.push(c)),
+                KeyCode::Esc => {
+                    st.filtering = false;
+                    st.retype(String::clear);
+                }
+                KeyCode::Enter => st.filtering = false,
+                _ => {}
+            }
+            return;
+        }
+
+        // A bare `g` arms the chord, and the very next key spends it whatever it is: `/`
+        // opens the search of what is drawn, and anything else just drops it — as the
+        // diagram's own prefixes do with a key that names nothing.
+        if st.pending_g {
+            st.pending_g = false;
+            if k.code == KeyCode::Char('/') {
+                self.grep = Some(grep::State::new());
+            }
+            return;
+        }
+
+        // What is on disk under the cursor, if it is a file or a folder: an element is read
+        // out of the diagrams that draw it, and is nothing to rename, move or delete.
+        let on_disk = sel.as_ref().and_then(|row| row.entry());
+        let among_elements = sel.is_some() && on_disk.is_none();
+        const NOT_A_FILE: &str = "an element is read out of the diagrams that draw it, not kept as a file — enter opens it in a tab of its own, i puts it in this one, g/ finds the diagrams it is in";
+        match k.code {
+            // Esc backs off one step at a time: a row in hand is let go, then a search left
+            // narrowing the tree is cleared, and only then does it mean "leave".
+            KeyCode::Esc if st.grabbed.is_some() => st.grabbed = None,
+            KeyCode::Esc if !st.filter.is_empty() => st.retype(String::clear),
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('W') => self.close_workbench(),
+            KeyCode::Char('/') => st.filtering = true,
+            KeyCode::Char('g') => st.pending_g = true,
+            KeyCode::Char(':') => {
+                self.close_workbench();
+                self.cmdline = Some(cmdline::State::new(':'));
+            }
+            KeyCode::Char('j') | KeyCode::Down => st.move_by(1, registry),
+            KeyCode::Char('k') | KeyCode::Up => st.move_by(-1, registry),
+            KeyCode::Char('d') if ctrl => st.page_by(page, registry),
+            KeyCode::Char('u') if ctrl => st.page_by(-page, registry),
+            KeyCode::Enter => self.workbench_enter(sel),
+            KeyCode::Char('i') => match sel.map(|row| row.kind) {
+                Some(workbench::RowKind::Element { key, .. }) => {
+                    self.place_registry_resource(&key);
+                    self.close_workbench();
+                }
+                _ => self.say("i puts an element in the diagram already open — stand on one under elements, below the files", Tone::Bad),
+            },
+            KeyCode::Right => match sel.map(|row| (row.kind, row.path)) {
+                Some((workbench::RowKind::Folder { expanded: false }, path)) => st.expand(&path),
+                Some((workbench::RowKind::Group { id, expanded: false }, _)) => st.expand_group(id),
+                _ => {}
+            },
+            KeyCode::Left => match sel.map(|row| (row.kind, row.path)) {
+                Some((workbench::RowKind::Folder { expanded: true }, path)) => st.toggle_expanded(&path),
+                Some((workbench::RowKind::Group { id, expanded: true }, _)) => st.toggle_group(id),
+                _ => {}
+            },
+            KeyCode::Char('n' | 'N' | 'r' | 'm' | 'd') if among_elements => self.say(NOT_A_FILE, Tone::Bad),
+            KeyCode::Char('n') => st.editing = Some((workbench::Typing::NewDiagram, String::new())),
+            KeyCode::Char('N') => st.editing = Some((workbench::Typing::NewFolder, String::new())),
+            KeyCode::Char('r') => match on_disk {
+                Some(entry) => {
+                    let stem = entry.name.strip_suffix(".json").map(str::to_string).unwrap_or(entry.name);
+                    st.editing = Some((workbench::Typing::Rename, stem));
+                }
+                None => self.say("nothing here to rename — n adds a diagram, N a folder", Tone::Bad),
+            },
+            KeyCode::Char('m') => match on_disk {
+                Some(entry) => st.grabbed = Some(entry),
+                None => self.say("nothing here to move — n adds a diagram, N a folder", Tone::Bad),
+            },
+            KeyCode::Char('p') => self.workbench_put(),
+            KeyCode::Char('d') => match on_disk {
+                Some(entry) => self.confirm = Some(Confirm::DeleteWorkbenchEntry(entry)),
+                None => self.say("nothing here to delete", Tone::Bad),
+            },
+            _ => {}
+        }
+    }
+
+    /// `enter` on a row: a folder folds or unfolds, and so does a group of the elements; a
+    /// diagram opens, and an element starts a tab of its own — and for either the panel
+    /// closes, since opening one is going to look at it, and the diagram's keys (`e`) are
+    /// wanted straight after. A click on a row comes here too, once it has put the cursor
+    /// there, so a row means the same whichever pressed it.
+    fn workbench_enter(&mut self, sel: Option<workbench::Row>) {
+        let Some(row) = sel else { return };
+        match row.kind {
+            workbench::RowKind::Folder { .. } => {
+                if let Some(st) = &mut self.workbench {
+                    st.toggle_expanded(&row.path);
+                }
+            }
+            workbench::RowKind::Diagram => {
+                self.workbench_open_diagram(row.path);
+                self.close_workbench();
+            }
+            workbench::RowKind::Group { id, .. } => {
+                if let Some(st) = &mut self.workbench {
+                    st.toggle_group(id);
+                }
+            }
+            workbench::RowKind::Element { key, .. } => {
+                self.open_registry_resource(&key);
+                self.close_workbench();
+            }
+            workbench::RowKind::Gap => {}
+        }
+    }
+
+    /// The workbench's mouse: the wheel moves through the rows, and a click on one is
+    /// `enter` on it, by `enter`'s own path. Nothing while a name or a search is being typed
+    /// — those are the keyboard's — or while the footer is asking whether to delete: a click
+    /// that opened a diagram then would leave the question standing over something else.
+    fn workbench_mouse(&mut self, m: &MouseEvent) {
+        let Some(st) = &mut self.workbench else { return };
+        if st.editing.is_some() || st.filtering || self.confirm.is_some() {
+            return;
+        }
+        match m.kind {
+            MouseEventKind::ScrollDown => st.page_by(1, self.registry.as_ref()),
+            MouseEventKind::ScrollUp => st.page_by(-1, self.registry.as_ref()),
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(i) = st.row_at(m.column, m.row) {
+                    st.sel = i;
+                    // A chord half typed is not finished by a click.
+                    st.pending_g = false;
+                    self.workbench_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The mouse in whichever pick-list is up — asked in the order the keyboard is given to
+    /// them. The wheel is the list's own step, and a click puts the cursor on the row under
+    /// it and then presses enter, so a row means the same whichever picked it.
+    fn list_mouse(&mut self, m: &MouseEvent) {
+        let (step, enter) = (|down: bool| KeyEvent::new(if down { KeyCode::Down } else { KeyCode::Up }, KeyModifiers::NONE), KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let wheel = match m.kind {
+            MouseEventKind::ScrollDown => Some(step(true)),
+            MouseEventKind::ScrollUp => Some(step(false)),
+            _ => None,
+        };
+        let click = m.kind == MouseEventKind::Down(MouseButton::Left);
+        if let Some(st) = &mut self.expandpick {
+            let hit = st.hovered(m.column, m.row).filter(|_| click).map(|(_, i)| st.sel = i);
+            if let Some(k) = wheel.or(hit.map(|_| enter)) {
+                let outcome = st.key(k);
+                self.expand_decided(outcome);
+            }
+        } else if let Some(st) = &mut self.tree {
+            let hit = st.hovered(m.column, m.row).filter(|_| click).map(|(_, i)| st.sel = i);
+            if let Some(k) = wheel.or(hit.map(|_| enter)) {
+                self.tree_key(k);
+            }
+        } else if let Some(st) = &mut self.grep {
+            let hit = st.hovered(m.column, m.row).filter(|_| click).map(|(_, i)| st.sel = i);
+            if let Some(k) = wheel.or(hit.map(|_| enter)) {
+                self.grep_key(k);
+            }
         }
     }
 
@@ -2267,6 +3464,12 @@ impl App {
             || self.props.is_some()
             || self.colour.is_some()
             || self.export.is_some()
+            || self.workbench.is_some()
+            || self.tree.is_some()
+            || self.grep.is_some()
+            || self.importdlg.is_some()
+            || self.expandpick.is_some()
+            || self.conflictpick.is_some()
     }
 
     /// The place on the diagram under a screen cell, if the cell is on the diagram at all.
@@ -2302,15 +3505,39 @@ impl App {
     /// references — counting from one, as `gr` counts them. Asked of where the canvas wrote
     /// them, so a click lands on what is seen.
     fn chip_at(&self, at: (f64, f64)) -> Option<(ElementId, usize)> {
+        self.chip_written_at(at).map(|(id, nth, _)| (id, nth))
+    }
+
+    /// The same, with where it is written: the one search a click and the pointer resting
+    /// both make, so what lights under the pointer is what a click there follows.
+    fn chip_written_at(&self, at: (f64, f64)) -> Option<(ElementId, usize, canvas::Placed)> {
         let chips = self.chips();
         for e in self.doc.elements_in_order().into_iter().filter(|e| !e.refs.is_empty() && self.doc.element_visible(e.id)) {
             let mine: Vec<&canvas::Chip> = chips.iter().filter(|c| c.on == e.id).collect();
-            let hit = canvas::place_chips(e, &mine).iter().position(|p| at.1 == p.y && at.0 >= p.x && at.0 < p.x + p.text.chars().count() as f64);
-            if let Some(nth) = hit {
-                return Some((e.id, nth + 1));
+            let mut placed = canvas::place_chips(e, &mine);
+            if let Some(nth) = placed.iter().position(|p| p.holds(at)) {
+                return Some((e.id, nth + 1, placed.swap_remove(nth)));
             }
         }
         None
+    }
+
+    /// The words under the pointer that a click would follow or open — a reference written
+    /// under a shape, or a shape's schema marker — as the place on the diagram they start at
+    /// and how many cells they run. `None` whenever a click there would not be the
+    /// diagram's, so nothing lights that would not answer.
+    fn pointed_words(&self) -> Option<((f64, f64), usize)> {
+        if self.mode() != Mode::Normal || self.modal() || self.drag.is_some() {
+            return None;
+        }
+        let (col, row) = self.pointer?;
+        let at = self.world_at(col, row)?;
+        // In the order a click asks: the schema's marker, then a reference.
+        if let Some(e) = self.schema_chip_at(at).and_then(|id| self.doc.element(id)) {
+            let text = canvas::schema_chip(e, self.props.as_ref().is_some_and(|p| p.target == e.id))?;
+            return Some(((e.x + 1.0, canvas::schema_row(e)), text.chars().count()));
+        }
+        self.chip_written_at(at).map(|(_, _, p)| ((p.x, p.y), p.text.chars().count()))
     }
 
     /// The shape whose schema marker is at a place on the diagram.
@@ -2327,6 +3554,60 @@ impl App {
     fn arrow_at(&self, at: (f64, f64)) -> Option<(ElementId, usize)> {
         let id = self.hover?;
         self.hover_arrows(id).into_iter().find(|(_, c, _)| (c.0 - at.0).abs() <= 1.0 && c.1 == at.1).map(|(dir, ..)| (id, dir))
+    }
+
+    /// What the pointer is resting on that a click would take, in whichever dialog has the
+    /// mouse — the dialogs asked in the order [`App::on_mouse`] gives it to them, so the
+    /// tint is never on something a click would not reach. `None` on the diagram: a shape
+    /// under the pointer wears its arrows instead.
+    ///
+    /// The context menu is not here: there the pointer moves the selection itself.
+    fn pointed(&self) -> Option<Rect> {
+        let (col, row) = self.pointer?;
+        if self.loading {
+            return None;
+        }
+        if let Some(st) = &self.start {
+            return st.hovered(col, row).map(|(r, _)| r);
+        }
+        if let Some(p) = &self.palette {
+            return p.hovered(col, row).map(|(r, _)| r);
+        }
+        if let Some(p) = &self.issues {
+            return p.hovered(col, row).map(|(r, _)| r);
+        }
+        if self.ctx.is_some() {
+            return None;
+        }
+        if let Some(st) = &self.importdlg {
+            return st.hovered(col, row).map(|(r, _)| r);
+        }
+        // The resolver has no rows to take a click: its answers are keys.
+        if self.conflictpick.is_some() {
+            return None;
+        }
+        if let Some(st) = &self.expandpick {
+            return st.hovered(col, row).map(|(r, _)| r);
+        }
+        if let Some(st) = &self.tree {
+            return st.hovered(col, row).map(|(r, _)| r);
+        }
+        if let Some(st) = &self.grep {
+            return st.hovered(col, row).map(|(r, _)| r);
+        }
+        if let Some(st) = &self.workbench {
+            // Whatever `workbench_mouse` leaves to the keyboard is not a click's to take.
+            let live = st.editing.is_none() && !st.filtering && self.confirm.is_none();
+            return st.hovered(col, row).filter(|_| live).map(|(r, _)| r);
+        }
+        if let Some(st) = &self.props {
+            // A row being typed is the keyboard's: a click does nothing there.
+            return st.hovered(col, row).filter(|_| st.editing.is_none()).map(|(r, _)| r);
+        }
+        if let Some(pk) = &self.colour {
+            return pk.hovered(col, row).map(|(r, _)| r);
+        }
+        self.sheet.as_ref().and_then(|sh| sh.hovered(col, row)).map(|(r, _)| r)
     }
 
     /// The pointer moved with no button down: which shape it is over. A shape stays hovered
@@ -2403,6 +3684,11 @@ impl App {
             ),
             (None, Some(e)) => {
                 let mut v: Vec<(String, &str)> = vec![("Properties…".into(), "c"), ("Edit label".into(), "t"), ("New connected shape…".into(), "o")];
+                // Only on a shape that has something to expand: an import or the workbench
+                // put it here. On any other it would be a row that could never be picked.
+                if w.can_expand {
+                    v.push(("Expand: what it connects to…".into(), "e"));
+                }
                 if self.layers().0.len() > 1 {
                     v.push(("Refers to…".into(), "R"));
                 }
@@ -2681,6 +3967,7 @@ impl App {
     /// Whatever a click does that a key does, it does by that key's own path: gated by the
     /// command table where the key is, and refused with the same reason.
     pub fn on_mouse(&mut self, m: MouseEvent) {
+        self.pointer = Some((m.column, m.row));
         let left = m.kind == MouseEventKind::Down(MouseButton::Left);
         let double = left && self.double_click(&m);
         // The button coming up lets go, wherever and whenever.
@@ -2693,9 +3980,14 @@ impl App {
             return;
         }
         if let Some(st) = &mut self.start {
-            if left {
-                let outcome = st.click(m.column, m.row, double);
-                self.start_decided(outcome);
+            match m.kind {
+                MouseEventKind::ScrollDown => st.scroll(true),
+                MouseEventKind::ScrollUp => st.scroll(false),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let outcome = st.click(m.column, m.row, double);
+                    self.start_decided(outcome);
+                }
+                _ => {}
             }
             return;
         }
@@ -2753,6 +4045,37 @@ impl App {
                 MouseEventKind::Down(MouseButton::Right) => self.ctx = None,
                 _ => {}
             }
+            return;
+        }
+        // The import's browser is the start dialog's folder: the wheel walks it, a click
+        // stands on a row and a double click is enter there.
+        if let Some(st) = &mut self.importdlg {
+            match m.kind {
+                MouseEventKind::ScrollDown => st.folder.scroll(true),
+                MouseEventKind::ScrollUp => st.folder.scroll(false),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let outcome = st.click(m.column, m.row, double);
+                    self.import_decided(outcome);
+                }
+                _ => {}
+            }
+            return;
+        }
+        // A conflict is answered by a key, and nothing under it is clicked through to.
+        if self.conflictpick.is_some() {
+            return;
+        }
+        // The lists a pick is made from — what `e` offers, the model tree, a search's hits:
+        // the wheel moves through the rows and a click on one is enter on it, by enter's own
+        // path, as in the workbench they lie beside or over.
+        if self.expandpick.is_some() || self.tree.is_some() || self.grep.is_some() {
+            self.list_mouse(&m);
+            return;
+        }
+        // The workbench has the mouse while it is up, as it has the keyboard: the diagram
+        // beside it is not clicked through to.
+        if self.workbench.is_some() {
+            self.workbench_mouse(&m);
             return;
         }
         // A shape's schema has the mouse while it is up: the wheel moves through its rows, a
@@ -3064,7 +4387,7 @@ impl App {
             self.loading = false;
             // Nothing was asked for, so ask: a new diagram, or an old one.
             if self.path.is_none() {
-                self.start = Some(start::State::new());
+                self.start = Some(start::State { workbenches: self.workbenches.clone(), ..start::State::new() });
             }
             return;
         }
@@ -3130,6 +4453,49 @@ impl App {
         }
         if self.props.is_some() {
             self.props_key(k);
+            return;
+        }
+        // The command line is reachable from the two pickers below, as from every panel
+        // whose letters are not text: it closes them.
+        if (self.importdlg.is_some() || self.expandpick.is_some()) && k.code == KeyCode::Char(':') {
+            self.importdlg = None;
+            self.expandpick = None;
+            self.cmdline = Some(cmdline::State::new(':'));
+            return;
+        }
+        if let Some(st) = &mut self.importdlg {
+            let outcome = st.key(k);
+            self.import_decided(outcome);
+            return;
+        }
+        // Before the tree an import opens beside it: what the import disagrees with the
+        // workbench about is answered first.
+        if self.conflictpick.is_some() {
+            self.conflict_key(k);
+            return;
+        }
+        if let Some(st) = &mut self.expandpick {
+            let outcome = st.key(k);
+            self.expand_decided(outcome);
+            return;
+        }
+        if self.tree.is_some() {
+            self.tree_key(k);
+            return;
+        }
+        // Over the workbench it searches, and so before it.
+        if self.grep.is_some() {
+            self.grep_key(k);
+            return;
+        }
+        if self.workbench.is_some() {
+            // `d` on a row raises the footer's question while the panel stays up: answer it
+            // here, since this branch is reached before the one that would.
+            if self.confirm.is_some() {
+                self.confirm_key(k);
+            } else {
+                self.workbench_key(k);
+            }
             return;
         }
         if self.colour.is_some() {
@@ -3336,6 +4702,8 @@ impl App {
             (_, KeyCode::Down) if shift => self.pan(0.0, PAN_Y * count as f64),
             (_, KeyCode::Char('T')) => self.start_placing(),
             (_, KeyCode::Char('P')) => self.open_props(),
+            (_, KeyCode::Char('W')) => self.toggle_workbench(),
+            (None, KeyCode::Char('e')) => self.open_expand(),
             // ^-direction on a shape: a linked shape that way, exactly as from inside it.
             (_, KeyCode::Char(c @ ('h' | 'j' | 'k' | 'l' | 'y' | 'u' | 'b' | 'n'))) if ctrl => {
                 if let Some(port) = palette::dir_of(c) {
@@ -3592,6 +4960,26 @@ impl App {
                 st.editing = Some((props::Typing::Name, name));
             }
             KeyCode::Char('T') => st.editing = Some((props::Typing::Type, String::new())),
+            // A foreign key that came in with a Foundry export backs a link: expand it — the
+            // same connection `e` on the diagram offers for this object type — and go to the
+            // object type at its far end.
+            KeyCode::Char('e') => {
+                let Some(edge) = self.props_fk_edge() else {
+                    self.say("not a foreign key a Foundry import brought in — nothing to expand", Tone::Bad);
+                    return;
+                };
+                // Asked of the one list, so a link already drawn is not drawn twice.
+                if !self.expand_rows(target).iter().any(|r| r.edge.from == edge.from && r.edge.to == edge.to && r.edge.via == edge.via) {
+                    self.say("the link this key backs is already on the diagram", Tone::Note);
+                    return;
+                }
+                self.props = None;
+                self.checkpoint();
+                if let Some(far) = self.add_ontology_connection(target, &edge) {
+                    self.set_cursor(far);
+                    self.follow_camera();
+                }
+            }
             // A key that belongs to the other layer's rows says so, before anything opens.
             KeyCode::Char(c @ ('v' | 'a')) if self.doc.element(target).and_then(|e| props::refuses(e, c)).is_some() => {
                 let why = self.doc.element(target).and_then(|e| props::refuses(e, c)).unwrap_or_default();
@@ -3981,6 +5369,7 @@ impl App {
             Confirm::DeletePicked => self.delete_picked(),
             Confirm::CloseTab => self.close_tab(),
             Confirm::Discard(p) => self.discard_then(p),
+            Confirm::DeleteWorkbenchEntry(entry) => self.workbench_delete(entry),
         }
     }
 
@@ -3990,6 +5379,11 @@ impl App {
             Pending::New => self.new_document(),
             Pending::Open(path) => {
                 if let Err(e) = self.open_path(path) {
+                    self.say(e, Tone::Bad);
+                }
+            }
+            Pending::Import(path) => {
+                if let Err(e) = self.import_path(path) {
                     self.say(e, Tone::Bad);
                 }
             }
@@ -4265,6 +5659,19 @@ impl App {
                     self.say(e, Tone::Bad);
                 }
             }
+            excmd::Op::Import => {
+                // No path yet: a folder to find one in.
+                if arg.is_empty() {
+                    self.importdlg = Some(importdlg::State::new());
+                    return;
+                }
+                let path = PathBuf::from(arg);
+                if self.dirty() && !bang {
+                    self.confirm = Some(Confirm::Discard(Pending::Import(path)));
+                } else if let Err(e) = self.import_path(path) {
+                    self.say(e, Tone::Bad);
+                }
+            }
             excmd::Op::Add => {
                 if arg.is_empty() {
                     self.palette = Some(palette::State::new(self.doc.metadata.view));
@@ -4517,6 +5924,30 @@ impl App {
                     (other, None) => self.say(format!("ink is lines or braille, not {other:?}"), Tone::Bad),
                 }
             }
+            excmd::Op::Glyphs => {
+                let word = arg.trim().to_ascii_lowercase();
+                // `auto` is not a tier but a question, asked of the terminal now and again
+                // at every start: the config keeps the word, not the answer.
+                let chosen = match word.as_str() {
+                    "" => None,
+                    "auto" => Some((wire::Glyphs::detect(|k| std::env::var(k).ok()), wire::Said::Terminal, "auto")),
+                    w => match wire::Glyphs::parse(w) {
+                        Some(g) => Some((g, wire::Said::Command, g.name())),
+                        None => return self.say(format!("glyphs is basic, rich or auto, not {w:?}"), Tone::Bad),
+                    },
+                };
+                match chosen {
+                    None => self.say(format!("glyphs {} — from {} — :glyphs basic / rich / auto", wire::glyphs().name(), wire::glyphs_said().name()), Tone::Note),
+                    Some((g, said, keep)) => {
+                        wire::set_glyphs(g, said);
+                        let lines = if wire::ink() == wire::Ink::Lines { "" } else { " (it shows in :ink lines)" };
+                        match crate::config::save(|c| c.glyphs = Some(keep.into())) {
+                            Ok(()) => self.say(format!("glyphs {}{lines} — kept in the config file", g.name()), Tone::Note),
+                            Err(why) => self.say(format!("glyphs {} for this run — not kept: {why}", g.name()), Tone::Bad),
+                        }
+                    }
+                }
+            }
             excmd::Op::Theme => {
                 let word = arg.trim().to_ascii_lowercase();
                 match word.as_str() {
@@ -4533,6 +5964,24 @@ impl App {
                         }
                     }
                     other => self.say(format!("theme is dark, light or auto, not {other:?}"), Tone::Bad),
+                }
+            }
+            excmd::Op::Tree => {
+                if self.model_tree.is_empty() {
+                    self.say("no model tree — :import a Foundry ontology export first; it lists what the export holds", Tone::Bad);
+                } else {
+                    self.tree = match self.tree.take() {
+                        Some(_) => None,
+                        None => Some(tree::State::new()),
+                    };
+                }
+            }
+            excmd::Op::Workbench => {
+                if arg.is_empty() {
+                    self.toggle_workbench();
+                } else {
+                    let here = std::env::current_dir().unwrap_or_default();
+                    self.open_workbench(crate::workbench::typed_folder(&arg, &here, crate::workbench::home()));
                 }
             }
             excmd::Op::Debug => {
@@ -4617,6 +6066,13 @@ impl App {
     }
 
     fn write(&mut self, arg: &str) -> bool {
+        // A bare `:w` on a tab the workbench opened (or made) knows where it belongs: back
+        // in its own file, as a diagram opened any other way goes back to `self.path`.
+        if arg.is_empty()
+            && let Some(source) = self.tabs[self.tab].source.clone()
+        {
+            return self.write_workbench_source(&source);
+        }
         let path = if arg.is_empty() { self.path.clone() } else { Some(PathBuf::from(arg)) };
         let Some(path) = path else {
             self.say("no file name — :w <path>", Tone::Bad);
@@ -4626,11 +6082,45 @@ impl App {
             Ok(()) => {
                 self.saved = self.serialized();
                 self.path = Some(path.clone());
+                // A file written into the workbench's folder is the disk changing under it,
+                // as much as one the panel made: what it draws is the workbench's from now.
+                if self.workbench_root.as_ref().is_some_and(|root| path.canonicalize().is_ok_and(|p| p.starts_with(root))) {
+                    self.rescan_workbench();
+                }
                 self.say(format!("saved {}", path.display()), Tone::Good);
                 true
             }
             Err(e) => {
                 self.say(format!("could not save {}: {e}", path.display()), Tone::Bad);
+                false
+            }
+        }
+    }
+
+    /// Every tab that came out of `source` — the whole family a file of several tabs was
+    /// opened as, not only the one on screen — saved back into that file, showing whichever
+    /// of them is in front. Saving the tab on screen alone would drop the others from the
+    /// file on disk.
+    fn write_workbench_source(&mut self, source: &Path) -> bool {
+        let family: Vec<usize> = self.tabs.iter().enumerate().filter(|(_, t)| t.source.as_deref() == Some(source)).map(|(i, _)| i).collect();
+        let current = family.iter().position(|&i| i == self.tab).unwrap_or(0);
+        let all = self.workspace();
+        let tabs: Vec<Tab> = family.iter().map(|&i| all.tabs[i].clone()).collect();
+        match persistence::save(&Workspace { current, tabs, ..all }, source) {
+            Ok(()) => {
+                // Saving one workbench file does not put every other tab of the session on
+                // disk too. Calling the session settled all the same is what a plain `:w`
+                // does, and what opening a workbench tab without asking already assumed.
+                self.saved = self.serialized();
+                // What is on disk under the root is what the registry is compiled from: an
+                // element deleted from this file, or added to it, is in or out of the
+                // workbench's elements from now, not from the next time the panel is raised.
+                self.rescan_workbench();
+                self.say(format!("saved {}", source.display()), Tone::Good);
+                true
+            }
+            Err(e) => {
+                self.say(format!("could not save {}: {e}", source.display()), Tone::Bad);
                 false
             }
         }
@@ -4668,6 +6158,7 @@ impl App {
                     labels: true,
                     grid: false,
                     ink: wire::ink(),
+                    glyphs: wire::glyphs(),
                     refs: &chips,
                     open_schema: None,
                 },
@@ -4676,6 +6167,16 @@ impl App {
             return;
         }
         let [top, full, foot] = Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)]).areas(f.area());
+        // The workbench holds a column down the left, and the diagram and everything laid
+        // over it have what is left. It never floats, as the drawing layers' browser does on
+        // a narrow terminal: it is a folder being worked against, not a dialog — so it is
+        // clamped, and the diagram gives way.
+        let dock = self.workbench.as_ref().map(|_| Rect { width: workbench::WIDTH.min(full.width), ..full });
+        self.workbench_area = dock;
+        let full = dock.map_or(full, |d| Rect { x: d.right(), width: full.width - d.width, ..full });
+        if let (Some(st), Some(area)) = (&self.workbench, dock) {
+            f.render_widget(workbench::Browser { state: st, registry: self.registry.as_ref() }, area);
+        }
         // The sheet follows the cursor: point it at whatever is under the cursor now.
         let target = self.sheet_target();
         if let Some(sh) = &mut self.sheet
@@ -4724,6 +6225,7 @@ impl App {
                 labels: true,
                 grid: self.doc.metadata.page.grid,
                 ink: wire::ink(),
+                glyphs: wire::glyphs(),
                 refs: &chips,
                 open_schema: self.props.as_ref().map(|p| p.target),
             },
@@ -4736,6 +6238,22 @@ impl App {
                 let (col, row) = (at.0 - self.camera.0 + body.x as f64, at.1 - self.camera.1 + body.y as f64);
                 if col >= body.x as f64 && row >= body.y as f64 && col < body.right() as f64 && row < body.bottom() as f64 {
                     f.buffer_mut().set_string(col as u16, row as u16, glyph, Style::new().fg(theme::t().aqua).bold());
+                }
+            }
+        }
+        // A reference under the pointer, or a schema's marker: lit, as a link is. A click
+        // there goes to what it names, and until now nothing on the diagram said so — the
+        // words looked like a caption. The tint is the one a dialog's row wears; the
+        // underline is what says "this goes somewhere" on a ground that is not a panel's.
+        if let Some(((x, y), len)) = self.pointed_words() {
+            let (col, row) = (x - self.camera.0 + body.x as f64, y - self.camera.1 + body.y as f64);
+            if row >= body.y as f64 && row < body.bottom() as f64 {
+                for i in 0..len {
+                    let c = col + i as f64;
+                    if c >= body.x as f64 && c < body.right() as f64 {
+                        let cell = &mut f.buffer_mut()[(c as u16, row as u16)];
+                        cell.set_style(cell.style().bg(theme::t().hover).add_modifier(Modifier::BOLD | Modifier::UNDERLINED));
+                    }
                 }
             }
         }
@@ -4778,7 +6296,10 @@ impl App {
         let legend = legend::Legend { layers: &stack, showing: self.tabs[self.tab].layer, open: self.legend_open };
         self.legend_area = legend.area(body);
         if let Some(area) = self.legend_area {
-            legend.draw(area, f.buffer_mut());
+            // Only while a click there would be the legend's: with a dialog up, or a label
+            // being typed, the mouse is theirs and the legend shows nothing.
+            let live = !self.modal() && self.mode() == Mode::Normal && self.ctx.is_none() && self.props.is_none() && self.issues.is_none() && self.sheet.is_none() && self.colour.is_none();
+            legend.draw(area, f.buffer_mut(), self.pointer.filter(|_| live));
         }
         if let Some(p) = &self.tabpick {
             let area = chrome::centered(body, tabpick::WIDTH, tabpick::HEIGHT);
@@ -4822,6 +6343,27 @@ impl App {
             let area = chrome::centered(body, exportdlg::WIDTH, exportdlg::HEIGHT);
             f.render_widget(exportdlg::Dialog { state: d, doc: &self.doc }, area);
         }
+        if let Some(st) = &self.tree {
+            let area = chrome::centered(body, tree::WIDTH, tree::height(body.height));
+            f.render_widget(tree::Browser { state: st, nodes: &self.model_tree }, area);
+        }
+        if let Some(st) = &self.grep {
+            let area = chrome::centered(body, grep::WIDTH, grep::height(body.height));
+            f.render_widget(grep::Browser { state: st, registry: self.registry.as_ref(), root: self.workbench_root.as_deref() }, area);
+        }
+        if let Some(d) = &self.expandpick {
+            let area = chrome::centered(body, expandpick::WIDTH, expandpick::height(d.rows.len()));
+            f.render_widget(expandpick::Dialog { state: d }, area);
+        }
+        if let Some(d) = &self.importdlg {
+            let area = chrome::centered(body, importdlg::WIDTH, importdlg::HEIGHT);
+            f.render_widget(importdlg::Dialog { state: d }, area);
+        }
+        // Over the tree its import opened: it is answered first.
+        if let Some(d) = &self.conflictpick {
+            let area = chrome::centered(body, conflictpick::WIDTH, conflictpick::HEIGHT);
+            f.render_widget(conflictpick::Dialog { state: d }, area);
+        }
         if self.debug {
             let rows = self.debug_rows();
             let w = debug::WIDTH.min(body.width);
@@ -4859,6 +6401,11 @@ impl App {
             let w = self.whereami();
             let area = chrome::centered(body, help::WIDTH, help::height(body.height));
             f.render_widget(help::Menu { state: h, w: &w, here: self.here_label() }, area);
+        }
+        // What the pointer is resting on, tinted — after every dialog has drawn, since each
+        // draw is what says where its rows are.
+        if let Some(rect) = self.pointed() {
+            chrome::hover(f.buffer_mut(), rect);
         }
         self.draw_footer(f, foot);
 
@@ -4903,6 +6450,12 @@ impl App {
             (self.sheet.is_some(), "sheet"),
             (self.layers.is_some(), "layers"),
             (self.props.is_some(), "props"),
+            (self.workbench.is_some(), "workbench"),
+            (self.grep.is_some(), "grep"),
+            (self.tree.is_some(), "tree"),
+            (self.expandpick.is_some(), "expand"),
+            (self.conflictpick.is_some(), "conflicts"),
+            (self.importdlg.is_some(), "import"),
             (self.help.is_some(), "help"),
             (self.manual.is_some(), "manual"),
             (self.export.is_some(), "export"),
@@ -4921,6 +6474,7 @@ impl App {
             ("keys", if self.enhanced_keys { "kitty protocol — shift+ctrl distinct".into() } else { "plain — shift+ctrl arrives as ctrl; ^hjkl move".into() }),
             ("theme", format!("{} — from {}", theme::mode().name(), theme::source().name())),
             ("ink", wire::ink().name().to_string()),
+            ("glyphs", format!("{} — from {}", wire::glyphs().name(), wire::glyphs_said().name())),
             ("panels", if panels.is_empty() { "—".into() } else { panels.join(" ") }),
             ("last key", self.last_resolved.clone()),
             ("prefix", format!("{:?}  count {:?}", self.pending_prefix, self.count)),
@@ -5009,6 +6563,10 @@ impl App {
                 Confirm::DeletePicked => format!(" delete {} picked elements and their relations? d again, or y/n ", self.selection.len()),
                 Confirm::CloseTab => format!(" close {:?} — its diagram is not saved. close anyway? y/n ", self.tab_name()),
                 Confirm::Discard(p) => format!(" unsaved changes — {} anyway? y/n ", p.verb()),
+                Confirm::DeleteWorkbenchEntry(entry) => match entry.kind {
+                    crate::workbench::NodeKind::Folder => format!(" delete the folder {:?} and everything in it, from disk? y/n ", entry.name),
+                    crate::workbench::NodeKind::Diagram => format!(" delete {:?} from disk? y/n ", entry.name),
+                },
             };
             strip(q, theme::t().yellow)
         } else if let Some(cl) = &self.cmdline {
@@ -5080,6 +6638,16 @@ mod tests {
     use crate::ontology::ShapeKind::*;
     use crate::ontology::{End, LineStyle};
     use keymap::Stroke;
+
+    /// Held by every test that points the config file somewhere of its own. The place is
+    /// one environment variable for the whole process, so two such tests at once write and
+    /// read each other's file: each said "this test alone touches the variable", and there
+    /// were two of them. It failed about one run in six once the second read its file back
+    /// late enough to meet the first.
+    fn config_home() -> std::sync::MutexGuard<'static, ()> {
+        static HOME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        HOME.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// An app on the application layer — where `two`'s service and API belong, so the
     /// palette and the picker offer what the tests go on to pick.
@@ -5220,6 +6788,10 @@ mod tests {
         press(&mut b, " ");
         press(&mut b, ":");
         assert!(b.start.is_none() && b.cmdline.is_some(), "from the start dialog");
+        // the import browser
+        a.run_excmd("import".into());
+        press(&mut a, ":");
+        assert!(line_open(&a) && a.importdlg.is_none(), "from the import browser, which closes for it");
         // …but not from a label being typed: there the colon is text
         key(&mut a, KeyCode::Esc);
         press(&mut a, "t:");
@@ -5231,7 +6803,7 @@ mod tests {
         let mut a = App::new();
         press(&mut a, " ");
         let dir = std::env::temp_dir();
-        a.start.as_mut().unwrap().dir = dir.clone();
+        a.start.as_mut().unwrap().folder.dir = dir.clone();
         key(&mut a, KeyCode::Tab);
         press(&mut a, "shapes-start-app");
         key(&mut a, KeyCode::Tab);
@@ -7092,9 +8664,9 @@ mod tests {
         let mut a = App::new();
         press(&mut a, " ");
         let dir = std::env::temp_dir();
-        a.start.as_mut().unwrap().dir = dir.clone();
+        a.start.as_mut().unwrap().folder.dir = dir.clone();
         shown(&mut a);
-        let kinds = a.start.as_ref().unwrap().drawn.borrow().clone();
+        let kinds: Vec<_> = a.start.as_ref().unwrap().drawn.borrow().iter().filter(|(_, h)| matches!(h, start::Hit::Kind(_))).copied().collect();
         assert_eq!(kinds.len(), 2, "both kinds are on screen");
         let (freeform, _) = kinds[1];
         // No name yet: the double click is the submit, and the submit says what is missing.
@@ -7115,6 +8687,99 @@ mod tests {
         assert!(a.start.is_none(), "the second submits");
         assert_eq!(a.path, Some(dir.join("shapes-dblclick.json")));
         assert_eq!(a.layers().0, View::FIVE, "of the kind double-clicked");
+    }
+
+    /// The frame, drawn: for reading back what colour a cell came out.
+    fn frame(a: &mut App) -> ratatui::buffer::Buffer {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        term.backend().buffer().clone()
+    }
+
+    #[test]
+    fn a_row_under_the_pointer_in_the_palette_is_tinted_and_the_picked_row_keeps_its_accent() {
+        let mut a = app();
+        a.run_excmd("add".into());
+        shown(&mut a);
+        let rows = a.palette.as_ref().unwrap().drawn.borrow().clone();
+        let (picked, _) = *rows.iter().find(|(_, i)| *i == a.palette.as_ref().unwrap().sel).unwrap();
+        let (other, entry) = *rows.iter().find(|(_, i)| *i != a.palette.as_ref().unwrap().sel).unwrap();
+        // Nothing is tinted until the pointer is somewhere.
+        let before = frame(&mut a);
+        assert!(before.content.iter().all(|c| c.bg != theme::t().hover), "no pointer, no tint");
+        mouse(&mut a, MouseEventKind::Moved, other.x + 4, other.y);
+        let buf = frame(&mut a);
+        assert!((other.x..other.right()).all(|x| buf[(x, other.y)].bg == theme::t().hover), "the whole row under the pointer is tinted");
+        assert_eq!(buf.content.iter().filter(|c| c.bg == theme::t().hover).count(), other.width as usize, "and nothing else is");
+        assert_ne!(a.palette.as_ref().unwrap().sel, entry, "resting on a row does not pick it: the pick is the keyboard's, or a click's");
+        // On the picked row the accent stays: the pointer never paints over the pick.
+        mouse(&mut a, MouseEventKind::Moved, picked.x + 2, picked.y);
+        let buf = frame(&mut a);
+        assert_eq!(buf[(picked.x + 2, picked.y)].bg, before[(picked.x + 2, picked.y)].bg);
+        // Off every row — on the title — nothing is tinted again.
+        mouse(&mut a, MouseEventKind::Moved, 0, 0);
+        assert!(frame(&mut a).content.iter().all(|c| c.bg != theme::t().hover));
+    }
+
+    #[test]
+    fn every_dialog_that_takes_a_click_tints_what_the_pointer_is_on() {
+        // The properties: a tab and a field alike.
+        let mut a = app();
+        two(&mut a);
+        press(&mut a, "c");
+        shown(&mut a);
+        let hits = a.sheet.as_ref().expect("c opens the properties").drawn.borrow().clone();
+        assert!(hits.iter().any(|(_, h)| matches!(h, sheet::Hit::Tab(_))) && hits.iter().any(|(_, h)| matches!(h, sheet::Hit::Field(_))));
+        let mut tinted = 0;
+        for (rect, _) in &hits {
+            mouse(&mut a, MouseEventKind::Moved, rect.x + 1, rect.y);
+            assert_eq!(a.pointed(), Some(*rect), "what the pointer is on is what a click there would take");
+            let buf = frame(&mut a);
+            tinted += usize::from((rect.x..rect.right()).any(|x| buf[(x, rect.y)].bg == theme::t().hover));
+        }
+        // All of them but the tab that is showing and the field the keyboard is on, which keep their own.
+        assert!(tinted >= hits.len() - 2, "{tinted} of {} tabs and fields were tinted", hits.len());
+        // The start dialog: the two choices, the kinds, and — turned to `open` — the folder's rows.
+        let mut a = App::new();
+        press(&mut a, " ");
+        a.start.as_mut().unwrap().folder.dir = std::env::temp_dir();
+        shown(&mut a);
+        let hits = a.start.as_ref().unwrap().drawn.borrow().clone();
+        let (open, _) = *hits.iter().find(|(_, h)| *h == start::Hit::Choice(start::Choice::Open)).expect("open is a row");
+        mouse(&mut a, MouseEventKind::Moved, open.x + 2, open.y);
+        assert_eq!(frame(&mut a)[(open.x + 2, open.y)].bg, theme::t().hover, "the choice not taken is tinted under the pointer");
+        let (kind, _) = *hits.iter().find(|(_, h)| *h == start::Hit::Kind(1)).unwrap();
+        mouse(&mut a, MouseEventKind::Moved, kind.x + 1, kind.y + 1);
+        assert_eq!(frame(&mut a)[(kind.x + 1, kind.bottom() - 1)].bg, theme::t().hover, "the picture not chosen, and its caption with it");
+    }
+
+    #[test]
+    fn the_start_dialog_s_choices_and_its_folder_take_a_click_as_they_take_a_key() {
+        let dir = std::env::temp_dir().join(format!("shapes-start-click-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("inner")).unwrap();
+        let mut a = App::new();
+        press(&mut a, " ");
+        // In the folder inside, so that one step up reads the folder made for this.
+        a.start.as_mut().unwrap().folder.dir = dir.join("inner");
+        shown(&mut a);
+        let (open, _) = *a.start.as_ref().unwrap().drawn.borrow().iter().find(|(_, h)| *h == start::Hit::Choice(start::Choice::Open)).unwrap();
+        click(&mut a, open.x + 2, open.y);
+        assert_eq!(a.start.as_ref().map(|s| s.choice), Some(start::Choice::Open), "a click on open turns to it");
+        // The folder is listed now, and its rows are there to click.
+        key(&mut a, KeyCode::Tab);
+        press(&mut a, "h");
+        shown(&mut a);
+        let st = a.start.as_ref().unwrap();
+        assert_eq!(st.folder.dir, dir, "set up: standing in the folder made for this");
+        let inner = st.folder.entries.iter().position(|e| e.name == "inner").expect("the folder inside is listed");
+        let (row, _) = *st.drawn.borrow().iter().find(|(_, h)| *h == start::Hit::Entry(inner)).expect("and drawn");
+        a.last_click = None;
+        click(&mut a, row.x + 2, row.y);
+        assert_eq!(a.start.as_ref().map(|s| (s.folder.sel, s.side)), Some((inner, start::Side::Right)), "one click stands on the row");
+        click(&mut a, row.x + 2, row.y);
+        assert_eq!(a.start.as_ref().map(|s| s.folder.dir.clone()), Some(dir.join("inner")), "a second goes into the folder, as enter does");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7833,6 +9498,93 @@ mod tests {
     }
 
     #[test]
+    fn import_brings_a_draw_io_file_in_as_a_workspace_of_its_own_and_asks_before_losing_work() {
+        // What this app exported comes back as the layer it was, every kind its own.
+        let mut a = app();
+        two(&mut a);
+        let dir = std::env::temp_dir().join(format!("shapes-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ours = dir.join("ours.drawio");
+        std::fs::write(&ours, crate::drawio_export::to_xml(&a.doc)).unwrap();
+        let (kinds, lines): (Vec<ShapeKind>, usize) = (a.doc.elements.iter().map(|e| e.kind).collect(), a.doc.relations.len());
+        // There is unsaved work on screen: it asks, and `n` keeps it.
+        a.run_excmd(format!("import {}", ours.display()));
+        assert!(matches!(a.confirm, Some(Confirm::Discard(Pending::Import(_)))), "{:?}", a.confirm);
+        press(&mut a, "n");
+        assert!(a.path.is_none() && a.doc.elements.len() == kinds.len());
+        a.run_excmd(format!("import! {}", ours.display()));
+        assert_eq!(a.doc.elements.iter().map(|e| e.kind).collect::<Vec<_>>(), kinds);
+        assert_eq!(a.doc.relations.len(), lines);
+        assert_eq!(a.doc.metadata.view, View::Application);
+        assert_eq!(a.tabs[a.tab].layers.len(), 5, "an architecture tab, with its other four layers");
+        assert_eq!(a.tabs[a.tab].name, "ours", "named after the file");
+        assert!(a.path.is_none(), "the file imported is not this app's to write back to");
+        assert!(!a.dirty(), "and what came in is not unsaved work until it is changed");
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.contains("imported") && m.contains("2 shapes")), "{:?}", a.status);
+
+        // Someone else's: plain shapes, a freeform tab, and the loose line said.
+        let theirs = dir.join("theirs.drawio");
+        std::fs::write(
+            &theirs,
+            r#"<mxfile><diagram><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>
+            <mxCell id="2" value="A" style="" vertex="1" parent="1"><mxGeometry x="0" y="0" width="120" height="60" as="geometry"/></mxCell>
+            <mxCell id="3" edge="1" parent="1" source="2"><mxGeometry as="geometry"/></mxCell>
+            </root></mxGraphModel></diagram></mxfile>"#,
+        )
+        .unwrap();
+        a.run_excmd(format!("import {}", theirs.display()));
+        assert_eq!((a.doc.metadata.view, a.tabs[a.tab].layers.len()), (View::Freeform, 1));
+        assert!(matches!(&a.status, Some((m, Tone::Note)) if m.contains("1 with a loose end left out")), "{:?}", a.status);
+
+        // This app's own file is not an import, and the reason says what to do instead.
+        let own = dir.join("own.json");
+        a.run_excmd(format!("w {}", own.display()));
+        a.run_excmd(format!("import {}", own.display()));
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains(":open")), "{:?}", a.status);
+        // With no path it is not refused: there is a folder to find the file in.
+        a.run_excmd("import".into());
+        assert!(a.importdlg.is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_reference_under_the_pointer_is_lit_and_it_is_the_one_a_click_would_follow() {
+        let (mut a, db, customer, order) = modelled();
+        a.doc.toggle_ref(db, customer);
+        a.doc.toggle_ref(db, order);
+        drawn(&mut a);
+        let words = |a: &App, nth: usize| {
+            let chips = a.chips();
+            let mine: Vec<&canvas::Chip> = chips.iter().filter(|c| c.on == db).collect();
+            let p = &canvas::place_chips(a.doc.element(db).unwrap(), &mine)[nth];
+            (cell(a, (p.x, p.y)), p.text.chars().count() as u16)
+        };
+        let lit = |buf: &ratatui::buffer::Buffer| -> Vec<(u16, u16)> {
+            let area = buf.area;
+            (area.y..area.bottom()).flat_map(|y| (area.x..area.right()).map(move |x| (x, y))).filter(|p| buf[*p].bg == theme::t().hover && buf[*p].modifier.contains(Modifier::UNDERLINED)).collect()
+        };
+        assert!(lit(&frame(&mut a)).is_empty(), "no pointer, nothing lit");
+        // On the second reference: its words, the whole of them, and nothing else.
+        let ((c, row), len) = words(&a, 1);
+        mouse(&mut a, MouseEventKind::Moved, c + 3, row);
+        assert_eq!(lit(&frame(&mut a)), (c..c + len).map(|x| (x, row)).collect::<Vec<_>>());
+        // It is what a click there follows: the pointer and the click ask the one search.
+        let at = a.world_at(c + 3, row).unwrap();
+        assert_eq!(a.chip_at(at), Some((db, 2)));
+        // The first, and then off them both.
+        let ((c0, row0), len0) = words(&a, 0);
+        mouse(&mut a, MouseEventKind::Moved, c0, row0);
+        assert_eq!(lit(&frame(&mut a)), (c0..c0 + len0).map(|x| (x, row0)).collect::<Vec<_>>());
+        mouse(&mut a, MouseEventKind::Moved, c0, row0 + 6);
+        assert!(lit(&frame(&mut a)).is_empty(), "off the words, nothing");
+        // With something else holding the mouse a click there is not the diagram's, and
+        // nothing says it would be.
+        mouse(&mut a, MouseEventKind::Moved, c0, row0);
+        press(&mut a, ":");
+        assert!(lit(&frame(&mut a)).is_empty(), "the command line has the keyboard: {:?}", a.mode());
+    }
+
+    #[test]
     fn a_click_on_a_reference_under_a_shape_follows_it_to_its_layer_and_gr_comes_back() {
         let (mut a, db, customer, order) = modelled();
         a.doc.toggle_ref(db, customer);
@@ -8339,9 +10091,10 @@ mod tests {
     #[test]
     fn theme_switches_the_palette_keeps_the_choice_in_the_config_file_and_says_why() {
         let _theme = theme::test_lock();
+        let _home = config_home();
         let dir = std::env::temp_dir().join(format!("shapes-theme-{}", std::process::id()));
-        // SAFETY: this test alone touches the variable, and only reads it back through the
-        // config module.
+        // SAFETY: `config_home` is held, so nothing else sets the variable or reads the
+        // config through it while this does.
         unsafe { std::env::set_var("XDG_CONFIG_HOME", &dir) };
         let mut a = app();
         two(&mut a);
@@ -8496,9 +10249,10 @@ mod tests {
 
     #[test]
     fn ink_switches_between_line_art_and_braille_and_keeps_the_choice() {
+        let _home = config_home();
         let dir = std::env::temp_dir().join(format!("shapes-ink-{}", std::process::id()));
-        // SAFETY: this test alone touches the variable, and only reads it back through the
-        // config module.
+        // SAFETY: `config_home` is held, so nothing else sets the variable or reads the
+        // config through it while this does.
         unsafe { std::env::set_var("XDG_CONFIG_HOME", &dir) };
         let mut a = app();
         two(&mut a);
@@ -8520,6 +10274,16 @@ mod tests {
         a.run_excmd("ink crayon".into());
         assert!(matches!(&a.status, Some((_, Tone::Bad))));
         a.run_excmd("ink lines".into());
+        // The glyph tier is kept the same way. Only `basic` is asked for here: the tier is
+        // one setting for the whole process, and every other test's screen is drawn with it.
+        a.run_excmd("glyphs basic".into());
+        assert_eq!((wire::glyphs(), wire::glyphs_said()), (wire::Glyphs::Basic, wire::Said::Command));
+        assert_eq!(crate::config::load_from(&dir.join("shapes").join("config.json")).glyphs.as_deref(), Some("basic"));
+        a.run_excmd("glyphs".into());
+        assert!(matches!(&a.status, Some((m, _)) if m.contains("basic") && m.contains(":glyphs")), "which, and who said so: {:?}", a.status);
+        a.run_excmd("glyphs fancy".into());
+        assert!(matches!(&a.status, Some((_, Tone::Bad))));
+        assert_eq!(crate::config::load_from(&dir.join("shapes").join("config.json")).glyphs.as_deref(), Some("basic"), "a word that is not a tier changes nothing");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -8594,6 +10358,1468 @@ mod tests {
         term.draw(|f| a.draw(f)).unwrap();
         let out: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
         assert!(out.contains("contents"));
+    }
+
+    // ─── the workbench ──────────────────────────────────────────────────────
+
+    /// A workbench for one test: a scratch folder to be it, and the config file pointed at
+    /// another — opening a workbench remembers it, and without this that would be written
+    /// into the config of whoever runs the tests. `config_home` is held for as long as this
+    /// lives, since where the config file is is one variable for the whole process; both
+    /// folders go when it is dropped.
+    struct Bench {
+        root: PathBuf,
+        config: PathBuf,
+        _home: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.root).ok();
+            std::fs::remove_dir_all(&self.config).ok();
+        }
+    }
+
+    fn bench(tag: &str) -> Bench {
+        let _home = config_home();
+        let config = std::env::temp_dir().join(format!("shapes-wb-{tag}-config-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("shapes-wb-{tag}-{}", std::process::id()));
+        for dir in [&config, &root] {
+            std::fs::remove_dir_all(dir).ok();
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        // SAFETY: `config_home` is held, so nothing else sets the variable or reads the
+        // config through it while this test does.
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &config) };
+        // As the app has it once it is open: with every link on the way to it followed.
+        Bench { root: root.canonicalize().unwrap(), config, _home }
+    }
+
+    /// A file of one tab in a workbench: an ontology diagram holding these object types.
+    fn diagram_of(path: &std::path::Path, types: &[&str]) {
+        let mut doc = crate::model::Document::on(View::Ontology);
+        for (i, name) in types.iter().enumerate() {
+            doc.add(ObjectType, *name, i as f64 * 20.0, 0.0);
+        }
+        persistence::save(&Workspace::single("as saved".into(), doc), path).unwrap();
+    }
+
+    /// `j` until the workbench's cursor is on the row of this name.
+    fn walk_to(a: &mut App, name: &str) {
+        for _ in 0..a.workbench.as_ref().unwrap().count(a.registry.as_ref()) {
+            if a.workbench.as_ref().unwrap().selected(a.registry.as_ref()).is_some_and(|r| r.name == name) {
+                return;
+            }
+            press(a, "j");
+        }
+        panic!("no row named {name} in the workbench");
+    }
+
+    /// The app drawn at a size, a string a row.
+    fn rows_on_screen(a: &mut App, w: u16, h: u16) -> Vec<String> {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect()).collect()
+    }
+
+    #[test]
+    fn the_start_dialog_offers_a_remembered_workbench_and_opens_it() {
+        let wb = bench("start");
+        let mut a = App::new();
+        // What `main` hands over from the config file, before the first key.
+        a.remember_workbenches(vec![wb.root.display().to_string()]);
+        press(&mut a, ":");
+        assert_eq!(a.start.as_ref().unwrap().workbenches, vec![wb.root.clone()], "the dialog is given what the app remembers");
+        press(&mut a, "w");
+        assert_eq!(a.start.as_ref().unwrap().choice, start::Choice::Workbench);
+        key(&mut a, KeyCode::Enter); // into the right half
+        key(&mut a, KeyCode::Enter); // the one remembered workbench
+        assert!(a.start.is_none(), "picking a workbench closes the dialog, as any other choice does");
+        assert_eq!(a.workbench.as_ref().unwrap().root, Some(wb.root.clone()), "and opens it");
+    }
+
+    #[test]
+    fn a_folder_typed_at_the_start_dialog_is_made_opened_as_the_workbench_and_remembered() {
+        let wb = bench("startnew");
+        let new = wb.root.join("team").join("architecture");
+        let mut a = App::new();
+        press(&mut a, ":");
+        press(&mut a, "w");
+        key(&mut a, KeyCode::Enter); // into the right half: nothing opened before, so the folder
+        assert_eq!(a.start.as_ref().unwrap().bench_focus, start::BenchFocus::Folder);
+        // Nothing typed: it says what is wanted, and the dialog stays.
+        key(&mut a, KeyCode::Enter);
+        assert!(a.start.as_ref().is_some_and(|s| s.error.as_deref().is_some_and(|e| e.contains("type a folder"))));
+        press(&mut a, &new.display().to_string());
+        assert!(!new.exists(), "typing makes nothing");
+        // What the pointer rests on in the dialog is what a click takes: the folder is one.
+        let buf = frame(&mut a);
+        let (rect, _) = a.start.as_ref().unwrap().drawn.borrow().iter().copied().find(|(_, h)| *h == start::Hit::BenchFolder).expect("the folder is drawn, and can be clicked");
+        let line = |y: u16| -> String { (rect.x..rect.right()).map(|x| buf[(x, y)].symbol().to_string()).collect() };
+        assert!(line(rect.y).contains("folder") && line(rect.y).trim_end().ends_with("architecture█"), "however long the path, its end and the cursor are on the row: {:?}", line(rect.y));
+        assert!(line(rect.y + 1).trim_end().ends_with("architecture — new"), "and under it, that the folder is not there yet: {:?}", line(rect.y + 1));
+        key(&mut a, KeyCode::Enter);
+        assert!(a.start.is_none(), "the dialog closes, as on any other choice");
+        assert!(new.is_dir(), "the folder is made, and those on the way to it");
+        let root = new.canonicalize().unwrap();
+        assert_eq!(a.workbench.as_ref().unwrap().root, Some(root.clone()), "and is the workbench, docked");
+        assert_eq!(crate::config::load().workbenches, vec![root.display().to_string()], "and remembered: next time it is on the list");
+        // And next time it is: the keyboard comes in on the ones opened before.
+        let mut b = App::new();
+        b.remember_workbenches(crate::config::load().workbenches);
+        press(&mut b, ":");
+        press(&mut b, "w");
+        key(&mut b, KeyCode::Enter);
+        assert_eq!(b.start.as_ref().unwrap().bench_focus, start::BenchFocus::Opened);
+        key(&mut b, KeyCode::Enter);
+        assert_eq!(b.workbench.as_ref().unwrap().root, Some(root));
+    }
+
+    #[test]
+    fn workbench_with_a_tilde_goes_home_rather_than_making_a_folder_called_tilde() {
+        // The reading of what was typed is `workbench::typed_folder`, and has its own test
+        // with a home given to it; this is that `:workbench` asks it at all.
+        let wb = bench("typed");
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.join("made").display()));
+        assert!(wb.root.join("made").is_dir(), "a path is made as before");
+        assert!(!std::env::current_dir().unwrap().join("~").exists(), "and nothing here is called ~");
+    }
+
+    #[test]
+    fn workbench_on_an_existing_file_says_so_clearly_instead_of_a_raw_os_error() {
+        let wb = bench("file");
+        let file = wb.root.join("diagram.json");
+        std::fs::write(&file, "{}").unwrap();
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", file.display()));
+        assert!(a.workbench.is_none(), "refused, not opened as if it were an empty folder of that name");
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("is a file") && m.contains(":open")), "{:?}", a.status);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}", "and the file itself is untouched");
+        assert!(!wb.config.exists(), "nor is a file remembered as a workbench");
+    }
+
+    #[test]
+    fn closing_and_reopening_the_workbench_panel_returns_to_the_same_one_without_asking() {
+        let wb = bench("onesession");
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        assert_eq!(a.workbench.as_ref().unwrap().root, Some(wb.root.clone()));
+        a.run_excmd("workbench".into());
+        assert!(a.workbench.is_none(), "bare, it hides the panel");
+        // A session that had never been in one would be shown the list to pick from here;
+        // one session, one workbench means it goes straight back in.
+        a.run_excmd("wb".into());
+        assert_eq!(a.workbench.as_ref().unwrap().root, Some(wb.root.clone()), "the same one again, and no list to pick from");
+    }
+
+    #[test]
+    fn shift_w_toggles_the_workbench_open_and_closed_the_same_as_bare_workbench() {
+        let wb = bench("shiftw");
+        let mut a = app();
+        // No workbench this session and none remembered: the refusal a bare :workbench gives.
+        press(&mut a, "W");
+        assert!(a.workbench.is_none());
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("usage")), "{:?}", a.status);
+
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        press(&mut a, "W");
+        assert!(a.workbench.is_none(), "W hides it, from inside it");
+        press(&mut a, "W");
+        assert_eq!(a.workbench.as_ref().unwrap().root, Some(wb.root.clone()), "and W, from the diagram, brings the same one back");
+
+        // A later session, with none of its own yet, is offered the ones opened before.
+        let mut b = app();
+        b.remember_workbenches(crate::config::load().workbenches);
+        press(&mut b, "W");
+        let st = b.workbench.as_ref().unwrap();
+        assert_eq!((st.root.clone(), st.recents.clone()), (None, vec![wb.root.clone()]), "a list to pick from, not a folder yet");
+        key(&mut b, KeyCode::Enter);
+        assert_eq!(b.workbench.as_ref().unwrap().root, Some(wb.root.clone()), "enter opens the one picked");
+    }
+
+    #[test]
+    fn w_toggling_the_workbench_keeps_the_cursor_open_folders_and_filter_where_they_were() {
+        let wb = bench("remember");
+        std::fs::create_dir_all(wb.root.join("Billing")).unwrap();
+        crate::workbench::new_diagram(&wb.root.join("Billing"), "Overview").unwrap();
+        crate::workbench::new_diagram(&wb.root.join("Billing"), "Invoices").unwrap();
+        crate::workbench::new_diagram(&wb.root, "Top Level").unwrap();
+
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        // Billing sorts before the diagram beside it: unfold it, narrow to one of the two
+        // inside, and stand on that — the place coming back has to be, not the top.
+        key(&mut a, KeyCode::Right);
+        press(&mut a, "/over");
+        key(&mut a, KeyCode::Enter);
+        press(&mut a, "j");
+        assert_eq!(a.workbench.as_ref().unwrap().selected(a.registry.as_ref()).map(|r| r.name), Some("Overview.json".into()));
+
+        press(&mut a, "W");
+        assert!(a.workbench.is_none());
+        // Something made on disk while the panel was hidden is there when it comes back.
+        crate::workbench::new_diagram(&wb.root.join("Billing"), "Overdue").unwrap();
+        press(&mut a, "W");
+        let st = a.workbench.as_ref().unwrap();
+        assert_eq!(st.filter, "over", "the search is still narrowing it");
+        let names: Vec<String> = st.rows(a.registry.as_ref()).into_iter().map(|r| r.name).collect();
+        assert_eq!(names, ["Billing", "Overdue.json", "Overview.json"], "and the folder was read again");
+        assert_eq!(st.sel, 1, "the cursor is where it was, not back at the top");
+        // With the search cleared, Billing is open because it was unfolded, not because a
+        // search forces every folder on the way to a match open.
+        key(&mut a, KeyCode::Esc);
+        let rows = a.workbench.as_ref().unwrap().rows(a.registry.as_ref());
+        assert!(matches!(rows[0].kind, workbench::RowKind::Folder { expanded: true }), "Billing is still unfolded");
+        assert_eq!(rows.len(), 5, "its three diagrams under it, and the one beside it");
+    }
+
+    #[test]
+    fn opening_a_diagram_from_the_workbench_opens_a_tab_closes_the_panel_and_shows_its_real_shapes() {
+        let wb = bench("openclose");
+        // A real saved diagram: two object types and the link between them — the shapes
+        // this has to see after opening it, not a count.
+        let mut doc = crate::model::Document::on(View::Ontology);
+        let asset = doc.add(ObjectType, "Asset", 0.0, 0.0);
+        let location = doc.add(ObjectType, "Asset Location", 20.0, 0.0);
+        doc.connect(RelationKind::LinkType, location, asset).unwrap();
+        persistence::save(&Workspace::single("as saved".into(), doc), &wb.root.join("assets.json")).unwrap();
+
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        walk_to(&mut a, "assets.json");
+        key(&mut a, KeyCode::Enter);
+
+        // A tab named after the file — the name a one-tab file carries inside is not what
+        // matters. The tab the session started with was still blank, so it is replaced
+        // rather than left under a second one.
+        assert_eq!(a.tabs.len(), 1, "the blank starting tab is replaced, not added to");
+        assert_eq!(a.tab_name(), "assets");
+        assert!(a.workbench.is_none(), "the panel closes once there is something to look at");
+        assert_eq!(a.doc.metadata.view, View::Ontology, "on the layer that was showing when it was saved");
+        let drawn: Vec<(String, ShapeKind)> = a.doc.elements.iter().map(|e| (e.display(), e.kind)).collect();
+        assert_eq!(drawn, [("Asset".to_string(), ObjectType), ("Asset Location".to_string(), ObjectType)]);
+        assert_eq!(a.doc.relations.iter().map(|r| r.kind).collect::<Vec<_>>(), [RelationKind::LinkType]);
+        assert!(!a.dirty(), "what was opened is what is on disk: there is nothing unsaved to ask about on the way out");
+        assert!(a.path.is_none(), "and it is the tab that knows its file, not the session");
+    }
+
+    #[test]
+    fn opening_from_the_workbench_adds_to_unsaved_work_without_asking_and_leaves_it_unsaved() {
+        let wb = bench("additive");
+        diagram_of(&wb.root.join("assets.json"), &["Asset"]);
+        let mut a = app();
+        let (crm, _) = two(&mut a);
+        assert!(a.dirty());
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        walk_to(&mut a, "assets.json");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.confirm.is_none(), "nothing is replaced, so there is nothing to ask");
+        assert_eq!((a.tabs.len(), a.tab_name()), (2, "assets"), "beside the tab with work on it, which is not blank and stays");
+        assert!(a.dirty(), "and the work that was unsaved still is");
+        a.switch_tab(0);
+        assert!(a.doc.element(crm).is_some(), "the first tab is as it was left");
+    }
+
+    #[test]
+    fn a_search_narrows_the_workbench_and_esc_backs_off_one_step_at_a_time() {
+        let wb = bench("search");
+        std::fs::create_dir_all(wb.root.join("Billing")).unwrap();
+        diagram_of(&wb.root.join("Billing").join("invoice.json"), &[]);
+        diagram_of(&wb.root.join("readme.json"), &[]);
+
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        assert_eq!(a.workbench.as_ref().unwrap().count(a.registry.as_ref()), 2, "Billing folded to one row, and the diagram beside it");
+
+        // While it is typed, letters are the search's: `n` here is not a new diagram.
+        press(&mut a, "/inv");
+        assert!(a.workbench.as_ref().unwrap().editing.is_none());
+        press(&mut a, "oice");
+        key(&mut a, KeyCode::Enter);
+        let names: Vec<String> = a.workbench.as_ref().unwrap().rows(a.registry.as_ref()).into_iter().map(|r| r.name).collect();
+        assert_eq!(names, ["Billing", "invoice.json"], "Billing opened on the way to the match, the match, and readme.json gone");
+        // Kept, the keys are commands again, on the narrowed list.
+        press(&mut a, "j");
+        assert_eq!(a.workbench.as_ref().unwrap().sel, 1);
+
+        // A row in hand, then the search, then the panel: esc lets go of one at a time.
+        press(&mut a, "m");
+        key(&mut a, KeyCode::Esc);
+        let st = a.workbench.as_ref().unwrap();
+        assert!(st.grabbed.is_none() && st.filter == "invoice", "the first esc only lets go of the row");
+        key(&mut a, KeyCode::Esc);
+        assert!(a.workbench.as_ref().is_some_and(|st| st.filter.is_empty()), "the second clears the search, and the panel stays");
+        key(&mut a, KeyCode::Esc);
+        assert!(a.workbench.is_none(), "and with nothing left to back out of, esc closes it");
+    }
+
+    #[test]
+    fn ctrl_d_and_u_page_the_workbench_a_screen_at_a_time_clamped_not_wrapped() {
+        let wb = bench("page");
+        for i in 0..40 {
+            diagram_of(&wb.root.join(format!("diagram-{i:02}.json")), &[]);
+        }
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        let n = a.workbench.as_ref().unwrap().count(a.registry.as_ref());
+        assert_eq!(n, 40);
+
+        rows_on_screen(&mut a, 120, 30);
+        let page = a.workbench.as_ref().unwrap().page_size(a.workbench_area.unwrap());
+        assert_eq!(page, 26, "the terminal's thirty rows, less the header and footer and the panel's title and hint");
+
+        a.on_key(Stroke::ctrl('d').event());
+        assert_eq!(a.workbench.as_ref().unwrap().sel, page, "one screen down");
+        assert!(a.confirm.is_none(), "^d is the page, not d — nothing is being deleted");
+        a.on_key(Stroke::ctrl('u').event());
+        assert_eq!(a.workbench.as_ref().unwrap().sel, 0, "and back to the top");
+        a.on_key(Stroke::ctrl('u').event());
+        assert_eq!(a.workbench.as_ref().unwrap().sel, 0, "where it stops");
+        for _ in 0..(n / page + 2) {
+            a.on_key(Stroke::ctrl('d').event());
+        }
+        assert_eq!(a.workbench.as_ref().unwrap().sel, n - 1, "stopped at the last row, not come round as j does");
+        press(&mut a, "j");
+        assert_eq!(a.workbench.as_ref().unwrap().sel, 0, "which j does");
+    }
+
+    #[test]
+    fn quitting_with_two_workbench_diagrams_open_restores_both_and_the_current_one_next_time_but_never_on_a_mere_reopen() {
+        let wb = bench("restore");
+        diagram_of(&wb.root.join("a.json"), &["Order"]);
+        diagram_of(&wb.root.join("b.json"), &["Customer"]);
+
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        walk_to(&mut a, "a.json");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.workbench.is_none(), "opening from the workbench closes the panel");
+        // Raising the panel on the same workbench must leave the tabs alone.
+        press(&mut a, "W");
+        walk_to(&mut a, "b.json");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.tabs.len(), 2, "both open, the second beside the first rather than in its place");
+        press(&mut a, "gT");
+        assert_eq!(a.tab_name(), "a", "standing on a — the one that should come back in front");
+
+        a.persist_workbench_session();
+        let session = crate::config::workbench_session(&wb.root).expect("something was open at quit");
+        assert_eq!(session.tabs, [wb.root.join("a.json").display().to_string(), wb.root.join("b.json").display().to_string()]);
+        assert_eq!(session.current, Some(wb.root.join("a.json").display().to_string()));
+
+        // A fresh process, later: opening this workbench for the first time in the session
+        // restores both and lands on the one that was in front — asked for, since this is
+        // the :workbench command, and said on the status line.
+        let mut b = app();
+        b.run_excmd(format!("workbench {}", wb.root.display()));
+        assert_eq!(b.tabs.len(), 2, "the session's blank starting tab gave way to the first one restored");
+        assert!(b.workbench.is_none(), "landing on the diagrams, as picking a row does");
+        assert_eq!(b.tab_name(), "a");
+        assert!(matches!(&b.status, Some((m, Tone::Good)) if m.contains("restored 2 diagrams")), "{:?}", b.status);
+        assert!(!b.dirty(), "and what came back is what is on disk");
+
+        // Raising the panel on this same workbench again — W, a bare :workbench — must not
+        // restore again: it would put a back in front after b had been turned to.
+        press(&mut b, "gt");
+        press(&mut b, "WW");
+        assert!(b.workbench.is_none());
+        assert_eq!(b.tabs.len(), 2, "no second copy of either");
+        assert_eq!(b.tab_name(), "b", "standing on b survived the panel coming and going");
+
+        // Quitting with every one of them closed is remembered too: nothing comes back.
+        b.run_excmd("tabclose!".into());
+        b.run_excmd("new!".into());
+        b.persist_workbench_session();
+        assert_eq!(crate::config::workbench_session(&wb.root), None);
+        let mut c = app();
+        c.run_excmd(format!("workbench {}", wb.root.display()));
+        assert!(c.workbench.is_some() && c.tabs.len() == 1, "the panel, and the tab the session started with");
+    }
+
+    #[test]
+    fn a_diagram_deleted_since_the_last_quit_is_not_said_to_have_come_back() {
+        let wb = bench("gone");
+        diagram_of(&wb.root.join("a.json"), &["Order"]);
+        crate::config::save_workbench_session(&wb.root, vec![wb.root.join("a.json").display().to_string()], None).unwrap();
+        std::fs::remove_file(wb.root.join("a.json")).unwrap();
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        assert!(a.workbench.is_some(), "the panel stays up: there is nothing to land on");
+        assert_eq!(a.tabs.len(), 1);
+        assert!(matches!(&a.status, Some((m, _)) if m.contains("no longer there") && !m.contains("restored")), "{:?}", a.status);
+    }
+
+    #[test]
+    fn bare_w_on_a_workbench_tab_saves_back_to_its_own_file_without_asking_and_keeps_its_siblings() {
+        let wb = bench("savepath");
+        // A file of two tabs: "diagram 1", empty, and "Asset", holding one — the second the
+        // one that was showing.
+        let mut asset = crate::model::Document::on(View::Ontology);
+        asset.add(ObjectType, "Asset", 0.0, 0.0);
+        let path = wb.root.join("oneos.json");
+        let ws = Workspace { current: 1, tabs: vec![Tab::new("diagram 1", View::default()), Tab::holding("Asset", asset)], ..Workspace::new() };
+        persistence::save(&ws, &path).unwrap();
+
+        let mut a = app();
+        // A tab of the session's own, with work on it, that is not the file's to keep.
+        two(&mut a);
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        walk_to(&mut a, "oneos.json");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!((a.tabs.len(), a.tab_name()), (3, "Asset"), "both of its tabs, beside the session's, on the one that was showing");
+
+        // Something new on the tab in front, then a bare :w.
+        a.run_excmd("add object-type".into());
+        key(&mut a, KeyCode::Esc);
+        a.run_excmd("w".into());
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.contains("saved") && m.contains("oneos.json")), "saved with no path asked for — the tab knew where it came from: {:?}", a.status);
+
+        let reloaded = persistence::load(&path).unwrap();
+        assert_eq!(reloaded.tabs.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["diagram 1", "Asset"], "its empty sibling is still there, and the session's own tab is not");
+        assert_eq!(reloaded.tabs[1].current().elements.len(), 2, "Asset, and the one just drawn");
+        assert_eq!(reloaded.current, 1, "showing the tab that was in front");
+    }
+
+    #[test]
+    fn opening_a_multi_tab_workbench_file_whose_first_tab_is_named_diagram_1_still_loads_its_real_content() {
+        // The bug this guards: a file whose first tab has the name every fresh session's
+        // blank tab has. Finding the file's tabs by name found that blank tab and turned to
+        // it, and the file was never read.
+        let wb = bench("multitab");
+        let mut asset = crate::model::Document::on(View::Ontology);
+        asset.add(ObjectType, "Asset", 0.0, 0.0);
+        let ws = Workspace { current: 1, tabs: vec![Tab::new("diagram 1", View::Freeform), Tab::holding("Asset", asset)], ..Workspace::new() };
+        persistence::save(&ws, &wb.root.join("oneos_arch_workbench.json")).unwrap();
+
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        assert_eq!((a.tabs.len(), a.tab_name()), (1, "diagram 1"), "only the tab the session started with so far");
+        walk_to(&mut a, "oneos_arch_workbench.json");
+        key(&mut a, KeyCode::Enter);
+
+        assert_eq!(a.tabs.len(), 2, "the file's two tabs — the blank one the session started with gave way to them");
+        assert_eq!(a.tab_name(), "Asset", "on the second of them, which was the one showing");
+        assert_eq!(a.doc.elements.iter().map(|e| e.display()).collect::<Vec<_>>(), ["Asset"], "what the file holds, not nothing");
+        press(&mut a, "gT");
+        assert_eq!((a.tab_name(), a.layers().0.len()), ("diagram 1", 1), "and its own diagram 1, a whiteboard, beside it");
+    }
+
+    #[test]
+    fn the_workbench_always_docks_left_and_opening_the_same_diagram_twice_switches_instead_of_duplicating() {
+        let wb = bench("key");
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+
+        // A new diagram, named as typed — opened at once, in front, the panel closed: not
+        // left for a second enter on its row.
+        press(&mut a, "nCheckout Flow");
+        key(&mut a, KeyCode::Enter);
+        assert!(wb.root.join("Checkout Flow.json").exists());
+        assert_eq!(a.tabs.len(), 1, "the blank starting tab is replaced, not added to");
+        assert_eq!(a.tab_name(), "Checkout Flow");
+        assert!(a.workbench.is_none(), "the panel closes — go and draw on it");
+        assert_eq!(a.tabs[a.tab].source, Some(wb.root.join("Checkout Flow.json")), "and it knows where :w puts it back");
+
+        // The panel again, and enter on the same row: the tab already open, not another.
+        a.run_excmd("workbench".into());
+        walk_to(&mut a, "Checkout Flow.json");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!((a.tabs.len(), a.tab_name()), (1, "Checkout Flow"), "still the one");
+        assert!(matches!(&a.status, Some((m, Tone::Note)) if m.contains("already open")), "{:?}", a.status);
+        assert!(a.workbench.is_none());
+
+        // The panel holds its own column, whatever the terminal's width: it is never a
+        // dialog laid over the diagram.
+        a.run_excmd("workbench".into());
+        let rows = rows_on_screen(&mut a, 120, 30);
+        assert_eq!(a.view_origin.0, workbench::WIDTH, "the diagram starts where the workbench's column ends");
+        assert_eq!(a.view_size.0, 120 - workbench::WIDTH, "and has what is left");
+        assert!(rows[1].starts_with(" workbench — "), "{}", rows[1]);
+        rows_on_screen(&mut a, 30, 20);
+        assert_eq!((a.workbench_area.map(|r| r.width), a.view_size.0), (Some(30), 0), "narrower than the panel, it is the diagram that gives way");
+        // And the panel is named among what is up, for a bug report.
+        assert!(a.debug_rows().iter().any(|(name, value)| *name == "panels" && value.contains("workbench")));
+    }
+
+    #[test]
+    fn a_workbench_path_with_redundant_components_is_remembered_canonically() {
+        // `:workbench .` was once remembered as ".", which means another folder every time
+        // the app is started somewhere else.
+        let wb = bench("canon");
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.join("sub").join("..").display()));
+        assert_eq!(a.workbench.as_ref().unwrap().root, Some(wb.root.clone()), "made absolute, not kept as typed");
+        assert_eq!(crate::config::load().workbenches, [wb.root.display().to_string()], "and remembered that way");
+        assert_eq!(a.workbenches, [wb.root.clone()], "by the app as by the file");
+        // Opened again by another spelling, it is the same workbench: once in the list, and
+        // the session is still in it rather than switching to it.
+        a.run_excmd(format!("workbench {}/", wb.root.display()));
+        assert_eq!(crate::config::load().workbenches.len(), 1);
+    }
+
+    #[test]
+    fn the_workbench_makes_renames_moves_and_deletes_on_disk_and_asks_before_it_deletes() {
+        let wb = bench("crud");
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+
+        // N: a folder, in the root while nothing is selected. A name is needed.
+        press(&mut a, "N");
+        key(&mut a, KeyCode::Enter);
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("needs a name")), "{:?}", a.status);
+        press(&mut a, "NBilling");
+        key(&mut a, KeyCode::Enter);
+        press(&mut a, "NArchive");
+        key(&mut a, KeyCode::Enter);
+        assert!(wb.root.join("Billing").is_dir() && wb.root.join("Billing").join("Archive").is_dir(), "the second went into the folder the cursor was on");
+        assert!(a.workbench.is_some(), "a new folder leaves the panel up: there is nothing to go and look at");
+
+        // n: a diagram, in the folder under the cursor — and it is opened, so W to come back.
+        press(&mut a, "nInvoice");
+        key(&mut a, KeyCode::Enter);
+        assert!(wb.root.join("Billing").join("Invoice.json").is_file());
+        press(&mut a, "W");
+
+        // r: the name as it stands is there to edit, without the .json a diagram keeps.
+        key(&mut a, KeyCode::Right);
+        walk_to(&mut a, "Invoice.json");
+        press(&mut a, "r");
+        assert_eq!(a.workbench.as_ref().unwrap().editing, Some((workbench::Typing::Rename, "Invoice".into())));
+        for _ in 0.."Invoice".len() {
+            key(&mut a, KeyCode::Backspace);
+        }
+        press(&mut a, "Receipt");
+        key(&mut a, KeyCode::Enter);
+        assert!(wb.root.join("Billing").join("Receipt.json").is_file() && !wb.root.join("Billing").join("Invoice.json").exists());
+
+        // m and p: grabbed, carried to a folder, put. Not onto a diagram, and not into itself.
+        walk_to(&mut a, "Receipt.json");
+        press(&mut a, "mp");
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("lands on a folder")), "{:?}", a.status);
+        walk_to(&mut a, "Archive");
+        press(&mut a, "p");
+        assert!(wb.root.join("Billing").join("Archive").join("Receipt.json").is_file(), "moved on disk");
+        let st = a.workbench.as_ref().unwrap();
+        assert!(st.grabbed.is_none() && st.rows(a.registry.as_ref()).iter().any(|r| r.name == "Receipt.json"), "let go of, and the folder it went into opened to show it");
+        walk_to(&mut a, "Billing");
+        press(&mut a, "m");
+        walk_to(&mut a, "Archive");
+        press(&mut a, "p");
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("into itself")), "{:?}", a.status);
+        key(&mut a, KeyCode::Esc);
+        assert!(a.workbench.as_ref().is_some_and(|st| st.grabbed.is_none()), "esc lets go of it, and the panel stays");
+
+        // d: asked first, on the footer, saying it is the disk's — and n leaves it be.
+        walk_to(&mut a, "Billing");
+        press(&mut a, "d");
+        let rows = rows_on_screen(&mut a, 120, 30);
+        assert!(rows[29].contains("delete the folder \"Billing\" and everything in it, from disk? y/n"), "{}", rows[29]);
+        press(&mut a, "n");
+        assert!(wb.root.join("Billing").is_dir() && a.workbench.as_ref().unwrap().editing.is_none(), "n answered the question; it did not start a new diagram");
+        press(&mut a, "dy");
+        assert!(!wb.root.join("Billing").exists(), "y deletes it, and everything in it");
+        assert_eq!(a.workbench.as_ref().unwrap().count(a.registry.as_ref()), 0);
+        assert!(rows_on_screen(&mut a, 120, 30).iter().any(|r| r.contains("n adds a diagram")), "and the empty panel says how to fill it");
+    }
+
+    #[test]
+    fn a_click_on_a_workbench_row_is_enter_on_it_and_the_wheel_walks_the_rows() {
+        let wb = bench("mouse");
+        std::fs::create_dir_all(wb.root.join("Billing")).unwrap();
+        diagram_of(&wb.root.join("Billing").join("invoice.json"), &["Invoice"]);
+        diagram_of(&wb.root.join("readme.json"), &[]);
+        let mut a = app();
+        let (crm, _) = two(&mut a);
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        let rows = rows_on_screen(&mut a, 120, 30);
+        let row_of = |rows: &[String], name: &str| rows.iter().position(|r| r.chars().take(workbench::WIDTH as usize).collect::<String>().contains(name)).unwrap() as u16;
+
+        // The pointer resting on a row tints it: a click there would take it.
+        let billing = row_of(&rows, "Billing");
+        mouse(&mut a, MouseEventKind::Moved, 5, billing);
+        assert_eq!(a.pointed().map(|r| (r.y, r.height)), Some((billing, 1)));
+        // A click on a folder unfolds it, as enter does; the wheel steps and stops.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 5, billing);
+        let names: Vec<String> = a.workbench.as_ref().unwrap().rows(a.registry.as_ref()).into_iter().map(|r| r.name).collect();
+        assert_eq!(names, ["Billing", "invoice.json", "readme.json", "", "elements"], "unfolded — over the gap and what the files draw, still folded");
+        mouse(&mut a, MouseEventKind::ScrollUp, 5, billing);
+        assert_eq!(a.workbench.as_ref().unwrap().sel, 0, "the wheel stops at the top rather than coming round");
+        mouse(&mut a, MouseEventKind::ScrollDown, 5, billing);
+        assert_eq!(a.workbench.as_ref().unwrap().sel, 1);
+
+        // The diagram beside the panel is not clicked through to while it is up.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 100, 20);
+        assert_eq!(a.cursor, Some(crm), "a click on the empty canvas would have taken the cursor off");
+        assert!(a.workbench.is_some());
+
+        // While a name is typed the rows are the keyboard's, and no row is tinted.
+        let rows = rows_on_screen(&mut a, 120, 30);
+        let invoice = row_of(&rows, "invoice.json");
+        press(&mut a, "r");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 5, invoice);
+        assert!(a.workbench.as_ref().is_some_and(|st| st.editing.is_some()) && a.pointed().is_none());
+        key(&mut a, KeyCode::Esc);
+        // Nor while the footer asks whether to delete: the question would be left standing.
+        press(&mut a, "d");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 5, invoice);
+        assert!(a.confirm.is_some() && a.workbench.is_some() && a.tabs.len() == 1);
+        press(&mut a, "n");
+
+        // A click on a diagram opens it, and closes the panel.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 5, invoice);
+        assert!(a.workbench.is_none());
+        assert_eq!((a.tabs.len(), a.tab_name()), (2, "invoice"));
+    }
+
+    #[test]
+    fn the_workbench_s_keys_are_its_own_and_colon_leaves_it_for_the_command_line() {
+        let wb = bench("modal");
+        diagram_of(&wb.root.join("a.json"), &[]);
+        let mut a = app();
+        let (crm, _) = two(&mut a);
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        // x deletes a shape on the diagram; here it is not a key at all.
+        press(&mut a, "x?");
+        assert!(a.doc.element(crm).is_some() && a.confirm.is_none() && a.help.is_none());
+        press(&mut a, ":");
+        assert!(a.workbench.is_none() && a.cmdline.is_some(), "the panel gives way to the line");
+        key(&mut a, KeyCode::Esc);
+        // Hidden, not gone: a tab opened from it earlier still saves, and W is back in it.
+        press(&mut a, "W");
+        assert_eq!(a.workbench.as_ref().unwrap().root, Some(wb.root.clone()));
+        // In visual mode W is refused by the table, with the table's reason.
+        press(&mut a, "qvW");
+        assert!(a.workbench.is_none());
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("esc first")), "{:?}", a.status);
+    }
+
+    // ─── the registry, the model tree and expand ────────────────────────────
+
+    /// An app in a workbench of its own, the panel hidden again: the panel up would take
+    /// every plain key (`e`, `P`) for itself. Hiding it keeps the registry, as `W` does.
+    fn in_bench(a: &mut App, tag: &str) -> Bench {
+        let wb = bench(tag);
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        a.run_excmd("workbench".into());
+        wb
+    }
+
+    /// A small Foundry export: two object types in one group, the one-to-many link between
+    /// them, and the dataset that backs the first. `padding` goes in the first object type,
+    /// to push everything after it as far down the file as a real export has it.
+    fn foundry_fixture_json(padding: &str) -> String {
+        format!(
+            r#"{{
+                "version": 2,
+                "typeGroups": [{{"rid": "g.crm", "displayMetadata": {{"displayName": "CRM"}}}}],
+                "objectTypes": [
+                    {{"id": "ot.customer", "apiName": "Customer", "displayMetadata": {{"displayName": "Customer", "description": "{padding}"}},
+                     "status": {{"type": "active"}}, "typeGroups": ["g.crm"], "interfaces": [],
+                     "primaryKeys": [], "titlePropertyId": null, "properties": [],
+                     "datasources": [{{"backingResourceRid": "ri.foundry.main.dataset.customers"}}]}},
+                    {{"id": "ot.order", "apiName": "Order", "displayMetadata": {{"displayName": "Order"}},
+                     "status": {{"type": "active"}}, "typeGroups": ["g.crm"], "interfaces": [],
+                     "primaryKeys": [], "titlePropertyId": null, "properties": [], "datasources": []}}
+                ],
+                "interfaces": [], "actionTypes": [], "sharedProperties": [],
+                "relations": [{{"description": null, "definition": {{"type": "oneToMany", "oneToMany": {{
+                    "objectTypeIdOneSide": "ot.customer", "objectTypeIdManySide": "ot.order",
+                    "oneToManyLinkMetadata": {{"apiName": "orders"}}, "manyToOneLinkMetadata": {{"apiName": "customer"}}
+                }}}}}}]
+            }}"#
+        )
+    }
+
+    /// An export written beside the workbench — not in it, where it would be a row — and
+    /// imported; the file is gone again by the time this returns.
+    fn import_export(a: &mut App, tag: &str, json: &str) {
+        let path = std::env::temp_dir().join(format!("shapes-ontology-{tag}-{}.json", std::process::id()));
+        std::fs::write(&path, json).unwrap();
+        a.run_excmd(format!("import {}", path.display()));
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The model tree's cursor put on the row of this name, its group unfolded first.
+    fn tree_on(a: &mut App, label: &str) {
+        key(a, KeyCode::Right);
+        let rows = tree::rows(&a.model_tree, "");
+        let at = rows.iter().position(|r| r.label == label).unwrap_or_else(|| panic!("no {label} in the tree"));
+        a.tree.as_mut().unwrap().sel = at;
+    }
+
+    /// The expand picker's cursor put on the row whose connection crosses this way.
+    fn expand_on(a: &mut App, via: Via) {
+        press(a, "e");
+        let st = a.expandpick.as_mut().expect("e opened the list");
+        st.sel = st.rows.iter().position(|r| r.edge.via == via).unwrap_or_else(|| panic!("nothing offered {via:?}"));
+    }
+
+    fn screen(a: &mut App) -> String {
+        rows_on_screen(a, 120, 34).join("\n")
+    }
+
+    #[test]
+    fn import_leaves_the_diagram_empty_and_the_tree_lists_resources_by_group() {
+        let mut a = app();
+        let _wb = in_bench(&mut a, "group");
+        // A real export's `actionTypes` key comes after the entire, often many-megabyte,
+        // `objectTypes` array — nowhere near a cheap read of the start of the file. The
+        // padding pushes it (and `interfaces` and `relations`) well past 4 KB, so this would
+        // catch a content sniff that wanted `actionTypes` in reach and so took every real
+        // export for something else.
+        import_export(&mut a, "group", &foundry_fixture_json(&"x".repeat(8192)));
+        assert!(a.ontology.is_some(), "the export is kept, not drawn");
+        assert!(!a.model_tree.is_empty(), "the tree lists resources by group");
+        assert!(a.tabs.iter().all(|t| t.layers.iter().all(|p| p.doc.elements.is_empty())) && a.doc.elements.is_empty(), "nothing is placed, on any layer, until a resource is picked");
+        assert_eq!(a.tab_name(), "diagram 1");
+        assert!(a.tree.is_some(), "the tree opens on its own — nothing else to do yet but pick a resource");
+        assert!(!a.dirty(), "and an export read is not unsaved work");
+
+        let rows = tree::rows(&a.model_tree, "");
+        assert!(matches!(&rows[0].kind, tree::RowKind::Folder { .. }));
+        assert_eq!(rows[0].label, "CRM");
+        // CRM, opened, holds Customer and Order as resources to pick, each on its own.
+        key(&mut a, KeyCode::Right);
+        let opened = tree::rows(&a.model_tree, "");
+        let customer = opened.iter().find(|r| r.label == "Customer").expect("Customer is a resource of its own");
+        assert!(matches!(&customer.kind, tree::RowKind::Resource { .. }));
+        assert!(screen(&mut a).contains("model tree"), "and the tree is drawn");
+
+        // The tree is the import's: it closes and comes back by name, and goes with the import.
+        a.run_excmd("tree".into());
+        assert!(a.tree.is_none());
+        a.run_excmd("tree".into());
+        assert!(a.tree.is_some());
+        key(&mut a, KeyCode::Esc);
+        a.run_excmd("new".into());
+        a.run_excmd("tree".into());
+        assert!(a.tree.is_none() && a.ontology.is_none());
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains(":import")), "{:?}", a.status);
+    }
+
+    #[test]
+    fn picking_a_resource_starts_a_fresh_tab_and_e_expands_its_real_connections() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "expand");
+        import_export(&mut a, "expand", &foundry_fixture_json(""));
+        assert!(a.tree.is_some(), "the tree opens on its own after a Foundry import");
+
+        tree_on(&mut a, "Customer");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.tree.is_none(), "picking a resource closes the tree");
+        assert_eq!((a.tabs.len(), a.tab_name()), (1, "Customer"), "a fresh tab, named after it — and the blank one it was read into gives way");
+        assert_eq!(a.doc.elements.len(), 1, "just the one resource — not the group it came from");
+        assert_eq!((a.doc.metadata.view, a.layers().0.len()), (View::Ontology, 5), "an architecture tab, on the layer a Foundry type belongs on");
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.contains("e to expand")), "{:?}", a.status);
+
+        expand_on(&mut a, Via::Line(RelationKind::LinkType));
+        assert!(screen(&mut a).contains("what this connects to"), "the expand picker draws its own dialog");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.expandpick.is_none(), "adding one closes the list");
+        assert_eq!(a.doc.elements.len(), 2, "Order is now on the diagram too");
+        assert!(a.doc.elements.iter().any(|e| e.display() == "Order"));
+        let link = a.doc.relations.iter().find(|r| r.kind == RelationKind::LinkType).expect("and the link between them");
+        assert_eq!((link.tail_label.as_deref(), link.head_label.as_deref()), (Some("orders"), Some("customer")), "with the API name on each side");
+        assert_eq!(a.problems(), 0, "and what an export says is nothing the rules refuse");
+        // One step: undo takes Order and the link back together.
+        press(&mut a, "u");
+        assert_eq!((a.doc.elements.len(), a.doc.relations.len()), (1, 0));
+        key(&mut a, KeyCode::Char('r'));
+        a.on_key(Stroke::ctrl('r').event());
+        assert_eq!((a.doc.elements.len(), a.doc.relations.len()), (2, 1));
+
+        // Order's own edge back to Customer is already on the diagram, and it has no other.
+        let order = a.doc.elements.iter().find(|e| e.display() == "Order").unwrap().id;
+        a.set_cursor(order);
+        press(&mut a, "e");
+        assert!(a.expandpick.is_none(), "nothing left to expand — the key is refused, not opened empty");
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("left to add")), "{:?}", a.status);
+
+        // Saved into the workbench's folder, what was grown here is drawn there: the
+        // registry, which knew both types only from the export, now knows a diagram of them.
+        let seen = |a: &App| a.registry.as_ref().unwrap().entries.values().filter(|e| e.key.kind == ObjectType).map(|e| e.seen_in).collect::<Vec<_>>();
+        assert_eq!(seen(&a), [0, 0], "known, drawn nowhere");
+        a.run_excmd(format!("w {}", wb.root.join("crm.json").display()));
+        assert_eq!(seen(&a), [1, 1], "the folder was read again when the file went into it");
+    }
+
+    #[test]
+    fn a_datasource_is_a_storage_on_the_layer_beneath_and_the_object_type_refers_to_it_with_no_line_drawn() {
+        let mut a = app();
+        let _wb = in_bench(&mut a, "datasource");
+        import_export(&mut a, "datasource", &foundry_fixture_json(""));
+        tree_on(&mut a, "Customer");
+        key(&mut a, KeyCode::Enter);
+        let customer = a.cursor.unwrap();
+        let infra = View::FIVE.iter().position(|v| *v == View::Infrastructure).unwrap();
+
+        // The verb is the ontology's, and this only works because the ontology says an
+        // object type refers to a storage: nothing here knows the words.
+        let verb = crate::ontology::refers(ObjectType, Storage).expect("an object type refers to a storage");
+        expand_on(&mut a, Via::Reference);
+        assert!(screen(&mut a).contains(&format!("{verb} customers (Storage)")), "listed by the reference's verb: {}", screen(&mut a));
+        key(&mut a, KeyCode::Enter);
+
+        assert_eq!(a.doc.metadata.view, View::Ontology, "the view is left where it is");
+        assert_eq!((a.doc.elements.len(), a.doc.relations.len()), (1, 0), "nothing is drawn on the ontology layer: no storage, and no line to one");
+        let storage = &a.tabs[a.tab].layers[infra].doc;
+        assert_eq!(storage.elements.iter().map(|e| (e.kind, e.display())).collect::<Vec<_>>(), [(Storage, "customers".to_string())], "the dataset is a storage, on the infrastructure layer");
+        let to = Ref { layer: crate::ontology::Layer::Infrastructure, id: storage.elements[0].id };
+        assert_eq!(a.doc.element(customer).unwrap().refs, [to], "and the object type refers to it");
+        let said: Vec<_> = a.referred().into_iter().map(|r| (r.name, r.says)).collect();
+        assert_eq!(said, [(Some("customers".to_string()), Ok(verb))], "by the path R makes a reference by: looked up, and judged good");
+        assert_eq!(a.problems(), 0);
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.contains(verb) && m.contains("not a line")), "{:?}", a.status);
+
+        // Made, it is not offered again; the link to Order still is.
+        press(&mut a, "e");
+        assert_eq!(a.expandpick.as_ref().unwrap().rows.iter().map(|r| r.edge.via).collect::<Vec<_>>(), [Via::Line(RelationKind::LinkType)]);
+        key(&mut a, KeyCode::Esc);
+
+        // Each layer has its own undo: here it takes the reference back, and the storage is
+        // the infrastructure layer's to take back.
+        press(&mut a, "u");
+        assert!(a.doc.element(customer).unwrap().refs.is_empty());
+        assert_eq!(a.tabs[a.tab].layers[infra].doc.elements.len(), 1);
+
+        // From the storage's end the same connection reads the other way, and adding it
+        // finds the object type that is already there rather than drawing a second.
+        on_layer(&mut a, View::Infrastructure);
+        assert_eq!(a.cursor, Some(to.id));
+        press(&mut a, "e");
+        let rows = &a.expandpick.as_ref().expect("the storage knows what it embodies").rows;
+        assert_eq!(rows.iter().map(|r| (r.verb, r.other_label.as_str(), r.other_kind)).collect::<Vec<_>>(), [(crate::ontology::read_back(verb).unwrap(), "Customer", ObjectType)]);
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.doc.metadata.view, View::Infrastructure, "the view is left where it is, this way too");
+        on_layer(&mut a, View::Ontology);
+        assert_eq!((a.doc.elements.len(), a.doc.element(customer).unwrap().refs.clone()), (1, vec![to]), "the one Customer, referring again");
+    }
+
+    #[test]
+    fn a_adds_everything_expand_offers_a_line_here_and_a_reference_beneath_in_one_step() {
+        let mut a = app();
+        let _wb = in_bench(&mut a, "all");
+        import_export(&mut a, "all", &foundry_fixture_json(""));
+        tree_on(&mut a, "Customer");
+        key(&mut a, KeyCode::Enter);
+        // By the menu a right-click raises, which lists it for a shape that has something.
+        shown(&mut a);
+        let (col, row) = cell(&a, a.doc.element(a.cursor.unwrap()).unwrap().center());
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), col, row);
+        let at = a.ctx.as_ref().expect("the context menu").entries.iter().position(|e| e.label.starts_with("Expand")).expect("expand is on it");
+        a.run_ctx(at);
+        assert_eq!(a.expandpick.as_ref().unwrap().rows.len(), 2);
+        press(&mut a, "a");
+        assert_eq!((a.doc.elements.len(), a.doc.relations.len()), (2, 1), "Order and its link, here");
+        assert_eq!(a.doc.element(a.cursor.unwrap()).unwrap().refs.len(), 1, "and the storage, referred to");
+        press(&mut a, "u");
+        assert_eq!((a.doc.elements.len(), a.doc.relations.len(), a.doc.elements[0].refs.len()), (1, 0, 0), "one undo step for all of it");
+    }
+
+    #[test]
+    fn the_tree_nests_an_object_type_s_own_actions_and_links_under_it_and_picking_a_link_places_both_ends() {
+        let mut a = app();
+        let _wb = in_bench(&mut a, "nest");
+        import_export(&mut a, "nest", &foundry_fixture_json(""));
+
+        tree_on(&mut a, "Customer");
+        let rows = tree::rows(&a.model_tree, "");
+        assert!(matches!(&rows[a.tree.as_ref().unwrap().sel].kind, tree::RowKind::Resource { expandable: true, .. }), "Customer has its own link to expand");
+        key(&mut a, KeyCode::Right); // reveal Customer's own children, without picking it
+        assert!(a.tree.is_some(), "→ only expands — it never picks");
+        assert_eq!(a.doc.elements.len(), 0);
+
+        let opened = tree::rows(&a.model_tree, "");
+        let link = opened.iter().position(|r| r.label == "→ Order").expect("Customer's link to Order, nested under it");
+        assert!(matches!(&opened[link].kind, tree::RowKind::Link { .. }));
+        a.tree.as_mut().unwrap().sel = link;
+        key(&mut a, KeyCode::Enter);
+
+        assert!(a.tree.is_none(), "picking the link closes the tree");
+        assert_eq!(a.tab_name(), "Customer", "started from the link's own object type");
+        assert_eq!(a.doc.elements.len(), 2, "both ends, in one move");
+        assert!(a.doc.elements.iter().any(|e| e.display() == "Order"));
+        assert!(a.doc.relations.iter().any(|r| r.kind == RelationKind::LinkType), "and the line between them");
+        assert_eq!(a.problems(), 0);
+    }
+
+    #[test]
+    fn the_tree_is_searched_by_typing_and_a_click_on_a_row_is_enter_on_it() {
+        let mut a = app();
+        let _wb = in_bench(&mut a, "treemouse");
+        import_export(&mut a, "treemouse", &foundry_fixture_json(""));
+        // Every letter is the search — j and k included — and it reaches under a fold.
+        press(&mut a, "ord");
+        let labels: Vec<String> = tree::rows(&a.model_tree, "ord").into_iter().map(|r| r.label).collect();
+        assert_eq!(labels, ["CRM", "Customer", "→ Order", "Order"], "the group, and every path down to a match — Customer for the link under it");
+        key(&mut a, KeyCode::Backspace);
+        key(&mut a, KeyCode::Backspace);
+        key(&mut a, KeyCode::Backspace);
+
+        let rows = rows_on_screen(&mut a, 120, 34);
+        let crm = rows.iter().position(|r| r.contains("▸ CRM")).expect("the group is drawn, folded") as u16;
+        let col = rows[crm as usize].chars().position(|c| c == '▸').unwrap() as u16;
+        mouse(&mut a, MouseEventKind::Moved, col, crm);
+        assert_eq!(a.pointed().map(|r| r.y), Some(crm), "the row under the pointer is the one a click would take");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), col, crm);
+        assert_eq!(tree::rows(&a.model_tree, "").len(), 3, "a click on a group unfolds it, as enter does");
+        mouse(&mut a, MouseEventKind::ScrollDown, col, crm);
+        assert_eq!(a.tree.as_ref().unwrap().sel, 1, "and the wheel walks the rows");
+        // Nothing under the tree is clicked through to.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 1, 2);
+        assert!(a.tree.is_some() && a.modal());
+        let rows = rows_on_screen(&mut a, 120, 34);
+        let order = rows.iter().position(|r| r.contains("●▸ Order")).expect("Order, with its own link folded under it") as u16;
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), col + 4, order);
+        assert!(a.tree.is_none());
+        assert_eq!((a.tab_name(), a.doc.elements.len()), ("Order", 1), "a click on a resource starts its tab");
+
+        // The expand picker takes a click the same way.
+        press(&mut a, "e");
+        let rows = rows_on_screen(&mut a, 120, 34);
+        let row = rows.iter().position(|r| r.contains("Customer (Object Type)")).expect("the one connection is listed") as u16;
+        let col = rows[row as usize].find("Customer").unwrap() as u16;
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), col, row);
+        assert!(a.expandpick.is_none());
+        assert_eq!(a.doc.elements.len(), 2, "a click on a connection adds it");
+    }
+
+    #[test]
+    fn a_link_with_a_long_description_is_placed_below_not_beside() {
+        let mut a = app();
+        let _wb = in_bench(&mut a, "vertical");
+        import_export(
+            &mut a,
+            "vertical",
+            r#"{
+                "version": 2,
+                "typeGroups": [{"rid": "g.assets", "displayMetadata": {"displayName": "Assets"}}],
+                "objectTypes": [
+                    {"id": "ot.asset", "apiName": "Asset", "displayMetadata": {"displayName": "Asset"},
+                     "status": {"type": "active"}, "typeGroups": ["g.assets"], "interfaces": [],
+                     "primaryKeys": [], "titlePropertyId": null, "properties": [], "datasources": []},
+                    {"id": "ot.location", "apiName": "AssetLocation", "displayMetadata": {"displayName": "Asset Location"},
+                     "status": {"type": "active"}, "typeGroups": ["g.assets"], "interfaces": [],
+                     "primaryKeys": [], "titlePropertyId": null, "properties": [], "datasources": []}
+                ],
+                "interfaces": [], "actionTypes": [], "sharedProperties": [],
+                "relations": [{"description": "Connects an operational location to the physical assets currently placed there.",
+                    "definition": {"type": "oneToMany", "oneToMany": {
+                    "objectTypeIdOneSide": "ot.location", "objectTypeIdManySide": "ot.asset",
+                    "oneToManyLinkMetadata": {"apiName": "locatedAssets"}, "manyToOneLinkMetadata": {"apiName": "currentLocation"}
+                }}}]
+            }"#,
+        );
+        tree_on(&mut a, "Asset");
+        key(&mut a, KeyCode::Enter); // Asset alone
+
+        let asset = a.cursor.unwrap();
+        let (ax, ay) = (a.doc.element(asset).unwrap().x, a.doc.element(asset).unwrap().y);
+        press(&mut a, "e");
+        key(&mut a, KeyCode::Enter); // the one connection: its long-described link to Asset Location
+
+        let location = a.doc.elements.iter().find(|e| e.display() == "Asset Location").unwrap();
+        assert_eq!(location.x, ax, "straight below, not off to the side, so the description has room");
+        assert!(location.y > ay, "and under it, not on top of it");
+    }
+
+    #[test]
+    fn e_on_a_foreign_key_row_in_props_expands_its_link_and_focuses_the_far_end() {
+        let mut a = app();
+        let _wb = in_bench(&mut a, "fk");
+        import_export(
+            &mut a,
+            "fk",
+            r#"{
+                "version": 2,
+                "typeGroups": [{"rid": "g.crm", "displayMetadata": {"displayName": "CRM"}}],
+                "objectTypes": [
+                    {"id": "ot.customer", "apiName": "Customer", "displayMetadata": {"displayName": "Customer"},
+                     "status": {"type": "active"}, "typeGroups": ["g.crm"], "interfaces": [],
+                     "primaryKeys": [], "titlePropertyId": null, "properties": [], "datasources": []},
+                    {"id": "ot.order", "apiName": "Order", "displayMetadata": {"displayName": "Order"},
+                     "status": {"type": "active"}, "typeGroups": ["g.crm"], "interfaces": [],
+                     "primaryKeys": ["p.oid"], "titlePropertyId": null,
+                     "properties": [
+                        {"id": "p.oid", "apiName": "id", "displayMetadata": {"displayName": "Id", "visibility": "NORMAL"}, "status": {"type": "active"}, "baseType": {"type": "STRING"}},
+                        {"id": "p.custfk", "apiName": "customerId", "displayMetadata": {"displayName": "Customer Id", "visibility": "NORMAL"}, "status": {"type": "active"}, "baseType": {"type": "STRING"}}
+                     ],
+                     "datasources": []}
+                ],
+                "interfaces": [], "actionTypes": [], "sharedProperties": [],
+                "relations": [{"description": null, "definition": {"type": "oneToMany", "oneToMany": {
+                    "objectTypeIdOneSide": "ot.customer", "objectTypeIdManySide": "ot.order",
+                    "oneToManyLinkMetadata": {"apiName": "orders"}, "manyToOneLinkMetadata": {"apiName": "customer"},
+                    "manySideForeignKeyPropertyId": "p.custfk"
+                }}}]
+            }"#,
+        );
+        tree_on(&mut a, "Order");
+        key(&mut a, KeyCode::Enter); // Order, alone
+        assert_eq!(a.doc.elements.len(), 1);
+        let order = a.cursor.unwrap();
+
+        press(&mut a, "P");
+        assert!(a.props.is_some());
+        // id, then customerId — the foreign key.
+        press(&mut a, "j");
+        assert!(a.props_fk_edge().is_some(), "customerId backs the link to Customer");
+
+        press(&mut a, "e");
+        assert!(a.props.is_none(), "expanding closes the property browser");
+        assert_eq!(a.doc.elements.len(), 2, "Customer is now on the diagram too");
+        let customer = a.doc.elements.iter().find(|e| e.display() == "Customer").unwrap();
+        assert_eq!(a.cursor, Some(customer.id), "the cursor on what it just expanded to");
+        assert_eq!(a.doc.relations.iter().filter(|r| r.kind == RelationKind::LinkType).count(), 1);
+
+        // The link is drawn now: the same key on the same row does not draw it twice.
+        a.set_cursor(order);
+        press(&mut a, "Pje");
+        assert!(a.props.is_some() && a.doc.relations.len() == 1, "{:?}", a.status);
+        assert!(matches!(&a.status, Some((m, Tone::Note)) if m.contains("already on the diagram")), "{:?}", a.status);
+    }
+
+    #[test]
+    fn e_on_an_ordinary_property_row_in_props_says_so_and_changes_nothing() {
+        let mut a = app();
+        let _wb = in_bench(&mut a, "fk-plain");
+        import_export(&mut a, "fk-plain", &foundry_fixture_json(""));
+        tree_on(&mut a, "Customer");
+        key(&mut a, KeyCode::Enter);
+
+        press(&mut a, "P");
+        assert!(a.props.is_some());
+        press(&mut a, "e");
+        assert!(a.props.is_some(), "not a foreign key — the panel stays open");
+        assert_eq!(a.doc.elements.len(), 1, "nothing was added");
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("not a foreign key")), "{:?}", a.status);
+    }
+
+    #[test]
+    fn importing_a_foundry_export_with_no_workbench_open_is_refused() {
+        let mut a = app();
+        import_export(&mut a, "no-wb", &foundry_fixture_json(""));
+        assert!(a.ontology.is_none(), "refused, not imported");
+        assert!(a.tree.is_none());
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains(":workbench <dir> first")), "{:?}", a.status);
+    }
+
+    #[test]
+    fn importing_a_foundry_export_into_an_open_workbench_registers_its_new_object_types_immediately() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "registers");
+        assert_eq!(a.registry.as_ref().unwrap().entries.len(), 0, "an empty workbench starts with nothing known");
+
+        import_export(&mut a, "registers", &foundry_fixture_json(""));
+        assert!(a.conflictpick.is_none(), "nothing was already known, so nothing conflicts");
+        let customer = crate::registry::Key { kind: ObjectType, ident: crate::registry::Ident::Api("Customer".into()) };
+        let order = crate::registry::Key { kind: ObjectType, ident: crate::registry::Ident::Api("Order".into()) };
+        let reg = a.registry.as_ref().unwrap();
+        assert!(reg.entries.contains_key(&customer), "registered the moment the export was read — nothing drawn yet");
+        assert!(reg.entries.contains_key(&order));
+        assert_eq!(a.doc.elements.len(), 0, "still nothing drawn — absorbing is not placing");
+
+        // And they are in the workbench's elements, to pick: known, though drawn nowhere.
+        key(&mut a, KeyCode::Esc);
+        press(&mut a, "W");
+        for row in ["elements", "ontology", "Object Type"] {
+            walk_to(&mut a, row);
+            key(&mut a, KeyCode::Enter);
+        }
+        let names: Vec<String> = a.workbench.as_ref().unwrap().rows(a.registry.as_ref()).into_iter().map(|r| r.name).collect();
+        assert_eq!(names, ["elements", "ontology", "Object Type", "Customer", "Order"]);
+        // Reading the folder again — a diagram made in it — does not drop what the export
+        // defined: the export is still resident, and `:tree` still offers it.
+        crate::workbench::new_diagram(&wb.root, "Scratch").unwrap();
+        a.rescan_workbench();
+        assert!(a.registry.as_ref().unwrap().entries.contains_key(&customer));
+    }
+
+    #[test]
+    fn importing_an_ontology_that_disagrees_with_the_registry_opens_the_resolver() {
+        let wb = bench("conflict");
+        // A diagram already in the workbench: Customer, with no properties.
+        let mut doc = crate::model::Document::on(View::Ontology);
+        let cust = doc.add(ObjectType, "Customer", 0.0, 0.0);
+        doc.element_mut(cust).unwrap().api_name = Some("customer".into());
+        persistence::save(&Workspace::single("customers".into(), doc), &wb.root.join("customers.json")).unwrap();
+
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        a.run_excmd("workbench".into());
+        assert_eq!(a.registry.as_ref().unwrap().entries.len(), 1);
+
+        // A fresh export redefining Customer with two properties instead.
+        let export = |extra: &str| {
+            format!(
+                r#"{{
+                "version": 2,
+                "objectTypes": [
+                    {{
+                        "id": "ot.customer", "apiName": "customer",
+                        "displayMetadata": {{"displayName": "Customer"}},
+                        "status": {{"type": "active"}}, "typeGroups": [], "interfaces": [],
+                        "primaryKeys": ["p.id"], "titlePropertyId": null,
+                        "properties": [
+                            {{"id": "p.id", "apiName": "id", "displayMetadata": {{"displayName": "Id", "visibility": "NORMAL"}}, "status": {{"type": "active"}}, "baseType": {{"type": "STRING"}}}},
+                            {{"id": "p.name", "apiName": "name", "displayMetadata": {{"displayName": "Name", "visibility": "NORMAL"}}, "status": {{"type": "active"}}, "baseType": {{"type": "{extra}"}}}}
+                        ],
+                        "datasources": []
+                    }}
+                ],
+                "interfaces": [], "relations": [], "actionTypes": [], "sharedProperties": []
+            }}"#
+            )
+        };
+        import_export(&mut a, "conflict", &export("STRING"));
+        assert!(a.conflictpick.is_some(), "customer's properties disagree with what the registry already had");
+        assert_eq!(a.conflictpick.as_ref().unwrap().conflicts.len(), 1);
+        assert_eq!(a.conflictpick.as_ref().unwrap().current().unwrap().name, "Customer");
+        let drawn = screen(&mut a);
+        assert!(drawn.contains("resolve conflict 1 of 1") && drawn.contains("+ Name"), "the resolver draws its own dialog, over the tree: {drawn}");
+        // It has the keyboard before the tree under it, and nothing under it takes a click.
+        assert!(a.tree.is_some() && a.modal() && a.pointed().is_none());
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 60, 12);
+        assert!(a.conflictpick.is_some() && a.tree.is_some());
+
+        let customer = crate::registry::Key { kind: ObjectType, ident: crate::registry::Ident::Api("customer".into()) };
+        let known = |a: &App| a.registry.as_ref().unwrap().entries.get(&customer).unwrap().properties.len();
+        press(&mut a, "i");
+        assert!(a.conflictpick.is_none(), "the only conflict is resolved, so the dialog closes itself");
+        assert_eq!(known(&a), 2, "i took the incoming definition");
+        assert!(a.tree.is_some(), "and the tree it was over is still there to pick from");
+        // In memory only: the diagram that drew it the old way is not rewritten.
+        let on_disk = persistence::load(&wb.root.join("customers.json")).unwrap();
+        assert!(on_disk.tabs[0].layers.iter().flat_map(|d| &d.elements).all(|e| e.properties.is_empty()));
+
+        // Again, differently: k keeps what the workbench has, and esc keeps it by leaving.
+        import_export(&mut a, "conflict", &export("INTEGER"));
+        assert!(a.conflictpick.is_some(), "the type of a property changed");
+        let before = a.registry.as_ref().unwrap().entries.get(&customer).unwrap().properties.clone();
+        press(&mut a, "k");
+        assert!(a.conflictpick.is_none());
+        assert_eq!(a.registry.as_ref().unwrap().entries.get(&customer).unwrap().properties, before, "k kept it");
+        import_export(&mut a, "conflict", &export("INTEGER"));
+        key(&mut a, KeyCode::Esc);
+        assert!(a.conflictpick.is_none() && a.tree.is_some(), "esc leaves the resolver, not the tree under it");
+        assert_eq!(a.registry.as_ref().unwrap().entries.get(&customer).unwrap().properties, before, "and what was left unanswered is kept");
+        import_export(&mut a, "conflict", &export("INTEGER"));
+        press(&mut a, "I");
+        assert_ne!(a.registry.as_ref().unwrap().entries.get(&customer).unwrap().properties, before, "I takes every one that is left");
+    }
+
+    #[test]
+    fn grep_searches_every_diagram_s_contents_not_just_names_on_screen_and_opens_a_hit() {
+        let wb = bench("grep");
+        // Two files sharing one real element (the same API name), neither named anything
+        // like the query below — it has to be found by what is drawn inside.
+        for file in ["a.json", "unrelated_name.json"] {
+            let mut doc = crate::model::Document::on(View::Ontology);
+            let id = doc.add(ObjectType, "Customer", 0.0, 0.0);
+            doc.element_mut(id).unwrap().api_name = Some("customer".into());
+            persistence::save(&Workspace::single("t".into(), doc), &wb.root.join(file)).unwrap();
+        }
+
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        assert!(a.workbench.is_some());
+
+        // A `g` that is not followed by `/` is dropped, and the next key is its own again.
+        press(&mut a, "gj");
+        assert!(a.grep.is_none() && a.workbench.as_ref().unwrap().sel == 0, "the chord's second key is spent on the chord");
+        press(&mut a, "g/customer");
+        assert!(a.grep.is_some(), "g/ opens the content search");
+        assert!(a.workbench.is_some(), "the workbench stays up under it");
+        let drawn = screen(&mut a);
+        assert!(drawn.contains("Customer — Object Type") && drawn.contains("unrelated_name.json"), "a row for each file it is drawn in: {drawn}");
+        // The second hit, by a click: the search and the workbench under it both close.
+        let rows = rows_on_screen(&mut a, 120, 34);
+        let row = rows.iter().position(|r| r.contains("unrelated_name.json") && r.contains("Customer —")).unwrap() as u16;
+        let col = rows[row as usize].find("Customer").unwrap() as u16;
+        mouse(&mut a, MouseEventKind::Moved, col, row);
+        assert_eq!(a.pointed().map(|r| r.y), Some(row));
+        key(&mut a, KeyCode::Esc);
+        assert!(a.grep.is_none() && a.workbench.is_some(), "esc backs out to the tree, not to the diagram");
+
+        press(&mut a, "g/customer");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.grep.is_none(), "picking a hit closes the search");
+        assert!(a.workbench.is_none(), "and the workbench it was searching");
+        assert_eq!(a.tab_name(), "a", "the first of the two files this one shape is seen in");
+    }
+
+    #[test]
+    fn deleting_an_element_s_last_diagram_drops_it_from_the_registry_as_soon_as_it_is_saved() {
+        let wb = bench("stale");
+        diagram_of(&wb.root.join("assets.json"), &["Asset"]);
+
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        let known = |a: &App| a.registry.as_ref().unwrap().entries.values().any(|e| e.name == "Asset");
+        assert!(known(&a), "compiled fresh on open");
+
+        // Open the diagram — which hides the panel — delete its only element, and save.
+        walk_to(&mut a, "assets.json");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.workbench.is_none(), "the panel is hidden for the whole of this");
+        press(&mut a, "dy");
+        assert!(a.doc.elements.is_empty());
+        assert!(known(&a), "not yet: the registry is what is on disk, and the file still draws it");
+        a.run_excmd("w".into());
+
+        // Gone at once — with no need to raise the panel for it to catch up.
+        assert!(!known(&a), "dropped from the last diagram that had it, dropped from the registry");
+    }
+
+    #[test]
+    fn enter_opens_a_registry_element_in_a_new_tab_and_expands_its_real_relation_while_i_inserts_into_the_open_one() {
+        let wb = bench("registry-key");
+        // One diagram has Order linked to Customer; a second, unrelated one draws Customer
+        // again on its own — the shared object type the registry has to merge, and the real
+        // relation only the first diagram knows of.
+        let mut orders = crate::model::Document::on(View::Ontology);
+        let order = orders.add(ObjectType, "Order", 0.0, 0.0);
+        orders.element_mut(order).unwrap().api_name = Some("order".into());
+        let customer = orders.add(ObjectType, "Customer", 20.0, 0.0);
+        orders.element_mut(customer).unwrap().api_name = Some("customer".into());
+        orders.connect(RelationKind::LinkType, order, customer).unwrap();
+        persistence::save(&Workspace::single("orders".into(), orders), &wb.root.join("orders.json")).unwrap();
+        let mut customers = crate::model::Document::on(View::Ontology);
+        let again = customers.add(ObjectType, "Customer", 0.0, 0.0);
+        customers.element_mut(again).unwrap().api_name = Some("customer".into());
+        persistence::save(&Workspace::single("customers".into(), customers), &wb.root.join("customers.json")).unwrap();
+
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        for row in ["elements", "ontology", "Object Type"] {
+            walk_to(&mut a, row);
+            key(&mut a, KeyCode::Enter);
+        }
+        let drawn = screen(&mut a);
+        assert!(drawn.contains("◆ Customer (2)") && drawn.contains("◆ Order") && !drawn.contains("◆ Order ("), "two diagrams draw Customer, one draws Order: {drawn}");
+        walk_to(&mut a, "Order");
+
+        // Enter starts a fresh tab holding just this one element — not the diagram already
+        // open; that is `i`, below. The tab count does not grow only because the session's
+        // starting tab was still blank, and gives way.
+        let tabs_before = a.tabs.len();
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.tabs.len(), tabs_before, "the blank starting tab is replaced by the fresh one, not added to");
+        assert_eq!((a.tab_name(), a.doc.metadata.view, a.layers().0.len()), ("Order", View::Ontology, 5), "an architecture tab, on the element's own layer");
+        assert_eq!(a.doc.elements.iter().map(|e| (e.display(), e.api_name.clone())).collect::<Vec<_>>(), [("Order".to_string(), Some("order".to_string()))]);
+        assert!(a.workbench.is_none(), "opening an element hides the panel, as picking a tree resource does — so the diagram's keys (e) work right after");
+
+        press(&mut a, "e");
+        assert!(a.expandpick.is_some(), "Order's real link to Customer, from the other diagram, is offered");
+        assert!(screen(&mut a).contains("what this connects to"), "the expand picker draws its own dialog");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.expandpick.is_none());
+        assert_eq!(a.doc.elements.len(), 2, "Customer is now on this diagram too");
+        assert!(a.doc.elements.iter().any(|e| e.display() == "Customer"));
+        assert!(a.doc.relations.iter().any(|r| r.kind == RelationKind::LinkType));
+
+        // `i`, by contrast, inserts into the tab already open — on the layer the element
+        // belongs on, turned to if another was showing.
+        on_layer(&mut a, View::Data);
+        press(&mut a, "W");
+        walk_to(&mut a, "Customer");
+        let tabs_before = a.tabs.len();
+        press(&mut a, "i");
+        assert_eq!((a.tabs.len(), a.tab_name()), (tabs_before, "Order"), "no new tab — inserted into this one");
+        assert_eq!(a.doc.metadata.view, View::Ontology, "on its own layer, not the one that happened to be showing");
+        assert_eq!(a.doc.elements.len(), 3);
+        assert!(a.workbench.is_none(), "hides the panel too, as enter does");
+        assert_eq!(a.problems(), 0);
+
+        // On a row that is not an element, `i` says what it is for.
+        press(&mut a, "W");
+        walk_to(&mut a, "orders.json");
+        press(&mut a, "i");
+        assert!(a.workbench.is_some());
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("stand on one under elements")), "{:?}", a.status);
+    }
+
+    #[test]
+    fn a_reference_drawn_in_one_diagram_is_offered_by_e_in_another_and_made_as_a_reference() {
+        let wb = bench("registry-ref");
+        // An architecture file: Customer on the ontology layer, embodied by a database on
+        // the infrastructure layer that stores an entity on the data layer.
+        let mut tab = Tab::new("model", View::Ontology);
+        let at = |view| View::FIVE.iter().position(|v| *v == view).unwrap();
+        let entity = tab.layers[at(View::Data)].add(Entity, "customer", 0.0, 0.0);
+        let db = tab.layers[at(View::Infrastructure)].add(Database, "CRM DB", 0.0, 0.0);
+        tab.layers[at(View::Infrastructure)].toggle_ref(db, Ref { layer: crate::ontology::Layer::Data, id: entity });
+        let customer = tab.layers[at(View::Ontology)].add(ObjectType, "Customer", 0.0, 0.0);
+        tab.layers[at(View::Ontology)].toggle_ref(customer, Ref { layer: crate::ontology::Layer::Infrastructure, id: db });
+        persistence::save(&Workspace { tabs: vec![tab], ..Workspace::new() }, &wb.root.join("model.json")).unwrap();
+
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        for row in ["elements", "infrastructure", "Database", "CRM DB"] {
+            walk_to(&mut a, row);
+            key(&mut a, KeyCode::Enter);
+        }
+        assert_eq!((a.tab_name(), a.doc.metadata.view), ("CRM DB", View::Infrastructure), "a tab of its own, on the layer a database is on");
+
+        // The database stores an entity beneath it and embodies an object type above it:
+        // both are references in the file it was read from, and both are offered — neither
+        // as a line, each by the ontology's verb read from this end.
+        press(&mut a, "e");
+        let mut offered: Vec<(Via, &str, String)> = a.expandpick.as_ref().unwrap().rows.iter().map(|r| (r.edge.via, r.verb, r.other_label.clone())).collect();
+        offered.sort_by(|x, y| x.2.cmp(&y.2));
+        let stores = crate::ontology::refers(Database, Entity).unwrap();
+        let embodies = crate::ontology::read_back(crate::ontology::refers(ObjectType, Database).unwrap()).unwrap();
+        assert_eq!(offered, [(Via::Reference, embodies, "Customer".to_string()), (Via::Reference, stores, "customer".to_string())]);
+        press(&mut a, "a");
+
+        assert_eq!((a.doc.elements.len(), a.doc.relations.len()), (1, 0), "nothing is drawn beside the database: what crosses layers is not a line");
+        let db = a.cursor.unwrap();
+        let layers = &a.tabs[a.tab].layers;
+        let (entity, customer) = (&layers[at(View::Data)].doc.elements, &layers[at(View::Ontology)].doc.elements);
+        assert_eq!((entity.len(), customer.len()), (1, 1), "each on its own layer");
+        assert_eq!(a.doc.element(db).unwrap().refs, [Ref { layer: crate::ontology::Layer::Data, id: entity[0].id }], "the database refers down, to the entity");
+        assert_eq!(customer[0].refs, [Ref { layer: crate::ontology::Layer::Infrastructure, id: db }], "and the object type, on its own layer, refers down to the database");
+        assert_eq!(a.problems(), 0, "all of it as the rules have it");
+        press(&mut a, "e");
+        assert!(a.expandpick.is_none(), "and nothing is left to add");
+    }
+
+    #[test]
+    fn the_file_keys_are_refused_among_the_elements_with_what_to_do_instead() {
+        let wb = bench("notafile");
+        diagram_of(&wb.root.join("assets.json"), &["Asset"]);
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        walk_to(&mut a, "elements");
+        for (keys, on) in [("n", "elements"), ("N", "elements"), ("r", "elements"), ("m", "elements"), ("d", "elements")] {
+            a.status = None;
+            press(&mut a, keys);
+            let st = a.workbench.as_ref().unwrap();
+            assert!(st.editing.is_none() && st.grabbed.is_none() && a.confirm.is_none(), "{keys} did something on {on}");
+            assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("not kept as a file") && m.contains("enter opens it")), "{keys}: {:?}", a.status);
+        }
+        // Folded and unfolded by the arrows, as a folder is.
+        key(&mut a, KeyCode::Right);
+        assert_eq!(a.workbench.as_ref().unwrap().count(a.registry.as_ref()), 4, "the file, the gap, elements, and the one layer under it");
+        key(&mut a, KeyCode::Left);
+        assert_eq!(a.workbench.as_ref().unwrap().count(a.registry.as_ref()), 3);
+        // On a file the same keys are the file's, as they were.
+        walk_to(&mut a, "assets.json");
+        press(&mut a, "m");
+        assert!(a.workbench.as_ref().unwrap().grabbed.is_some());
+    }
+
+    #[test]
+    fn e_is_refused_with_a_reason_on_a_shape_nothing_was_imported_for_and_the_table_lists_the_panels() {
+        let mut a = app();
+        two(&mut a);
+        press(&mut a, "e");
+        assert!(a.expandpick.is_none());
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("left to add") && m.contains("o opens")), "{:?}", a.status);
+        assert!(a.last_resolved.starts_with("refused"), "and :debug's last key says the table refused it: {}", a.last_resolved);
+
+        // Every new surface is in :debug's list while it is up, and has the mouse.
+        a.saved = a.serialized();
+        let _wb = in_bench(&mut a, "panels");
+        let panels = |a: &App| a.debug_rows().into_iter().find(|(name, _)| *name == "panels").map(|(_, v)| v).unwrap();
+        a.run_excmd("import!".into());
+        assert_eq!(panels(&a), "import");
+        assert!(a.modal());
+        key(&mut a, KeyCode::Esc);
+        import_export(&mut a, "panels", &foundry_fixture_json(""));
+        assert_eq!(panels(&a), "tree");
+        tree_on(&mut a, "Customer");
+        key(&mut a, KeyCode::Enter);
+        press(&mut a, "e");
+        assert_eq!(panels(&a), "expand");
+        assert!(a.modal());
+        // The command line is a colon away from it, as from the tree; both close for it.
+        press(&mut a, ":");
+        assert!(a.expandpick.is_none() && a.cmdline.is_some());
+        key(&mut a, KeyCode::Esc);
+        a.run_excmd("tree".into());
+        press(&mut a, ":");
+        assert!(a.tree.is_none() && a.cmdline.is_some());
+        key(&mut a, KeyCode::Esc);
+        press(&mut a, "Wg/");
+        assert_eq!(panels(&a), "workbench grep");
+    }
+
+    #[test]
+    fn import_with_no_path_opens_a_browser_that_walks_and_imports_a_file() {
+        let dir = std::env::temp_dir().join(format!("shapes-importdlg-app-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.json"), foundry_fixture_json("")).unwrap();
+
+        let mut a = app();
+        let _wb = in_bench(&mut a, "browser");
+        a.run_excmd("import".into());
+        assert!(a.importdlg.is_some(), "no path opens the browser instead of an error");
+        a.importdlg.as_mut().unwrap().folder.dir = dir.clone();
+        a.importdlg.as_mut().unwrap().folder.read();
+        assert!(screen(&mut a).contains("shapes — import"), "and it is drawn");
+        key(&mut a, KeyCode::Down); // "sub"
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.importdlg.as_ref().unwrap().folder.dir, dir.join("sub"), "enter walks into a folder");
+        press(&mut a, "h");
+        assert_eq!(a.importdlg.as_ref().unwrap().folder.dir, dir, "h comes back up");
+        // The file, by the mouse: one click stands on it, a second imports it.
+        let (row, at) = {
+            shown(&mut a);
+            let st = a.importdlg.as_ref().unwrap();
+            let at = st.folder.entries.iter().position(|e| e.name == "a.json").unwrap();
+            let (row, _) = *st.drawn.borrow().iter().find(|(_, i)| *i == at).expect("the file is a row");
+            (row, at)
+        };
+        a.last_click = None;
+        click(&mut a, row.x + 2, row.y);
+        assert_eq!(a.importdlg.as_ref().map(|s| s.folder.sel), Some(at), "one click stands on the row");
+        assert_eq!(a.pointed().map(|r| r.y), Some(row.y), "which is the one the pointer is on");
+        click(&mut a, row.x + 2, row.y);
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(a.importdlg.is_none(), "picking a file closes the dialog");
+        assert!(a.ontology.is_some());
+        assert_eq!(a.doc.elements.len(), 0, "empty until a resource is picked from :tree, as with :import <path>");
+    }
+
+    #[test]
+    fn import_asks_first_when_there_is_unsaved_work() {
+        let dir = std::env::temp_dir().join(format!("shapes-importdlg-dirty-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.json"), foundry_fixture_json("")).unwrap();
+
+        let mut a = app();
+        two(&mut a);
+        a.run_excmd("import".into());
+        a.importdlg.as_mut().unwrap().folder.dir = dir.clone();
+        a.importdlg.as_mut().unwrap().folder.read();
+        key(&mut a, KeyCode::Down); // "a.json" — ".." is first
+        key(&mut a, KeyCode::Enter);
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(a.importdlg.is_none());
+        assert!(matches!(a.confirm, Some(Confirm::Discard(Pending::Import(_)))), "unsaved work is asked about first, as with :import <path>");
+        press(&mut a, "n");
+        assert_eq!(a.doc.elements.len(), 2, "and n keeps it");
+    }
+
+    #[test]
+    fn esc_cancels_the_import_browser_with_nothing_changed() {
+        let mut a = app();
+        let (crm, _) = two(&mut a);
+        a.run_excmd("import".into());
+        assert!(a.importdlg.is_some());
+        // The walk's letters are the dialog's while it is up, not the diagram's.
+        press(&mut a, "x");
+        key(&mut a, KeyCode::Esc);
+        assert!(a.importdlg.is_none());
+        assert_eq!((a.doc.elements.len(), a.cursor), (2, Some(crm)));
     }
 }
 
@@ -8703,6 +11929,26 @@ mod eyeball {
         a.on_key(keymap::Stroke::k('u').event());
         term.draw(|f| a.draw(f)).unwrap();
         println!("{}", dump(&term));
+    }
+
+    /// `cargo test eyeball_the_start_workbench -- --ignored --nocapture`: the start dialog's
+    /// workbench side — a folder being typed, over the ones opened before.
+    #[test]
+    #[ignore]
+    fn eyeball_the_start_workbench() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = App::new();
+        a.remember_workbenches(vec!["/Users/me/architecture/team".into(), "/Users/me/personal".into()]);
+        a.on_key(keymap::Stroke::k(':').event());
+        a.on_key(keymap::Stroke::k('w').event());
+        a.on_key(keymap::Stroke::code(KeyCode::Enter).event());
+        a.on_key(keymap::Stroke::k('k').event());
+        for c in "retail/order-to-cash".chars() {
+            a.on_key(keymap::Stroke::k(c).event());
+        }
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        eprintln!("{}", dump(&term));
     }
 
     /// `cargo test eyeball_the_wire -- --ignored`: a mixed diagram in the wireframe ink, as text.

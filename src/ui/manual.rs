@@ -311,7 +311,11 @@ fn build_pages() -> Vec<Page> {
              |idioms|       worked shapes to start from\n\
              |rules|        the lessons, in words\n\
              |files|        saving, opening, exporting\n\
+             |workbench|    a folder of diagrams, docked on the left, kept as it is on disk\n\
+             |tree|         what a Foundry ontology export holds, to start a diagram from\n\
+             |conflicts|    when a fresh export disagrees with what a workbench knows\n\
              |render|       the diagram as a picture\n\
+             |ink|          how the diagram is drawn on screen, and with which characters\n\
              |palette|      the ten colours\n\
              |ontology-kind| the ontology layer: object types, properties, links, actions\n\
              |commands|     every : command\n\
@@ -322,7 +326,8 @@ fn build_pages() -> Vec<Page> {
              \n\
              The diagram is drawn in LINE ART by default — box drawing, arc corners,\n\
              diagonals — which a screenshare can follow; :ink braille draws it in dots\n\
-             instead, and :ink lines comes back. The choice is kept with the theme.\n\
+             instead, and :ink lines comes back. The choice is kept with the theme; |ink|\n\
+             has the rest, and :glyphs for a terminal that can draw a slanted line whole.\n\
              \n\
              When something looks wrong, :debug opens a panel of the app's state down the\n\
              right-hand side — the mode, what the cursor is on, the tab, the camera, the\n\
@@ -347,12 +352,16 @@ fn build_pages() -> Vec<Page> {
              \n\
              # starting\n\
              \n\
-             Opened with no file, the title screen gives way to a dialog: NEW, or OPEN.\n\
-             tab walks its two halves. New asks a file name and which kind of diagram —\n\
-             freeform or architecture, drawn as pictures, h/l to pick; open walks the\n\
-             working directory like any open dialog, enter into a folder, h up, enter on\n\
-             a file. ^enter confirms from anywhere once everything is valid; esc goes on\n\
-             with an unnamed diagram. shapes <file> skips all of it.\n\
+             Opened with no file, the title screen gives way to a dialog: NEW, OPEN, or\n\
+             WORKBENCH. j/k or n/o/w choose; tab walks into the half that choice needs.\n\
+             New asks a file name and which kind of diagram — freeform or architecture,\n\
+             drawn as pictures, h/l to pick; open walks the working directory like any\n\
+             open dialog, enter into a folder, h up, enter on a file; workbench asks\n\
+             for a FOLDER — a name, a path, or one from ~ — which is made if it is\n\
+             not there and opened as the |workbench|, and under it lists every folder\n\
+             one has been opened on before, most recent first: j/k pick, k off the top\n\
+             goes up to the folder, and down from the folder comes back. ^enter confirms from anywhere once everything is valid;\n\
+             esc goes on with an unnamed diagram. shapes <file> skips all of it.\n\
              \n\
              # the first minute\n\
              \n\
@@ -429,8 +438,26 @@ fn build_pages() -> Vec<Page> {
              a line's label, off that line — finishes it and keeps what was typed, as\n\
              esc does — so a shape just added can be left unnamed by clicking away.\n\
              In the palette the wheel moves through the list, a click picks a row and a\n\
-             double click adds it. In the start dialog a click picks the kind of\n\
-             diagram and a double click submits the form. A whole drag is one undo step.\n\
+             double click adds it. In the start dialog a click on new, open or\n\
+             workbench turns to it, a click picks the kind of diagram and a double click\n\
+             submits the form; in its folder a click stands on a row, a double click\n\
+             goes into the folder or opens the file, and the wheel moves through the\n\
+             rows — and its workbenches are the same: a click stands on one, a double\n\
+             click opens it. In the |workbench| panel a click on a row is enter on it —\n\
+             a folder folds or unfolds, a diagram opens — and the wheel moves through\n\
+             the rows; the diagram beside it is not clicked through to while it is up.\n\
+             The lists a pick is made from are the same: in the model |tree|, in what\n\
+             |expand| offers and among a g/ search's hits a click on a row is enter on\n\
+             it and the wheel moves through them. The :import browser is the start\n\
+             dialog's folder: a click stands on a row, a double click goes in or imports.\n\
+             In any dialog, whatever a click would take is tinted while the pointer is\n\
+             on it — a row, a tab, a field, a swatch, a picture — and so is a bar of\n\
+             the architecture layers, down in the corner. The tint is not the\n\
+             pick: the row the keyboard is on keeps its own colour until you click.\n\
+             On the diagram a reference written under a shape, and a schema's marker,\n\
+             light and underline under the pointer: a click there follows the\n\
+             reference to its layer, as gr does, or opens the schema, as P does.\n\
+             A whole drag is one undo step.\n\
              \n\
              The app asks the terminal for the mouse, so this is the same inside tmux\n\
              as out of it. The price is the terminal's own: to select text with the\n\
@@ -475,6 +502,38 @@ fn build_pages() -> Vec<Page> {
              below and the picker. Enter on a suggested line draws it outright, no\n\
              picker. Every kind of shape is still listed underneath, and typing\n\
              searches both — a relation's name finds its lines.\n\
+             \n\
+             # e — what it is really connected to\n\
+             \n\
+             *expand*  for a shape an import or the workbench put here\n\
+             \n\
+             A shape picked from the model |tree|, or from the elements of the\n\
+             |workbench|, is not a new thing: it already has connections — in the\n\
+             Foundry export it came out of, or in the other diagrams under the\n\
+             workbench's folder. e on it lists the ones that are not on this tab yet,\n\
+             each read aloud by its verb:\n\
+             \n\
+             >  j / k        the row (g and G: the first and the last)\n\
+             >  enter        add that one\n\
+             >  a            add everything listed\n\
+             >  esc          add nothing\n\
+             \n\
+             A connection to something on this layer is a LINE: the far end is drawn\n\
+             beside the shape — under it, when the line's label is long enough to want\n\
+             the room — and joined, a link type with its cardinality and the API name\n\
+             on each side. A connection to something on another layer is a REFERENCE,\n\
+             and no line is drawn for it (|references|): the far end is put on the\n\
+             layer it belongs on, the reference is made as R makes one, and the view\n\
+             stays where it is — gr goes to it. So the dataset a Foundry object type\n\
+             is backed by becomes a storage on the infrastructure layer, which the\n\
+             object type is embodied by; and a database met in one diagram offers the\n\
+             entities it stores and the object types it embodies. What is added here\n\
+             is one undo step however many; what is put on another layer is that\n\
+             layer's own to undo.\n\
+             \n\
+             On a shape that came from neither, or with nothing left to add, e says\n\
+             so. What a shape came from is remembered for the session, not written\n\
+             to the file.\n\
              \n\
              # the three nodes of a link\n\
              \n\
@@ -793,6 +852,45 @@ fn build_pages() -> Vec<Page> {
                 .to_string(),
         ),
         page(
+            "ink",
+            "*ink*  how the diagram is drawn on screen\n\
+             \n\
+             The screen has two inks, and the choice is the reader's, not the diagram's: it\n\
+             is kept in the config file beside the theme, and :debug says which is on.\n\
+             \n\
+             >  :ink lines      box drawing: lines, corners, arcs, slashes — the default\n\
+             >  :ink braille    dots: real curves up close, haze on a screenshare\n\
+             >  :ink            says which\n\
+             \n\
+             In LINES every shape is a stencil fitted to its box, cell by cell: the same\n\
+             every frame, closed, and symmetric where the shape is. A line that ends on a\n\
+             box becomes a tee in the box's edge, and two lines crossing a cross. A shape\n\
+             too small for its picture (under three rows, or six cells across) is drawn\n\
+             as its box.\n\
+             \n\
+             # glyphs *glyphs*\n\
+             \n\
+             Box drawing has a slash for the cell's own diagonal and nothing for any other\n\
+             slope, so a slanted line is runs joined by small elbows. Some terminals draw\n\
+             fifteen more characters — the diagonal segments of Symbols for Legacy\n\
+             Computing — which step a line from one row to the next with no elbow, so it\n\
+             reads as one line at any slope, and give a wide diamond or triangle sides\n\
+             at its own slope and a point at each corner.\n\
+             \n\
+             >  :glyphs rich     use them\n\
+             >  :glyphs basic    only what every terminal draws\n\
+             >  :glyphs auto     ask the terminal — the default\n\
+             >  :glyphs          says which, and who said so\n\
+             \n\
+             AUTO says rich for Ghostty, kitty, WezTerm and the VTE terminals (GNOME\n\
+             Terminal and its kin), which draw the block themselves, and basic for\n\
+             anything else. If slanted lines show as boxes or blanks, :glyphs basic. A\n\
+             heavy or double line keeps its elbows in either tier: there is no heavy\n\
+             segment. A |render| is always basic, since it is drawn through a font and\n\
+             the fonts do not have them.\n"
+                .to_string(),
+        ),
+        page(
             "render",
             "*render*  the diagram as a picture\n\
              \n\
@@ -838,14 +936,19 @@ fn build_pages() -> Vec<Page> {
             "files",
             "*files*  saving, opening, exporting\n\
              \n\
-             >  :w [path]         save — to the file opened, or the path given\n\
+             >  :w [path]         save — to the file opened, or the path given (or, on a\n\
+             >                    tab the |workbench| opened, straight back to its file)\n\
              >  :o <path>         open\n\
              >  :n                start an empty diagram\n\
              >  :q                quit; asks if there is unsaved work. :q! does not\n\
              >  ZZ  ZQ            :wq and :q!, as vim chords\n\
              >  :export           the export dialog — png, svg, pdf, xml (draw.io), html\n\
              >  :export <file>    the format the extension names, at the defaults\n\
+             >  :import x.drawio  a draw.io file, as a new workspace of one tab (below)\n\
+             >  :import x.json    a Foundry ontology export: nothing drawn, :tree to pick\n\
+             >  :import           a folder to find the file in\n\
              >  V                 preview: the tab as a PNG, opened at once\n\
+             >  :workbench <dir>  a folder of diagrams, docked on the left — |workbench|\n\
              \n\
              The file holds every tab (see |tabs|). It is JSON, pretty-printed, and names kinds by their slug —\n\
              \"kind\": \"object_type\" — so it diffs and can be edited by hand. A file\n\
@@ -855,8 +958,235 @@ fn build_pages() -> Vec<Page> {
              Unsaved work is a COMPARISON against what was last saved, not a flag: undo\n\
              back to the saved state and the diagram is clean again.\n\
              \n\
+             # import *import*\n\
+             \n\
+             :import <file.drawio> reads a draw.io (diagrams.net) file into a workspace of\n\
+             one tab, named after the file. It is told by what the file holds, not by\n\
+             its name. Best-effort, and it says what it left out:\n\
+             \n\
+             >  a file this app exported   every shape and line comes back as the kind it\n\
+             >                             was, on the layer it was drawn on\n\
+             >  anyone else's file         plain shapes, by their outline — a shape it does\n\
+             >                             not know is a box — on a freeform tab\n\
+             >  anyone else's line         a plain |link| wearing the line and the ends it\n\
+             >                             was drawn with: never guessed to be one of the\n\
+             >                             layers' kinds, which would be a claim about what\n\
+             >                             it means\n\
+             >  a line with a loose end    left out, and counted in the message\n\
+             >  a shape inside a group     left out: only what sits on the page comes in\n\
+             \n\
+             Colours and fills are not recovered. The workspace has no file of its own\n\
+             until :w <path> gives it one; :import! skips the question about unsaved\n\
+             work. Run :lint afterward to see what the rules make of what came in.\n\
+             \n\
+             With no path, :import opens a BROWSER on the working directory, the one\n\
+             the start dialog opens files from: j/k pick, enter or l goes into a\n\
+             folder, h or backspace comes up, enter on a file imports it, esc leaves.\n\
+             What an import can read is listed first.\n\
+             \n\
+             A FOUNDRY ONTOLOGY EXPORT — the JSON a Foundry stack itself writes:\n\
+             object types, interfaces, action types and link types, in type groups —\n\
+             is told by what it holds too. Drawing all of one at once is a tangle,\n\
+             not a diagram, so this import draws nothing: the workspace starts empty,\n\
+             the whole export is kept for the session, and |tree| opens to pick from.\n\
+             Picking an object type or an action starts a fresh architecture tab, on\n\
+             the ontology layer, holding just that; from there e (|expand|) lists\n\
+             what it is really connected to that is not drawn yet — a link to another\n\
+             object type, an action that creates, modifies or deletes it, a function\n\
+             an action calls, an interface it implements, the storage that embodies\n\
+             it — and adds the one picked, or all. A diagram built this way is\n\
+             exactly the one asked for.\n\
+             \n\
+             This one import needs a |workbench| open first, and is refused without\n\
+             one: what it defines goes straight into the workbench's elements the\n\
+             moment it is read, nothing drawn, and anything the workbench already\n\
+             knew differently opens |conflicts| to be answered.\n\
+             \n\
              >  shapes --check <file>    lint a file and exit\n\
              >  shapes --ontology        the whole ontology, as JSON\n"
+                .to_string(),
+        ),
+        page(
+            "workbench",
+            "*workbench*  a folder of diagrams, kept as it is on disk\n\
+             \n\
+             A team's architecture is more than one file, and a folder of files wants\n\
+             looking after: the Architecture Workbench is that folder. :workbench <path>\n\
+             — or a folder typed on the start dialog's workbench side; a path may start\n\
+             from ~ in either —\n\
+             makes the folder if it is not there yet, remembers it, and docks a live tree\n\
+             of it down the LEFT. It is a real folder, read again after every change, and\n\
+             every folder in it is shown before anything is in it — a folder here is\n\
+             structure you are building, not a grouping worked out from what happens to\n\
+             be inside. A .json file is a row; anything else is not listed. :workbench\n\
+             on a file says so: it wants the folder.\n\
+             \n\
+             Bare :workbench — or W, from the diagram; :wb is the short name — shows or\n\
+             hides the panel. One session, one workbench: closing the panel only hides\n\
+             it, so the next W comes straight back to the same folder, and to the same\n\
+             place in it — the cursor, the folders open and any / search where they\n\
+             were. Only a session that has not opened one yet is offered every folder\n\
+             opened before, most recent first, to pick from; a person may keep more than\n\
+             one, their own and a team's. The start dialog (see |intro|) offers that\n\
+             same list as its third choice, to open straight into one.\n\
+             \n\
+             # a row is a file\n\
+             \n\
+             One row is one file — this app's own, exactly what :w writes — so a row can\n\
+             hold several |tabs|, and every layer of each. Enter on it adds every tab in\n\
+             it to the ones already open, lands on the one that was showing when it was\n\
+             saved, and closes the panel: go and look at what you opened. Nothing you had\n\
+             open is replaced, so — unlike :open — it never asks about unsaved work. (The\n\
+             empty tab a session starts with gives way to the first thing opened.) A\n\
+             file of one tab is named after the file. Enter on a file that is already\n\
+             open turns to it rather than opening it twice.\n\
+             \n\
+             Every tab opened this way remembers its file, so a bare :w on it saves\n\
+             straight back there, no path to type — and takes the other tabs that came\n\
+             out of that file with it, not only the one you are looking at. :w <path>\n\
+             is still the whole session, to the path given.\n\
+             \n\
+             n makes a new diagram and puts you in it the same way — the panel closed,\n\
+             the tab in front, ready to draw on.\n\
+             \n\
+             >  j / k          move the selection (it comes round at either end)\n\
+             >  ^d / ^u        a screen down / up (it stops at either end)\n\
+             >  enter          on a diagram, open it as tabs; on a folder, fold or unfold;\n\
+             >                 on an element, a fresh tab holding just it (below)\n\
+             >  i              on an element, put it in the tab already open instead\n\
+             >  → / ←          unfold / fold a folder, or a group of the elements\n\
+             >  n / N          a new diagram, opened at once / a new folder — in the\n\
+             >                 folder under the cursor, or beside the diagram under it\n\
+             >  r              rename the row under the cursor\n\
+             >  m              take hold of the row under the cursor, to move it\n\
+             >  p              put what m took into the folder under the cursor now\n\
+             >                 (esc, with something in hand, lets go of it instead)\n\
+             >  d              delete — from disk, a folder with all that is in it, so\n\
+             >                 the footer asks first: y, or anything else to keep it\n\
+             >  /              search: narrow the tree by name (below)\n\
+             >  g/             grep: search what is drawn inside every diagram (below)\n\
+             >  :              the command line, the panel hidden\n\
+             >  esc / q / W    hide the panel\n\
+             \n\
+             A click on a row is enter on it, and the wheel moves through the rows.\n\
+             \n\
+             The panel never floats over the diagram, as a dialog does: it holds its\n\
+             column, and on a narrow terminal it is the diagram that gives way. While it\n\
+             is up the keys are its own — the letters above are not the diagram's.\n\
+             \n\
+             # / and g/ — finding something in a big workbench\n\
+             \n\
+             Letters here are commands, so a letter cannot also narrow the list without\n\
+             taking one of them away. / is the seam: it starts a search, and only then do\n\
+             letters go into it. Backspace edits it; enter keeps it, and the keys above\n\
+             work again, on fewer rows; esc clears it. A search ignores what is folded —\n\
+             every folder on the way to a match opens — so it reaches the whole tree and\n\
+             not only what was already open. With a search kept, esc clears it before it\n\
+             hides the panel: esc backs off one step at a time, as it does for a row in\n\
+             hand. The elements under the files are narrowed by the same search.\n\
+             \n\
+             g/ is a second search, of a different thing: not a row's name, but what is\n\
+             DRAWN inside every diagram under the folder — a shape's label, its kind,\n\
+             its API name, or the name of one of its properties. \"Which diagrams use\n\
+             this\" is not the question \"is there a file of this name\", so it opens\n\
+             over the tree rather than narrowing it. Type; ↑/↓ move. One row for every\n\
+             diagram a match is drawn in — a shape in three files is three rows — because\n\
+             what is wanted is a file to open, not a name that exists somewhere. Enter\n\
+             opens that file, closing the search and the panel under it, as enter on a\n\
+             diagram's row does; esc backs out to the tree with nothing opened.\n\
+             \n\
+             # elements — every distinct thing, once\n\
+             \n\
+             Under the folders and files is a second section, elements, compiled when\n\
+             the workbench is opened and whenever its folder is read again: every\n\
+             diagram under it is read — every tab, and every layer of each — and every\n\
+             shape in them is folded into one list, a row for each distinct thing,\n\
+             grouped by layer and then by kind. A model holds a thing once, however\n\
+             many diagrams draw it. Two shapes are the same row if they share an API\n\
+             name or, failing that, a label — always within one kind, so an object type\n\
+             and an entity of the same name are two. A count in parentheses after a\n\
+             name says more than one diagram draws it: worth a look by hand, since\n\
+             where two diagrams disagree about a thing's properties the one that has\n\
+             the most is taken, without asking. (Only a fresh Foundry import that\n\
+             disagrees with what is known asks — |conflicts|.)\n\
+             \n\
+             Enter on an element starts a fresh tab holding just that one thing — an\n\
+             architecture tab on the layer it belongs on, or a freeform one for a\n\
+             plain shape — and closes the panel; e (|expand|) from there offers every\n\
+             real connection it has in ANY diagram under the folder: the lines it is\n\
+             joined by, and what it refers to on the layer beneath or is referred to\n\
+             from above. i puts it in the tab already open instead, on its own layer\n\
+             of it, beside what you are drawing. n, N, r, m and d are refused here,\n\
+             with the reason: an element is read out of the diagrams that draw it, so\n\
+             it is changed by opening one — g/ finds them — not from this list.\n\
+             \n\
+             # what is left open\n\
+             \n\
+             Whichever of the folder's diagrams are open as tabs when the app quits come\n\
+             back the next time that folder is opened — by :workbench <path>, or from\n\
+             the start dialog — on the tab that was in front, the footer saying how many\n\
+             came back. That happens once: showing the panel of the workbench you are\n\
+             already in never repeats it, so a tab turned to since is not turned away\n\
+             from by pressing W. Quitting with all of them closed is remembered too, and\n\
+             then nothing comes back. The folders opened and what was left open in each\n\
+             are kept in the config file, beside the theme.\n"
+                .to_string(),
+        ),
+        page(
+            "tree",
+            "*tree*  what a Foundry ontology export holds\n\
+             \n\
+             A Foundry ontology export (see |files|) is hundreds of object types and\n\
+             actions, and none of it is drawn when it is read. :tree is where a\n\
+             diagram of it starts: every object type and action the export defines,\n\
+             one group for each of Foundry's own type groups — and (ungrouped) last,\n\
+             for what belongs to none. It opens by itself after the import, and\n\
+             :tree shows and hides it after that.\n\
+             \n\
+             An object type holds its own ACTIONS — the ones that create, modify or\n\
+             delete it — and its LINK TYPES, folded under it. So an object type is two\n\
+             things at once: enter picks it, and → (separately) shows what is under it.\n\
+             \n\
+             >  type          search — every group and resource on the way to a match\n\
+             >  ↑ / ↓         move the selection (the letters are the search's)\n\
+             >  enter         on a group, fold or unfold; on an object type or an\n\
+             >                action, start a fresh tab holding just it; on a link,\n\
+             >                a fresh tab with both its ends and the line between\n\
+             >  →  /  ←       unfold / fold a group, or an object type's own rows\n\
+             >  :             the command line, the tree closed\n\
+             >  esc           close, staying on the tab you were on\n\
+             \n\
+             The fresh tab is an architecture tab, on the ontology layer; it is named\n\
+             after what was picked, and the empty tab the import left gives way to it.\n\
+             From there e (|expand|) grows it a connection at a time. A click on a\n\
+             row is enter on it.\n\
+             \n\
+             The tree is not saved. It is a memory of the export just read, not part\n\
+             of any diagram, and is there until the next :open, :new or :import.\n"
+                .to_string(),
+        ),
+        page(
+            "conflicts",
+            "*conflicts*  when a fresh export disagrees with a workbench\n\
+             \n\
+             The elements of a |workbench| are every object type, interface and action\n\
+             type its diagrams draw, by API name. Importing a Foundry ontology export\n\
+             (see |files|) checks everything the export defines against them. A type\n\
+             new to the workbench is simply added — known, though nothing draws it\n\
+             yet. One whose properties come back different from what is known opens\n\
+             this dialog, a conflict at a time: every property by name, a changed one\n\
+             marked ~ with its type before and after, an added one +, a removed one -.\n\
+             \n\
+             >  k / i          keep what the workbench has / take the import's\n\
+             >  K / I          the same, for every conflict still left\n\
+             >  esc / q        stop — whatever is left is kept\n\
+             \n\
+             Keeping is what happens when nothing is said, because it changes\n\
+             nothing. And taking changes only what the workbench remembers of that\n\
+             type, for this session — what e and enter on its element will draw from\n\
+             now on. Like the |tree|, it is never written to a file: no diagram that\n\
+             draws the type the old way is rewritten behind your back, and reading\n\
+             the folder again goes back to what the diagrams say.\n"
                 .to_string(),
         ),
     ];
@@ -1166,6 +1496,8 @@ fn build_pages() -> Vec<Page> {
          >  v   a        the value type; the API name\n\
          >  J/K          move the row down / up\n\
          >  d            delete\n\
+         >  e            on a foreign key a Foundry import brought in: draw the link it\n\
+         >               backs, and go to the object type at its far end (|expand|)\n\
          >  esc          back to the diagram\n\
          \n\
          The properties dialog adds API NAME, PLURAL, STATUS (experimental draws dashed; deprecated fades\n\

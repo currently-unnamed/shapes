@@ -52,6 +52,10 @@ impl Section {
                 "a relation is a stop on the walk like any shape: hjkl land on it. On one,",
                 "tab walks its three nodes, enter changes its kind, x removes it, gd jumps",
                 "to the element at this end.",
+                "",
+                "a shape picked from :tree or from the workbench's elements already has",
+                "connections — in the export, or in other diagrams. e lists the ones not",
+                "drawn here yet: enter adds one, a adds them all.",
             ],
             Section::Diagram => &[
                 "adding, arranging and checking are ex-commands: :add opens the palette",
@@ -70,6 +74,9 @@ impl Section {
                 ":w [path] saves, :o <path> opens, :n starts fresh, :q quits (asks if",
                 "there is unsaved work; :q! does not), :export <path.drawio> writes a",
                 "draw.io file. ZZ and ZQ are the vim chords for :wq and :q!.",
+                ":workbench <dir> docks a folder of diagram files down the left, to",
+                "open, make, rename and move them; W shows and hides it. :import reads",
+                "a draw.io file, or a Foundry ontology export — which :tree then lists.",
             ],
             _ => &[],
         }
@@ -180,6 +187,10 @@ pub struct Where {
     pub plain_keys: bool,
     /// The cursor's element is inside a grouping — there is a parent to go up to.
     pub in_group: bool,
+    /// The cursor's element came out of a Foundry ontology export, or out of the workbench's
+    /// elements, and has at least one real connection there that is not on this tab yet —
+    /// `e` (expand) is the only thing that reads this.
+    pub can_expand: bool,
 }
 
 impl Where {
@@ -615,6 +626,18 @@ pub static COMMANDS: &[Cmd] = &[
             _ => need(w.normal() && w.on_body() && !w.holding, ON_BODY),
         },
         run: &[Stroke::k('o')],
+    },
+    Cmd {
+        keys: "e",
+        // Not on the footer: it is live only on a shape an import or the workbench put
+        // here, and the line that puts one here says "e to expand" itself.
+        short: "",
+        what: |_| "expand: list what this shape is really connected to — in the Foundry export it came from, or in the workbench's other diagrams — that is not here yet; add one, or all",
+        section: Section::Relate,
+        on: &[Stroke::k('e')],
+        prefix: None,
+        avail: |w| need(w.normal() && w.on_body() && w.can_expand, "nothing an import or the workbench knows of is left to add to this shape — o opens a new one off it, already related"),
+        run: &[Stroke::k('e')],
     },
     Cmd {
         keys: "r",
@@ -1106,6 +1129,16 @@ pub static COMMANDS: &[Cmd] = &[
         avail: |w| need(w.normal(), ONLY_NORMAL),
         run: &[Stroke::k('Z'), Stroke::k('Q')],
     },
+    Cmd {
+        keys: "W",
+        short: "",
+        what: |_| "the architecture workbench, docked on the left: a folder of diagrams to open, make, rename and move — shows or hides it, as :workbench",
+        section: Section::File,
+        on: &[Stroke::k('W')],
+        prefix: None,
+        avail: |w| need(w.normal(), ONLY_NORMAL),
+        run: &[Stroke::k('W')],
+    },
     // ── modes ───────────────────────────────────────────────────────────────
     Cmd {
         keys: "esc",
@@ -1227,6 +1260,7 @@ pub(crate) fn sample_wheres() -> Vec<Where> {
         moving_end: false,
         plain_keys: false,
         in_group: false,
+        can_expand: false,
     };
     let body = Spot { focus: Focus::Body, composite: false, relations: 0, refused: false };
     let rel = Spot { focus: Focus::Relation, composite: false, relations: 2, refused: false };
@@ -1251,6 +1285,7 @@ pub(crate) fn sample_wheres() -> Vec<Where> {
                         picked: 2,
                         searched: true,
                         elements: 3,
+                        can_expand: true,
                         ..base
                     });
                 }

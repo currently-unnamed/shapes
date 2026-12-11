@@ -143,6 +143,9 @@ pub struct Theme {
     /// The tint under the shape the cursor is on: yellow dimmed to a ground a label can sit on
     /// in reverse. The cursor has to be unmissable — an outline alone was not.
     pub hilite: Color,
+    /// The tint under what the pointer is resting on in a dialog: a step off the panel's
+    /// ground, and quieter than any accent — the keyboard's pick must still be the loudest row.
+    pub hover: Color,
     /// A live / on / affirmative thing: the element a relation is drawn from, a picked one, a
     /// save that worked.
     pub green: Color,
@@ -173,6 +176,7 @@ pub const DARK: Theme = Theme {
     grid: Color::Rgb(60, 56, 54),
     structure: Color::Rgb(146, 131, 116),
     hilite: Color::Rgb(84, 66, 22),
+    hover: Color::Rgb(54, 51, 49),
     green: Color::Rgb(142, 192, 124),
     yellow: Color::Rgb(215, 153, 33),
     red: Color::Rgb(204, 36, 29),
@@ -202,6 +206,7 @@ pub const LIGHT: Theme = Theme {
     grid: Color::Rgb(213, 196, 161),
     structure: Color::Rgb(124, 111, 100),
     hilite: Color::Rgb(250, 227, 150),
+    hover: Color::Rgb(226, 211, 168),
     green: Color::Rgb(121, 116, 14),
     yellow: Color::Rgb(181, 118, 20),
     red: Color::Rgb(157, 0, 6),
@@ -339,6 +344,10 @@ mod tests {
                 assert!(contrast(th.inverse, c) >= 3.0, "inverse text on {name}: {:.2}", contrast(th.inverse, c));
             }
             assert!(contrast(th.ink, th.hilite) >= 4.5, "the ink reads on the cursor's tint: {:.2}", contrast(th.ink, th.hilite));
+            for (name, c) in [("ink", th.ink), ("bright", th.bright), ("dim", th.dim), ("muted", th.muted)] {
+                assert!(contrast(c, th.hover) >= 3.0, "{name} on a hovered row: {:.2}", contrast(c, th.hover));
+            }
+            assert_ne!(th.hover, th.panel, "a hovered row is told from the panel");
             assert!(contrast(th.inverse, th.yellow) >= 3.0, "the cursor's label reads on its yellow: {:.2}", contrast(th.inverse, th.yellow));
         }
         for i in 0..10 {

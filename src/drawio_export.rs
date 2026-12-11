@@ -11,8 +11,15 @@ use std::path::Path;
 use crate::model::{Document, Element, Relation};
 use crate::ontology::{End, LineStyle, Shape, ShapeKind};
 
-const CELL_W: f64 = 10.0;
-const CELL_H: f64 = 20.0;
+pub(crate) const CELL_W: f64 = 10.0;
+pub(crate) const CELL_H: f64 = 20.0;
+
+/// The name the file format knows a kind by — what a cell's `vsKind` says, so that
+/// `drawio_import` brings a cell back as exactly the kind it left as. Several kinds share a
+/// stencil, and a stencil alone cannot say which.
+fn hint<K: serde::Serialize>(kind: K) -> String {
+    serde_json::to_value(kind).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+}
 
 pub fn export(doc: &Document, path: &Path) -> std::io::Result<()> {
     std::fs::write(path, to_xml(doc))
@@ -139,8 +146,12 @@ fn element_cell(e: &Element, looks: &str) -> String {
         (false, false) => format!("{}<br><font style=\"font-size:9px\"><i>{}</i></font>", escape(&e.label), escape(e.kind.short())),
     };
     format!(
-        "        <mxCell id=\"e{}\" value=\"{}\" style=\"{}\" vertex=\"1\" parent=\"1\">\n          <mxGeometry x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" as=\"geometry\"/>\n        </mxCell>\n",
+        "        <mxCell id=\"e{}\" vsKind=\"{}\" vsLabel=\"{}\" value=\"{}\" style=\"{}\" vertex=\"1\" parent=\"1\">\n          <mxGeometry x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" as=\"geometry\"/>\n        </mxCell>\n",
         e.id,
+        hint(e.kind),
+        // The label as it is, once escaped: `value` is the label dressed for draw.io, with
+        // the kind under it, and is not to be parsed back.
+        escape(&e.label),
         escape(&value),
         style,
         e.x * CELL_W,
@@ -234,8 +245,9 @@ fn relation_cell(doc: &Document, r: &Relation, sketch: bool) -> String {
         _ => String::new(),
     };
     format!(
-        "        <mxCell id=\"r{}\" value=\"{}\" style=\"{}\" edge=\"1\" parent=\"1\" source=\"e{}\" target=\"e{}\">\n          <mxGeometry relative=\"1\" as=\"geometry\">{}</mxGeometry>\n        </mxCell>\n",
+        "        <mxCell id=\"r{}\" vsKind=\"{}\" value=\"{}\" style=\"{}\" edge=\"1\" parent=\"1\" source=\"e{}\" target=\"e{}\">\n          <mxGeometry relative=\"1\" as=\"geometry\">{}</mxGeometry>\n        </mxCell>\n",
         r.id,
+        hint(r.kind),
         escape(r.label.as_deref().unwrap_or("")),
         style,
         r.from,

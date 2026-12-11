@@ -426,12 +426,23 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
             // Across: where the screen put it, taken as an anchor — its left edge, its middle
             // or its right — and the line set against that by its measured width.
             let cells = line.chars().count() as f64;
-            let x = match t.align {
-                crate::model::Align::Left => px(x),
-                crate::model::Align::Centre => px(x + cells / 2.0) - measure(&line, size) / 2.0,
-                crate::model::Align::Right => px(x + cells) - measure(&line, size),
+            let wide = measure(&line, size);
+            let top = in_row(py(y), size, s) - if middle { lift } else { 0.0 };
+            // The screen's anchor is the box's; the shape inside the box may not be about its
+            // middle. A storage is hollow on its left and bulges on its right, so what is
+            // inside it at the name's height sits right of the box's centre — and a name
+            // centred on the box ran out over the hollow side. So the anchor is moved by as
+            // much as the middle of the inside is off the middle of the box (nothing, for
+            // anything symmetric), and a name set to a side is kept off that side's edge.
+            let span = inside_span(&within, top + size * 0.1, top + size * 1.15);
+            let x = match (t.align, span) {
+                (crate::model::Align::Left, Some((l, _))) => px(x).max(l),
+                (crate::model::Align::Left, None) => px(x),
+                (crate::model::Align::Centre, span) => px(x + cells / 2.0) - wide / 2.0 + span.map_or(0.0, |(l, r)| (l + r) / 2.0 - px(e.x + e.w / 2.0)),
+                (crate::model::Align::Right, Some((_, r))) => (px(x + cells) - wide).min(r - wide),
+                (crate::model::Align::Right, None) => px(x + cells) - wide,
             };
-            items.push(Item::Text { x, y: in_row(py(y), size, s) - if middle { lift } else { 0.0 }, text: line, color: text_ink, font: t.font.clone(), size, bold: t.bold, italic: t.italic, underline: t.underline, band: t.band.then_some(paper) });
+            items.push(Item::Text { x, y: top, text: line, color: text_ink, font: t.font.clone(), size, bold: t.bold, italic: t.italic, underline: t.underline, band: t.band.then_some(paper) });
         }
     }
 
@@ -1048,6 +1059,34 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "these are set across their shape's outline:\n{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn a_storage_s_name_is_centred_in_what_is_inside_it_not_over_its_hollow_side() {
+        use crate::ontology::View;
+        let o = Options { style: crate::export::Style::Clean, appearance: Appearance::Light, grid: false, ..Options::default() };
+        let mut d = Document::on(View::Infrastructure);
+        let id = d.add(ShapeKind::Storage, "asset store", 4.0, 4.0);
+        let p = picture(&d, &o);
+        let e = d.element(id).unwrap();
+        let (ox, oy, ..) = crate::export::frame_of(&d, o.border);
+        let pieces: Vec<Vec<Point>> = shapes::drawn(&d.metadata.page, e, 0.3)
+            .into_iter()
+            .flat_map(|prim| match prim {
+                CurvePrimitive::Lines(ls) => ls.into_iter().map(|(a, b)| vec![a, b]).collect::<Vec<_>>(),
+                CurvePrimitive::Points(ps) => vec![ps],
+            })
+            .map(|run| run.into_iter().map(|q| ((q.0 - ox) * CELL_W, (q.1 - oy) * CELL_H)).collect())
+            .collect();
+        let outline = boundary(&pieces, 0.75).expect("a storage's outline closes");
+        let (x, y, size) = p.items.iter().find_map(|i| match i { Item::Text { text, x, y, size, .. } if text == "asset store" => Some((*x, *y, *size)), _ => None }).unwrap();
+        let (w, top, bottom) = (measure("asset store", size), y + size * 0.15, y + size * 1.1);
+        for q in [(x, top), (x + w, top), (x, bottom), (x + w, bottom)] {
+            assert!(inside_polygon(q, &outline), "the name's corner at {q:?} is outside the storage");
+        }
+        // And it is to the right of the box's middle, where the inside of the shape is.
+        let middle = (e.x + e.w / 2.0 - ox) * CELL_W;
+        assert!(x + w / 2.0 > middle + 1.0, "the name is still centred on the box: {} against {middle}", x + w / 2.0);
     }
 
     /// A service that refers to the things named, drawn: every text with where it is and how

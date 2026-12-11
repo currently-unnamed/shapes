@@ -52,6 +52,8 @@ pub struct Scene<'a> {
     pub grid: bool,
     /// How the diagram is drawn: line art, or braille.
     pub ink: super::wire::Ink,
+    /// Which characters the line ink may reach for; nothing to the braille.
+    pub glyphs: super::wire::Glyphs,
     /// What the shapes here refer to on the tab's other layers, already looked up — the
     /// canvas sees one layer and cannot ask.
     pub refs: &'a [Chip],
@@ -79,6 +81,13 @@ pub struct Placed {
     pub x: f64,
     pub y: f64,
     pub text: String,
+}
+
+impl Placed {
+    /// Whether a place on the diagram is on these words.
+    pub fn holds(&self, at: (f64, f64)) -> bool {
+        at.1 == self.y && at.0 >= self.x && at.0 < self.x + self.text.chars().count() as f64
+    }
 }
 
 /// The marker under a shape that has a schema — an entity's attributes, an object type's
@@ -656,7 +665,7 @@ mod page_tests {
         let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
         term.draw(|f| {
             f.render_widget(
-                Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, picked: &[], camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, refs: &[], open_schema: None },
+                Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, picked: &[], camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None },
                 f.area(),
             )
         })
@@ -712,7 +721,7 @@ mod page_tests {
             let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
             term.draw(|f| {
                 f.render_widget(
-                    Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, picked: &[], camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, refs: &[], open_schema: None },
+                    Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, picked: &[], camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None },
                     f.area(),
                 )
             })
@@ -797,9 +806,26 @@ mod tests {
             labels: true,
             grid: false,
             ink,
+            glyphs: crate::ui::wire::Glyphs::Basic,
             refs: &[],
             open_schema: None,
         }
+    }
+
+    #[test]
+    fn a_slanted_line_is_stepped_in_the_rich_tier_and_elbowed_in_the_basic() {
+        let mut doc = Document::on(crate::ontology::View::Application);
+        let a = doc.add(ShapeKind::Service, "a", 2.0, 1.0);
+        let b = doc.add(ShapeKind::Service, "b", 50.0, 8.0);
+        doc.connect(RelationKind::Link, a, b).unwrap();
+        let segment = |s: &str| s.chars().any(|c| ('\u{1FBA0}'..='\u{1FBAE}').contains(&c));
+        let basic = screen(plain(&doc, crate::ui::wire::Ink::Lines), 80, 14);
+        assert!(!segment(&basic), "{basic}");
+        let rich = screen(Scene { glyphs: crate::ui::wire::Glyphs::Rich, ..plain(&doc, crate::ui::wire::Ink::Lines) }, 80, 14);
+        assert!(segment(&rich), "{rich}");
+        // The braille has no characters to choose between.
+        let dots = screen(Scene { glyphs: crate::ui::wire::Glyphs::Rich, ..plain(&doc, crate::ui::wire::Ink::Braille) }, 80, 14);
+        assert!(!segment(&dots));
     }
 
     #[test]
@@ -931,6 +957,7 @@ mod tests {
                 labels: true,
                 grid: false,
                 ink: crate::ui::wire::Ink::Braille,
+                glyphs: crate::ui::wire::Glyphs::Basic,
                 refs: &[],
                 open_schema: None,
             },
@@ -965,6 +992,7 @@ mod tests {
             labels: true,
             grid: true,
             ink: crate::ui::wire::Ink::Braille,
+            glyphs: crate::ui::wire::Glyphs::Basic,
             refs: &[],
             open_schema: None,
         };
@@ -1012,6 +1040,7 @@ mod tests {
                 labels: true,
                 grid: false,
                 ink: crate::ui::wire::Ink::Braille,
+                glyphs: crate::ui::wire::Glyphs::Basic,
                 refs: &[],
                 open_schema: None,
             };
@@ -1074,6 +1103,7 @@ mod tests {
             labels: true,
             grid: true,
             ink: crate::ui::wire::Ink::Braille,
+            glyphs: crate::ui::wire::Glyphs::Basic,
             refs: &[],
             open_schema: None,
         };

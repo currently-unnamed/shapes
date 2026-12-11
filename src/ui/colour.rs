@@ -88,7 +88,12 @@ impl State {
 
     /// The swatch at a screen cell, as `(row, column)`.
     pub fn cell_at(&self, col: u16, row: u16) -> Option<(usize, usize)> {
-        self.drawn.borrow().iter().find(|(r, _)| col >= r.x && col < r.right() && row == r.y).map(|(_, at)| *at)
+        self.hovered(col, row).map(|(_, at)| at)
+    }
+
+    /// The swatch at a screen cell, and where it is.
+    pub fn hovered(&self, col: u16, row: u16) -> Option<(Rect, (usize, usize))> {
+        chrome::hit(&self.drawn.borrow(), col, row)
     }
 
     pub fn contains(&self, col: u16, row: u16) -> bool {

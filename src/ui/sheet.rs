@@ -150,7 +150,12 @@ impl State {
 
     /// What was drawn at a screen cell: a tab, or a field.
     pub fn hit(&self, col: u16, row: u16) -> Option<Hit> {
-        self.drawn.borrow().iter().find(|(r, _)| col >= r.x && col < r.right() && row == r.y).map(|(_, h)| *h)
+        self.hovered(col, row).map(|(_, h)| h)
+    }
+
+    /// The tab or field at a screen cell, and where it is.
+    pub fn hovered(&self, col: u16, row: u16) -> Option<(Rect, Hit)> {
+        chrome::hit(&self.drawn.borrow(), col, row)
     }
 
     pub fn step_in(&mut self) {

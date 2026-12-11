@@ -18,6 +18,28 @@ use super::theme;
 use ratatui::prelude::*;
 use ratatui::widgets::Clear;
 
+/// What was drawn at a screen cell, and where: the one way a dialog's `drawn` list is read
+/// back, for a click and for the pointer resting. (Every dialog had its own copy of this
+/// search once, and a hover would have been one more of each.)
+pub fn hit<T: Copy>(drawn: &[(Rect, T)], col: u16, row: u16) -> Option<(Rect, T)> {
+    drawn.iter().find(|(r, _)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom()).copied()
+}
+
+/// The tint under the thing the pointer is resting on: laid on the panel's own ground only,
+/// so the row the keyboard is on keeps its accent, a chosen picture its ground and a swatch
+/// its colour — the pointer says "this is what a click would take", never "this is picked".
+pub fn hover(buf: &mut Buffer, rect: Rect) {
+    let rect = rect.intersection(buf.area);
+    for y in rect.y..rect.bottom() {
+        for x in rect.x..rect.right() {
+            let cell = &mut buf[(x, y)];
+            if cell.bg == theme::t().panel {
+                cell.set_bg(theme::t().hover);
+            }
+        }
+    }
+}
+
 /// The `▸` that marks the focused row, and the space that keeps every other row in step with
 /// it — a marker rather than an indent, so rows do not shift sideways when the cursor arrives.
 pub fn marker(on: bool) -> &'static str {

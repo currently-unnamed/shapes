@@ -81,16 +81,34 @@ impl Legend<'_> {
 
 impl Legend<'_> {
     /// Draw it into `area` — the one [`Legend::area`] gave, which is also what a click is
-    /// later measured against.
-    pub fn draw(&self, area: Rect, buf: &mut Buffer) {
+    /// later measured against. `pointer` is where the pointer is resting, when a click there
+    /// would be the legend's: what the click would take is shown, by asking [`Legend::hit`]
+    /// what that is — the same answer the click gets.
+    ///
+    /// A dialog's rows sit on the panel's ground and are tinted there (`chrome::hover`). The
+    /// legend's are colour already — a bar is its layer's, the title and the chip an
+    /// accent — so each answers in its own terms: a bar comes up toward its full colour,
+    /// short of the one on screen, and the title and the chip, which fold and unfold it,
+    /// turn inside out.
+    pub fn draw(&self, area: Rect, buf: &mut Buffer, pointer: Option<(u16, u16)>) {
         let colour_of = |l: Layer| theme::layer_color(l);
+        let over = pointer.and_then(|(col, row)| self.hit(area, col, row).map(|h| (h, row)));
         if area.height == 1 {
             let Some((layer, _)) = self.layers.get(self.showing) else { return };
-            buf.set_stringn(area.x, area.y, self.chip(), area.width as usize, Style::new().fg(theme::t().inverse).bg(colour_of(*layer)).bold());
+            let style = match over {
+                Some(_) => Style::new().fg(colour_of(*layer)).bg(theme::t().inverse).bold(),
+                None => Style::new().fg(theme::t().inverse).bg(colour_of(*layer)).bold(),
+            };
+            buf.set_stringn(area.x, area.y, self.chip(), area.width as usize, style);
             return;
         }
         let inner = chrome::panel(buf, area, TITLE, theme::t().structure);
-        let ground = theme::t().panel;
+        if let Some((Hit::Toggle, row)) = over
+            && row == area.y
+        {
+            buf.set_style(Rect { height: 1, ..area }, Style::new().fg(theme::t().structure).bg(theme::t().inverse));
+        }
+        let panel = theme::t().panel;
         // Business on top, data at the bottom: the way a stack is read.
         for (row, (i, (layer, drawn))) in self.layers.iter().enumerate().rev().enumerate() {
             let y = inner.y + row as u16;
@@ -98,11 +116,14 @@ impl Legend<'_> {
                 break;
             }
             let on = i == self.showing;
+            let pointed = over.is_some_and(|(h, _)| h == Hit::Layer(i));
+            // The row's own ground: the tint, under the pointer.
+            let ground = if pointed { theme::t().hover } else { panel };
             // The bar: the layer's name centred on its colour. The one on screen is the
             // colour itself; the rest are faded toward the panel, so the stack is still a
             // key to the colours but only one of them shouts.
             let bar_w = inner.width.saturating_sub(5) as usize;
-            let bg = if on { colour_of(*layer) } else { theme::fade(colour_of(*layer), 45, ground) };
+            let bg = if on { colour_of(*layer) } else { theme::fade(colour_of(*layer), if pointed { 75 } else { 45 }, panel) };
             let style = Style::new().fg(theme::t().inverse).bg(bg);
             let name = format!("{:^bar_w$}", layer.name());
             let (left, right) = if on { ("▸", "◂") } else { (" ", " ") };
@@ -111,12 +132,17 @@ impl Legend<'_> {
             buf.set_stringn(inner.x + 1, y, name, bar_w, if on { style.bold() } else { style });
             buf.set_string(inner.x + 1 + bar_w as u16, y, right, marker);
             // How much is drawn there; nothing, said by saying nothing.
+            if pointed {
+                buf.set_style(Rect { x: area.x, y, width: 1, height: 1 }, Style::new().bg(ground));
+                buf.set_style(Rect { x: inner.x + 2 + bar_w as u16, y, width: area.right().saturating_sub(inner.x + 2 + bar_w as u16), height: 1 }, Style::new().bg(ground));
+            }
             if *drawn > 0 {
                 let count = format!("{:>3}", (*drawn).min(999));
                 buf.set_stringn(inner.x + 2 + bar_w as u16, y, count, 3, Style::new().fg(theme::t().muted).bg(ground));
             }
         }
         let keys = " gl next    gk fold";
+        let ground = if over.is_some_and(|(h, row)| h == Hit::Toggle && row == area.bottom() - 1) { theme::t().hover } else { panel };
         buf.set_stringn(area.x, area.bottom() - 1, format!("{keys:<w$}", w = area.width as usize), area.width as usize, Style::new().fg(theme::t().dim).bg(ground));
     }
 }
@@ -129,10 +155,14 @@ mod tests {
     const FIVE: [(Layer, usize); 5] = [(Layer::Data, 2), (Layer::Infrastructure, 0), (Layer::Ontology, 0), (Layer::Application, 7), (Layer::Business, 0)];
 
     fn drawn(l: &Legend, w: u16, h: u16) -> (Vec<String>, Buffer) {
+        pointed(l, w, h, None)
+    }
+
+    fn pointed(l: &Legend, w: u16, h: u16, pointer: Option<(u16, u16)>) -> (Vec<String>, Buffer) {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| {
             if let Some(area) = l.area(f.area()) {
-                l.draw(area, f.buffer_mut());
+                l.draw(area, f.buffer_mut(), pointer);
             }
         })
         .unwrap();
@@ -177,6 +207,39 @@ mod tests {
         assert_eq!(open.area(Rect::new(0, 0, 30, 24)).map(|a| a.height), Some(1));
         // A freeform tab has no layers, and no legend.
         assert_eq!(Legend { layers: &[(Layer::Sketch, 3)], showing: 0, open: true }.area(Rect::new(0, 0, 80, 24)), None);
+    }
+
+    #[test]
+    fn what_the_pointer_is_on_shows_that_a_click_would_take_it() {
+        let l = Legend { layers: &FIVE, showing: 3, open: true };
+        let area = l.area(Rect::new(0, 0, 80, 24)).unwrap();
+        let (_, rest) = drawn(&l, 80, 24);
+        let mid = area.x + area.width / 2;
+        // A bar: brighter than at rest, not as bright as the one on screen, its row tinted.
+        let (_, buf) = pointed(&l, 80, 24, Some((mid, area.y + 5)));
+        let (at_rest, hovered) = (rest[(mid, area.y + 5)].bg, buf[(mid, area.y + 5)].bg);
+        assert!(hovered != at_rest && hovered != theme::layer_color(Layer::Data), "{hovered:?} against {at_rest:?}");
+        assert_eq!(buf[(area.x, area.y + 5)].bg, theme::t().hover, "and the row it is on is tinted beside it");
+        assert_eq!(buf[(area.right() - 1, area.y + 5)].bg, theme::t().hover);
+        for y in (area.y..area.bottom()).filter(|y| *y != area.y + 5) {
+            assert!((area.x..area.right()).all(|x| buf[(x, y)].bg == rest[(x, y)].bg), "row {y} is as it was");
+        }
+        // The one on screen is already as loud as a bar gets: its bar does not change.
+        let (_, buf) = pointed(&l, 80, 24, Some((mid, area.y + 2)));
+        assert_eq!(buf[(mid, area.y + 2)].bg, theme::layer_color(Layer::Application));
+        // The title and the line of keys fold it, and say so.
+        let (_, buf) = pointed(&l, 80, 24, Some((mid, area.y)));
+        assert_ne!(buf[(mid, area.y)].bg, rest[(mid, area.y)].bg, "the title");
+        let (_, buf) = pointed(&l, 80, 24, Some((mid, area.bottom() - 1)));
+        assert_eq!(buf[(mid, area.bottom() - 1)].bg, theme::t().hover, "the line of keys");
+        // Off it, nothing.
+        let (_, buf) = pointed(&l, 80, 24, Some((area.x - 2, area.y + 2)));
+        assert!((area.y..area.bottom()).all(|y| (area.x..area.right()).all(|x| buf[(x, y)].bg == rest[(x, y)].bg)));
+        // Folded, the chip turns inside out: still the layer's colour, now as its ink.
+        let folded = Legend { open: false, ..l };
+        let chip = folded.area(Rect::new(0, 0, 80, 24)).unwrap();
+        let (_, buf) = pointed(&folded, 80, 24, Some((chip.x + 1, chip.y)));
+        assert_eq!((buf[(chip.x + 3, chip.y)].fg, buf[(chip.x + 3, chip.y)].bg), (theme::layer_color(Layer::Application), theme::t().inverse));
     }
 
     #[test]

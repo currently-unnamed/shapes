@@ -1,14 +1,17 @@
 //! The start dialog — what opens when there is nothing to open.
 //!
 //! Started with no file, the app assumes a new diagram and asks the two questions a new one
-//! needs answered, or offers to open an old one instead. One panel, always the same size, in
-//! two halves: the choice on the left — new, or open — and on the right whatever that choice
-//! needs. `Tab` walks the halves. For a new diagram the right half is a name, then the two
-//! kinds of diagram drawn as small pictures to pick between; for opening, it is the working
-//! directory, walked like any open dialog. `^Enter` confirms from anywhere once everything
-//! is valid; `Enter` on the last thing does too.
+//! needs answered, or offers to open an old one instead — or a workbench, a folder of them.
+//! One panel, always the same size, in two halves: the choice on the left — new, open, or
+//! workbench — and on the right whatever that choice needs. `Tab` walks the halves. For a new
+//! diagram the right half is a name, then the two kinds of diagram drawn as small pictures
+//! to pick between; for opening, it is the working directory, walked like any open dialog
+//! (`browse::Folder`, which `:import`'s browser walks too);
+//! for a workbench, a folder to make one in — typed, and made if it is not there — and under
+//! it the folders opened as one before. `^Enter` confirms from anywhere once
+//! everything is valid; `Enter` on the last thing does too.
 
-use super::{chrome, theme};
+use super::{browse, chrome, theme};
 use crate::ontology::{Layer, Shape, View};
 use crate::shapes::{self, CurvePrimitive};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -20,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 pub const WIDTH: u16 = 84;
 pub const HEIGHT: u16 = 24;
-/// The left half: wide enough for its two words and their markers.
+/// The left half: wide enough for its three words and their markers.
 const LEFT_W: u16 = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -33,6 +36,29 @@ pub enum Side {
 pub enum Choice {
     New,
     Open,
+    /// A workbench: a folder typed here and made if it is not there, or one of the folders
+    /// opened as one before — the start's own way into a team's (or a person's) library,
+    /// without a diagram in the way first.
+    Workbench,
+}
+
+impl Choice {
+    /// The three, in the order they are listed and `j` walks them.
+    pub const ALL: [Choice; 3] = [Choice::New, Choice::Open, Choice::Workbench];
+
+    fn label(self) -> &'static str {
+        match self {
+            Choice::New => " new",
+            Choice::Open => " open",
+            Choice::Workbench => " workbench",
+        }
+    }
+
+    /// The choice `by` places on from this one, coming round at either end.
+    fn step(self, by: usize) -> Choice {
+        let at = Choice::ALL.iter().position(|c| *c == self).unwrap_or(0);
+        Choice::ALL[(at + by) % Choice::ALL.len()]
+    }
 }
 
 /// Which part of the new-diagram form has the keyboard.
@@ -42,11 +68,13 @@ pub enum NewFocus {
     Kind,
 }
 
-/// One row of the directory listing.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Entry {
-    pub name: String,
-    pub is_dir: bool,
+/// Which part of the workbench half has the keyboard.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BenchFocus {
+    /// The folder being typed: a new workbench, or any folder not opened as one before.
+    Folder,
+    /// The ones opened before.
+    Opened,
 }
 
 /// What the dialog decided, if anything.
@@ -56,6 +84,9 @@ pub enum Outcome {
     /// Start a new diagram, to be saved at `path`, of this kind.
     New { path: PathBuf, view: View },
     Open(PathBuf),
+    /// Open this folder as the architecture workbench — beside an unnamed, empty diagram,
+    /// as `Dismiss` leaves one: picking a workbench is not picking a diagram to start on.
+    Workbench(PathBuf),
     /// Esc: go on with an unnamed, empty diagram — vim's own answer to no file.
     Dismiss,
 }
@@ -67,12 +98,39 @@ pub struct State {
     /// Index into [`KINDS`].
     pub kind: usize,
     pub new_focus: NewFocus,
-    pub dir: PathBuf,
-    pub entries: Vec<Entry>,
-    pub sel: usize,
+    /// The folder the dialog is standing in: where a new diagram is saved, and what the
+    /// "open" half walks. Diagram files are the ones it looks for.
+    pub folder: browse::Folder,
+    /// Every folder `:workbench` has opened before, most recent first. The app's to fill
+    /// when it raises the dialog: it is the app that remembers them, and a dialog that read
+    /// the config file for itself would read it in every test that takes the title screen
+    /// down.
+    pub workbenches: Vec<PathBuf>,
+    /// Index into `workbenches`.
+    pub wb_sel: usize,
+    /// The folder typed for a workbench: a name, a path, or one from `~`.
+    pub bench: String,
+    pub bench_focus: BenchFocus,
     pub error: Option<String>,
-    /// Where each kind's picture was last drawn — written by the draw, read by a click.
-    pub drawn: std::cell::RefCell<Vec<(Rect, usize)>>,
+    /// Where each thing to pick was last drawn — the three choices, the kinds' pictures, the
+    /// rows of the folder or of the workbenches — written by the draw, read by a click and
+    /// by the pointer resting.
+    pub drawn: std::cell::RefCell<Vec<(Rect, Hit)>>,
+}
+
+/// What a click in the dialog can land on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hit {
+    /// `new`, `open` or `workbench`, on the left.
+    Choice(Choice),
+    /// A kind's picture: an index into [`KINDS`].
+    Kind(usize),
+    /// A row of the folder: an index into the entries.
+    Entry(usize),
+    /// A workbench opened before: an index into `workbenches`.
+    Workbench(usize),
+    /// The folder typed for a workbench.
+    BenchFolder,
 }
 
 /// The two kinds, in the order they are drawn.
@@ -80,72 +138,20 @@ pub const KINDS: [View; 2] = View::KINDS;
 
 impl State {
     pub fn new() -> State {
-        let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let mut s = State {
+        State {
             side: Side::Left,
             choice: Choice::New,
             name: String::new(),
             kind: 0,
             new_focus: NewFocus::Name,
-            dir,
-            entries: Vec::new(),
-            sel: 0,
+            folder: browse::Folder::here(|name| name.ends_with(".json")),
+            workbenches: Vec::new(),
+            wb_sel: 0,
+            bench: String::new(),
+            bench_focus: BenchFocus::Folder,
             error: None,
             drawn: Default::default(),
-        };
-        s.read_dir();
-        s
-    }
-
-    /// The listing: `..` first, then folders, then diagram files, then the rest, each group
-    /// sorted — the way an open dialog lays a folder out.
-    fn read_dir(&mut self) {
-        let mut dirs = Vec::new();
-        let mut json = Vec::new();
-        let mut other = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(&self.dir) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') {
-                    continue;
-                }
-                let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                if is_dir {
-                    dirs.push(name);
-                } else if name.ends_with(".json") {
-                    json.push(name);
-                } else {
-                    other.push(name);
-                }
-            }
         }
-        for v in [&mut dirs, &mut json, &mut other] {
-            v.sort_by_key(|n| n.to_ascii_lowercase());
-        }
-        self.entries = Vec::new();
-        if self.dir.parent().is_some() {
-            self.entries.push(Entry { name: "..".into(), is_dir: true });
-        }
-        self.entries.extend(dirs.into_iter().map(|name| Entry { name, is_dir: true }));
-        self.entries.extend(json.into_iter().map(|name| Entry { name, is_dir: false }));
-        self.entries.extend(other.into_iter().map(|name| Entry { name, is_dir: false }));
-        self.sel = 0;
-    }
-
-    fn enter_dir(&mut self, name: &str) {
-        let next = if name == ".." {
-            self.dir.parent().map(Path::to_path_buf).unwrap_or_else(|| self.dir.clone())
-        } else {
-            self.dir.join(name)
-        };
-        if next.is_dir() {
-            self.dir = next;
-            self.read_dir();
-        }
-    }
-
-    pub fn selected(&self) -> Option<&Entry> {
-        self.entries.get(self.sel)
     }
 
     /// The path a new diagram would be saved at: the name as typed, `.json` added if it has
@@ -156,7 +162,21 @@ impl State {
             name.push_str(".json");
         }
         let p = PathBuf::from(&name);
-        if p.is_absolute() { p } else { self.dir.join(p) }
+        if p.is_absolute() { p } else { self.folder.dir.join(p) }
+    }
+
+    /// The folder a typed workbench would be: under the directory the dialog is standing
+    /// in, unless what was typed says otherwise ([`crate::workbench::typed_folder`], which
+    /// `:workbench <path>` reads a path with too).
+    pub fn bench_path(&self) -> PathBuf {
+        crate::workbench::typed_folder(&self.bench, &self.folder.dir, crate::workbench::home())
+    }
+
+    /// The part of the workbench half the keyboard comes into: the ones opened before when
+    /// there are any — going back to one is what is done most — and the folder to type
+    /// when there are none, since typing one is then all there is to do.
+    fn bench_entry(&self) -> BenchFocus {
+        if self.workbenches.is_empty() { BenchFocus::Folder } else { BenchFocus::Opened }
     }
 
     /// Why the dialog cannot confirm yet, or nothing because it can.
@@ -175,25 +195,84 @@ impl State {
                 }
                 None
             }
-            Choice::Open => match self.selected() {
-                Some(e) if !e.is_dir => None,
-                _ => Some("pick a file to open".into()),
+            Choice::Open => match self.folder.file() {
+                Some(_) => None,
+                None => Some("pick a file to open".into()),
             },
+            // A folder typed is the answer if there is one, wherever the keyboard is: it
+            // was typed to be used. Otherwise the one picked from those opened before.
+            Choice::Workbench if !self.bench.trim().is_empty() => {
+                let p = self.bench_path();
+                p.is_file().then(|| format!("{} is a file — a workbench is a folder", p.display()))
+            }
+            Choice::Workbench if (self.side == Side::Right && self.bench_focus == BenchFocus::Folder) || self.workbenches.is_empty() => Some("type a folder for the workbench — it is made if it is not there".into()),
+            Choice::Workbench => None,
         }
     }
 
-    /// A click at a screen cell. On one of the two kinds it picks that kind — and a double
-    /// click is the form's submit, exactly as `^enter` is: with a name it makes the
-    /// diagram, without one it says a name is needed.
+    /// What is at a screen cell, and where it is.
+    pub fn hovered(&self, col: u16, row: u16) -> Option<(Rect, Hit)> {
+        chrome::hit(&self.drawn.borrow(), col, row)
+    }
+
+    /// A click at a screen cell. On `new`, `open` or `workbench` it turns to that half. On one of the two
+    /// kinds it picks that kind — and a double click is the form's submit, exactly as
+    /// `^enter` is: with a name it makes the diagram, without one it says a name is needed.
+    /// On a row of the folder it stands on the row, and a double click is `enter` there:
+    /// into a folder, or open the file. A workbench's row is the same: stand on it, and a
+    /// double click opens it.
     pub fn click(&mut self, col: u16, row: u16, double: bool) -> Outcome {
-        let hit = self.drawn.borrow().iter().find(|(r, _)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom()).map(|(_, i)| *i);
-        let Some(kind) = hit else { return Outcome::Nothing };
+        let Some((_, hit)) = self.hovered(col, row) else { return Outcome::Nothing };
         self.error = None;
-        self.choice = Choice::New;
-        self.side = Side::Right;
-        self.new_focus = NewFocus::Kind;
-        self.kind = kind;
-        if double { self.confirm() } else { Outcome::Nothing }
+        match hit {
+            Hit::Choice(c) => {
+                self.choice = c;
+                self.side = Side::Left;
+                Outcome::Nothing
+            }
+            Hit::Kind(kind) => {
+                self.choice = Choice::New;
+                self.side = Side::Right;
+                self.new_focus = NewFocus::Kind;
+                self.kind = kind;
+                if double { self.confirm() } else { Outcome::Nothing }
+            }
+            Hit::Entry(i) => {
+                self.choice = Choice::Open;
+                self.side = Side::Right;
+                self.folder.sel = i;
+                if double { self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)) } else { Outcome::Nothing }
+            }
+            Hit::Workbench(i) => {
+                self.choice = Choice::Workbench;
+                self.side = Side::Right;
+                self.bench_focus = BenchFocus::Opened;
+                self.wb_sel = i;
+                // The one clicked, whatever is typed above it: a click says which.
+                if double { Outcome::Workbench(self.workbenches[i].clone()) } else { Outcome::Nothing }
+            }
+            Hit::BenchFolder => {
+                self.choice = Choice::Workbench;
+                self.side = Side::Right;
+                self.bench_focus = BenchFocus::Folder;
+                Outcome::Nothing
+            }
+        }
+    }
+
+    /// The wheel: through the rows of whichever list is showing — the folder's, or the
+    /// workbenches'.
+    pub fn scroll(&mut self, down: bool) {
+        match self.choice {
+            Choice::New => {}
+            Choice::Open => self.folder.scroll(down),
+            Choice::Workbench => {
+                let n = self.workbenches.len();
+                if n > 0 {
+                    self.wb_sel = if down { (self.wb_sel + 1).min(n - 1) } else { self.wb_sel.saturating_sub(1) };
+                }
+            }
+        }
     }
 
     fn confirm(&mut self) -> Outcome {
@@ -203,7 +282,9 @@ impl State {
         }
         match self.choice {
             Choice::New => Outcome::New { path: self.new_path(), view: KINDS[self.kind] },
-            Choice::Open => Outcome::Open(self.dir.join(&self.selected().expect("valid").name)),
+            Choice::Open => Outcome::Open(self.folder.file().expect("valid")),
+            Choice::Workbench if !self.bench.trim().is_empty() => Outcome::Workbench(self.bench_path()),
+            Choice::Workbench => Outcome::Workbench(self.workbenches[self.wb_sel.min(self.workbenches.len() - 1)].clone()),
         }
     }
 
@@ -222,10 +303,17 @@ impl State {
                 self.side = match (self.side, self.choice, self.new_focus) {
                     (Side::Left, _, _) => {
                         self.new_focus = NewFocus::Name;
+                        self.bench_focus = self.bench_entry();
                         Side::Right
                     }
                     (Side::Right, Choice::New, NewFocus::Name) => {
                         self.new_focus = NewFocus::Kind;
+                        Side::Right
+                    }
+                    // The folder, then the ones opened before, then left again — and from
+                    // the ones opened before, round by the left to the folder.
+                    (Side::Right, Choice::Workbench, _) if self.bench_focus == BenchFocus::Folder && !self.workbenches.is_empty() => {
+                        self.bench_focus = BenchFocus::Opened;
                         Side::Right
                     }
                     _ => Side::Left,
@@ -238,9 +326,17 @@ impl State {
                         self.new_focus = NewFocus::Name;
                         Side::Right
                     }
+                    (Side::Right, Choice::Workbench, _) if self.bench_focus == BenchFocus::Opened => {
+                        self.bench_focus = BenchFocus::Folder;
+                        Side::Right
+                    }
                     (Side::Right, _, _) => Side::Left,
                     (Side::Left, Choice::New, _) => {
                         self.new_focus = NewFocus::Kind;
+                        Side::Right
+                    }
+                    (Side::Left, Choice::Workbench, _) => {
+                        self.bench_focus = self.bench_entry();
                         Side::Right
                     }
                     (Side::Left, Choice::Open, _) => Side::Right,
@@ -251,17 +347,15 @@ impl State {
         }
         match self.side {
             Side::Left => match k.code {
-                KeyCode::Char('j') | KeyCode::Down | KeyCode::Char('k') | KeyCode::Up => {
-                    self.choice = match self.choice {
-                        Choice::New => Choice::Open,
-                        Choice::Open => Choice::New,
-                    };
-                }
+                KeyCode::Char('j') | KeyCode::Down => self.choice = self.choice.step(1),
+                KeyCode::Char('k') | KeyCode::Up => self.choice = self.choice.step(Choice::ALL.len() - 1),
                 KeyCode::Char('n') => self.choice = Choice::New,
                 KeyCode::Char('o') => self.choice = Choice::Open,
+                KeyCode::Char('w') => self.choice = Choice::Workbench,
                 KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
                     self.side = Side::Right;
                     self.new_focus = NewFocus::Name;
+                    self.bench_focus = self.bench_entry();
                 }
                 _ => {}
             },
@@ -282,36 +376,29 @@ impl State {
                     KeyCode::Enter => return self.confirm(),
                     _ => {}
                 },
-                (Choice::Open, _) => match k.code {
-                    KeyCode::Char('j') | KeyCode::Down => {
-                        if !self.entries.is_empty() {
-                            self.sel = (self.sel + 1) % self.entries.len();
-                        }
+                // The walk is the folder's own; a file under `enter` is what it leaves to us.
+                (Choice::Open, _) => {
+                    if self.folder.key(k).is_some() {
+                        return self.confirm();
                     }
-                    KeyCode::Char('k') | KeyCode::Up => {
-                        if !self.entries.is_empty() {
-                            self.sel = (self.sel + self.entries.len() - 1) % self.entries.len();
-                        }
+                }
+                // The folder is typed, so every letter is the folder's: only the arrows leave it.
+                (Choice::Workbench, _) if self.bench_focus == BenchFocus::Folder => match k.code {
+                    KeyCode::Char(c) if !ctrl => self.bench.push(c),
+                    KeyCode::Backspace => {
+                        self.bench.pop();
                     }
-                    KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => self.enter_dir(".."),
-                    KeyCode::Char('l') | KeyCode::Right => {
-                        if let Some(e) = self.selected().cloned()
-                            && e.is_dir
-                        {
-                            self.enter_dir(&e.name);
-                        }
-                    }
-                    KeyCode::Enter => {
-                        if let Some(e) = self.selected().cloned() {
-                            if e.is_dir {
-                                self.enter_dir(&e.name);
-                            } else {
-                                return self.confirm();
-                            }
-                        }
-                    }
-                    KeyCode::Char('g') => self.sel = 0,
-                    KeyCode::Char('G') => self.sel = self.entries.len().saturating_sub(1),
+                    KeyCode::Down if !self.workbenches.is_empty() => self.bench_focus = BenchFocus::Opened,
+                    KeyCode::Enter => return self.confirm(),
+                    _ => {}
+                },
+                (Choice::Workbench, _) => match k.code {
+                    KeyCode::Char('j') | KeyCode::Down => self.wb_sel = (self.wb_sel + 1).min(self.workbenches.len().saturating_sub(1)),
+                    // Up off the top of them is the folder: it is the row above.
+                    KeyCode::Char('k') | KeyCode::Up if self.wb_sel == 0 => self.bench_focus = BenchFocus::Folder,
+                    KeyCode::Char('k') | KeyCode::Up => self.wb_sel -= 1,
+                    // One picked here is the one meant, whatever was typed above and left.
+                    KeyCode::Enter if !self.workbenches.is_empty() => return Outcome::Workbench(self.workbenches[self.wb_sel.min(self.workbenches.len() - 1)].clone()),
                     _ => {}
                 },
             },
@@ -332,6 +419,8 @@ impl Widget for Dialog<'_> {
             (Side::Left, _) => " j/k choose   tab or enter → the right side   ^enter confirm   esc: an unnamed diagram",
             (Side::Right, Choice::New) => " type the name   tab → the kind   h/l pick   enter or ^enter confirm   esc",
             (Side::Right, Choice::Open) => " j/k pick   enter or l into a folder   h or backspace up   enter on a file opens   esc",
+            (Side::Right, Choice::Workbench) if s.bench_focus == BenchFocus::Folder => " type a folder — made if not there   enter opens it   ↓ opened before   esc",
+            (Side::Right, Choice::Workbench) => " j/k pick   enter opens it   k off the top: a folder to type   esc",
         };
         let body = chrome::hint(buf, inner, hint);
         if body.height < 4 || body.width < LEFT_W + 20 {
@@ -351,8 +440,8 @@ impl Widget for Dialog<'_> {
 
         // ── the left half: the choice ───────────────────────────────────────
         let dim = s.side != Side::Left;
-        let row = |choice: Choice, label: &str| -> Line {
-            let on = s.choice == choice;
+        let row = |choice: Choice| -> Line {
+            let (on, label) = (s.choice == choice, choice.label());
             let style = match (on, dim) {
                 (true, false) => Style::new().fg(theme::t().inverse).bg(theme::t().aqua).bold(),
                 (true, true) => Style::new().fg(theme::t().aqua).bold(),
@@ -360,12 +449,21 @@ impl Widget for Dialog<'_> {
             };
             Line::styled(format!("{}{label:<12}", chrome::marker(on)), style)
         };
-        Paragraph::new(vec![Line::raw(""), row(Choice::New, " new"), row(Choice::Open, " open")]).render(left, buf);
+        Paragraph::new(std::iter::once(Line::raw("")).chain(Choice::ALL.map(row)).collect::<Vec<_>>()).render(left, buf);
+        // The draw of each half adds what it put where; this is where the list starts over.
+        {
+            let mut drawn = s.drawn.borrow_mut();
+            drawn.clear();
+            for (i, c) in Choice::ALL.into_iter().enumerate() {
+                drawn.push((Rect { y: left.y + 1 + i as u16, height: 1, ..left }, Hit::Choice(c)));
+            }
+        }
         // A faint divider of spaces is the gap; the halves need no line between them.
 
         match s.choice {
             Choice::New => self.render_new(right, buf),
             Choice::Open => self.render_open(right, buf),
+            Choice::Workbench => self.render_workbench(right, buf),
         }
     }
 }
@@ -396,12 +494,11 @@ impl Dialog<'_> {
         let pic_w = (area.width / KINDS.len() as u16).saturating_sub(3).min(30);
         buf.set_stringn(area.x, pics_y - 1, format!("{}kind", chrome::marker(on_kind)), area.width as usize, Style::new().fg(theme::t().dim));
         let mut drawn = s.drawn.borrow_mut();
-        drawn.clear();
         for (i, view) in KINDS.iter().enumerate() {
             let x = area.x + 1 + i as u16 * (pic_w + 3);
             let rect = Rect { x, y: pics_y, width: pic_w, height: pic_h };
             // The picture and the caption under it: either is the kind.
-            drawn.push((Rect { height: pic_h + 1, ..rect }, i));
+            drawn.push((Rect { height: pic_h + 1, ..rect }, Hit::Kind(i)));
             let chosen = s.kind == i;
             let accent = match (chosen, on_kind) {
                 (true, true) => theme::t().green,
@@ -424,48 +521,71 @@ impl Dialog<'_> {
 
     fn render_open(&self, area: Rect, buf: &mut Buffer) {
         let s = self.state;
-        let on = s.side == Side::Right;
-        let dir = s.dir.display().to_string();
-        let path_line = Line::from(vec![
-            Span::styled(chrome::marker(on).to_string(), Style::new().fg(theme::t().dim)),
-            Span::styled(fit(&dir, area.width as usize - 2), Style::new().fg(theme::t().bright).bold()),
+        let rows = s.folder.draw(area, buf, s.side == Side::Right);
+        s.drawn.borrow_mut().extend(rows.into_iter().map(|(rect, i)| (rect, Hit::Entry(i))));
+    }
+
+    fn render_workbench(&self, area: Rect, buf: &mut Buffer) {
+        let s = self.state;
+        let on_folder = s.side == Side::Right && s.bench_focus == BenchFocus::Folder;
+        let on = s.side == Side::Right && s.bench_focus == BenchFocus::Opened;
+        // The folder to type, where a new diagram's name is: what it comes to is said beside
+        // it, and whether that is there already or is about to be made.
+        let typed = !s.bench.trim().is_empty();
+        let path = s.bench_path();
+        let comes_to = match (typed, path.is_dir(), path.is_file()) {
+            (false, ..) => "a name, a path, or ~/… — made if it is not there".to_string(),
+            (true, _, true) => format!("→ {} — a file", path.display()),
+            (true, true, _) => format!("→ {} — it is there", path.display()),
+            (true, false, _) => format!("→ {} — new", path.display()),
+        };
+        // Both are cut at the FRONT when they are too long for the row: the end of a path
+        // is the part being typed and the part that tells two folders apart, and the cursor
+        // and the word that says whether it is new are at the end. (They were on one row
+        // and cut at the back once, and a path of any real length pushed both off it.)
+        let label = format!("{}folder  ", chrome::marker(on_folder));
+        let room = (area.width as usize).saturating_sub(label.chars().count() + 1);
+        let folder_style = if on_folder { Style::new().fg(theme::t().green).bold() } else { Style::new().fg(theme::t().bright) };
+        let folder = Line::from(vec![
+            Span::styled(label, Style::new().fg(theme::t().dim)),
+            Span::styled(browse::fit(&s.bench, room), folder_style),
+            Span::styled(if on_folder { "█" } else { "" }, Style::new().fg(theme::t().green)),
         ]);
-        Paragraph::new(vec![Line::raw(""), path_line]).render(area, buf);
-        let list = Rect { y: area.y + 3, height: area.height.saturating_sub(3), ..area };
+        let says = Line::styled(format!("  {}", browse::fit(&comes_to, (area.width as usize).saturating_sub(2))), Style::new().fg(if typed && path.is_file() { theme::t().red } else { theme::t().dim }));
+        s.drawn.borrow_mut().push((Rect { y: area.y + 1, height: 1, ..area }, Hit::BenchFolder));
+        let heading = Line::from(vec![
+            Span::styled(chrome::marker(on).to_string(), Style::new().fg(theme::t().dim)),
+            Span::styled(if s.workbenches.is_empty() { "none opened before" } else { "opened before, most recent first" }, Style::new().fg(theme::t().dim)),
+        ]);
+        Paragraph::new(vec![Line::raw(""), folder, says, Line::raw(""), heading]).render(area, buf);
+        // Under the folder and the heading, a row apart from each.
+        let list = Rect { y: area.y + 6, height: area.height.saturating_sub(6), ..area };
         let view = list.height as usize;
         if view == 0 {
             return;
         }
-        let max_off = s.entries.len().saturating_sub(view);
-        let off = s.sel.saturating_sub(view / 2).min(max_off);
+        let max_off = s.workbenches.len().saturating_sub(view);
+        let off = s.wb_sel.saturating_sub(view / 2).min(max_off);
+        s.drawn.borrow_mut().extend((off..s.workbenches.len().min(off + view)).enumerate().map(|(n, i)| (Rect { y: list.y + n as u16, height: 1, ..list }, Hit::Workbench(i))));
         let lines: Vec<Line> = s
-            .entries
+            .workbenches
             .iter()
             .enumerate()
             .skip(off)
             .take(view)
-            .map(|(i, e)| {
-                let picked = i == s.sel;
-                let text = format!("{}{}{}", chrome::marker(picked), e.name, if e.is_dir { "/" } else { "" });
-                let style = match (picked, on, e.is_dir, e.name.ends_with(".json")) {
-                    (true, true, ..) => Style::new().fg(theme::t().inverse).bg(theme::t().aqua).bold(),
-                    (true, false, ..) => Style::new().fg(theme::t().aqua).bold(),
-                    (_, _, true, _) => Style::new().fg(theme::t().aqua),
-                    (_, _, _, true) => Style::new().fg(theme::t().bright),
-                    _ => Style::new().fg(theme::t().dim),
+            .map(|(i, p)| {
+                let picked = i == s.wb_sel;
+                let text = format!("{}{}", chrome::marker(picked), p.display());
+                let style = match (picked, on) {
+                    (true, true) => Style::new().fg(theme::t().inverse).bg(theme::t().aqua).bold(),
+                    (true, false) => Style::new().fg(theme::t().aqua).bold(),
+                    _ => Style::new().fg(theme::t().bright),
                 };
-                Line::styled(fit(&text, list.width as usize), style)
+                Line::styled(browse::fit(&text, list.width as usize), style)
             })
             .collect();
         Paragraph::new(lines).render(list, buf);
     }
-}
-
-fn fit(s: &str, room: usize) -> String {
-    if s.chars().count() <= room {
-        return s.to_string();
-    }
-    format!("…{}", s.chars().skip(s.chars().count() - room.saturating_sub(1)).collect::<String>())
 }
 
 /// The kind, as a small braille picture: a box and a circle joined by a line for freeform;
@@ -545,11 +665,131 @@ mod tests {
     }
 
     #[test]
+    fn j_and_k_walk_all_three_choices_and_come_round() {
+        let mut s = State::new();
+        assert_eq!(s.choice, Choice::New);
+        press(&mut s, KeyCode::Char('j'));
+        assert_eq!(s.choice, Choice::Open);
+        press(&mut s, KeyCode::Char('j'));
+        assert_eq!(s.choice, Choice::Workbench);
+        press(&mut s, KeyCode::Char('j'));
+        assert_eq!(s.choice, Choice::New, "round to the top");
+        press(&mut s, KeyCode::Char('k'));
+        assert_eq!(s.choice, Choice::Workbench, "and back round");
+        press(&mut s, KeyCode::Char('o'));
+        press(&mut s, KeyCode::Char('w'));
+        assert_eq!(s.choice, Choice::Workbench, "w picks it directly, as n and o pick theirs");
+    }
+
+    #[test]
+    fn a_workbench_with_none_remembered_asks_for_a_folder_and_picking_a_remembered_one_confirms() {
+        let mut s = State::new();
+        s.choice = Choice::Workbench;
+        assert_eq!(ctrl_enter(&mut s), Outcome::Nothing, "nothing to pick yet");
+        assert!(s.error.as_deref().unwrap().contains("type a folder"), "it says what to do here, not to go and do it elsewhere: {:?}", s.error);
+
+        s.workbenches = vec![PathBuf::from("/team/architecture"), PathBuf::from("/me/personal")];
+        assert_eq!(ctrl_enter(&mut s), Outcome::Workbench(PathBuf::from("/team/architecture")), "from the left, the most recent");
+        press(&mut s, KeyCode::Enter);
+        assert_eq!((s.side, s.bench_focus), (Side::Right, BenchFocus::Opened), "with some to go back to, the keyboard comes in on them");
+        press(&mut s, KeyCode::Char('j'));
+        assert_eq!(s.wb_sel, 1);
+        press(&mut s, KeyCode::Char('j'));
+        assert_eq!(s.wb_sel, 1, "and stops at the last: round the end would be past the folder above");
+        assert_eq!(press(&mut s, KeyCode::Enter), Outcome::Workbench(PathBuf::from("/me/personal")));
+    }
+
+    #[test]
+    fn a_folder_typed_for_a_workbench_is_the_one_opened_and_it_need_not_be_there_yet() {
+        let d = tmpdir("bench");
+        let mut s = State::new();
+        s.folder.dir = d.clone();
+        s.folder.read();
+        press(&mut s, KeyCode::Char('w'));
+        press(&mut s, KeyCode::Enter);
+        assert_eq!((s.side, s.bench_focus), (Side::Right, BenchFocus::Folder), "with none opened before, the folder is all there is");
+        // Enter on nothing says what is wanted.
+        assert_eq!(press(&mut s, KeyCode::Enter), Outcome::Nothing);
+        assert!(s.error.as_deref().unwrap().contains("type a folder"), "{:?}", s.error);
+        // Every letter is the folder's — j, k and w too.
+        for c in "wjk/arch".chars() {
+            press(&mut s, KeyCode::Char(c));
+        }
+        press(&mut s, KeyCode::Backspace);
+        assert_eq!((s.bench.as_str(), s.choice), ("wjk/arc", Choice::Workbench));
+        assert_eq!(s.bench_path(), d.join("wjk/arc"), "under the folder the dialog is standing in");
+        assert!(!d.join("wjk").exists(), "nothing is made by typing");
+        assert_eq!(press(&mut s, KeyCode::Enter), Outcome::Workbench(d.join("wjk/arc")), "a folder that is not there is the app's to make");
+        // A file is not a folder, and is refused here rather than handed on.
+        std::fs::write(d.join("notes.json"), "{}").unwrap();
+        s.bench = "notes.json".into();
+        assert_eq!(press(&mut s, KeyCode::Enter), Outcome::Nothing);
+        assert!(s.error.as_deref().unwrap().contains("is a file"), "{:?}", s.error);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn the_folder_and_the_ones_opened_before_are_walked_by_tab_and_the_arrows() {
+        let mut s = State::new();
+        s.workbenches = vec![PathBuf::from("/team/architecture"), PathBuf::from("/me/personal")];
+        s.choice = Choice::Workbench;
+        press(&mut s, KeyCode::Tab);
+        assert_eq!((s.side, s.bench_focus), (Side::Right, BenchFocus::Opened));
+        // Up off the top of them is the folder; down from the folder is back.
+        press(&mut s, KeyCode::Char('k'));
+        assert_eq!(s.bench_focus, BenchFocus::Folder);
+        press(&mut s, KeyCode::Down);
+        assert_eq!(s.bench_focus, BenchFocus::Opened);
+        // Shift-tab goes back up to the folder, then left; tab from the folder comes down.
+        press(&mut s, KeyCode::BackTab);
+        assert_eq!((s.side, s.bench_focus), (Side::Right, BenchFocus::Folder));
+        press(&mut s, KeyCode::Tab);
+        assert_eq!((s.side, s.bench_focus), (Side::Right, BenchFocus::Opened));
+        press(&mut s, KeyCode::Tab);
+        assert_eq!(s.side, Side::Left);
+        // A folder typed and then left is still the answer to ^enter; enter on one of
+        // those opened before is that one.
+        press(&mut s, KeyCode::Tab);
+        press(&mut s, KeyCode::Up);
+        press(&mut s, KeyCode::Char('x'));
+        press(&mut s, KeyCode::Down);
+        assert_eq!(ctrl_enter(&mut s), Outcome::Workbench(s.bench_path()));
+        assert_eq!(press(&mut s, KeyCode::Enter), Outcome::Workbench(PathBuf::from("/team/architecture")));
+    }
+
+    #[test]
+    fn a_click_stands_on_a_remembered_workbench_and_a_double_click_opens_it() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut term = Terminal::new(TestBackend::new(WIDTH, HEIGHT)).unwrap();
+        let mut s = State::new();
+        s.workbenches = vec![PathBuf::from("/team/architecture"), PathBuf::from("/me/personal")];
+        term.draw(|f| f.render_widget(Dialog { state: &s }, f.area())).unwrap();
+        // The word on the left turns to its half; only then are its rows there to click.
+        let at = |s: &State, want: Hit| s.drawn.borrow().iter().find(|(_, h)| *h == want).map(|(r, _)| (r.x + 1, r.y));
+        assert_eq!(at(&s, Hit::Workbench(0)), None, "the list is not drawn while new is showing");
+        let (col, row) = at(&s, Hit::Choice(Choice::Workbench)).expect("the third choice is drawn");
+        assert_eq!(s.click(col, row, false), Outcome::Nothing);
+        assert_eq!((s.choice, s.side), (Choice::Workbench, Side::Left));
+        term.draw(|f| f.render_widget(Dialog { state: &s }, f.area())).unwrap();
+        let out: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(out.contains("/team/architecture") && out.contains("/me/personal"), "{out}");
+        let (col, row) = at(&s, Hit::Workbench(1)).expect("each remembered folder is a row");
+        assert_eq!(s.hovered(col, row).map(|(_, h)| h), Some(Hit::Workbench(1)), "and the pointer resting on it finds it");
+        assert_eq!(s.click(col, row, false), Outcome::Nothing, "one click stands on it");
+        assert_eq!((s.wb_sel, s.side), (1, Side::Right));
+        assert_eq!(s.click(col, row, true), Outcome::Workbench(PathBuf::from("/me/personal")), "two open it");
+        // The wheel walks the same list, and stops at its ends.
+        s.scroll(false);
+        s.scroll(false);
+        assert_eq!(s.wb_sel, 0);
+    }
+
+    #[test]
     fn a_new_diagram_needs_a_name_and_takes_json_and_the_kind_picked() {
         let d = tmpdir("new");
         let mut s = State::new();
-        s.dir = d.clone();
-        s.read_dir();
+        s.folder.dir = d.clone();
+        s.folder.read();
         assert_eq!(ctrl_enter(&mut s), Outcome::Nothing, "no name yet");
         assert!(s.error.as_deref().unwrap().contains("file name"));
         press(&mut s, KeyCode::Tab);
@@ -574,18 +814,18 @@ mod tests {
     fn opening_walks_folders_and_confirms_on_a_file() {
         let d = tmpdir("open");
         let mut s = State::new();
-        s.dir = d.clone();
-        s.read_dir();
+        s.folder.dir = d.clone();
+        s.folder.read();
         press(&mut s, KeyCode::Char('j'));
         assert_eq!(s.choice, Choice::Open);
         press(&mut s, KeyCode::Tab);
-        let names: Vec<&str> = s.entries.iter().map(|e| e.name.as_str()).collect();
+        let names: Vec<&str> = s.folder.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["..", "sub", "a.json", "notes.txt"], "up, folders, diagrams, the rest");
         press(&mut s, KeyCode::Char('j'));
         press(&mut s, KeyCode::Enter);
-        assert_eq!(s.dir, d.join("sub"), "enter walks into a folder");
+        assert_eq!(s.folder.dir, d.join("sub"), "enter walks into a folder");
         press(&mut s, KeyCode::Char('h'));
-        assert_eq!(s.dir, d, "h comes back up");
+        assert_eq!(s.folder.dir, d, "h comes back up");
         assert_eq!(ctrl_enter(&mut s), Outcome::Nothing, "a folder is not a file");
         press(&mut s, KeyCode::Char('j'));
         press(&mut s, KeyCode::Char('j'));

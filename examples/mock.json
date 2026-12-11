@@ -579,8 +579,8 @@
               "id": 0,
               "kind": "event",
               "label": "Order received",
-              "x": 0.0,
-              "y": 0.0,
+              "x": 5.0,
+              "y": 11.0,
               "w": 12.0,
               "h": 5.0
             },
@@ -588,8 +588,8 @@
               "id": 1,
               "kind": "task",
               "label": "Take order",
-              "x": 26.0,
-              "y": 0.0,
+              "x": 30.0,
+              "y": 11.0,
               "w": 16.0,
               "h": 5.0,
               "refs": [
@@ -603,8 +603,8 @@
               "id": 2,
               "kind": "task",
               "label": "Fulfil order",
-              "x": 56.0,
-              "y": 0.0,
+              "x": 60.0,
+              "y": 11.0,
               "w": 16.0,
               "h": 5.0,
               "refs": [
@@ -618,8 +618,8 @@
               "id": 3,
               "kind": "task",
               "label": "Send invoice",
-              "x": 86.0,
-              "y": 0.0,
+              "x": 94.0,
+              "y": 11.0,
               "w": 16.0,
               "h": 5.0,
               "refs": [
@@ -628,6 +628,15 @@
                   "id": 3
                 }
               ]
+            },
+            {
+              "id": 4,
+              "kind": "role",
+              "label": "",
+              "x": 2.0,
+              "y": 9.0,
+              "w": 117.0,
+              "h": 10.0
             }
           ],
           "relations": [
@@ -650,11 +659,11 @@
               "to": 3
             }
           ],
-          "next_element_id": 4,
+          "next_element_id": 5,
           "next_relation_id": 3
         }
       ],
-      "layer": 4
+      "layer": 2
     }
   ]
 }

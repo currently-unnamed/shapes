@@ -64,8 +64,13 @@ impl State {
         }
     }
 
+    /// The row at a screen cell, and where it is.
+    pub fn hovered(&self, col: u16, row: u16) -> Option<(Rect, usize)> {
+        chrome::hit(&self.drawn.borrow(), col, row)
+    }
+
     pub fn row_at(&self, col: u16, row: u16) -> Option<usize> {
-        self.drawn.borrow().iter().find(|(r, _)| col >= r.x && col < r.right() && row == r.y).map(|(_, i)| *i)
+        self.hovered(col, row).map(|(_, i)| i)
     }
 
     pub fn contains(&self, col: u16, row: u16) -> bool {

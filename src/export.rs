@@ -598,8 +598,18 @@ pub fn write_picture(p: &Picture, title: &str, path: &Path) -> Result<String, St
 
 /// Open a file with whatever the system opens it with — the preview's other half.
 pub fn open_with_system(path: &Path) -> Result<(), String> {
-    let cmd = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    // Windows has no program for it: `start` is the shell's own word, and its first quoted
+    // argument is a window title — so an empty one is given, or a path with a space in it
+    // would be taken for the title and nothing opened.
+    let (cmd, before): (&str, &[&str]) = if cfg!(windows) {
+        ("cmd", &["/C", "start", ""])
+    } else if cfg!(target_os = "macos") {
+        ("open", &[])
+    } else {
+        ("xdg-open", &[])
+    };
     std::process::Command::new(cmd)
+        .args(before)
         .arg(path)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
