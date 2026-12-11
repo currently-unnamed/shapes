@@ -149,6 +149,7 @@ mod tests {
         entries.insert(
             Key { kind: ShapeKind::ObjectType, ident: Ident::Api("customer".into()) },
             Entry {
+                rid: None,
                 key: Key { kind: ShapeKind::ObjectType, ident: Ident::Api("customer".into()) },
                 name: "Customer".into(),
                 api_name: Some("customer".into()),
@@ -161,6 +162,7 @@ mod tests {
         entries.insert(
             Key { kind: ShapeKind::Role, ident: Ident::Name("Ops".into()) },
             Entry {
+                rid: None,
                 key: Key { kind: ShapeKind::Role, ident: Ident::Name("Ops".into()) },
                 name: "Ops".into(),
                 api_name: None,

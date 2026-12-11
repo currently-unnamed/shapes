@@ -41,7 +41,7 @@ pub mod wildmenu;
 pub mod wire;
 pub mod workbench;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -75,6 +75,22 @@ fn sniff_prefix(path: &std::path::Path) -> Result<String, String> {
 /// start of the file and cannot be part of this check.
 fn sniff_is_foundry_ontology(prefix: &str) -> bool {
     prefix.trim_start().starts_with('{') && prefix.contains("\"objectTypes\"")
+}
+
+/// Whether the file at `path` is a Foundry ontology export — which draws nothing and
+/// replaces nothing, so it is never a reason to ask about unsaved work.
+fn is_ontology_export(path: &Path) -> bool {
+    sniff_prefix(path).is_ok_and(|prefix| sniff_is_foundry_ontology(&prefix))
+}
+
+/// What a shape is known as, to the workbench's export and to its registry alike: its RID
+/// if it has one, and otherwise the registry's name for it (`registry::Key`). Read off the
+/// shape every time and never remembered beside it — so it is the same after an undo, a
+/// save, and a file opened again tomorrow, which a map kept in memory by element id was
+/// not: `e` did nothing on a diagram opened from disk, and a shape added after an undo
+/// could inherit a deleted one's connections.
+fn known(e: &crate::model::Element) -> String {
+    crate::registry::Key::of(e).token()
 }
 
 use canvas::Target;
@@ -215,13 +231,6 @@ struct Parked {
     redo: Vec<Document>,
     back: Vec<ElementId>,
     forward: Vec<ElementId>,
-    /// Which of this diagram's elements came out of the resident ontology export, or out of
-    /// the workbench's registry, and what each is known as there — a raw Foundry id, or a
-    /// registry `Key`'s token. It is how `e` (expand) knows what a placed element really is,
-    /// and how far its neighbourhood has already grown. An element drawn by hand has no
-    /// entry. Per diagram, because an id is a diagram's own; and in memory only — the file
-    /// has no notion of where a thing came from.
-    ontology_ids: HashMap<ElementId, String>,
 }
 
 /// A tab: its name, its diagrams, and which of them is showing. A freeform tab has one
@@ -328,16 +337,16 @@ pub struct App {
     problems_at: std::cell::Cell<Option<Rect>>,
     sheet: Option<sheet::State>,
     layers: Option<layers::State>,
-    /// The model tree — the type groups a Foundry ontology export came in, each holding its
-    /// object types. Empty unless the workspace is one. It lives only as long as the import
-    /// that made it: opening or starting anything else drops it.
+    /// The model tree — the type groups the workbench's Foundry ontology export came in,
+    /// each holding its object types. Empty unless the workbench has one.
     model_tree: Vec<crate::tree::ModelNode>,
-    /// The whole of a Foundry ontology export, resident but never drawn in full — the same
-    /// life as `model_tree`, and set beside it.
+    /// The whole of the workbench's Foundry ontology export, resident but never drawn in
+    /// full. It is the workbench's and not the workspace's: `:import` keeps a copy in the
+    /// workbench's folder and opening the workbench reads it back, so it is here whatever
+    /// is opened, closed or started in between, and goes only when the workbench does.
+    /// What a shape has to do with it is the shape's own `rid` — saved with it — and never
+    /// anything remembered here.
     ontology: Option<crate::foundry_import::Index>,
-    /// The diagram on screen's own `Parked::ontology_ids`, live — parked and taken out with
-    /// the rest of what is kept per diagram.
-    ontology_ids: HashMap<ElementId, String>,
     /// `:tree`, while it is up.
     tree: Option<tree::State>,
     /// The property browser, on an ontology type's rows, while one is up.
@@ -386,8 +395,9 @@ pub struct App {
     importdlg: Option<importdlg::State>,
     /// `e` (expand), while its list is showing.
     expandpick: Option<expandpick::State>,
-    /// What a Foundry import just read defines differently from what the registry already
-    /// knew — one conflict at a time, until they are answered.
+    /// What a Foundry import just read changed since the export before, and what it says
+    /// differently from how the workbench draws it — one conflict at a time, until they are
+    /// answered.
     conflictpick: Option<conflictpick::State>,
     /// Every workbench opened before, most recent first: what the config file held when the
     /// app started ([`App::remember_workbenches`]) and what this session has opened since.
@@ -491,7 +501,6 @@ impl App {
             layers: None,
             model_tree: Vec::new(),
             ontology: None,
-            ontology_ids: HashMap::new(),
             tree: None,
             props: None,
             colour: None,
@@ -566,10 +575,8 @@ impl App {
 
     /// Replace everything with a workspace — what opening a file and `:new` both do.
     fn load_workspace(&mut self, ws: Workspace) {
-        // A model tree is of the import that made it. The caller sets it — and the export it
-        // lists — again straight after, if this workspace is one.
-        self.model_tree = Vec::new();
-        self.ontology = None;
+        // The tree's browser closes with whatever was open under it. The export it lists is
+        // the workbench's, and stays.
         self.tree = None;
         let current = ws.current;
         self.tabs = TabSlot::all_of(ws);
@@ -596,7 +603,6 @@ impl App {
             slot.redo = std::mem::take(&mut self.redo);
             slot.back = std::mem::take(&mut self.back);
             slot.forward = std::mem::take(&mut self.forward);
-            slot.ontology_ids = std::mem::take(&mut self.ontology_ids);
         }
         self.holding = None;
         self.visual = false;
@@ -615,7 +621,6 @@ impl App {
         self.redo = std::mem::take(&mut slot.redo);
         self.back = std::mem::take(&mut slot.back);
         self.forward = std::mem::take(&mut slot.forward);
-        self.ontology_ids = std::mem::take(&mut slot.ontology_ids);
         self.ensure_cursor();
         self.follow_camera();
     }
@@ -696,8 +701,19 @@ impl App {
                 let who = format!("{} → {} ({})", called(r.from), r.name.as_deref().unwrap_or("(gone)"), r.to.layer.name());
                 out.push(problems::Row { at, layer, what: problems::What::Reference(r.from), who, kind: "reference".into(), why });
             }
+            for (id, why) in self.gone(d) {
+                out.push(problems::Row { at, layer, what: problems::What::Thing(id), who: called(id), kind: "not in the export".into(), why });
+            }
         }
         out
+    }
+
+    /// The shapes of a diagram that the workbench's ontology export no longer defines, each
+    /// with the reason — nothing, with no export to judge by. `Index::gone` decides; this
+    /// only walks the diagram, for the two things that list problems.
+    fn gone(&self, doc: &Document) -> Vec<(ElementId, &'static str)> {
+        let Some(index) = &self.ontology else { return Vec::new() };
+        doc.elements.iter().filter_map(|e| index.gone(e).map(|why| (e.id, why))).collect()
     }
 
     /// `g!`, `:problems`, a click on the header's ⚠: the list of them.
@@ -755,7 +771,7 @@ impl App {
                     self.focus = rels.iter().position(|&x| x == r.id).map_or(0, |i| i + 1);
                 }
             }
-            problems::What::Reference(id) => self.set_cursor(id),
+            problems::What::Reference(id) | problems::What::Thing(id) => self.set_cursor(id),
         }
         self.follow_camera();
         self.say(format!("{}: {}", row.who, row.why), Tone::Bad);
@@ -1088,38 +1104,41 @@ impl App {
         view.is_architecture().then(|| self.tabs[self.tab].views().iter().position(|v| *v == view)).flatten()
     }
 
-    /// The element of the diagram on screen that is known as `raw`, if it is still there.
+    /// The element of the diagram on screen that is known as `raw`, if there is one.
     fn placed_as(&self, raw: &str) -> Option<ElementId> {
-        self.ontology_ids.iter().find(|(id, known)| known.as_str() == raw && self.doc.element(**id).is_some()).map(|(id, _)| *id)
+        self.doc.elements.iter().find(|e| known(e) == raw).map(|e| e.id)
     }
 
     /// What `raw` names — its kind, and what it is called — wherever it is known: in the
-    /// workbench's registry, if that is one of its tokens, and otherwise in the resident
-    /// export. An id the export only points at (a function's, a datasource's) is told apart
-    /// by how the edge to it crosses.
+    /// workbench's export, if the export defines it; else in the workbench's registry, which
+    /// has what the diagrams draw; else it is something the export only points at (a
+    /// function, a datasource), told apart by how the edge to it crosses.
     fn known_as(&self, raw: &str, via: Via) -> Option<(ShapeKind, String)> {
+        let defined = self.ontology.as_ref().filter(|index| index.defines(raw));
+        if let Some(index) = defined {
+            return Some((index.kind_of(raw, via), index.display_name(raw)));
+        }
         if let Some(entry) = self.registry.as_ref().and_then(|r| r.by_token(raw)) {
             return Some((entry.key.kind, entry.name.clone()));
         }
         self.ontology.as_ref().map(|index| (index.kind_of(raw, via), index.display_name(raw)))
     }
 
-    /// Draw what `raw` names on the diagram on screen — or find it, if it is drawn already —
-    /// and remember what it is known as. Where it goes is the caller's to say.
+    /// Draw what `raw` names on the diagram on screen — or find it, if it is drawn already.
+    /// Where it goes is the caller's to say. Looked for in the order `known_as` looks: the
+    /// export's own definition says the most, a plural and a visibility included.
     fn place_known(&mut self, raw: &str, via: Via) -> Option<ElementId> {
         if let Some(existing) = self.placed_as(raw) {
             return Some(existing);
         }
-        let id = match (self.registry.as_ref().and_then(|r| r.by_token(raw)), &self.ontology) {
-            (Some(entry), _) => crate::registry::Registry::place(&mut self.doc, entry),
-            (None, Some(index)) => match index.place(&mut self.doc, raw) {
-                Some(id) => id,
-                None => crate::foundry_import::add_opaque(&mut self.doc, index.kind_of(raw, via), raw),
-            },
-            (None, None) => return None,
-        };
-        self.ontology_ids.insert(id, raw.to_string());
-        Some(id)
+        if let Some(id) = self.ontology.as_ref().and_then(|index| index.place(&mut self.doc, raw)) {
+            return Some(id);
+        }
+        match (self.registry.as_ref().and_then(|r| r.by_token(raw)), &self.ontology) {
+            (Some(entry), _) => Some(crate::registry::Registry::place(&mut self.doc, entry)),
+            (None, Some(index)) => Some(crate::foundry_import::add_opaque(&mut self.doc, index.kind_of(raw, via), raw)),
+            (None, None) => None,
+        }
     }
 
     /// A tab opened around one element just drawn in it: named after it, the cursor on it,
@@ -1145,7 +1164,6 @@ impl App {
         self.new_tab(View::Ontology);
         self.checkpoint();
         let Some(new_id) = self.ontology.as_ref().and_then(|index| index.place(&mut self.doc, id)) else { return };
-        self.ontology_ids.insert(new_id, id.to_string());
         self.settle_fresh_tab(new_id, blank);
     }
 
@@ -1169,7 +1187,6 @@ impl App {
         self.new_tab(View::of(key.kind.layer()));
         self.checkpoint();
         let new_id = crate::registry::Registry::place(&mut self.doc, &entry);
-        self.ontology_ids.insert(new_id, key.token());
         self.settle_fresh_tab(new_id, blank);
     }
 
@@ -1190,7 +1207,6 @@ impl App {
         if let Some(e) = self.doc.element_mut(new_id) {
             (e.x, e.y) = (x, y);
         }
-        self.ontology_ids.insert(new_id, key.token());
         self.set_cursor(new_id);
         self.follow_camera();
         self.say(format!("{} — e to expand what it connects to", entry.name), Tone::Good);
@@ -1209,30 +1225,39 @@ impl App {
     /// to; one the rules refuse is not offered, having no verb to be offered by, and neither
     /// is one on a freeform tab, which has no layer for the far end to go on.
     fn expand_rows(&self, source: ElementId) -> Vec<expandpick::Row> {
-        let (Some(raw), Some(here)) = (self.ontology_ids.get(&source), self.doc.element(source)) else { return Vec::new() };
-        let mut placed: HashSet<&str> = self.ontology_ids.iter().filter(|(id, _)| self.doc.element(**id).is_some()).map(|(_, known)| known.as_str()).collect();
+        let Some(here) = self.doc.element(source) else { return Vec::new() };
+        let raw = known(here);
+        // What is here already, by what each is known as: everything on this diagram, and
+        // on the tab's other layers whatever this refers to or is referred to by.
+        let mut here_already: Vec<String> = self.doc.elements.iter().map(known).collect();
         let tab = &self.tabs[self.tab];
         let this_layer = self.doc.metadata.view.layer();
         for parked in tab.layers.iter().enumerate().filter(|(at, _)| *at != tab.layer).map(|(_, p)| p) {
             let Some(layer) = parked.doc.metadata.view.layer() else { continue };
-            for (id, known) in &parked.ontology_ids {
-                let Some(there) = parked.doc.element(*id) else { continue };
-                let referred_to = here.refs.contains(&Ref { layer, id: *id });
+            for there in &parked.doc.elements {
+                let referred_to = here.refs.contains(&Ref { layer, id: there.id });
                 let refers_here = this_layer.is_some_and(|l| there.refs.contains(&Ref { layer: l, id: source }));
                 if referred_to || refers_here {
-                    placed.insert(known.as_str());
+                    here_already.push(known(there));
                 }
             }
         }
-        let edges: Vec<Edge> = match (self.registry.as_ref().filter(|r| r.by_token(raw).is_some()), &self.ontology) {
-            (Some(reg), _) => reg.connections(raw, &placed),
-            (None, Some(index)) => index.connections(raw, &placed).into_iter().cloned().collect(),
-            (None, None) => Vec::new(),
-        };
+        let placed: HashSet<&str> = here_already.iter().map(String::as_str).collect();
+        // The export's connections first, then whatever else the workbench's diagrams draw
+        // from here. A line somebody drew between the same two things the same way is the
+        // export's own connection, drawn: offered once, as the export has it — it knows the
+        // labels and the cardinality, and a drawn line only that it is there.
+        let mut edges: Vec<Edge> = self.ontology.as_ref().map(|index| index.connections(&raw, &placed).into_iter().cloned().collect()).unwrap_or_default();
+        for drawn in self.registry.as_ref().map(|reg| reg.connections(&raw, &placed)).unwrap_or_default() {
+            let same = |e: &Edge| e.via == drawn.via && ((e.from == drawn.from && e.to == drawn.to) || (e.from == drawn.to && e.to == drawn.from));
+            if !edges.iter().any(same) {
+                edges.push(drawn);
+            }
+        }
         edges
             .into_iter()
             .filter_map(|edge| {
-                let outward = edge.from == *raw;
+                let outward = edge.from == raw;
                 let (other_kind, other_label) = self.known_as(if outward { &edge.to } else { &edge.from }, edge.via)?;
                 let verb = match edge.via {
                     Via::Line(kind) => kind.verb(),
@@ -1254,9 +1279,9 @@ impl App {
     /// to. `None` for a row that is not a foreign key, or an element the export does not know.
     fn props_fk_edge(&self) -> Option<Edge> {
         let st = self.props.as_ref()?;
-        let raw = self.ontology_ids.get(&st.target)?;
-        let api_name = self.doc.element(st.target)?.properties.get(st.sel)?.api_name.as_deref()?;
-        self.ontology.as_ref()?.foreign_key_edge(raw, api_name)
+        let el = self.doc.element(st.target)?;
+        let api_name = el.properties.get(st.sel)?.api_name.as_deref()?;
+        self.ontology.as_ref()?.foreign_key_edge(el.rid.as_deref()?, api_name)
     }
 
     /// Add one connection `source` has: a line, with its far end drawn here (or found, if
@@ -1267,7 +1292,7 @@ impl App {
     /// is on this diagram, so a caller can move the cursor there (`e` in the property
     /// browser does).
     fn add_ontology_connection(&mut self, source: ElementId, edge: &Edge) -> Option<ElementId> {
-        let source_raw = self.ontology_ids.get(&source).cloned()?;
+        let source_raw = self.doc.element(source).map(known)?;
         let outward = edge.from == source_raw;
         let other_raw = if outward { &edge.to } else { &edge.from };
         match edge.via {
@@ -1346,7 +1371,7 @@ impl App {
     fn place_expanded(&mut self, source: ElementId, new_el: ElementId, vertical: bool) {
         let Some(src) = self.doc.element(source) else { return };
         let (sx, sy, sw, sh) = (src.x, src.y, src.w, src.h);
-        let others = || self.ontology_ids.keys().filter_map(|&id| self.doc.element(id)).filter(|e| e.id != new_el);
+        let others = || self.doc.elements.iter().filter(|e| e.id != new_el);
         let (x, y) = if vertical {
             let below: f64 = others().filter(|e| e.x < sx + sw && e.x + e.w > sx).map(|e| e.y + e.h + layout::GUT_Y).fold(sy + sh + layout::GUT_Y, f64::max);
             (sx, below)
@@ -1394,33 +1419,29 @@ impl App {
     /// The conflict resolver's keys: one conflict answered, or all that are left.
     fn conflict_key(&mut self, k: KeyEvent) {
         let Some(st) = &mut self.conflictpick else { return };
-        let take: Vec<crate::registry::Conflict> = match st.key(k) {
+        match st.key(k) {
             conflictpick::Outcome::Nothing => return,
-            conflictpick::Outcome::Resolve { take_incoming } => {
-                let one = st.current().filter(|_| take_incoming).cloned();
-                st.advance();
-                one.into_iter().collect()
-            }
+            conflictpick::Outcome::Read => st.read(),
+            conflictpick::Outcome::Resolve { take_incoming } => st.answer(take_incoming),
             conflictpick::Outcome::ResolveAll { take_incoming } => {
-                let rest = if take_incoming { st.conflicts[st.i.min(st.conflicts.len())..].to_vec() } else { Vec::new() };
-                st.i = st.conflicts.len();
-                rest
+                while st.current().is_some() {
+                    st.answer(take_incoming);
+                }
             }
-            // Stopped early: whatever is left is kept as the workbench had it.
-            conflictpick::Outcome::Done => {
-                self.conflictpick = None;
-                return;
-            }
-        };
-        let done = st.current().is_none();
-        if let Some(reg) = &mut self.registry {
-            for c in take {
-                reg.apply_incoming(&c.key, c.incoming);
-            }
+            // Stopped early: whatever is left is kept as it is drawn.
+            conflictpick::Outcome::Done => st.stop(),
         }
-        if done {
-            self.conflictpick = None;
-            self.say("conflicts resolved", Tone::Note);
+        if !st.finished() {
+            return;
+        }
+        // Answered to the end, or stopped: what was taken is carried out now, all of it at
+        // once — a file that holds three of them is read and written the one time.
+        let (asked, taken) = (st.conflicts.len(), std::mem::take(&mut st.taken));
+        self.conflictpick = None;
+        match (asked, taken.is_empty()) {
+            (0, _) => {}
+            (_, true) => self.say("kept as drawn — nothing was changed; the next import asks again", Tone::Note),
+            (_, false) => self.take_from_export(&taken),
         }
     }
 
@@ -1431,7 +1452,7 @@ impl App {
             importdlg::Outcome::Cancel => self.importdlg = None,
             importdlg::Outcome::Import(path) => {
                 self.importdlg = None;
-                if self.dirty() {
+                if self.dirty() && !is_ontology_export(&path) {
                     self.confirm = Some(Confirm::Discard(Pending::Import(path)));
                 } else if let Err(e) = self.import_path(path) {
                     self.say(e, Tone::Bad);
@@ -1564,31 +1585,181 @@ impl App {
     }
 
     /// A Foundry ontology export. Everything a real one holds is a tangle if drawn at once,
-    /// so nothing is: the workspace starts empty, the export is kept resident, and the tree
-    /// opens on its own — there is nothing else to do yet but pick the first resource to
-    /// grow a diagram from.
+    /// so nothing is: the export is kept, and the tree opens on its own to pick from. What
+    /// is open stays open — an export draws nothing and replaces nothing, and the second
+    /// import of an ontology is made by somebody in the middle of drawing it.
     ///
-    /// It is the one import refused without a workbench: what it defines goes into the
-    /// workbench's registry at once (`Registry::absorb`), and with no workbench there is no
-    /// registry for it to go into. What the registry already knew differently is asked
-    /// about, a conflict at a time.
+    /// It is the one import refused without a workbench, because the workbench is where it
+    /// is kept: a copy in the folder ([`crate::workbench::export_path`]), read back whenever
+    /// the workbench is opened, and what it defines in the workbench's elements at once
+    /// (`Registry::absorb`).
+    ///
+    /// The second time, it is an update. What changed since the export before is said
+    /// ([`crate::foundry_import::Index::changes_since`]); every resource a diagram draws
+    /// differently from what the export now says is asked about, one at a time
+    /// ([`App::export_conflicts`]); and what the export no longer defines is left drawn and
+    /// marked, for `:lint` to go to. Everything is matched by RID and by nothing else.
     fn import_ontology(&mut self, path: PathBuf) -> Result<(), String> {
-        if self.registry.is_none() {
-            return Err("a Foundry ontology import registers into the workbench's elements — :workbench <dir> first, then :import that export again".into());
-        }
+        let Some(root) = self.workbench_root.clone().filter(|_| self.registry.is_some()) else {
+            return Err("a Foundry ontology import is kept in the workbench and registers into its elements — :workbench <dir> first, then :import that export again".into());
+        };
         let index = crate::foundry_import::import(&path).map_err(|e| e.to_string())?;
-        self.load_workspace(Workspace::new());
+        // Kept before anything is changed: an export that cannot be kept is not half
+        // imported. The copy is the file as it was given, byte for byte.
+        let kept = crate::workbench::export_path(&root);
+        let already_there = path.canonicalize().is_ok_and(|p| kept.canonicalize().is_ok_and(|k| k == p));
+        if !already_there {
+            std::fs::copy(&path, &kept).map_err(|e| format!("{}: the export could not be kept in the workbench — {e}", kept.display()))?;
+        }
+        let changes = self.ontology.as_ref().map(|before| index.changes_since(before));
         self.model_tree = index.tree();
-        self.saved = self.serialized();
-        self.path = None;
-        self.say(format!("imported {} — nothing is drawn yet: pick a resource to start from", path.display()), Tone::Good);
-        self.tree = Some(tree::State::new());
-        let conflicts = self.registry.as_mut().map(|reg| reg.absorb(&index)).unwrap_or_default();
         self.ontology = Some(index);
-        if !conflicts.is_empty() {
-            self.conflictpick = Some(conflictpick::State::new(conflicts));
+        // The registry again, with what this export defines in place of what the last did.
+        self.rescan_workbench();
+        let conflicts = self.export_conflicts();
+        self.tree = Some(tree::State::new());
+        let differ = match conflicts.len() {
+            0 => String::new(),
+            1 => "; 1 type is drawn differently".to_string(),
+            n => format!("; {n} types are drawn differently"),
+        };
+        match &changes {
+            None => self.say(format!("imported {} — kept in the workbench; nothing is drawn yet: pick a resource to start from{differ}", path.display()), Tone::Good),
+            Some(c) => self.say(format!("imported {} — since the last export: {}{differ}", path.display(), c.in_short()), Tone::Good),
+        }
+        let changes = changes.unwrap_or_default();
+        if !changes.is_empty() || !conflicts.is_empty() {
+            self.conflictpick = Some(conflictpick::State::new(changes, conflicts));
         }
         Ok(())
+    }
+
+    /// The export this workbench keeps, read back — when the workbench is opened. `None` is
+    /// the ordinary answer: no export yet, or one read. `Some` says why one that is there
+    /// could not be read; the workbench opens all the same, without it.
+    fn load_kept_export(&mut self) -> Option<String> {
+        self.ontology = None;
+        self.model_tree = Vec::new();
+        self.tree = None;
+        let kept = crate::workbench::export_path(self.workbench_root.as_deref()?);
+        if !kept.is_file() {
+            return None;
+        }
+        match crate::foundry_import::import(&kept) {
+            Ok(index) => {
+                self.model_tree = index.tree();
+                self.ontology = Some(index);
+                None
+            }
+            Err(e) => Some(format!(" — {} was not read: {e}", crate::workbench::EXPORT)),
+        }
+    }
+
+    /// Whether a file is open here: one of the workbench's rows open as tabs, or the file
+    /// this session itself was opened from. Such a file is not rewritten under the tabs
+    /// that hold it — what is open is changed where it is, and saved when its owner says.
+    fn is_open(&self, path: &Path) -> bool {
+        let same = |other: &Path| other == path || other.canonicalize().is_ok_and(|o| path.canonicalize().is_ok_and(|p| p == o));
+        self.path.as_deref().is_some_and(same) || self.tabs.iter().any(|t| t.source.as_deref().is_some_and(same))
+    }
+
+    /// Every resource the workbench's export says differently from how it is drawn — in a
+    /// diagram that is open, on any layer of any tab, or in a file under the workbench that
+    /// is not. One conflict a resource, by name, however many shapes draw it.
+    fn export_conflicts(&self) -> Vec<crate::registry::Conflict> {
+        let Some(index) = &self.ontology else { return Vec::new() };
+        let mut out = Vec::new();
+        for (t, tab) in self.tabs.iter().enumerate() {
+            for (l, parked) in tab.layers.iter().enumerate() {
+                let doc = if t == self.tab && l == tab.layer { &self.doc } else { &parked.doc };
+                crate::registry::note_conflicts(index, doc, None, &mut out);
+            }
+        }
+        for path in self.workbench_root.as_deref().map(crate::registry::diagram_files).unwrap_or_default() {
+            if self.is_open(&path) {
+                continue;
+            }
+            let Ok(ws) = persistence::load(&path) else { continue };
+            for doc in ws.tabs.iter().flat_map(|t| &t.layers) {
+                crate::registry::note_conflicts(index, doc, Some(&path), &mut out);
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.rid.cmp(&b.rid)));
+        out
+    }
+
+    /// "Take the import's", carried out for every conflict so answered: each shape that is
+    /// one of those resources is brought up to date with the export, wherever it is drawn.
+    /// A diagram that is open is changed where it is — one undo step on each layer that had
+    /// one to change, and unsaved until it is saved, like any other edit. A file that is
+    /// not open is rewritten on disk: there is nobody to save it later, and a workbench
+    /// half brought up to date would ask the same questions at the next import.
+    fn take_from_export(&mut self, taken: &[crate::registry::Conflict]) {
+        if taken.is_empty() {
+            return;
+        }
+        // Taken out while the diagrams are changed, and put back: it is read throughout.
+        let Some(index) = self.ontology.take() else { return };
+        let rids: HashSet<String> = taken.iter().map(|c| c.rid.clone()).collect();
+        let mut here = 0;
+        let mut next = self.doc.clone();
+        let n = crate::registry::bring_up_to_date(&index, &rids, &mut next);
+        if n > 0 {
+            self.checkpoint();
+            self.doc = next;
+            here += n;
+        }
+        let (showing_tab, showing_layer) = (self.tab, self.tabs[self.tab].layer);
+        for (t, tab) in self.tabs.iter_mut().enumerate() {
+            for (l, parked) in tab.layers.iter_mut().enumerate() {
+                if t == showing_tab && l == showing_layer {
+                    continue;
+                }
+                let mut next = parked.doc.clone();
+                let n = crate::registry::bring_up_to_date(&index, &rids, &mut next);
+                if n > 0 {
+                    // That layer's own undo step, as a checkpoint there would have been.
+                    parked.undo.push(std::mem::replace(&mut parked.doc, next));
+                    if parked.undo.len() > UNDO_DEPTH {
+                        parked.undo.remove(0);
+                    }
+                    parked.redo.clear();
+                    here += n;
+                }
+            }
+        }
+        let mut files: Vec<&PathBuf> = Vec::new();
+        for f in taken.iter().flat_map(|c| &c.files) {
+            if !files.contains(&f) {
+                files.push(f);
+            }
+        }
+        let (mut on_disk, mut written, mut failed) = (0, 0, Vec::new());
+        for f in files {
+            match crate::registry::rewrite(&index, &rids, f) {
+                Ok(0) => {}
+                Ok(n) => {
+                    on_disk += n;
+                    written += 1;
+                }
+                Err(why) => failed.push(why),
+            }
+        }
+        self.ontology = Some(index);
+        self.after_document_change();
+        self.rescan_workbench();
+        let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+        let mut said = Vec::new();
+        if here > 0 {
+            said.push(format!("{} in what is open — u undoes it, :w keeps it", plural(here, "shape")));
+        }
+        if on_disk > 0 {
+            said.push(format!("{} in {} rewritten", plural(on_disk, "shape"), plural(written, "file")));
+        }
+        match failed.first() {
+            Some(why) => self.say(format!("brought up to date: {} — but {why}", if said.is_empty() { "nothing".to_string() } else { said.join("; ") }), Tone::Bad),
+            None => self.say(format!("brought up to date with the export: {}", said.join("; ")), Tone::Good),
+        }
     }
 
     fn new_document(&mut self) {
@@ -2549,13 +2720,22 @@ impl App {
                 self.say(format!("{who} → {} ({}): {why}", bad.name.as_deref().unwrap_or("?"), bad.to.layer.name()), Tone::Bad);
                 return;
             }
+            // Then what is drawn here that the workbench's ontology export no longer has.
+            if let Some((id, why)) = self.gone(&self.doc).into_iter().next() {
+                self.push_jump();
+                self.set_cursor(id);
+                self.follow_camera();
+                let who = self.doc.element(id).map(|e| e.display()).unwrap_or_default();
+                self.say(format!("{who}: {why}"), Tone::Bad);
+                return;
+            }
             // Then the other layers. A model is five diagrams, and the one on screen being
             // clean says nothing of the rest: turn to the first that is not, and say what
             // is wrong there. That layer now has something refused, so this ends.
             let elsewhere = {
                 let docs = self.layer_docs();
                 let showing = self.tabs[self.tab].layer;
-                docs.iter().enumerate().position(|(i, d)| i != showing && (!d.lint().is_empty() || d.referred(&docs).iter().any(|r| r.says.is_err())))
+                docs.iter().enumerate().position(|(i, d)| i != showing && (!d.lint().is_empty() || d.referred(&docs).iter().any(|r| r.says.is_err()) || !self.gone(d).is_empty()))
             };
             if let Some(at) = elsewhere {
                 self.switch_layer(at);
@@ -2960,6 +3140,10 @@ impl App {
             _ => workbench::State::opened(path.clone()),
         });
         self.workbench_root = Some(path.clone());
+        // The ontology export this workbench keeps, if it keeps one — read when the session
+        // comes to the workbench, not every time its panel is raised: a real export is
+        // megabytes, and `W` is pressed all day.
+        let unread = if switching || self.ontology.is_none() { self.load_kept_export() } else { None };
         // What is drawn under the root, compiled with the folder's listing: both are what is
         // on disk now, and the cursor is kept on a row of the two together.
         self.compile_registry();
@@ -2973,6 +3157,7 @@ impl App {
             }
             Err(e) => format!(" — not remembered: {e}"),
         };
+        let unremembered = format!("{unremembered}{}", unread.unwrap_or_default());
         if switching {
             self.restore_workbench_session(&path, &unremembered);
         } else if unremembered.is_empty() {
@@ -3090,8 +3275,9 @@ impl App {
     /// resident ontology export defines and nothing draws yet is put back after: it was
     /// registered when the export was read, and reading the folder again — a diagram made,
     /// a file saved — is no reason for it to drop out of the elements while `:tree` still
-    /// offers it. (A conflict answered "take the import's" is in memory only, and is not
-    /// kept across this: the disk is what the registry is compiled from.)
+    /// offers it. (A conflict answered "take the import's" needs no keeping across this: it
+    /// was carried out on the diagrams themselves, and the disk is what this is compiled
+    /// from.)
     fn compile_registry(&mut self) {
         let Some(root) = &self.workbench_root else { return };
         let mut registry = crate::registry::build(root);
@@ -5666,7 +5852,9 @@ impl App {
                     return;
                 }
                 let path = PathBuf::from(arg);
-                if self.dirty() && !bang {
+                // An ontology export replaces nothing that is open, so there is nothing
+                // unsaved for it to ask about.
+                if self.dirty() && !bang && !is_ontology_export(&path) {
                     self.confirm = Some(Confirm::Discard(Pending::Import(path)));
                 } else if let Err(e) = self.import_path(path) {
                     self.say(e, Tone::Bad);
@@ -10853,7 +11041,7 @@ mod tests {
         a.run_excmd(format!("workbench {}", wb.root.join("sub").join("..").display()));
         assert_eq!(a.workbench.as_ref().unwrap().root, Some(wb.root.clone()), "made absolute, not kept as typed");
         assert_eq!(crate::config::load().workbenches, [wb.root.display().to_string()], "and remembered that way");
-        assert_eq!(a.workbenches, [wb.root.clone()], "by the app as by the file");
+        assert_eq!(a.workbenches, std::slice::from_ref(&wb.root), "by the app as by the file");
         // Opened again by another spelling, it is the same workbench: once in the list, and
         // the session is still in it rather than switching to it.
         a.run_excmd(format!("workbench {}/", wb.root.display()));
@@ -11088,16 +11276,16 @@ mod tests {
         assert!(matches!(&customer.kind, tree::RowKind::Resource { .. }));
         assert!(screen(&mut a).contains("model tree"), "and the tree is drawn");
 
-        // The tree is the import's: it closes and comes back by name, and goes with the import.
+        // The tree closes and comes back by name. It is the workbench's export it lists, not
+        // the workspace's: starting something else closes the browser and keeps the export.
         a.run_excmd("tree".into());
         assert!(a.tree.is_none());
         a.run_excmd("tree".into());
         assert!(a.tree.is_some());
-        key(&mut a, KeyCode::Esc);
         a.run_excmd("new".into());
+        assert!(a.tree.is_none(), "the browser goes with what it was open over");
         a.run_excmd("tree".into());
-        assert!(a.tree.is_none() && a.ontology.is_none());
-        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains(":import")), "{:?}", a.status);
+        assert!(a.tree.is_some() && a.ontology.is_some(), "and the export is still there to pick from");
     }
 
     #[test]
@@ -11405,6 +11593,10 @@ mod tests {
         assert!(a.ontology.is_none(), "refused, not imported");
         assert!(a.tree.is_none());
         assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains(":workbench <dir> first")), "{:?}", a.status);
+        // And with no export there is no tree to raise.
+        a.run_excmd("tree".into());
+        assert!(a.tree.is_none());
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains(":import")), "{:?}", a.status);
     }
 
     #[test]
@@ -11415,8 +11607,9 @@ mod tests {
 
         import_export(&mut a, "registers", &foundry_fixture_json(""));
         assert!(a.conflictpick.is_none(), "nothing was already known, so nothing conflicts");
-        let customer = crate::registry::Key { kind: ObjectType, ident: crate::registry::Ident::Api("Customer".into()) };
-        let order = crate::registry::Key { kind: ObjectType, ident: crate::registry::Ident::Api("Order".into()) };
+        // By RID — which, in an export that gives an object type none, is its id.
+        let customer = crate::registry::Key { kind: ObjectType, ident: crate::registry::Ident::Rid("ot.customer".into()) };
+        let order = crate::registry::Key { kind: ObjectType, ident: crate::registry::Ident::Rid("ot.order".into()) };
         let reg = a.registry.as_ref().unwrap();
         assert!(reg.entries.contains_key(&customer), "registered the moment the export was read — nothing drawn yet");
         assert!(reg.entries.contains_key(&order));
@@ -11439,33 +11632,45 @@ mod tests {
     }
 
     #[test]
-    fn importing_an_ontology_that_disagrees_with_the_registry_opens_the_resolver() {
+    fn an_import_that_says_a_drawn_type_differently_asks_and_taking_it_rewrites_the_file_that_draws_it() {
         let wb = bench("conflict");
-        // A diagram already in the workbench: Customer, with no properties.
-        let mut doc = crate::model::Document::on(View::Ontology);
-        let cust = doc.add(ObjectType, "Customer", 0.0, 0.0);
-        doc.element_mut(cust).unwrap().api_name = Some("customer".into());
-        persistence::save(&Workspace::single("customers".into(), doc), &wb.root.join("customers.json")).unwrap();
+        // Two diagrams already in the workbench, each drawing a Customer with no properties.
+        // One carries the RID the export knows it by. The other was drawn by hand: the same
+        // name, the same API name, the same kind — and it is not the export's to rewrite.
+        let customer_file = |file: &str, rid: Option<&str>| {
+            let mut doc = crate::model::Document::on(View::Ontology);
+            let cust = doc.add(ObjectType, "Customer", 0.0, 0.0);
+            let el = doc.element_mut(cust).unwrap();
+            el.api_name = Some("customer".into());
+            el.rid = rid.map(str::to_string);
+            persistence::save(&Workspace::single(file.into(), doc), &wb.root.join(format!("{file}.json"))).unwrap();
+        };
+        customer_file("customers", Some("ri.customer"));
+        customer_file("by-hand", None);
+        let rows_of = |file: &str| -> Vec<(String, &'static str)> {
+            let ws = persistence::load(&wb.root.join(format!("{file}.json"))).unwrap();
+            ws.tabs[0].layers.iter().flat_map(|d| &d.elements).flat_map(|e| &e.properties).map(|p| (p.name.clone(), p.base_type.name())).collect()
+        };
 
         let mut a = app();
         a.run_excmd(format!("workbench {}", wb.root.display()));
         a.run_excmd("workbench".into());
-        assert_eq!(a.registry.as_ref().unwrap().entries.len(), 1);
+        assert_eq!(a.registry.as_ref().unwrap().entries.len(), 2, "a RID is never matched to a name: they are two things");
 
-        // A fresh export redefining Customer with two properties instead.
-        let export = |extra: &str| {
+        // An export defining Customer with two properties.
+        let export = |name_is: &str| {
             format!(
                 r#"{{
                 "version": 2,
                 "objectTypes": [
                     {{
-                        "id": "ot.customer", "apiName": "customer",
+                        "rid": "ri.customer", "id": "ot.customer", "apiName": "customer",
                         "displayMetadata": {{"displayName": "Customer"}},
                         "status": {{"type": "active"}}, "typeGroups": [], "interfaces": [],
                         "primaryKeys": ["p.id"], "titlePropertyId": null,
                         "properties": [
                             {{"id": "p.id", "apiName": "id", "displayMetadata": {{"displayName": "Id", "visibility": "NORMAL"}}, "status": {{"type": "active"}}, "baseType": {{"type": "STRING"}}}},
-                            {{"id": "p.name", "apiName": "name", "displayMetadata": {{"displayName": "Name", "visibility": "NORMAL"}}, "status": {{"type": "active"}}, "baseType": {{"type": "{extra}"}}}}
+                            {{"id": "p.name", "apiName": "name", "displayMetadata": {{"displayName": "Name", "visibility": "NORMAL"}}, "status": {{"type": "active"}}, "baseType": {{"type": "{name_is}"}}}}
                         ],
                         "datasources": []
                     }}
@@ -11475,40 +11680,174 @@ mod tests {
             )
         };
         import_export(&mut a, "conflict", &export("STRING"));
-        assert!(a.conflictpick.is_some(), "customer's properties disagree with what the registry already had");
-        assert_eq!(a.conflictpick.as_ref().unwrap().conflicts.len(), 1);
-        assert_eq!(a.conflictpick.as_ref().unwrap().current().unwrap().name, "Customer");
+        let st = a.conflictpick.as_ref().expect("the customer that carries the RID is drawn without the rows the export gives it");
+        assert!(!st.reading, "a first import has no export before it to have changed from: straight to the question");
+        assert_eq!(st.conflicts.len(), 1, "one resource, and the hand-drawn Customer is not it");
+        assert_eq!((st.current().unwrap().name.as_str(), st.current().unwrap().files.len()), ("Customer", 1));
         let drawn = screen(&mut a);
-        assert!(drawn.contains("resolve conflict 1 of 1") && drawn.contains("+ Name"), "the resolver draws its own dialog, over the tree: {drawn}");
+        assert!(drawn.contains("resolve conflict 1 of 1") && drawn.contains("+ Name: string") && drawn.contains("1 file not open"), "the resolver draws its own dialog, over the tree: {drawn}");
         // It has the keyboard before the tree under it, and nothing under it takes a click.
         assert!(a.tree.is_some() && a.modal() && a.pointed().is_none());
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 60, 12);
         assert!(a.conflictpick.is_some() && a.tree.is_some());
 
-        let customer = crate::registry::Key { kind: ObjectType, ident: crate::registry::Ident::Api("customer".into()) };
-        let known = |a: &App| a.registry.as_ref().unwrap().entries.get(&customer).unwrap().properties.len();
-        press(&mut a, "i");
-        assert!(a.conflictpick.is_none(), "the only conflict is resolved, so the dialog closes itself");
-        assert_eq!(known(&a), 2, "i took the incoming definition");
-        assert!(a.tree.is_some(), "and the tree it was over is still there to pick from");
-        // In memory only: the diagram that drew it the old way is not rewritten.
-        let on_disk = persistence::load(&wb.root.join("customers.json")).unwrap();
-        assert!(on_disk.tabs[0].layers.iter().flat_map(|d| &d.elements).all(|e| e.properties.is_empty()));
-
-        // Again, differently: k keeps what the workbench has, and esc keeps it by leaving.
-        import_export(&mut a, "conflict", &export("INTEGER"));
-        assert!(a.conflictpick.is_some(), "the type of a property changed");
-        let before = a.registry.as_ref().unwrap().entries.get(&customer).unwrap().properties.clone();
+        // k keeps it as it is drawn: nothing is written, and the next import asks again.
         press(&mut a, "k");
-        assert!(a.conflictpick.is_none());
-        assert_eq!(a.registry.as_ref().unwrap().entries.get(&customer).unwrap().properties, before, "k kept it");
-        import_export(&mut a, "conflict", &export("INTEGER"));
+        assert!(a.conflictpick.is_none(), "the only conflict is answered, so the dialog closes itself");
+        assert!(a.tree.is_some(), "and the tree it was over is still there to pick from");
+        assert!(rows_of("customers").is_empty());
+        assert!(matches!(&a.status, Some((m, Tone::Note)) if m.contains("kept as drawn")), "{:?}", a.status);
+        // esc keeps it too, by leaving.
+        import_export(&mut a, "conflict", &export("STRING"));
+        assert!(a.conflictpick.as_ref().is_some_and(|st| !st.reading), "the same export again changed nothing, and the question still stands");
         key(&mut a, KeyCode::Esc);
         assert!(a.conflictpick.is_none() && a.tree.is_some(), "esc leaves the resolver, not the tree under it");
-        assert_eq!(a.registry.as_ref().unwrap().entries.get(&customer).unwrap().properties, before, "and what was left unanswered is kept");
-        import_export(&mut a, "conflict", &export("INTEGER"));
+        assert!(rows_of("customers").is_empty(), "and what was left unanswered is kept");
+
+        // I takes every one that is left — and taking is rewriting: the file that draws it,
+        // on disk, since it is not open to be changed where it is.
+        import_export(&mut a, "conflict", &export("STRING"));
         press(&mut a, "I");
-        assert_ne!(a.registry.as_ref().unwrap().entries.get(&customer).unwrap().properties, before, "I takes every one that is left");
+        assert!(a.conflictpick.is_none());
+        assert_eq!(rows_of("customers"), [("Id".to_string(), "string"), ("Name".to_string(), "string")]);
+        assert!(rows_of("by-hand").is_empty(), "no RID, no match: the one drawn by hand is as it was");
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.contains("1 shape in 1 file rewritten")), "{:?}", a.status);
+        let known = a.registry.as_ref().unwrap().by_token("ri.customer").unwrap();
+        assert_eq!(known.properties.len(), 2, "and the registry, compiled from the disk, has it as it is now drawn");
+        // Taken, it is up to date: the same export again has nothing to ask.
+        import_export(&mut a, "conflict", &export("STRING"));
+        assert!(a.conflictpick.is_none(), "an answer that was carried out is not asked for twice");
+
+        // A newer export: what changed is said first, by name, and then asked about.
+        import_export(&mut a, "conflict", &export("INTEGER"));
+        let st = a.conflictpick.as_ref().unwrap();
+        assert!(st.reading && st.changes.changed == ["Customer · Object Type"], "{:?}", st.changes);
+        let drawn = screen(&mut a);
+        assert!(drawn.contains("what the import changed") && drawn.contains("~ Customer"), "{drawn}");
+        press(&mut a, "i");
+        assert!(a.conflictpick.as_ref().is_some_and(|st| st.reading), "nothing is answered from the page that only says what changed");
+        key(&mut a, KeyCode::Enter);
+        assert!(screen(&mut a).contains("~ Name: string → integer"));
+        press(&mut a, "i");
+        assert_eq!(rows_of("customers")[1], ("Name".to_string(), "integer"));
+    }
+
+    /// `foundry_fixture_json` as a later export has it: Customer has gained a row, Order is
+    /// gone — and the link to it with it — and an Invoice has come.
+    fn later_export_json() -> String {
+        foundry_fixture_json("")
+            .replacen(
+                r#""properties": [],"#,
+                r#""properties": [{"id": "p.email", "apiName": "email", "displayMetadata": {"displayName": "Email", "visibility": "NORMAL"}, "status": {"type": "active"}, "baseType": {"type": "STRING"}}],"#,
+                1,
+            )
+            .replace(r#""id": "ot.order", "apiName": "Order", "displayMetadata": {"displayName": "Order"}"#, r#""id": "ot.invoice", "apiName": "Invoice", "displayMetadata": {"displayName": "Invoice"}"#)
+    }
+
+    #[test]
+    fn a_second_import_keeps_what_is_open_says_what_changed_and_marks_what_is_gone() {
+        let mut a = app();
+        let _wb = in_bench(&mut a, "update");
+        import_export(&mut a, "update", &foundry_fixture_json(""));
+        tree_on(&mut a, "Customer");
+        key(&mut a, KeyCode::Enter);
+        expand_on(&mut a, Via::Line(RelationKind::LinkType));
+        key(&mut a, KeyCode::Enter);
+        let (customer, order) = (a.doc.elements[0].id, a.doc.elements[1].id);
+        assert_eq!(a.problems(), 0);
+        assert!(a.dirty(), "a diagram being drawn, and not saved yet");
+
+        // The ontology moved on in Foundry. Importing it again asks nothing about unsaved
+        // work, because it takes nothing away: the diagram is still here, as it was drawn.
+        import_export(&mut a, "update", &later_export_json());
+        assert!(a.confirm.is_none());
+        assert_eq!((a.tab_name(), a.doc.elements.len(), a.doc.relations.len()), ("Customer", 2, 1));
+        let st = a.conflictpick.as_ref().expect("there was an export before, and this one differs");
+        assert!(st.reading);
+        assert_eq!((st.changes.added.as_slice(), st.changes.changed.as_slice(), st.changes.removed.as_slice()), (["Invoice · Object Type".to_string()].as_slice(), ["Customer · Object Type".to_string()].as_slice(), ["Order · Object Type".to_string()].as_slice()));
+        assert_eq!((st.changes.connections_added, st.changes.connections_removed), (0, 1), "the link went with the type at its far end");
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.contains("1 new, 1 changed, 1 gone") && m.contains("1 type is drawn differently")), "{:?}", a.status);
+        let drawn = screen(&mut a);
+        assert!(drawn.contains("+ Invoice") && drawn.contains("- Order") && drawn.contains(":lint goes to it"), "{drawn}");
+
+        // On to the one type drawn differently; taken, it is an edit like any other — made
+        // where the diagram is open, one undo step, and nothing written behind its back.
+        key(&mut a, KeyCode::Enter);
+        assert!(screen(&mut a).contains("all of them open here"));
+        press(&mut a, "i");
+        assert!(a.conflictpick.is_none());
+        let rows = |a: &App| a.doc.element(customer).unwrap().properties.len();
+        assert_eq!(rows(&a), 1, "Customer has the row the export gained");
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.contains("1 shape in what is open")), "{:?}", a.status);
+        key(&mut a, KeyCode::Esc);
+        press(&mut a, "u");
+        assert_eq!(rows(&a), 0, "u takes it back");
+        a.on_key(Stroke::ctrl('r').event());
+        assert_eq!(rows(&a), 1);
+
+        // Order is gone from Foundry. It is still drawn — the app draws what it is asked —
+        // and marked: the header counts it, :lint goes to it and says what to do.
+        assert_eq!(a.doc.elements.len(), 2);
+        assert_eq!(a.problems(), 1);
+        a.set_cursor(customer);
+        a.run_excmd("lint".into());
+        assert_eq!(a.cursor, Some(order));
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.starts_with("Order: ") && m.contains("no longer defines")), "{:?}", a.status);
+        a.run_excmd("problems".into());
+        let listed = a.issues.as_ref().expect("and the problems panel lists it");
+        assert_eq!((listed.rows.len(), listed.rows[0].what, listed.rows[0].kind.as_str()), (1, problems::What::Thing(order), "not in the export"));
+        key(&mut a, KeyCode::Esc);
+        // Deleted here too, the model is clean again.
+        press(&mut a, "dy");
+        assert_eq!((a.doc.elements.len(), a.problems()), (1, 0));
+    }
+
+    #[test]
+    fn a_diagram_saved_and_opened_in_another_session_is_still_known_by_its_rids() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "reopen");
+        import_export(&mut a, "reopen", &foundry_fixture_json(""));
+        tree_on(&mut a, "Customer");
+        key(&mut a, KeyCode::Enter);
+        let file = wb.root.join("crm.json");
+        a.run_excmd(format!("w {}", file.display()));
+        // The export is kept in the workbench — a copy, and not a row: it is not a diagram.
+        assert!(wb.root.join(crate::workbench::EXPORT).is_file());
+        assert_eq!(crate::registry::diagram_files(&wb.root), std::slice::from_ref(&file));
+        // And the RID is in the file, on the shape: that, and nothing the session knew.
+        let saved = persistence::load(&file).unwrap();
+        let rids: Vec<Option<&str>> = saved.tabs[0].layers.iter().flat_map(|d| &d.elements).map(|e| e.rid.as_deref()).collect();
+        assert_eq!(rids, [Some("ot.customer")]);
+
+        // Another day. Nothing is imported: opening the workbench reads the export back.
+        let mut b = app();
+        b.run_excmd(format!("workbench {}", wb.root.display()));
+        b.run_excmd("workbench".into());
+        assert!(b.ontology.is_some(), "the workbench's own export, with no :import");
+        b.run_excmd("tree".into());
+        assert!(b.tree.is_some(), "and :tree lists it");
+        key(&mut b, KeyCode::Esc);
+        b.run_excmd(format!("open {}", file.display()));
+        assert_eq!(b.doc.elements.len(), 1);
+        b.set_cursor(b.doc.elements[0].id);
+        // The shape from the file is the export's Customer — by its RID — so e offers what
+        // the export connects it to. (It did nothing here once: what a shape was, was kept in
+        // memory, and did not outlive the session that placed it.)
+        expand_on(&mut b, Via::Line(RelationKind::LinkType));
+        key(&mut b, KeyCode::Enter);
+        let order = b.doc.elements.iter().find(|e| e.display() == "Order").expect("Order, from the export");
+        assert_eq!(order.rid.as_deref(), Some("ot.order"));
+        let link = b.doc.relations.iter().find(|r| r.kind == RelationKind::LinkType).expect("and the link, as the export has it");
+        assert_eq!((link.tail_label.as_deref(), link.head_label.as_deref()), (Some("orders"), Some("customer")));
+
+        // A shape nobody imported can be said to be a resource: its RID, in the properties.
+        b.run_excmd("add object_type".into());
+        key(&mut b, KeyCode::Esc);
+        let by_hand = b.cursor.unwrap();
+        press(&mut b, "e");
+        assert!(b.expandpick.is_none(), "drawn by hand, it is nothing the export knows");
+        form::apply(&mut b.doc, Target::Element(by_hand), "rid", "ot.customer").unwrap();
+        assert_eq!(b.doc.element(by_hand).unwrap().rid.as_deref(), Some("ot.customer"));
     }
 
     #[test]
@@ -11788,25 +12127,38 @@ mod tests {
     }
 
     #[test]
-    fn import_asks_first_when_there_is_unsaved_work() {
+    fn import_asks_first_when_there_is_unsaved_work_it_would_replace() {
         let dir = std::env::temp_dir().join(format!("shapes-importdlg-dirty-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("a.json"), foundry_fixture_json("")).unwrap();
 
         let mut a = app();
         two(&mut a);
-        a.run_excmd("import".into());
-        a.importdlg.as_mut().unwrap().folder.dir = dir.clone();
-        a.importdlg.as_mut().unwrap().folder.read();
-        key(&mut a, KeyCode::Down); // "a.json" — ".." is first
-        key(&mut a, KeyCode::Enter);
-        std::fs::remove_dir_all(&dir).ok();
-
+        // A draw.io file comes in as a workspace of its own, in place of this one.
+        std::fs::write(dir.join("a.drawio"), crate::drawio_export::to_xml(&a.doc)).unwrap();
+        std::fs::write(dir.join("b.json"), foundry_fixture_json("")).unwrap();
+        let pick = |a: &mut App, down: usize| {
+            a.run_excmd("import".into());
+            a.importdlg.as_mut().unwrap().folder.dir = dir.clone();
+            a.importdlg.as_mut().unwrap().folder.read();
+            for _ in 0..down {
+                key(a, KeyCode::Down); // ".." is first
+            }
+            key(a, KeyCode::Enter);
+        };
+        pick(&mut a, 1);
         assert!(a.importdlg.is_none());
         assert!(matches!(a.confirm, Some(Confirm::Discard(Pending::Import(_)))), "unsaved work is asked about first, as with :import <path>");
         press(&mut a, "n");
         assert_eq!(a.doc.elements.len(), 2, "and n keeps it");
+
+        // An ontology export replaces nothing, so it has nothing to ask about — here it is
+        // only refused, for want of a workbench to keep it in.
+        pick(&mut a, 2);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(a.confirm.is_none(), "{:?}", a.confirm);
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains(":workbench <dir> first")), "{:?}", a.status);
+        assert_eq!(a.doc.elements.len(), 2);
     }
 
     #[test]

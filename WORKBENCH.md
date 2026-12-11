@@ -29,7 +29,7 @@ workbench):
 | The panel | `src/ui/workbench.rs` | Docked on the left, `W` / `:workbench <path>` / `:wb`. `n N r m p d`, `/` to narrow by name, `g/` to grep what is drawn inside every diagram. |
 | Remembered workbenches | `config.rs`: `workbenches`, `sessions` | Every folder opened, most recent first; the tabs left open in each, restored once on reopening. The start dialog's third choice. |
 | The element registry | `src/registry.rs` | Every distinct element across every diagram under the root, once — identity by `api_name`, else label, within a kind. Drift between diagrams is resolved silently (the sighting with the most properties wins). |
-| Conflicts | `src/ui/conflictpick.rs` | Only for a Foundry ontology import that disagrees with the registry: keep or take, one at a time. In memory, never written back. |
+| Conflicts | `src/ui/conflictpick.rs` | Only for a Foundry ontology import that disagrees with the registry: keep or take, one at a time. In memory, never written back. (Here it is different, on purpose — see below.) |
 | coArchi import | `src/archimate_import.rs`, `--import-coarchi <src> <dst>` | A coArchi repository read straight to a workbench: one file a view, folders mirroring the repository's. |
 
 What that Workbench does not do is the thing this plan is for: each row is still one
@@ -87,11 +87,30 @@ Where the five layers change what an import means:
   infrastructure layer as that layer's undo step, and leaves the view where it is. This is
   the one place the Foundry import cannot behave as it did, and is yours to overrule.
 
-Known and left as upstream had them: where a shape came from (its Foundry or registry id)
-is kept in memory by element id and not saved, so after an undo a hand-added shape can
-inherit a deleted one's connections under `e`; and a conflict answered "take the import's"
-is forgotten the next time the registry is recompiled. Stable ids (step 1) are the fix
-for the first.
+Where the Foundry import now differs from upstream, each on purpose (**decided**
+2026-12-11: "identity should always be checked against the RID"):
+
+- **A shape carries its RID, saved** (`Element.rid`). Upstream kept where a shape came from
+  in memory, by element id: `e` did nothing on a diagram opened from a file, and after an
+  undo a hand-added shape could inherit a deleted one's connections. What a shape is known
+  as is now read off the shape (`ui::known`) — its RID, or the registry's name for one that
+  has none — and nothing is remembered beside it.
+- **The RID is the only match.** The importer turns an export's own ids into RIDs as it
+  reads; the registry's identity is the RID where there is one (`Ident::Rid`) and a name
+  only where there is not. A hand-drawn `Customer` is never taken for the export's.
+- **The export is the workbench's, and kept in it**: `foundry.ontology` in the root, a
+  byte-for-byte copy, read when the workbench is opened. `:import` no longer empties the
+  session — it draws nothing, so it replaces nothing.
+- **A second import is an update.** What changed since the last export is said; a type
+  drawn differently is asked about, and "take" rewrites the shapes that draw it — an edit in
+  an open diagram, a rewritten file otherwise — where upstream changed only the registry's
+  memory and forgot it at the next rescan; a type the export no longer defines is marked for
+  `:lint` (`Index::gone`).
+
+Still open: a line has no RID, so a link type removed in Foundry is counted in what
+changed but not marked on the diagrams that draw it; `--check <file>` has no workbench and
+so no export to judge by; and a diagram saved before shapes kept their RID has none — its
+shapes are matched to nothing until each is given one (`rid`, in the properties dialog).
 
 ## The two words
 

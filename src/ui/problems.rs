@@ -23,6 +23,8 @@ pub enum What {
     Line(RelationId),
     /// A reference the rules refuse, or one whose target is gone — made by this element.
     Reference(ElementId),
+    /// A shape itself: one the workbench's ontology export no longer defines.
+    Thing(ElementId),
 }
 
 #[derive(Clone, Debug)]

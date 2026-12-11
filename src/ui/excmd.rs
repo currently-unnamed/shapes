@@ -79,7 +79,7 @@ pub struct ExCmd {
 pub static COMMANDS: &[ExCmd] = &[
     ExCmd { name: "write", aliases: &["w"], op: Op::Write, arg: Arg::Path, what: "save — to the file opened, or to the path given" },
     ExCmd { name: "wq", aliases: &["x"], op: Op::Wq, arg: Arg::Path, what: "save and quit" },
-    ExCmd { name: "import", aliases: &[], op: Op::Import, arg: Arg::Path, what: "import a draw.io file as a new workspace — best-effort: a shape it does not know is a box, a line with a loose end is left out and counted — or a Foundry ontology export, which draws nothing and opens :tree to pick from (it needs a workbench open: what it defines goes into the workbench's elements); bare, opens a folder to find the file in" },
+    ExCmd { name: "import", aliases: &[], op: Op::Import, arg: Arg::Path, what: "import a draw.io file as a new workspace — best-effort: a shape it does not know is a box, a line with a loose end is left out and counted — or a Foundry ontology export, which draws nothing, is kept in the workbench (it needs one open) and opens :tree to pick from; a newer export says what changed and asks about each type drawn differently, by RID; bare, opens a folder to find the file in" },
     ExCmd { name: "open", aliases: &["o", "e", "edit"], op: Op::Open, arg: Arg::Path, what: "open a diagram file" },
     ExCmd { name: "new", aliases: &["n"], op: Op::New, arg: Arg::None, what: "start an empty diagram" },
     ExCmd { name: "quit", aliases: &["q"], op: Op::Quit, arg: Arg::None, what: "quit — asks if there is unsaved work; :q! does not" },
@@ -112,7 +112,7 @@ pub static COMMANDS: &[ExCmd] = &[
     ExCmd { name: "diagram", aliases: &["dia", "page"], op: Op::Diagram, arg: Arg::None, what: "the properties of the diagram itself: rounded, sketch, shadow, background, grid, paper" },
     ExCmd { name: "props", aliases: &["properties", "params"], op: Op::Props, arg: Arg::None, what: "the property browser on the cursor's object type, interface or action type (P): its rows, typed" },
     ExCmd { name: "workbench", aliases: &["wb"], op: Op::Workbench, arg: Arg::Path, what: "the architecture workbench, docked on the left: a live folder of diagrams — open, new, rename, move, delete; bare, shows or hides it, or offers the folders opened before (W)" },
-    ExCmd { name: "tree", aliases: &[], op: Op::Tree, arg: Arg::None, what: "the model tree: what a Foundry ontology export holds, by type group — fold, search, enter starts a tab from an object type or an action, or from a link with both its ends" },
+    ExCmd { name: "tree", aliases: &[], op: Op::Tree, arg: Arg::None, what: "the model tree: what the workbench's Foundry ontology export holds, by type group — fold, search, enter starts a tab from an object type or an action, or from a link with both its ends" },
     ExCmd { name: "stack", aliases: &[], op: Op::Stack, arg: Arg::None, what: "the drawing-layer browser: show, hide, lock, reorder and rename the drawing layers of this diagram, and move things between them" },
 ];
 

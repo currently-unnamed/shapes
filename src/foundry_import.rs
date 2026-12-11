@@ -12,6 +12,16 @@
 //! from there `e` (expand) lists what it is really connected to — in the export, not on the
 //! diagram yet — so a diagram only ever grows to be exactly the one someone asked for.
 //!
+//! Everything here is known by its RID — the id a resource has in Foundry — and so is every
+//! shape drawn from it: `Element.rid`, saved with the shape. That is the one identity there
+//! is. An export's own short ids (an object type's `id`, which its links and rules name it
+//! by) are turned into RIDs as it is read and never leave this module; a name or an API name
+//! is never matched on, since either can be changed in Foundry. It is what lets a second
+//! export be an update of the first: [`Index::changes_since`] says what came, went and
+//! changed, [`Defined::differences`] what a drawn shape lacks, [`Defined::apply`] brings it
+//! up to date, and [`Index::gone`] is the reason `:lint` gives for a shape the export no
+//! longer defines.
+//!
 //! One thing an export says is not about the ontology layer at all: the datasource an object
 //! type is backed by. In the five-layer model that is what *embodies* the object type, one
 //! layer down — a storage on the infrastructure layer — and what an object type has to do
@@ -42,7 +52,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::model::{BaseType, Document, ElementId, Property, RelationId, Status, Visibility};
+use crate::model::{BaseType, Document, Element, ElementId, Property, RelationId, Status, Visibility};
 use crate::ontology::{End, RelationKind, ShapeKind};
 use crate::tree::ModelNode;
 
@@ -187,7 +197,14 @@ fn parse_property(v: &Value) -> RawProperty {
 }
 
 struct RawObjectType {
+    /// What the export's links, rules and parameters name it by — its own, shorter id, good
+    /// only inside the one export. Read once, to turn every such mention into the RID.
     id: String,
+    /// What it is in Foundry, and what everything outside this module knows it by. An
+    /// export that gives an object type no `rid` is taken at its `id`: the reader is as
+    /// lenient about that as about any other field, and the id is then all the identity
+    /// there is.
+    rid: String,
     api_name: String,
     display_name: String,
     plural: Option<String>,
@@ -205,6 +222,7 @@ fn parse_object_type(v: &Value) -> RawObjectType {
     let dm = v.get("displayMetadata").cloned().unwrap_or(Value::Null);
     RawObjectType {
         id: s(v, "id").to_string(),
+        rid: opt_s(v, "rid").unwrap_or_else(|| s(v, "id").to_string()),
         api_name: s(v, "apiName").to_string(),
         display_name: opt_s(&dm, "displayName").unwrap_or_else(|| s(v, "apiName").to_string()),
         plural: opt_s(&dm, "pluralDisplayName"),
@@ -365,6 +383,8 @@ enum RuleEdge {
 }
 
 struct RawActionType {
+    /// Its RID — or, in an export that gives it none, its API name.
+    rid: String,
     api_name: String,
     display_name: String,
     status: Status,
@@ -421,6 +441,7 @@ fn parse_action_type(v: &Value) -> RawActionType {
     }
 
     RawActionType {
+        rid: opt_s(&m, "rid").unwrap_or_else(|| s(&m, "apiName").to_string()),
         api_name: s(&m, "apiName").to_string(),
         display_name: opt_s(&dm, "displayName").unwrap_or_else(|| s(&m, "apiName").to_string()),
         status: status(m.get("status").unwrap_or(&Value::Null)),
@@ -497,15 +518,163 @@ impl Edge {
     }
 }
 
-/// One object type, interface or action type this export defines, read back out for a
-/// conflict check and for `registry::Registry::absorb` — see `Index::defined`.
+/// One object type, interface or action type this export defines, in this app's own terms —
+/// what a shape drawn of it is compared with and brought up to date from, and what
+/// `registry::Registry::absorb` registers. See `Index::defined`.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Defined {
     pub kind: ShapeKind,
+    /// Its identity: the only thing a shape is matched to it by.
+    pub rid: String,
     pub api_name: String,
     pub display_name: String,
+    /// An object type's only; nothing else has one.
+    pub plural: Option<String>,
     pub properties: Vec<Property>,
     pub status: Status,
+    /// An object type's only: the export says nothing of anything else's.
+    pub visibility: Option<Visibility>,
 }
+
+/// One thing an export says of a resource that a shape drawn of it does not: `+` for a row
+/// the shape lacks, `-` for one the export no longer has, `~` for anything said differently.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Difference {
+    pub mark: char,
+    pub text: String,
+}
+
+/// Whether two rows are the same as far as an export can say. What it never says — a
+/// description, a value type, a uniqueness or a foreign key somebody marked here — is the
+/// diagram's own and is not a difference; nor is `required` on anything but an action's
+/// parameter, which is the only row the export says it of.
+fn said_alike(kind: ShapeKind, a: &Property, b: &Property) -> bool {
+    a.name == b.name
+        && a.base_type == b.base_type
+        && a.array == b.array
+        && a.primary_key == b.primary_key
+        && a.title == b.title
+        && a.shared == b.shared
+        && a.status == b.status
+        && (kind != ShapeKind::ActionType || a.required == b.required)
+}
+
+fn typed(p: &Property) -> String {
+    format!("{}{}", p.base_type.name(), if p.array { "[]" } else { "" })
+}
+
+impl Defined {
+    /// What the export says of this resource that `el` — a shape drawn of it — does not, in
+    /// the order the properties dialog reads: its names, its status, then its rows. Empty
+    /// when the shape is up to date. Rows are matched by API name, the one name a rename
+    /// in Foundry leaves alone; where a shape is drawn and how it looks are never compared.
+    pub fn differences(&self, el: &Element) -> Vec<Difference> {
+        let mut out = Vec::new();
+        let mut changed = |what: &str, old: &str, new: &str| {
+            if old != new {
+                out.push(Difference { mark: '~', text: format!("{what}: {} → {}", if old.is_empty() { "(none)" } else { old }, if new.is_empty() { "(none)" } else { new }) });
+            }
+        };
+        changed("name", &el.label, &self.display_name);
+        changed("api name", el.api_name.as_deref().unwrap_or(""), &self.api_name);
+        if self.kind == ShapeKind::ObjectType {
+            changed("plural", el.plural.as_deref().unwrap_or(""), self.plural.as_deref().unwrap_or(""));
+        }
+        changed("status", el.status.name(), self.status.name());
+        if let Some(v) = self.visibility {
+            changed("visibility", el.visibility.name(), v.name());
+        }
+        let named = |rows: &[Property], api: &Option<String>| api.as_ref().and_then(|a| rows.iter().position(|p| p.api_name.as_ref() == Some(a)));
+        for p in &self.properties {
+            match named(&el.properties, &p.api_name).map(|i| &el.properties[i]) {
+                None => out.push(Difference { mark: '+', text: format!("{}: {}", p.name, typed(p)) }),
+                Some(old) if said_alike(self.kind, old, p) => {}
+                Some(old) if typed(old) != typed(p) => out.push(Difference { mark: '~', text: format!("{}: {} → {}", p.name, typed(old), typed(p)) }),
+                Some(old) if old.name != p.name => out.push(Difference { mark: '~', text: format!("{} → {}: {}", old.name, p.name, typed(p)) }),
+                Some(_) => out.push(Difference { mark: '~', text: format!("{}: {} — its marks changed", p.name, typed(p)) }),
+            }
+        }
+        for old in &el.properties {
+            if named(&self.properties, &old.api_name).is_none() {
+                out.push(Difference { mark: '-', text: format!("{}: {}", old.name, typed(old)) });
+            }
+        }
+        out
+    }
+
+    /// Bring `el` up to date: everything [`Defined::differences`] compares, as the export
+    /// has it. A row the shape keeps holds on to what the export never says of it (see
+    /// [`said_alike`]); a row the export no longer has goes, one drawn here by hand
+    /// included — the difference listed it, so it was not taken unseen.
+    pub fn apply(&self, el: &mut Element) {
+        el.label = self.display_name.clone();
+        el.api_name = Some(self.api_name.clone());
+        if self.kind == ShapeKind::ObjectType {
+            el.plural = self.plural.clone();
+        }
+        el.status = self.status;
+        if let Some(v) = self.visibility {
+            el.visibility = v;
+        }
+        let rows = self
+            .properties
+            .iter()
+            .map(|p| match el.properties.iter().find(|old| old.api_name.is_some() && old.api_name == p.api_name) {
+                Some(old) => Property {
+                    description: old.description.clone(),
+                    value_type: old.value_type.clone(),
+                    unique: old.unique,
+                    foreign_key: old.foreign_key,
+                    required: if self.kind == ShapeKind::ActionType { p.required } else { old.required },
+                    ..p.clone()
+                },
+                None => p.clone(),
+            })
+            .collect();
+        el.properties = rows;
+    }
+}
+
+/// What one export defines that the one before it did not, no longer does, or defines
+/// differently — by RID, so a type renamed in Foundry is one that changed and not one that
+/// went and another that came. Names, with the kind, sorted: this is read, not acted on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub added: Vec<String>,
+    pub changed: Vec<String>,
+    pub removed: Vec<String>,
+    /// Connections — link types, an action's rules, what implements what — that came or
+    /// went. Counted, not named: a line has no name of its own to be listed by.
+    pub connections_added: usize,
+    pub connections_removed: usize,
+}
+
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty() && self.connections_added == 0 && self.connections_removed == 0
+    }
+
+    /// In a line, for the footer: "2 new, 1 changed, 1 gone".
+    pub fn in_short(&self) -> String {
+        let mut parts = Vec::new();
+        for (n, word) in [(self.added.len(), "new"), (self.changed.len(), "changed"), (self.removed.len(), "gone")] {
+            if n > 0 {
+                parts.push(format!("{n} {word}"));
+            }
+        }
+        match self.connections_added + self.connections_removed {
+            0 => {}
+            _ => parts.push(format!("connections +{} −{}", self.connections_added, self.connections_removed)),
+        }
+        match parts.is_empty() {
+            true => "nothing changed".into(),
+            false => parts.join(", "),
+        }
+    }
+}
+
+/// The reason `:lint` gives for a shape whose RID the workbench's export does not define.
+pub const GONE: &str = "the workbench's ontology export no longer defines this — it was deleted in Foundry, or the export was taken from another ontology. Delete it here too, or keep it and mark it deprecated; :import a newer export if this one is out of date";
 
 /// The whole export, parsed once and kept — never drawn in full. `:tree` walks its resources
 /// by group; `e` walks its edges from whichever one is already on the diagram.
@@ -519,10 +688,14 @@ pub struct Index {
 
 impl Index {
     fn new(groups: Vec<RawGroup>, object_types: Vec<RawObjectType>, interfaces: Vec<RawInterface>, links: Vec<RawLink>, actions: Vec<RawActionType>) -> Index {
-        let object_types: HashMap<String, RawObjectType> = object_types.into_iter().map(|o| (o.id.clone(), o)).collect();
+        // Everything is known by its RID from here on. An export names an object type by
+        // its own short id wherever it mentions one — a link's two sides, a rule's target —
+        // and `build_edges` turns each such mention into the RID through this, once.
+        let rid_of: HashMap<String, String> = object_types.iter().map(|o| (o.id.clone(), o.rid.clone())).collect();
+        let object_types: HashMap<String, RawObjectType> = object_types.into_iter().map(|o| (o.rid.clone(), o)).collect();
         let interfaces: HashMap<String, RawInterface> = interfaces.into_iter().map(|i| (i.rid.clone(), i)).collect();
-        let actions: HashMap<String, RawActionType> = actions.into_iter().map(|a| (a.api_name.clone(), a)).collect();
-        let edges = build_edges(&object_types, &interfaces, &actions, &links);
+        let actions: HashMap<String, RawActionType> = actions.into_iter().map(|a| (a.rid.clone(), a)).collect();
+        let edges = build_edges(&rid_of, &object_types, &interfaces, &actions, &links);
         Index { object_types, interfaces, actions, groups, edges }
     }
 
@@ -641,19 +814,71 @@ impl Index {
         }
     }
 
-    /// Every object type, interface and action type this export defines — kind, api_name,
-    /// display name, status, and its properties already converted to this app's own
-    /// `Property` — so a workbench's registry can check for a conflict, or absorb a brand new
-    /// one, against what it already knows without this module's own `Raw*` types ever leaving
-    /// it.
+    /// Every object type, interface and action type this export defines — its RID, names,
+    /// status, and its properties already converted to this app's own `Property` — sorted by
+    /// RID, so nothing read from it depends on a hash's order. It is how the workbench's
+    /// registry absorbs what nothing draws yet, and how one export is compared with the one
+    /// before, without this module's own `Raw*` types ever leaving it.
     pub fn defined(&self) -> Vec<Defined> {
-        let mut out: Vec<Defined> = self
-            .object_types
-            .values()
-            .map(|o| Defined { kind: ShapeKind::ObjectType, api_name: o.api_name.clone(), display_name: o.display_name.clone(), properties: properties_from(&o.properties, &o.primary_keys, &o.title), status: o.status })
-            .collect();
-        out.extend(self.interfaces.values().map(|i| Defined { kind: ShapeKind::Interface, api_name: i.api_name.clone(), display_name: i.display_name.clone(), properties: properties_from(&i.properties, &[], &None), status: i.status }));
-        out.extend(self.actions.values().map(|a| Defined { kind: ShapeKind::ActionType, api_name: a.api_name.clone(), display_name: a.display_name.clone(), properties: properties_from_parameters(&a.parameters), status: a.status }));
+        let mut out: Vec<Defined> = self.object_types.values().map(defined_object_type).collect();
+        out.extend(self.interfaces.values().map(defined_interface));
+        out.extend(self.actions.values().map(defined_action_type));
+        out.sort_by(|a, b| a.rid.cmp(&b.rid));
+        out
+    }
+
+    /// Whether this export defines the resource with this RID, rather than only pointing at
+    /// it or never having heard of it.
+    pub fn defines(&self, rid: &str) -> bool {
+        self.object_types.contains_key(rid) || self.interfaces.contains_key(rid) || self.actions.contains_key(rid)
+    }
+
+    /// What this export says of the resource with this RID — `None` for one it does not
+    /// define: one it only points at (a function, a dataset), or one that is not in it.
+    pub fn definition(&self, rid: &str) -> Option<Defined> {
+        if let Some(o) = self.object_type(rid) {
+            Some(defined_object_type(o))
+        } else if let Some(i) = self.interface(rid) {
+            Some(defined_interface(i))
+        } else {
+            self.action(rid).map(defined_action_type)
+        }
+    }
+
+    /// The reason a shape is no longer what this export says there is, if it is not: it
+    /// has a RID, it is of a kind an export defines, and this export does not define it.
+    /// A shape with no RID was drawn by hand and is nobody's to judge; a function or a
+    /// storage is only ever pointed at, so an export has no say in whether it still exists.
+    /// The one place this is decided — the header's count, `:lint` and the problems panel
+    /// all ask here.
+    pub fn gone(&self, el: &Element) -> Option<&'static str> {
+        let rid = el.rid.as_deref()?;
+        let defined_kind = matches!(el.kind, ShapeKind::ObjectType | ShapeKind::Interface | ShapeKind::ActionType);
+        (defined_kind && self.definition(rid).is_none()).then_some(GONE)
+    }
+
+    /// What this export defines that `before` did not, no longer does, or says differently.
+    pub fn changes_since(&self, before: &Index) -> Changes {
+        let called = |d: &Defined| format!("{} · {}", d.display_name, d.kind.name());
+        let (now, was) = (self.defined(), before.defined());
+        let mut out = Changes::default();
+        for d in &now {
+            match was.iter().find(|w| w.rid == d.rid) {
+                None => out.added.push(called(d)),
+                Some(w) if w != d => out.changed.push(called(d)),
+                Some(_) => {}
+            }
+        }
+        out.removed = was.iter().filter(|w| !now.iter().any(|d| d.rid == w.rid)).map(called).collect();
+        for names in [&mut out.added, &mut out.changed, &mut out.removed] {
+            names.sort();
+        }
+        // A connection is the same one if it joins the same two things the same way and
+        // reads the same: a link type renamed at one end is one gone and one come.
+        let said = |e: &Edge| (format!("{:?}", e.via), e.from.clone(), e.to.clone(), e.tail_label.clone(), e.head_label.clone(), e.center_label.clone(), e.many_to_many);
+        let (now, was): (BTreeSet<_>, BTreeSet<_>) = (self.edges.iter().map(said).collect(), before.edges.iter().map(said).collect());
+        out.connections_added = now.difference(&was).count();
+        out.connections_removed = was.difference(&now).count();
         out
     }
 
@@ -700,19 +925,18 @@ impl Index {
     }
 }
 
-fn build_edges(object_types: &HashMap<String, RawObjectType>, interfaces: &HashMap<String, RawInterface>, actions: &HashMap<String, RawActionType>, links: &[RawLink]) -> Vec<Edge> {
+fn build_edges(rid_of: &HashMap<String, String>, object_types: &HashMap<String, RawObjectType>, interfaces: &HashMap<String, RawInterface>, actions: &HashMap<String, RawActionType>, links: &[RawLink]) -> Vec<Edge> {
     let mut edges = Vec::new();
     for link in links {
-        if !object_types.contains_key(&link.from) || !object_types.contains_key(&link.to) {
-            continue;
-        }
+        // A side this export does not define is a link to nowhere: left out.
+        let (Some(from), Some(to)) = (rid_of.get(&link.from), rid_of.get(&link.to)) else { continue };
         let fk_property_api_name = link.fk_property_id.as_ref().and_then(|fk_id| {
-            object_types.get(&link.to)?.properties.iter().find(|p| &p.id == fk_id).map(|p| p.api_name.clone())
+            object_types.get(to)?.properties.iter().find(|p| &p.id == fk_id).map(|p| p.api_name.clone())
         });
         edges.push(Edge {
             via: Via::Line(RelationKind::LinkType),
-            from: link.from.clone(),
-            to: link.to.clone(),
+            from: from.clone(),
+            to: to.clone(),
             tail_label: Some(link.from_label.clone()).filter(|s| !s.is_empty()),
             head_label: Some(link.to_label.clone()).filter(|s| !s.is_empty()),
             center_label: link.center.clone(),
@@ -740,29 +964,26 @@ fn build_edges(object_types: &HashMap<String, RawObjectType>, interfaces: &HashM
     for (aid, a) in actions {
         let mut done: BTreeSet<&str> = BTreeSet::new();
         for edge in &a.edges {
-            match edge {
-                RuleEdge::Creates(oid) if object_types.contains_key(oid) => {
-                    edges.push(plain_edge(Via::Line(RelationKind::Creates), aid.clone(), oid.clone()));
-                    done.insert(oid);
+            let (kind, oid) = match edge {
+                RuleEdge::Creates(oid) => (RelationKind::Creates, oid),
+                RuleEdge::Modifies(oid) => (RelationKind::Modifies, oid),
+                RuleEdge::Deletes(oid) => (RelationKind::Deletes, oid),
+                RuleEdge::Calls(fn_rid) => {
+                    edges.push(plain_edge(Via::Line(RelationKind::Calls), aid.clone(), fn_rid.clone()));
+                    continue;
                 }
-                RuleEdge::Modifies(oid) if object_types.contains_key(oid) => {
-                    edges.push(plain_edge(Via::Line(RelationKind::Modifies), aid.clone(), oid.clone()));
-                    done.insert(oid);
-                }
-                RuleEdge::Deletes(oid) if object_types.contains_key(oid) => {
-                    edges.push(plain_edge(Via::Line(RelationKind::Deletes), aid.clone(), oid.clone()));
-                    done.insert(oid);
-                }
-                RuleEdge::Calls(fn_rid) => edges.push(plain_edge(Via::Line(RelationKind::Calls), aid.clone(), fn_rid.clone())),
-                _ => {}
+            };
+            if let Some(rid) = rid_of.get(oid) {
+                edges.push(plain_edge(Via::Line(kind), aid.clone(), rid.clone()));
+                done.insert(oid);
             }
         }
         for oid in &a.affected_object_types {
             if done.contains(oid.as_str()) {
                 continue;
             }
-            if object_types.contains_key(oid) {
-                edges.push(plain_edge(Via::Line(RelationKind::Modifies), aid.clone(), oid.clone()));
+            if let Some(rid) = rid_of.get(oid) {
+                edges.push(plain_edge(Via::Line(RelationKind::Modifies), aid.clone(), rid.clone()));
             }
         }
     }
@@ -771,8 +992,29 @@ fn build_edges(object_types: &HashMap<String, RawObjectType>, interfaces: &HashM
 
 // ─── placing one resource on a document ────────────────────────────────────
 
+fn defined_object_type(o: &RawObjectType) -> Defined {
+    Defined {
+        kind: ShapeKind::ObjectType,
+        rid: o.rid.clone(),
+        api_name: o.api_name.clone(),
+        display_name: o.display_name.clone(),
+        plural: o.plural.clone(),
+        properties: properties_from(&o.properties, &o.primary_keys, &o.title),
+        status: o.status,
+        visibility: Some(o.visibility),
+    }
+}
+
+fn defined_interface(i: &RawInterface) -> Defined {
+    Defined { kind: ShapeKind::Interface, rid: i.rid.clone(), api_name: i.api_name.clone(), display_name: i.display_name.clone(), plural: None, properties: properties_from(&i.properties, &[], &None), status: i.status, visibility: None }
+}
+
+fn defined_action_type(a: &RawActionType) -> Defined {
+    Defined { kind: ShapeKind::ActionType, rid: a.rid.clone(), api_name: a.api_name.clone(), display_name: a.display_name.clone(), plural: None, properties: properties_from_parameters(&a.parameters), status: a.status, visibility: None }
+}
+
 /// A property's own conversion, factored out of `add_object_type`/`add_interface` so
-/// `Index::defined` can build the same `Property`s for a conflict check without ever placing
+/// a `Defined` holds the same `Property`s — to compare a drawn shape with — without ever placing
 /// anything on a `Document` — the one place Foundry's property shape becomes this app's.
 fn properties_from(props: &[RawProperty], primary_keys: &[String], title: &Option<String>) -> Vec<Property> {
     props
@@ -822,6 +1064,7 @@ fn add_object_type(doc: &mut Document, o: &RawObjectType) -> ElementId {
     let id = doc.add(ShapeKind::ObjectType, o.display_name.clone(), 0.0, 0.0);
     let el = doc.element_mut(id).expect("just added");
     el.properties = properties_from(&o.properties, &o.primary_keys, &o.title);
+    el.rid = Some(o.rid.clone());
     el.api_name = Some(o.api_name.clone());
     el.plural = o.plural.clone();
     el.status = o.status;
@@ -833,6 +1076,7 @@ fn add_interface(doc: &mut Document, i: &RawInterface) -> ElementId {
     let id = doc.add(ShapeKind::Interface, i.display_name.clone(), 0.0, 0.0);
     let el = doc.element_mut(id).expect("just added");
     el.properties = properties_from(&i.properties, &[], &None);
+    el.rid = Some(i.rid.clone());
     el.api_name = Some(i.api_name.clone());
     el.status = i.status;
     id
@@ -842,6 +1086,7 @@ fn add_action_type(doc: &mut Document, a: &RawActionType) -> ElementId {
     let id = doc.add(ShapeKind::ActionType, a.display_name.clone(), 0.0, 0.0);
     let el = doc.element_mut(id).expect("just added");
     el.properties = properties_from_parameters(&a.parameters);
+    el.rid = Some(a.rid.clone());
     el.api_name = Some(a.api_name.clone());
     el.status = a.status;
     id
@@ -858,9 +1103,14 @@ fn opaque_label(rid: &str) -> &str {
 /// A function or a datasource, which the export only points at: a shape of the `kind`
 /// [`Index::kind_of`] said it is, named as [`Index::display_name`] names it. The caller
 /// gives the document — a function goes on the ontology layer beside the action that calls
-/// it, a datasource's storage on the infrastructure layer beneath.
+/// it, a datasource's storage on the infrastructure layer beneath. The rid is all the export
+/// knows of it, and it is kept on the shape: that is what it is found again by.
 pub(crate) fn add_opaque(doc: &mut Document, kind: ShapeKind, rid: &str) -> ElementId {
-    doc.add(kind, opaque_label(rid).to_string(), 0.0, 0.0)
+    let id = doc.add(kind, opaque_label(rid).to_string(), 0.0, 0.0);
+    if let Some(el) = doc.element_mut(id) {
+        el.rid = Some(rid.to_string());
+    }
+    id
 }
 
 /// A `LinkType` edge's tail/head labels, centre label and many-to-many cardinality — the
@@ -1062,11 +1312,13 @@ mod tests {
         let verb = |action_id: &str| -> Vec<(Via, String)> {
             index.connections(action_id, &none).into_iter().filter(|e| e.from == action_id).map(|e| (e.via, e.to.clone())).collect()
         };
-        assert_eq!(verb("createOrder"), vec![(Via::Line(RelationKind::Creates), "ot.order".to_string())]);
-        assert_eq!(verb("closeOrder"), vec![(Via::Line(RelationKind::Modifies), "ot.order".to_string())]);
-        assert_eq!(verb("deleteOrder"), vec![(Via::Line(RelationKind::Deletes), "ot.order".to_string())]);
+        // An action is known by its RID, as everything is — not by the API name it is called by.
+        assert_eq!(verb("at.create-order"), vec![(Via::Line(RelationKind::Creates), "ot.order".to_string())]);
+        assert_eq!(verb("at.close-order"), vec![(Via::Line(RelationKind::Modifies), "ot.order".to_string())]);
+        assert_eq!(verb("at.delete-order"), vec![(Via::Line(RelationKind::Deletes), "ot.order".to_string())]);
+        assert!(verb("createOrder").is_empty(), "the API name names nothing");
         assert_eq!(
-            verb("recalc"),
+            verb("at.recalc"),
             vec![(Via::Line(RelationKind::Calls), "ri.function-registry.main.function.abc".to_string()), (Via::Line(RelationKind::Modifies), "ot.order".to_string())],
             "a bare function rule still gets the honest fallback to the object type Foundry declared it affects"
         );
@@ -1083,6 +1335,105 @@ mod tests {
         assert_eq!(el.display(), "Customer");
         assert_eq!(el.properties.len(), 2);
         assert!(el.properties.iter().any(|p| p.name == "Name" && p.title));
+    }
+
+    /// The fixture as Foundry would hand it over a release later: the customer has a RID
+    /// that is not its id and has been renamed, its API name included; it has gained a row
+    /// and its name row is now an integer; the loose type is gone; an invoice has come.
+    fn later() -> String {
+        fixture()
+            .replace(r#""id": "ot.customer", "apiName": "Customer","#, r#""rid": "ri.ot.customer", "id": "ot.customer", "apiName": "Client","#)
+            .replace(r#"{"displayName": "Customer", "pluralDisplayName": "Customers"}"#, r#"{"displayName": "Client", "pluralDisplayName": "Clients"}"#)
+            .replace(
+                r#"{"id": "p.name", "apiName": "name", "displayMetadata": {"displayName": "Name", "visibility": "PROMINENT"}, "status": {"type": "active"}, "baseType": {"type": "STRING"}}"#,
+                r#"{"id": "p.name", "apiName": "name", "displayMetadata": {"displayName": "Name", "visibility": "PROMINENT"}, "status": {"type": "active"}, "baseType": {"type": "INTEGER"}},
+                   {"id": "p.email", "apiName": "email", "displayMetadata": {"displayName": "Email", "visibility": "NORMAL"}, "status": {"type": "active"}, "baseType": {"type": "STRING"}}"#,
+            )
+            .replace(r#""id": "ot.loose", "apiName": "Loose","#, r#""id": "ot.invoice", "apiName": "Invoice","#)
+            .replace(r#"{"displayName": "Loose"}"#, r#"{"displayName": "Invoice"}"#)
+    }
+
+    #[test]
+    fn everything_is_known_by_its_rid_and_an_exports_own_ids_never_leave_it() {
+        let index = from_json(&later()).unwrap();
+        assert!(index.defines("ri.ot.customer") && !index.defines("ot.customer"), "the id is the export's own shorthand");
+        // The link names its sides by id; the edge names them by RID.
+        let none: HashSet<&str> = HashSet::new();
+        let link = index.connections("ri.ot.customer", &none).into_iter().find(|e| e.via == Via::Line(RelationKind::LinkType)).expect("the link still finds its one side");
+        assert_eq!((link.from.as_str(), link.to.as_str()), ("ri.ot.customer", "ot.order"), "and an object type with no rid of its own is taken at its id");
+        // What is placed carries the RID, saved with it: that is what it is found again by.
+        let mut doc = Document::default();
+        let id = index.place(&mut doc, "ri.ot.customer").unwrap();
+        assert_eq!(doc.element(id).unwrap().rid.as_deref(), Some("ri.ot.customer"));
+        let action = index.place(&mut doc, "at.create-order").unwrap();
+        assert_eq!(doc.element(action).unwrap().rid.as_deref(), Some("at.create-order"));
+        let dataset = add_opaque(&mut doc, ShapeKind::Storage, "ri.foundry.main.dataset.customers");
+        assert_eq!(doc.element(dataset).unwrap().rid.as_deref(), Some("ri.foundry.main.dataset.customers"));
+    }
+
+    #[test]
+    fn a_shape_differs_from_the_export_in_what_the_export_says_and_in_nothing_else() {
+        let (before, after) = (from_json(&fixture()).unwrap(), from_json(&later()).unwrap());
+        let mut doc = Document::default();
+        let id = before.place(&mut doc, "ot.customer").unwrap();
+        let el = doc.element_mut(id).unwrap();
+        assert!(before.definition("ot.customer").unwrap().differences(el).is_empty(), "as placed, it is as the export has it");
+        // What the export never says is the diagram's own, and no difference: where the
+        // shape is, a description, a mark the export has no word for.
+        (el.x, el.y) = (40.0, 9.0);
+        el.properties[0].description = Some("minted by the CRM".into());
+        el.properties[0].unique = true;
+        assert!(before.definition("ot.customer").unwrap().differences(el).is_empty());
+
+        // The newer export knows it by a RID; given that, it is the same resource, renamed.
+        el.rid = Some("ri.ot.customer".into());
+        let now = after.definition("ri.ot.customer").unwrap();
+        let said: Vec<String> = now.differences(el).into_iter().map(|d| format!("{} {}", d.mark, d.text)).collect();
+        assert_eq!(
+            said,
+            ["~ name: Customer → Client", "~ api name: Customer → Client", "~ plural: Customers → Clients", "~ Name: string → integer", "+ Email: string"],
+            "in the order the properties dialog reads"
+        );
+        now.apply(el);
+        assert!(now.differences(el).is_empty(), "taken, it is up to date");
+        assert_eq!((el.label.as_str(), el.x, el.y), ("Client", 40.0, 9.0));
+        assert_eq!(el.properties.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Id", "Name", "Email"]);
+        assert_eq!((el.properties[0].description.as_deref(), el.properties[0].unique), (Some("minted by the CRM"), true), "what was written here is kept on the row");
+
+        // A row drawn by hand is one the export does not have: listed, and gone if taken.
+        el.properties.push(Property::new("nickname"));
+        assert_eq!(now.differences(el), [Difference { mark: '-', text: "nickname: string".into() }]);
+    }
+
+    #[test]
+    fn two_exports_are_compared_by_rid_so_a_renamed_type_changed_and_did_not_come_and_go() {
+        let before = from_json(&fixture().replace(r#""id": "ot.customer","#, r#""rid": "ri.ot.customer", "id": "ot.customer","#)).unwrap();
+        let after = from_json(&later()).unwrap();
+        let changes = after.changes_since(&before);
+        assert_eq!(changes.added, ["Invoice · Object Type"]);
+        assert_eq!(changes.changed, ["Client · Object Type"], "renamed, API name and all: the same RID, so the same type");
+        assert_eq!(changes.removed, ["Loose · Object Type"]);
+        assert_eq!((changes.connections_added, changes.connections_removed), (0, 0), "every connection still joins the same two RIDs");
+        assert_eq!(changes.in_short(), "1 new, 1 changed, 1 gone");
+        assert!(after.changes_since(&after).is_empty(), "and an export read twice changed nothing");
+        assert_eq!(after.changes_since(&after).in_short(), "nothing changed");
+    }
+
+    #[test]
+    fn only_a_shape_with_a_rid_of_a_kind_an_export_defines_can_be_gone_from_it() {
+        let (before, after) = (from_json(&fixture()).unwrap(), from_json(&later()).unwrap());
+        let mut doc = Document::default();
+        let loose = before.place(&mut doc, "ot.loose").unwrap();
+        let order = before.place(&mut doc, "ot.order").unwrap();
+        let by_hand = doc.add(ShapeKind::ObjectType, "Loose", 0.0, 0.0);
+        let dataset = add_opaque(&mut doc, ShapeKind::Storage, "ri.foundry.main.dataset.retired");
+        let gone = |index: &Index, id| index.gone(doc.element(id).unwrap());
+        assert!(gone(&before, loose).is_none() && gone(&before, order).is_none());
+        assert_eq!(gone(&after, loose), Some(GONE), "defined before, and not any more");
+        assert!(gone(&after, order).is_none(), "still defined");
+        assert!(gone(&after, by_hand).is_none(), "no RID: drawn by hand, and nobody's to judge");
+        assert!(gone(&after, dataset).is_none(), "an export only ever points at a dataset — it has no say in whether one exists");
+        assert!(GONE.contains(":import") && GONE.len() > 80, "the reason says what to do about it");
     }
 
     #[test]

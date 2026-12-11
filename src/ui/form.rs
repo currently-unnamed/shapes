@@ -497,6 +497,9 @@ fn element_fields(e: &Element) -> Vec<Field> {
     let mut ontology = Vec::new();
     if e.kind.layer() == crate::ontology::Layer::Ontology {
         ontology.push(f(Text, "api name", Unit::Text, e.api_name.clone().unwrap_or_default()));
+        // What an ontology export knows it by. Set by an import; typed, it is how a shape
+        // drawn by hand — or before shapes kept theirs — is said to be that resource.
+        ontology.push(f(Text, "rid", Unit::Text, e.rid.clone().unwrap_or_default()));
         ontology.push(f(Text, "plural", Unit::Text, e.plural.clone().unwrap_or_default()));
         ontology.push(f(Style, "status", Unit::Status, e.status.name().to_string()));
         ontology.push(f(Style, "visibility", Unit::Visibility, e.visibility.name().to_string()));
@@ -671,6 +674,7 @@ pub fn apply(doc: &mut Document, target: Target, name: &str, value: &str) -> Res
             match name {
                 "label" => e.label = value.to_string(),
                 "api name" => e.api_name = if value.is_empty() { None } else { Some(value.to_string()) },
+                "rid" => e.rid = if value.trim().is_empty() { None } else { Some(value.trim().to_string()) },
                 "plural" => e.plural = if value.is_empty() { None } else { Some(value.to_string()) },
                 "status" => e.status = Status::parse(value).ok_or_else(|| format!("status is active, experimental or deprecated, not {value:?}"))?,
                 "visibility" => e.visibility = Visibility::parse(value).ok_or_else(|| format!("visibility is prominent, normal or hidden, not {value:?}"))?,

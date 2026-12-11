@@ -68,6 +68,17 @@ pub fn scan(root: &Path) -> Vec<Node> {
     folders.into_iter().chain(files).collect()
 }
 
+/// The Foundry ontology export a workbench was last brought up to date from, kept in the
+/// workbench itself: `:import` copies the export here, byte for byte, and opening the
+/// workbench reads it back — so `:tree`, `e` and `:lint` do not begin every session with an
+/// import, and a team that shares the folder shares the one ontology it is drawn against.
+/// Not a `.json`, on purpose: [`scan`] lists every `.json` as a diagram, and this is not one.
+pub const EXPORT: &str = "foundry.ontology";
+
+pub fn export_path(root: &Path) -> PathBuf {
+    root.join(EXPORT)
+}
+
 /// A name typed for a new folder, a new diagram, or a rename, made safe as a single path
 /// segment — a `/` in a typed name would otherwise silently reach outside the folder it was
 /// typed into. A name that is exactly `.` or `..` is not just an odd one but a directory that

@@ -108,9 +108,9 @@ mod tests {
         d
     }
 
-    fn standing_in(d: &PathBuf) -> State {
+    fn standing_in(d: &std::path::Path) -> State {
         let mut s = State::new();
-        s.folder.dir = d.clone();
+        s.folder.dir = d.to_path_buf();
         s.folder.read();
         s
     }

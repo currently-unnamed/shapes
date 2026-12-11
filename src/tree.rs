@@ -3,9 +3,10 @@
 //! builds a tree (`foundry_import::Index::tree`) and the panel that shows one meet at this
 //! type, the way `workbench::Node` sits between the folder on disk and its panel.
 //!
-//! Ephemeral: built once when an export is read, and never part of the workspace this app
-//! saves. The file format has no notion of where a thing came from, and nothing about *how a
-//! model came in* belongs in what it *is*.
+//! Ephemeral: built whenever the workbench's export is read, and never part of a workspace
+//! this app saves. Nothing about *how a model came in* belongs in what it *is* — a shape
+//! keeps the RID of the resource it is (`Element.rid`), which is identity, and nothing of
+//! the tree it was picked from.
 
 #[derive(Debug)]
 pub enum ModelNode {

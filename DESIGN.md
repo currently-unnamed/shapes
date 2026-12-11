@@ -26,7 +26,7 @@ src/
   persistence.rs     save / load / validate
   legacy.rs          files from before the five layers: the picture kept, the old kinds dropped
   drawio_export.rs   :export — a draw.io file with the notation mapped
-  foundry_import.rs  :import — a Foundry ontology export, kept resident and never drawn whole
+  foundry_import.rs  :import — a Foundry ontology export, kept with the workbench, known by RID, never drawn whole
   registry.rs        every distinct element under a workbench's folder, once, and how they connect
   tree.rs            what an import was organised into: the nodes :tree shows
   shapes.rs          outlines as braille primitives; where a relation leaves a box
@@ -50,7 +50,7 @@ src/
     tree.rs          :tree — an export's resources by group, to start a diagram from
     expandpick.rs    e — what a placed shape is really connected to, to add
     grep.rs          g/ in the workbench — a search of what every diagram draws
-    conflictpick.rs  an import that disagrees with the registry: keep or take
+    conflictpick.rs  a newer export: what changed, and keep or take for each type drawn differently
     browse.rs        a folder, walked — the start dialog's and :import's
     importdlg.rs     :import with no path
     legend.rs        the legend of the tab's layers, bottom right; folds to a chip

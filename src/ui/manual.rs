@@ -313,7 +313,7 @@ fn build_pages() -> Vec<Page> {
              |files|        saving, opening, exporting\n\
              |workbench|    a folder of diagrams, docked on the left, kept as it is on disk\n\
              |tree|         what a Foundry ontology export holds, to start a diagram from\n\
-             |conflicts|    when a fresh export disagrees with what a workbench knows\n\
+             |conflicts|    a newer export: what changed, and what is drawn differently\n\
              |render|       the diagram as a picture\n\
              |ink|          how the diagram is drawn on screen, and with which characters\n\
              |palette|      the ten colours\n\
@@ -509,9 +509,11 @@ fn build_pages() -> Vec<Page> {
              \n\
              A shape picked from the model |tree|, or from the elements of the\n\
              |workbench|, is not a new thing: it already has connections — in the\n\
-             Foundry export it came out of, or in the other diagrams under the\n\
+             workbench's Foundry export, or in the other diagrams under the\n\
              workbench's folder. e on it lists the ones that are not on this tab yet,\n\
-             each read aloud by its verb:\n\
+             each read aloud by its verb. What a shape is, is saved with it — its RID,\n\
+             for anything out of an export — so e works the same on a diagram opened\n\
+             from a file as on one just drawn:\n\
              \n\
              >  j / k        the row (g and G: the first and the last)\n\
              >  enter        add that one\n\
@@ -987,8 +989,8 @@ fn build_pages() -> Vec<Page> {
              A FOUNDRY ONTOLOGY EXPORT — the JSON a Foundry stack itself writes:\n\
              object types, interfaces, action types and link types, in type groups —\n\
              is told by what it holds too. Drawing all of one at once is a tangle,\n\
-             not a diagram, so this import draws nothing: the workspace starts empty,\n\
-             the whole export is kept for the session, and |tree| opens to pick from.\n\
+             not a diagram, so this import draws nothing and replaces nothing: what\n\
+             is open stays open, the export is kept, and |tree| opens to pick from.\n\
              Picking an object type or an action starts a fresh architecture tab, on\n\
              the ontology layer, holding just that; from there e (|expand|) lists\n\
              what it is really connected to that is not drawn yet — a link to another\n\
@@ -998,9 +1000,24 @@ fn build_pages() -> Vec<Page> {
              exactly the one asked for.\n\
              \n\
              This one import needs a |workbench| open first, and is refused without\n\
-             one: what it defines goes straight into the workbench's elements the\n\
-             moment it is read, nothing drawn, and anything the workbench already\n\
-             knew differently opens |conflicts| to be answered.\n\
+             one, because the workbench is where it is kept: a copy of the export,\n\
+             as foundry.ontology in the workbench's folder, read back whenever the\n\
+             workbench is opened — so the tree, e and :lint are there the next day\n\
+             with nothing imported again, and for everyone who shares the folder.\n\
+             What it defines goes into the workbench's elements at once, nothing\n\
+             drawn.\n\
+             \n\
+             A shape placed from an export carries its RID — the id the resource has\n\
+             in Foundry — and the RID is saved with the shape. It is the only thing\n\
+             a shape is ever matched to an export by: never its name, never its API\n\
+             name, either of which can be changed in Foundry. A shape drawn by hand\n\
+             has none, and is given one in the properties dialog (rid).\n\
+             \n\
+             Importing a NEWER export of the same ontology is how a workbench is\n\
+             brought up to date. It says what changed, asks about each type that is\n\
+             drawn differently from what Foundry now says — |conflicts| — and leaves\n\
+             what Foundry no longer defines drawn and marked: the header's ⚠ counts\n\
+             it and :lint goes to it.\n\
              \n\
              >  shapes --check <file>    lint a file and exit\n\
              >  shapes --ontology        the whole ontology, as JSON\n"
@@ -1102,13 +1119,16 @@ fn build_pages() -> Vec<Page> {
              diagram under it is read — every tab, and every layer of each — and every\n\
              shape in them is folded into one list, a row for each distinct thing,\n\
              grouped by layer and then by kind. A model holds a thing once, however\n\
-             many diagrams draw it. Two shapes are the same row if they share an API\n\
-             name or, failing that, a label — always within one kind, so an object type\n\
-             and an entity of the same name are two. A count in parentheses after a\n\
-             name says more than one diagram draws it: worth a look by hand, since\n\
-             where two diagrams disagree about a thing's properties the one that has\n\
-             the most is taken, without asking. (Only a fresh Foundry import that\n\
-             disagrees with what is known asks — |conflicts|.)\n\
+             many diagrams draw it. Two shapes are the same row if they carry the same\n\
+             RID; shapes with none, if they share an API name or, failing that, a\n\
+             label — always within one kind, so an object type and an entity of the\n\
+             same name are two. A RID is never matched to a name: a Customer drawn by\n\
+             hand and the export's Customer are two rows until the first is given the\n\
+             RID. A count in parentheses after a name says more than one diagram draws\n\
+             it: worth a look by hand, since where two diagrams disagree about a\n\
+             thing's properties the one that has the most is taken, without asking.\n\
+             (Only a Foundry import that says a thing differently from how it is drawn\n\
+             asks — |conflicts|.)\n\
              \n\
              Enter on an element starts a fresh tab holding just that one thing — an\n\
              architecture tab on the layer it belongs on, or a freeform one for a\n\
@@ -1141,7 +1161,8 @@ fn build_pages() -> Vec<Page> {
              diagram of it starts: every object type and action the export defines,\n\
              one group for each of Foundry's own type groups — and (ungrouped) last,\n\
              for what belongs to none. It opens by itself after the import, and\n\
-             :tree shows and hides it after that.\n\
+             :tree shows and hides it after that — in any later session too, since\n\
+             the export is kept in the |workbench|.\n\
              \n\
              An object type holds its own ACTIONS — the ones that create, modify or\n\
              delete it — and its LINK TYPES, folded under it. So an object type is two\n\
@@ -1157,36 +1178,52 @@ fn build_pages() -> Vec<Page> {
              >  esc           close, staying on the tab you were on\n\
              \n\
              The fresh tab is an architecture tab, on the ontology layer; it is named\n\
-             after what was picked, and the empty tab the import left gives way to it.\n\
+             after what was picked, and a tab standing empty gives way to it.\n\
              From there e (|expand|) grows it a connection at a time. A click on a\n\
              row is enter on it.\n\
              \n\
-             The tree is not saved. It is a memory of the export just read, not part\n\
-             of any diagram, and is there until the next :open, :new or :import.\n"
+             The tree is the workbench's, not a diagram's: it lists the export the\n\
+             workbench keeps, whatever is opened, closed or started meanwhile, and\n\
+             changes when a newer export is imported.\n"
                 .to_string(),
         ),
         page(
             "conflicts",
-            "*conflicts*  when a fresh export disagrees with a workbench\n\
+            "*conflicts*  a newer export: what changed, and what is drawn differently\n\
              \n\
-             The elements of a |workbench| are every object type, interface and action\n\
-             type its diagrams draw, by API name. Importing a Foundry ontology export\n\
-             (see |files|) checks everything the export defines against them. A type\n\
-             new to the workbench is simply added — known, though nothing draws it\n\
-             yet. One whose properties come back different from what is known opens\n\
-             this dialog, a conflict at a time: every property by name, a changed one\n\
-             marked ~ with its type before and after, an added one +, a removed one -.\n\
+             Importing a Foundry ontology export (see |files|) into a |workbench|\n\
+             that already keeps one is an update. Everything is compared by RID, so a\n\
+             type renamed in Foundry is a type that changed, not one that went and\n\
+             another that came.\n\
              \n\
-             >  k / i          keep what the workbench has / take the import's\n\
+             First, WHAT CHANGED since the export before: every type that is new (+),\n\
+             that Foundry now says differently (~) and that is gone (-), by name, and\n\
+             how many connections came and went. Enter goes on; esc stops there.\n\
+             \n\
+             Then THE TYPES DRAWN DIFFERENTLY, one at a time. Every diagram under the\n\
+             workbench is read, open or not, and a shape that carries a type's RID\n\
+             and is not as the export has it — its name, API name, plural, status,\n\
+             visibility, or its rows by API name — is a conflict: a row the shape\n\
+             lacks is +, one the export no longer has is -, anything said differently\n\
+             is ~ with what it was and what it is.\n\
+             \n\
+             >  k / i          keep it as it is drawn / take the import's\n\
              >  K / I          the same, for every conflict still left\n\
              >  esc / q        stop — whatever is left is kept\n\
              \n\
              Keeping is what happens when nothing is said, because it changes\n\
-             nothing. And taking changes only what the workbench remembers of that\n\
-             type, for this session — what e and enter on its element will draw from\n\
-             now on. Like the |tree|, it is never written to a file: no diagram that\n\
-             draws the type the old way is rewritten behind your back, and reading\n\
-             the folder again goes back to what the diagrams say.\n"
+             nothing; the next import asks again. Taking brings every shape that is\n\
+             that type up to date, wherever it is drawn. In a diagram that is open it\n\
+             is an edit like any other: u undoes it and :w keeps it. A file that is\n\
+             not open is rewritten on disk — the dialog says how many would be. Where\n\
+             a shape is and how it looks are never touched, and neither is what the\n\
+             export never says of a row: its description, its value type, a\n\
+             uniqueness or a foreign key marked here.\n\
+             \n\
+             A type that is GONE is not a conflict: there is nothing to take. It\n\
+             stays drawn, the header's ⚠ counts it, and :lint goes to it — delete it,\n\
+             or keep it and mark it deprecated. A shape with no RID is never matched\n\
+             to anything, and never changed by an import.\n"
                 .to_string(),
         ),
     ];
@@ -1500,8 +1537,10 @@ fn build_pages() -> Vec<Page> {
          >               backs, and go to the object type at its far end (|expand|)\n\
          >  esc          back to the diagram\n\
          \n\
-         The properties dialog adds API NAME, PLURAL, STATUS (experimental draws dashed; deprecated fades\n\
-         and wears a red ✗ — an x on paper) and VISIBILITY.\n\
+         The properties dialog adds API NAME, RID, PLURAL, STATUS (experimental draws dashed; deprecated\n\
+         fades and wears a red ✗ — an x on paper) and VISIBILITY. The RID is what a Foundry export\n\
+         knows the type by (|conflicts|): an import sets it, and typing one says a shape drawn by\n\
+         hand is that type.\n\
          \n\
          # documentation\n\
          \n\

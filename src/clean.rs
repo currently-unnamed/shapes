@@ -1089,9 +1089,12 @@ mod tests {
         assert!(x + w / 2.0 > middle + 1.0, "the name is still centred on the box: {} against {middle}", x + w / 2.0);
     }
 
+    /// A text as it was drawn: what it says, where it is (x, y) and how big.
+    type Text = (String, f64, f64, f64);
+
     /// A service that refers to the things named, drawn: every text with where it is and how
     /// big, and the service's right edge and middle height.
-    fn referring(names: &[&str]) -> (Vec<(String, f64, f64, f64)>, f64, f64) {
+    fn referring(names: &[&str]) -> (Vec<Text>, f64, f64) {
         use crate::model::{Ref, Referred};
         use crate::ontology::{Layer, View};
         let mut d = Document::on(View::Application);
@@ -1167,10 +1170,10 @@ mod tests {
         // Every mark is outside both shapes: nothing leans in over an edge.
         let inside = |q: Point, (x0, y0, x1, y1): (f64, f64, f64, f64)| q.0 > x0 + 1.0 && q.0 < x1 - 1.0 && q.1 > y0 + 1.0 && q.1 < y1 - 1.0;
         for i in &p.items {
-            if let Item::Polyline { pts, .. } = i {
-                if pts.len() <= 3 && pts.iter().all(|q| q.0 > boxed(a).0 - 60.0) {
-                    assert!(pts.iter().all(|q| !inside(*q, boxed(a)) && !inside(*q, boxed(b))), "a mark is inside a shape: {pts:?}");
-                }
+            if let Item::Polyline { pts, .. } = i
+                && pts.len() <= 3 && pts.iter().all(|q| q.0 > boxed(a).0 - 60.0)
+            {
+                assert!(pts.iter().all(|q| !inside(*q, boxed(a)) && !inside(*q, boxed(b))), "a mark is inside a shape: {pts:?}");
             }
         }
         // A link that is already square is not given a turn it does not need.

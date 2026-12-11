@@ -187,8 +187,8 @@ pub struct Where {
     pub plain_keys: bool,
     /// The cursor's element is inside a grouping — there is a parent to go up to.
     pub in_group: bool,
-    /// The cursor's element came out of a Foundry ontology export, or out of the workbench's
-    /// elements, and has at least one real connection there that is not on this tab yet —
+    /// The cursor's element is something the workbench's Foundry ontology export defines, or
+    /// its elements know, and has at least one real connection there that is not on this tab yet —
     /// `e` (expand) is the only thing that reads this.
     pub can_expand: bool,
 }

@@ -124,6 +124,11 @@ impl Default for Workspace {
 
 /// The file format. Bumped when a saved file would no longer open the way it was saved.
 ///
+/// 3 (amended): a shape may carry `rid` — the RID of the Foundry resource it is. Absent from
+///    the file for a shape that has none, so a file with no imported shape is byte for byte
+///    what it was; an older file opens with none, and its shapes are simply not matched to
+///    an export until they are given one. No bump — an older build reads the file and drops
+///    the field.
 /// 3 (amended): the page's grid is off unless turned on. A file that omitted `grid` (it was on)
 ///    now opens with it off; one that said `grid: false` is unchanged. No bump — nothing else
 ///    about the file moved.
@@ -892,6 +897,14 @@ pub struct Element {
     /// The name shown for many of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plural: Option<String>,
+    /// What this is where it was defined: a Foundry resource's RID. It is the thing's
+    /// identity there, and so the only thing an ontology export is ever matched by — `e`
+    /// finds its connections by it, an import brings it up to date by it, and `:lint` says
+    /// by it that the export no longer defines it. Never guessed from a name: an API name
+    /// can be changed in Foundry and a display name can be anyone's, and a shape matched to
+    /// the wrong type would be rewritten as it. A shape drawn by hand has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rid: Option<String>,
     #[serde(default, skip_serializing_if = "Status::is_default")]
     pub status: Status,
     #[serde(default, skip_serializing_if = "Visibility::is_default")]
@@ -1564,6 +1577,7 @@ impl Document {
             properties: Vec::new(),
             api_name: None,
             plural: None,
+            rid: None,
             status: Status::Active,
             visibility: Visibility::Normal,
             stroke: 1,

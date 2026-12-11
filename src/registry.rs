@@ -13,22 +13,24 @@
 //! (`Via::Reference`) — the registry never turns a reference into a kind of line, because
 //! there is no such line.
 //!
-//! Identity, decided once here: two elements are the same entry if they share an `api_name`
-//! (Foundry-sourced ones do) or, failing that, a display name — always namespaced by
-//! `ShapeKind`, so a `Customer` object type and an unrelated `Customer` entity are never
-//! folded into one ([`Key::of`]). Two diagrams that disagree about one entry's own
-//! properties are resolved silently here — the sighting with the most properties wins, first
-//! seen breaks a tie — since that drift is not the "resolve the conflict" this module means:
-//! only a fresh ontology `:import` disagreeing with what is already known gets the
-//! interactive resolution (`ui::conflictpick`, which reads this module's `Entry` too). A
-//! `:import` naming something the registry has never seen is not a conflict at all —
-//! [`Registry::absorb`] adds it as a real `Entry` on the spot, `seen_in: 0`, so it appears in
-//! the workbench's elements the moment the export is read, with nothing drawn yet.
+//! Identity, decided once here ([`Key::of`]): a shape that carries a RID — one that came out
+//! of a Foundry export — is that resource and nothing else, whatever it has since been
+//! called. Only a shape with none is known by name: its `api_name` or, failing that, its
+//! display name — always namespaced by `ShapeKind`, so a `Customer` object type and an
+//! unrelated `Customer` entity are never folded into one. A RID is never matched to a name:
+//! a hand-drawn `Customer` and the export's `Customer` are two entries until somebody gives
+//! the first the RID. Two diagrams that disagree about one entry's own properties are
+//! resolved silently here — the sighting with the most properties wins, first seen breaks a
+//! tie — since that drift is not the "resolve the conflict" this module means: only a fresh
+//! ontology `:import` that says a resource differently from how it is drawn gets the
+//! interactive resolution ([`Conflict`], `ui::conflictpick`). What an export defines and
+//! nothing draws is not a conflict at all — [`Registry::absorb`] adds it as a real `Entry`,
+//! `seen_in: 0`, so it appears in the workbench's elements with nothing drawn yet.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::foundry_import::{Edge, Via};
+use crate::foundry_import::{Difference, Edge, Index, Via};
 use crate::model::{Document, Element, ElementId, Property, Status};
 use crate::ontology::{ShapeKind, View};
 use crate::persistence;
@@ -36,12 +38,14 @@ use crate::workbench::Node;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Ident {
+    Rid(String),
     Api(String),
     Name(String),
 }
 
 /// An element's identity across every diagram in a workbench — see the module doc for why
-/// this is `api_name`-or-name, namespaced by kind.
+/// this is the RID where there is one and `api_name`-or-name where there is not, namespaced
+/// by kind.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Key {
     pub kind: ShapeKind,
@@ -50,19 +54,22 @@ pub struct Key {
 
 impl Key {
     pub fn of(e: &Element) -> Key {
-        let ident = match e.api_name.as_deref() {
-            Some(a) if !a.is_empty() => Ident::Api(a.to_string()),
+        let ident = match (e.rid.as_deref(), e.api_name.as_deref()) {
+            (Some(r), _) if !r.is_empty() => Ident::Rid(r.to_string()),
+            (_, Some(a)) if !a.is_empty() => Ident::Api(a.to_string()),
             _ => Ident::Name(e.display()),
         };
         Key { kind: e.kind, ident }
     }
 
-    /// A stable string form — what goes into `App.ontology_ids` and into a
-    /// `foundry_import::Edge`'s `from`/`to`, exactly parallel to a raw Foundry id, so every
-    /// consumer of that id (`App::expand_rows`, `add_ontology_connection`, `expandpick`)
-    /// needs no change to work with a registry-sourced element too.
+    /// A stable string form — what a `foundry_import::Edge`'s `from`/`to` hold, and what
+    /// `App` knows a shape on the diagram as. A RID is its own token, bare: that is what
+    /// the export's edges name too, so a line drawn in one diagram and a link the export
+    /// defines meet at the same two ends, and `e` can read both at once. Anything known
+    /// only by name is spelt so that it can never be mistaken for a RID.
     pub fn token(&self) -> String {
         let (form, ident) = match &self.ident {
+            Ident::Rid(r) => return r.clone(),
             Ident::Api(a) => ("api", a.as_str()),
             Ident::Name(n) => ("name", n.as_str()),
         };
@@ -81,6 +88,7 @@ impl Key {
 pub struct Entry {
     pub key: Key,
     pub name: String,
+    pub rid: Option<String>,
     pub api_name: Option<String>,
     pub properties: Vec<Property>,
     pub status: Status,
@@ -135,6 +143,7 @@ impl Registry {
         let id = doc.add(entry.key.kind, entry.name.clone(), 0.0, 0.0);
         if let Some(el) = doc.element_mut(id) {
             el.properties = entry.properties.clone();
+            el.rid = entry.rid.clone();
             el.api_name = entry.api_name.clone();
             el.status = entry.status;
         }
@@ -142,55 +151,89 @@ impl Registry {
     }
 }
 
-/// One object type, interface or action type a fresh `:import` disagrees with the registry
-/// about — same `Key`, different `properties`.
+/// One resource a fresh export says differently from how the workbench draws it: which,
+/// what is different, and where. A resource is one conflict however many diagrams draw it —
+/// the question is whether to take what Foundry now says of it, and the answer is the same
+/// for every shape that is it.
 #[derive(Clone, Debug)]
 pub struct Conflict {
-    pub key: Key,
+    pub rid: String,
+    pub kind: ShapeKind,
+    /// What the export calls it now.
     pub name: String,
-    pub existing: Vec<Property>,
-    pub incoming: Vec<Property>,
+    /// What the first shape found drawn of it lacks — the diff the resolver shows. Another
+    /// diagram may have drifted differently; taking the import's settles them all alike.
+    pub differences: Vec<Difference>,
+    /// How many shapes draw it differently, open or on disk.
+    pub shapes: usize,
+    /// The files that hold such a shape and are not open: what taking the import's rewrites
+    /// on disk. A diagram that is open is brought up to date where it is, as an edit.
+    pub files: Vec<PathBuf>,
+}
+
+/// Note, in `into`, every shape of `doc` that `index` defines and says differently — a
+/// conflict the first time its resource is met, one more shape of it after. `file` is where
+/// the diagram is kept, if it is not open.
+pub fn note_conflicts(index: &Index, doc: &Document, file: Option<&Path>, into: &mut Vec<Conflict>) {
+    for el in &doc.elements {
+        let Some(defined) = el.rid.as_deref().and_then(|rid| index.definition(rid)) else { continue };
+        let differences = defined.differences(el);
+        if differences.is_empty() {
+            continue;
+        }
+        let at = match into.iter().position(|c| c.rid == defined.rid) {
+            Some(at) => at,
+            None => {
+                into.push(Conflict { rid: defined.rid.clone(), kind: defined.kind, name: defined.display_name.clone(), differences, shapes: 0, files: Vec::new() });
+                into.len() - 1
+            }
+        };
+        into[at].shapes += 1;
+        if let Some(file) = file.filter(|f| !into[at].files.iter().any(|known| known == f)) {
+            into[at].files.push(file.to_path_buf());
+        }
+    }
+}
+
+/// Bring every shape of `doc` that is one of `rids` up to date with what `index` says of
+/// it. How many were changed: a shape already as the export has it is left alone, so a
+/// diagram nothing differs in is not touched — and not an undo step, nor a file written.
+pub fn bring_up_to_date(index: &Index, rids: &HashSet<String>, doc: &mut Document) -> usize {
+    let mut changed = 0;
+    for el in &mut doc.elements {
+        let Some(defined) = el.rid.as_ref().filter(|rid| rids.contains(*rid)).and_then(|rid| index.definition(rid)) else { continue };
+        if !defined.differences(el).is_empty() {
+            defined.apply(el);
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// The same, for a diagram file that is not open: read, brought up to date on every layer
+/// of every tab, and written back — only if something in it changed.
+pub fn rewrite(index: &Index, rids: &HashSet<String>, path: &Path) -> Result<usize, String> {
+    let mut ws = persistence::load(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let changed: usize = ws.tabs.iter_mut().flat_map(|t| &mut t.layers).map(|doc| bring_up_to_date(index, rids, doc)).sum();
+    if changed > 0 {
+        persistence::save(&ws, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(changed)
 }
 
 impl Registry {
-    /// Every object type, interface or action type a fresh Foundry import redefines
-    /// differently from what this registry already has under the same `Key` — nothing for a
-    /// `Key` the registry has never seen (that is a new element, not a conflict) or one whose
-    /// properties came back unchanged (a harmless re-import).
-    pub fn conflicts_with(&self, index: &crate::foundry_import::Index) -> Vec<Conflict> {
-        index
-            .defined()
-            .into_iter()
-            .filter_map(|d| {
-                let key = Key { kind: d.kind, ident: Ident::Api(d.api_name) };
-                let existing = self.entries.get(&key)?;
-                (existing.properties != d.properties).then(|| Conflict { key, name: d.display_name, existing: existing.properties.clone(), incoming: d.properties })
-            })
-            .collect()
-    }
-
-    /// `ui::conflictpick`'s "take the incoming one" — replaces this entry's properties with
-    /// the fresh import's, in memory only (see the module doc: nothing already drawn is
-    /// rewritten).
-    pub fn apply_incoming(&mut self, key: &Key, properties: Vec<Property>) {
-        if let Some(e) = self.entries.get_mut(key) {
-            e.properties = properties;
-        }
-    }
-
-    /// A fresh Foundry import's other half of `conflicts_with`: every `Key` it defines that
-    /// this registry has never seen becomes a real `Entry` right away — `seen_in: 0`, since
-    /// nothing is drawn yet, just known — so it shows up in the workbench's elements section
-    /// and is placeable (`Registry::place`) without anyone walking the tree by hand first. A
-    /// `Key` already known but redefined differently is left alone here; it comes back as a
-    /// `Conflict` instead, for `ui::conflictpick` to resolve into `apply_incoming`.
-    pub fn absorb(&mut self, index: &crate::foundry_import::Index) -> Vec<Conflict> {
-        let conflicts = self.conflicts_with(index);
+    /// What a resident export defines and nothing under the workbench draws: each becomes a
+    /// real `Entry` — `seen_in: 0`, since it is known and not drawn — so it shows up in the
+    /// workbench's elements section and is placeable (`Registry::place`) without anyone
+    /// walking the tree by hand first. One that is drawn is left exactly as the diagrams
+    /// have it: whether to take what the export now says of it is a [`Conflict`], asked.
+    pub fn absorb(&mut self, index: &Index) {
         for d in index.defined() {
-            let key = Key { kind: d.kind, ident: Ident::Api(d.api_name.clone()) };
+            let key = Key { kind: d.kind, ident: Ident::Rid(d.rid.clone()) };
             self.entries.entry(key.clone()).or_insert_with(|| Entry {
                 key,
                 name: d.display_name,
+                rid: Some(d.rid),
                 api_name: Some(d.api_name),
                 properties: d.properties,
                 status: d.status,
@@ -198,8 +241,12 @@ impl Registry {
                 seen_paths: Vec::new(),
             });
         }
-        conflicts
     }
+}
+
+/// Every diagram file under a workbench's root, in the panel's order.
+pub fn diagram_files(root: &Path) -> Vec<PathBuf> {
+    diagram_paths(&crate::workbench::scan(root))
 }
 
 /// Every `.json` file under a scanned tree, depth-first — reuses `workbench::scan`'s own walk
@@ -226,7 +273,7 @@ fn plain(via: Via, from: &Key, to: &Key) -> Edge {
 pub fn build(root: &Path) -> Registry {
     let mut entries: HashMap<Key, Entry> = HashMap::new();
     let mut edges = Vec::new();
-    for path in diagram_paths(&crate::workbench::scan(root)) {
+    for path in diagram_files(root) {
         let Ok(ws) = persistence::load(&path) else { continue };
         for tab in ws.tabs {
             // An id is a layer's own, so what an element is known as is kept a layer at a
@@ -241,6 +288,7 @@ pub fn build(root: &Path) -> Registry {
                         Some(existing) => {
                             if e.properties.len() > existing.properties.len() {
                                 existing.name = e.display();
+                                existing.rid = e.rid.clone();
                                 existing.api_name = e.api_name.clone();
                                 existing.properties = e.properties.clone();
                                 existing.status = e.status;
@@ -256,6 +304,7 @@ pub fn build(root: &Path) -> Registry {
                                 Entry {
                                     key,
                                     name: e.display(),
+                                    rid: e.rid.clone(),
                                     api_name: e.api_name.clone(),
                                     properties: e.properties.clone(),
                                     status: e.status,
@@ -353,6 +402,7 @@ mod tests {
     #[test]
     fn an_entry_matches_a_grep_on_its_label_kind_api_name_or_a_property() {
         let e = Entry {
+            rid: None,
             key: Key { kind: ShapeKind::ObjectType, ident: Ident::Api("cust".into()) },
             name: "Customer".into(),
             api_name: Some("cust".into()),
@@ -432,114 +482,144 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    fn foundry_fixture(json: &str) -> crate::foundry_import::Index {
-        let path = std::env::temp_dir().join(format!("shapes-registry-conflict-{}-{}", std::process::id(), json.len()));
-        std::fs::write(&path, json).unwrap();
+    /// An export of two object types, with RIDs that are not their ids — as a real one has.
+    fn export() -> Index {
+        let path = std::env::temp_dir().join(format!("shapes-registry-export-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::write(
+            &path,
+            r#"{
+                "version": 2,
+                "objectTypes": [
+                    {
+                        "rid": "ri.ontology.main.object-type.customer", "id": "customer", "apiName": "Customer",
+                        "displayMetadata": {"displayName": "Customer"},
+                        "status": {"type": "active"}, "typeGroups": [], "interfaces": [],
+                        "primaryKeys": ["p.id"], "titlePropertyId": null,
+                        "properties": [
+                            {"id": "p.id", "apiName": "id", "displayMetadata": {"displayName": "Id", "visibility": "NORMAL"}, "status": {"type": "active"}, "baseType": {"type": "STRING"}},
+                            {"id": "p.name", "apiName": "name", "displayMetadata": {"displayName": "Name", "visibility": "NORMAL"}, "status": {"type": "active"}, "baseType": {"type": "STRING"}}
+                        ],
+                        "datasources": []
+                    },
+                    {
+                        "rid": "ri.ontology.main.object-type.invoice", "id": "invoice", "apiName": "Invoice",
+                        "displayMetadata": {"displayName": "Invoice"},
+                        "status": {"type": "active"}, "typeGroups": [], "interfaces": [],
+                        "primaryKeys": [], "titlePropertyId": null, "properties": [], "datasources": []
+                    }
+                ],
+                "interfaces": [], "relations": [], "actionTypes": [], "sharedProperties": []
+            }"#,
+        )
+        .unwrap();
         let index = crate::foundry_import::import(&path).unwrap();
         std::fs::remove_file(&path).ok();
         index
     }
 
-    #[test]
-    fn a_fresh_import_redefining_a_known_object_type_is_a_conflict_a_new_one_or_an_unchanged_one_is_not() {
-        let key = Key { kind: ShapeKind::ObjectType, ident: Ident::Api("customer".into()) };
-        let mut entries = HashMap::new();
-        entries.insert(key.clone(), Entry { key, name: "Customer".into(), api_name: Some("customer".into()), properties: vec![Property::new("id")], status: Status::Active, seen_in: 1, seen_paths: Vec::new() });
-        let reg = Registry { entries, edges: Vec::new() };
+    const CUSTOMER: &str = "ri.ontology.main.object-type.customer";
 
-        let index = foundry_fixture(
-            r#"{
-                "version": 2,
-                "objectTypes": [
-                    {
-                        "id": "ot.customer", "apiName": "customer",
-                        "displayMetadata": {"displayName": "Customer"},
-                        "status": {"type": "active"}, "typeGroups": [], "interfaces": [],
-                        "primaryKeys": ["p.id"], "titlePropertyId": null,
-                        "properties": [
-                            {"id": "p.id", "apiName": "id", "displayMetadata": {"displayName": "Id", "visibility": "NORMAL"}, "status": {"type": "active"}, "baseType": {"type": "STRING"}},
-                            {"id": "p.name", "apiName": "name", "displayMetadata": {"displayName": "Name", "visibility": "NORMAL"}, "status": {"type": "active"}, "baseType": {"type": "STRING"}}
-                        ],
-                        "datasources": []
-                    },
-                    {
-                        "id": "ot.new", "apiName": "brand_new",
-                        "displayMetadata": {"displayName": "Brand New"},
-                        "status": {"type": "active"}, "typeGroups": [], "interfaces": [],
-                        "primaryKeys": [], "titlePropertyId": null, "properties": [], "datasources": []
-                    }
-                ],
-                "interfaces": [], "relations": [], "actionTypes": [], "sharedProperties": []
-            }"#,
-        );
-
-        let conflicts = reg.conflicts_with(&index);
-        assert_eq!(conflicts.len(), 1, "customer's properties changed; brand_new is new, not a conflict");
-        assert_eq!(conflicts[0].name, "Customer");
-        assert_eq!(conflicts[0].existing.len(), 1);
-        assert_eq!(conflicts[0].incoming.len(), 2);
-
-        // Re-checking against a registry already holding the import's own properties finds
-        // nothing to flag — a harmless re-import, not a conflict.
-        let mut settled = reg;
-        settled.apply_incoming(&conflicts[0].key, conflicts[0].incoming.clone());
-        assert!(settled.conflicts_with(&index).is_empty());
+    /// A customer as an older export had it: the one row, and a description written here.
+    fn stale_customer(doc: &mut Document, rid: Option<&str>) -> ElementId {
+        let id = doc.add(ShapeKind::ObjectType, "Customer", 30.0, 12.0);
+        let el = doc.element_mut(id).unwrap();
+        el.rid = rid.map(str::to_string);
+        el.api_name = Some("Customer".into());
+        el.properties = vec![Property { api_name: Some("id".into()), primary_key: true, description: Some("the CRM's own key".into()), ..Property::new("Id") }];
+        id
     }
 
     #[test]
-    fn absorb_adds_every_new_defined_type_without_touching_a_conflicting_one() {
-        let key = Key { kind: ShapeKind::ObjectType, ident: Ident::Api("customer".into()) };
-        let mut entries = HashMap::new();
-        entries.insert(key.clone(), Entry { key: key.clone(), name: "Customer".into(), api_name: Some("customer".into()), properties: vec![Property::new("id")], status: Status::Active, seen_in: 1, seen_paths: Vec::new() });
-        let mut reg = Registry { entries, edges: Vec::new() };
+    fn a_shape_is_matched_to_an_export_by_its_rid_and_by_nothing_else() {
+        let index = export();
+        let mut doc = Document::on(View::Ontology);
+        stale_customer(&mut doc, Some(CUSTOMER));
+        // The same name, the same API name, the same kind — and no RID: drawn by hand, and
+        // nobody's to say it is the export's Customer.
+        stale_customer(&mut doc, None);
+        let mut conflicts = Vec::new();
+        note_conflicts(&index, &doc, None, &mut conflicts);
+        assert_eq!(conflicts.len(), 1, "only the shape that carries the RID is the export's");
+        assert_eq!((conflicts[0].rid.as_str(), conflicts[0].shapes), (CUSTOMER, 1));
+        assert_eq!(conflicts[0].differences, [Difference { mark: '+', text: "Name: string".into() }], "the row the export has gained, and nothing else");
 
-        let index = foundry_fixture(
-            r#"{
-                "version": 2,
-                "objectTypes": [
-                    {
-                        "id": "ot.customer", "apiName": "customer",
-                        "displayMetadata": {"displayName": "Customer"},
-                        "status": {"type": "active"}, "typeGroups": [], "interfaces": [],
-                        "primaryKeys": ["p.id"], "titlePropertyId": null,
-                        "properties": [
-                            {"id": "p.id", "apiName": "id", "displayMetadata": {"displayName": "Id", "visibility": "NORMAL"}, "status": {"type": "active"}, "baseType": {"type": "STRING"}},
-                            {"id": "p.name", "apiName": "name", "displayMetadata": {"displayName": "Name", "visibility": "NORMAL"}, "status": {"type": "active"}, "baseType": {"type": "STRING"}}
-                        ],
-                        "datasources": []
-                    },
-                    {
-                        "id": "ot.brandnewabsorbed", "apiName": "brand_new_absorbed_type",
-                        "displayMetadata": {"displayName": "Brand New Absorbed Type"},
-                        "status": {"type": "active"}, "typeGroups": [], "interfaces": [],
-                        "primaryKeys": [], "titlePropertyId": null, "properties": [], "datasources": []
-                    }
-                ],
-                "interfaces": [], "relations": [], "actionTypes": [], "sharedProperties": []
-            }"#,
-        );
-
-        let conflicts = reg.absorb(&index);
-        assert_eq!(conflicts.len(), 1, "customer's properties changed — a conflict, resolved separately");
-        assert_eq!(conflicts[0].name, "Customer");
-
-        let existing = reg.entries.get(&key).unwrap();
-        assert_eq!(existing.properties.len(), 1, "absorb never overwrites a conflicting entry itself — only apply_incoming does");
-
-        let new_key = Key { kind: ShapeKind::ObjectType, ident: Ident::Api("brand_new_absorbed_type".into()) };
-        let added = reg.entries.get(&new_key).expect("this key had no conflict, so it is a real entry now");
-        assert_eq!(added.name, "Brand New Absorbed Type");
-        assert_eq!(added.seen_in, 0, "known, but nothing has drawn it yet");
-        assert!(added.seen_paths.is_empty());
+        // A second diagram drawing it is the same conflict, one shape more — and its file is
+        // noted once, however many shapes of it the file holds.
+        let file = Path::new("billing.json");
+        note_conflicts(&index, &doc, Some(file), &mut conflicts);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!((conflicts[0].shapes, conflicts[0].files.as_slice()), (2, [file.to_path_buf()].as_slice()));
     }
 
     #[test]
-    fn apply_incoming_updates_the_entry_in_place() {
-        let key = Key { kind: ShapeKind::ObjectType, ident: Ident::Api("customer".into()) };
-        let mut entries = HashMap::new();
-        entries.insert(key.clone(), Entry { key: key.clone(), name: "Customer".into(), api_name: Some("customer".into()), properties: vec![Property::new("id")], status: Status::Active, seen_in: 1, seen_paths: Vec::new() });
-        let mut reg = Registry { entries, edges: Vec::new() };
-        reg.apply_incoming(&key, vec![Property::new("id"), Property::new("name")]);
-        assert_eq!(reg.entries.get(&key).unwrap().properties.len(), 1 + 1);
+    fn taking_the_imports_brings_a_shape_up_to_date_and_keeps_what_the_export_never_says() {
+        let index = export();
+        let mut doc = Document::on(View::Ontology);
+        let mine = stale_customer(&mut doc, Some(CUSTOMER));
+        let by_hand = stale_customer(&mut doc, None);
+        let rids: HashSet<String> = [CUSTOMER.to_string()].into();
+        assert_eq!(bring_up_to_date(&index, &rids, &mut doc), 1);
+        let el = doc.element(mine).unwrap();
+        assert_eq!(el.properties.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Id", "Name"]);
+        assert_eq!(el.properties[0].description.as_deref(), Some("the CRM's own key"), "what was written here stays on the row it was written on");
+        assert_eq!((el.x, el.y), (30.0, 12.0), "and where it is drawn is not the export's to say");
+        assert_eq!(doc.element(by_hand).unwrap().properties.len(), 1, "the one drawn by hand is left alone");
+        // Up to date now: nothing to note, and nothing a second pass would change.
+        let mut conflicts = Vec::new();
+        note_conflicts(&index, &doc, None, &mut conflicts);
+        assert!(conflicts.is_empty());
+        assert_eq!(bring_up_to_date(&index, &rids, &mut doc), 0);
+    }
+
+    #[test]
+    fn a_file_that_is_not_open_is_rewritten_only_if_something_in_it_changed() {
+        let root = tmp("rewrite");
+        let (stale, other) = (root.join("crm.json"), root.join("other.json"));
+        write_doc(&stale, |d| {
+            stale_customer(d, Some(CUSTOMER));
+        });
+        write_doc(&other, |d| {
+            d.add(ShapeKind::ObjectType, "Unrelated", 0.0, 0.0);
+        });
+        let untouched = std::fs::read(&other).unwrap();
+        let index = export();
+        let rids: HashSet<String> = [CUSTOMER.to_string()].into();
+        assert_eq!(rewrite(&index, &rids, &stale), Ok(1));
+        assert_eq!(rewrite(&index, &rids, &other), Ok(0));
+        assert_eq!(std::fs::read(&other).unwrap(), untouched, "a file with nothing to change is not written");
+        let ws = persistence::load(&stale).unwrap();
+        let drawn = ws.tabs[0].layers.iter().flat_map(|d| &d.elements).find(|e| e.rid.as_deref() == Some(CUSTOMER)).expect("the RID is saved with the shape");
+        assert_eq!(drawn.properties.len(), 2);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn absorb_adds_what_nothing_draws_and_leaves_what_is_drawn_as_it_is_drawn() {
+        let root = tmp("absorb");
+        write_doc(&root.join("crm.json"), |d| {
+            stale_customer(d, Some(CUSTOMER));
+        });
+        let mut reg = build(&root);
+        reg.absorb(&export());
+        let drawn = reg.by_token(CUSTOMER).expect("a RID is its own token, bare — what the export's edges name too");
+        assert_eq!((drawn.properties.len(), drawn.seen_in), (1, 1), "as the diagram has it: whether to take the export's is asked, not assumed");
+        let new = reg.by_token("ri.ontology.main.object-type.invoice").expect("defined by the export and drawn nowhere");
+        assert_eq!((new.name.as_str(), new.seen_in), ("Invoice", 0), "known, but nothing has drawn it yet");
+        assert!(new.seen_paths.is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_rid_is_the_identity_whatever_the_shape_has_since_been_called() {
+        let mut doc = Document::on(View::Ontology);
+        let a = stale_customer(&mut doc, Some(CUSTOMER));
+        let b = stale_customer(&mut doc, Some(CUSTOMER));
+        let by_hand = stale_customer(&mut doc, None);
+        doc.element_mut(b).unwrap().label = "Client".into();
+        doc.element_mut(b).unwrap().api_name = Some("Client".into());
+        let key = |id| Key::of(doc.element(id).unwrap());
+        assert_eq!(key(a), key(b), "renamed in one diagram, it is still the one resource");
+        assert_ne!(key(a), key(by_hand), "and a name is never matched to a RID");
+        assert!(key(by_hand).token().starts_with("registry:"), "so that it can never be mistaken for one");
     }
 }
