@@ -1067,7 +1067,11 @@ mod tests {
         use crate::ontology::View;
         let o = Options { style: crate::export::Style::Clean, appearance: Appearance::Light, grid: false, ..Options::default() };
         let mut d = Document::on(View::Infrastructure);
-        let id = d.add(ShapeKind::Storage, "asset store", 4.0, 4.0);
+        // A short name, so that it fits inside the storage in whatever face this machine
+        // measures with. "asset store" fitted in Helvetica and was four pixels too wide in
+        // DejaVu Sans — the face on Linux — and wider still with no face found, so the test
+        // failed there on the name's width, which is not what it is about.
+        let id = d.add(ShapeKind::Storage, "assets", 4.0, 4.0);
         let p = picture(&d, &o);
         let e = d.element(id).unwrap();
         let (ox, oy, ..) = crate::export::frame_of(&d, o.border);
@@ -1080,8 +1084,8 @@ mod tests {
             .map(|run| run.into_iter().map(|q| ((q.0 - ox) * CELL_W, (q.1 - oy) * CELL_H)).collect())
             .collect();
         let outline = boundary(&pieces, 0.75).expect("a storage's outline closes");
-        let (x, y, size) = p.items.iter().find_map(|i| match i { Item::Text { text, x, y, size, .. } if text == "asset store" => Some((*x, *y, *size)), _ => None }).unwrap();
-        let (w, top, bottom) = (measure("asset store", size), y + size * 0.15, y + size * 1.1);
+        let (x, y, size) = p.items.iter().find_map(|i| match i { Item::Text { text, x, y, size, .. } if text == "assets" => Some((*x, *y, *size)), _ => None }).unwrap();
+        let (w, top, bottom) = (measure("assets", size), y + size * 0.15, y + size * 1.1);
         for q in [(x, top), (x + w, top), (x, bottom), (x + w, bottom)] {
             assert!(inside_polygon(q, &outline), "the name's corner at {q:?} is outside the storage");
         }

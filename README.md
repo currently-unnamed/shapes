@@ -27,6 +27,7 @@ cargo install --path .                       # puts `shapes` on your PATH
 Two headless modes print and exit:
 
 ```sh
+shapes --version              # the version
 shapes --check diagram.json   # lint a file, every layer: relations and references the rules refuse, elements off their layer
 shapes --ontology             # the whole ontology as JSON — layers, kinds, relations, references, rules, idioms
 shapes --render d.json out.png [--tab N] [--layer <name>] [--px 20] [--font <path>]   # one layer of one tab as a PNG

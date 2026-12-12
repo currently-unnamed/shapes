@@ -42,6 +42,7 @@ shapes — architecture diagrams in five layers, in the terminal
   shapes [file.json]        open the app (empty, or on a file)
   shapes <folder>           open that folder as a workbench, its panel up
   shapes --light | --dark   the palette for this run; :theme sets and keeps one
+  shapes --version          the version, and exit
   shapes --check <file>     lint a file and exit
   shapes --mock <file> [order]
                             write a mock architecture — a shop's order-to-cash on all five layers, or
@@ -61,6 +62,12 @@ fn main() -> io::Result<()> {
     match args.first().map(String::as_str) {
         Some("--help" | "-h") => {
             print!("{USAGE}");
+            return Ok(());
+        }
+        // The version is the crate's, read at build time: the one a release's tag names
+        // and the formula installs, so there is no second number to keep in step.
+        Some("--version" | "-V") => {
+            println!("shapes {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         Some("--ontology") => {

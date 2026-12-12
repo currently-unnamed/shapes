@@ -1268,7 +1268,8 @@ fn build_pages() -> Vec<Page> {
              it and :lint goes to it.\n\
              \n\
              >  shapes --check <file>    lint a file and exit\n\
-             >  shapes --ontology        the whole ontology, as JSON\n"
+             >  shapes --ontology        the whole ontology, as JSON\n\
+             >  shapes --version         the version\n"
                 .to_string(),
         ),
         page(
