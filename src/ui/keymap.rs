@@ -1041,7 +1041,7 @@ pub static COMMANDS: &[Cmd] = &[
     Cmd {
         keys: "^t",
         short: "",
-        what: |_| "a new tab — asks whether it is architecture, a frame or freeform, then its name",
+        what: |_| "a new tab — asks its name and whether it is architecture, a frame or freeform",
         section: Section::Tab,
         on: &[Stroke::ctrl('t')],
         prefix: None,

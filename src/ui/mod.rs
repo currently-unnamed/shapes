@@ -4015,32 +4015,35 @@ impl App {
         }
     }
 
-    /// `:newdiagram <name>`, and the `+` after the tabs: an empty diagram written as
-    /// `<name>.json` and opened as a tab beside what is open — nothing is replaced, so
+    /// `:newdiagram <name>`, the `+` after the tabs, and `n` or `F` in the workbench's
+    /// panel (which name the folder, `into`): an empty diagram written as `<name>.json`
+    /// and opened as a tab beside what is open — nothing is replaced, so
     /// nothing is asked about unsaved work. A name already taken is refused rather than
-    /// written over: the file there is someone's diagram.
-    fn new_diagram_file(&mut self, name: &str) {
+    /// written over: the file there is someone's diagram. The refusal is handed back, not
+    /// said, because the two callers say it in different places: the command on the status
+    /// line, the dialog on itself, where the name can be typed again.
+    fn new_diagram_file(&mut self, name: &str, view: View, into: Option<PathBuf>) -> Result<(), String> {
         if name.is_empty() {
-            return self.say("usage: :newdiagram <name> — names the file and the tab", Tone::Bad);
+            return Err("usage: :newdiagram <name> — names the file and the tab".into());
         }
-        let dir = match self.new_diagram_dir() {
-            Ok(dir) => dir,
-            Err(e) => return self.say(e, Tone::Bad),
+        let dir = match into {
+            Some(dir) => dir,
+            None => self.new_diagram_dir()?,
         };
         let name = name.strip_suffix(".json").unwrap_or(name);
         let taken = dir.join(format!("{}.json", crate::workbench::sanitize(name)));
         if taken.exists() {
-            return self.say(format!("{} is already there — :open it, or give the new one another name", taken.display()), Tone::Bad);
+            return Err(format!("{} is already there — :open it, or give the new one another name", taken.display()));
         }
-        match crate::workbench::new_diagram(&dir, name, View::default()) {
-            Ok(path) => {
-                if self.workbench_root.is_some() {
-                    self.rescan_workbench();
-                }
-                self.workbench_open_diagram(path);
-            }
-            Err(e) => self.say(format!("{}: {e}", taken.display()), Tone::Bad),
+        let path = crate::workbench::new_diagram(&dir, name, view).map_err(|e| format!("{}: {e}", taken.display()))?;
+        if self.workbench_root.is_some() {
+            self.rescan_workbench();
         }
+        // Opened at once and in front, the panel out of the way if it was only raised to
+        // fetch something: not left for a second enter on its row.
+        self.leave_workbench();
+        self.workbench_open_diagram(path);
+        Ok(())
     }
 
     /// The registry, compiled from what is on disk under the workbench's root. What a
@@ -4125,30 +4128,20 @@ impl App {
         self.say(format!("{name} deleted"), Tone::Note);
     }
 
-    /// `n`, `N` or `r`, typed and entered: make a diagram or a folder in `dir`, or rename
-    /// `selected` — whichever `what` says.
+    /// `N` or `r`, typed and entered: make a folder in `dir`, or rename `selected` —
+    /// whichever `what` says.
     fn workbench_commit_name(&mut self, what: workbench::Typing, text: String, dir: Option<PathBuf>, selected: Option<crate::workbench::Entry>) {
         let made = match (what, dir, selected) {
-            (workbench::Typing::NewDiagram, Some(d), _) => crate::workbench::new_diagram(&d, &text, View::default()),
-            (workbench::Typing::NewFrame, Some(d), _) => crate::workbench::new_diagram(&d, &text, View::Frame),
             (workbench::Typing::NewFolder, Some(d), _) => crate::workbench::new_folder(&d, &text),
             (workbench::Typing::Rename, _, Some(entry)) => crate::workbench::rename(&entry, &text),
             (workbench::Typing::Rename, ..) => return self.say("nothing selected", Tone::Bad),
             _ => return self.say("no folder to add it to", Tone::Bad),
         };
-        let path = match made {
-            Ok(path) => path,
-            Err(e) => return self.say(e.to_string(), Tone::Bad),
-        };
+        if let Err(e) = made {
+            return self.say(e.to_string(), Tone::Bad);
+        }
         self.rescan_workbench();
         match what {
-            // A new diagram is opened at once, not left for a second enter on its row:
-            // making one from here and having it in front, ready to draw on, is the point
-            // of making it from here.
-            workbench::Typing::NewDiagram | workbench::Typing::NewFrame => {
-                self.leave_workbench();
-                self.workbench_open_diagram(path);
-            }
             workbench::Typing::NewFolder => self.say(format!("{text} added"), Tone::Good),
             workbench::Typing::Rename => self.say(format!("renamed to {text}"), Tone::Good),
         }
@@ -4414,8 +4407,13 @@ impl App {
                 Some(entry) => self.workbench_promote(entry),
                 None => self.say("nothing here to promote — stand on a diagram or a folder", Tone::Bad),
             },
-            KeyCode::Char('n') => st.editing = Some((workbench::Typing::NewDiagram, String::new())),
-            KeyCode::Char('F') => st.editing = Some((workbench::Typing::NewFrame, String::new())),
+            // A new diagram is asked for on the new tab's own dialog — its name and its
+            // kind — with the folder the cursor is in to put the file in. `F` is the same
+            // with the frame selected.
+            KeyCode::Char(c @ ('n' | 'F')) => match dir {
+                Some(dir) => self.tabpick = Some(tabpick::State::making(tabpick::Makes::FileIn(dir), if c == 'F' { View::Frame } else { View::default() })),
+                None => self.say("no folder to add it to", Tone::Bad),
+            },
             KeyCode::Char('N') => st.editing = Some((workbench::Typing::NewFolder, String::new())),
             KeyCode::Char('r') => match on_disk {
                 Some(entry) => {
@@ -5512,16 +5510,13 @@ impl App {
             }
             return;
         }
-        // The new-tab question has the mouse while it is up: a click on a tile makes that
-        // kind of tab — enter on it, by enter's own path — and a click off the panel backs
-        // out, as esc does.
+        // The new-tab question has the mouse while it is up: a click on a tile selects that
+        // kind — the tab is made by enter, which is where the name is asked for — and a
+        // click off the panel backs out, as esc does.
         if let Some(p) = &mut self.tabpick {
             if let MouseEventKind::Down(MouseButton::Left) = m.kind {
                 match p.hovered(m.column, m.row) {
-                    Some((_, i)) => {
-                        p.sel = i;
-                        self.tabpick_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-                    }
+                    Some((_, i)) => p.sel = i,
                     None if !p.contains(m.column, m.row) => self.tabpick_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
                     None => {}
                 }
@@ -5853,12 +5848,10 @@ impl App {
             }
             return;
         }
-        // A click on the `+` after the tabs opens the command line on `:newdiagram`, ready
-        // for the name: the command is what makes the file, and esc is still a way out.
+        // A click on the `+` after the tabs asks what `^t` asks, on the same dialog — a
+        // name and a kind — and makes a diagram in a file of its own.
         if left && self.new_at.get().is_some_and(|r| m.row == r.y && m.column >= r.x && m.column < r.right()) {
-            let mut line = cmdline::State::new(':');
-            line.buf = "newdiagram ".into();
-            self.cmdline = Some(line);
+            self.tabpick = Some(tabpick::State::making(tabpick::Makes::File, View::default()));
             return;
         }
         match m.kind {
@@ -7506,29 +7499,53 @@ impl App {
     }
 
     fn tabpick_key(&mut self, k: KeyEvent) {
-        if k.code == KeyCode::Char(':') {
+        let Some(p) = &mut self.tabpick else { return };
+        // `:` still reaches the command line from here, as it does from every dialog — but
+        // only before a name is begun: after that it is a character of the name.
+        if k.code == KeyCode::Char(':') && p.name.is_empty() {
             self.tabpick = None;
             self.cmdline = Some(cmdline::State::new(':'));
             return;
         }
-        let Some(p) = &mut self.tabpick else { return };
+        p.error = None;
         match k.code {
             KeyCode::Esc => self.tabpick = None,
-            KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => p.move_by(1),
-            KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => p.move_by(-1),
+            // The letters are the name's, so the kind is the arrows' and tab's.
+            KeyCode::Down | KeyCode::Tab => p.move_by(1),
+            KeyCode::Up | KeyCode::BackTab => p.move_by(-1),
             KeyCode::Enter => {
+                // The name is required here: nothing is made, and so nothing is left
+                // called "diagram N", until it is typed.
+                let Some(name) = p.named().map(str::to_string) else {
+                    p.error = Some("type a name".into());
+                    return;
+                };
                 let view = p.picked();
+                let into = match &p.makes {
+                    tabpick::Makes::Tab => None,
+                    tabpick::Makes::File => Some(None),
+                    tabpick::Makes::FileIn(dir) => Some(Some(dir.clone())),
+                };
+                if let Some(into) = into {
+                    // A name the folder already has is said on the dialog, which stays
+                    // up for another.
+                    match self.new_diagram_file(&name, view, into) {
+                        Ok(()) => self.tabpick = None,
+                        Err(why) => {
+                            if let Some(p) = &mut self.tabpick {
+                                p.error = Some(why);
+                            }
+                        }
+                    }
+                    return;
+                }
                 self.tabpick = None;
                 self.new_tab(view);
-                // The name is the next thing anyone wants to type, so the line opens ready
-                // for it — enter names it, esc keeps "diagram N".
-                let mut cl = cmdline::State::new(':');
-                for c in "tabrename ".chars() {
-                    cl.push(c);
-                }
-                self.cmdline = Some(cl);
-                self.say(format!("new {} tab — type its name", view.badge()), Tone::Note);
+                self.tabs[self.tab].name = name;
+                self.say(format!("new {} tab: {}", view.badge(), self.tab_name()), Tone::Good);
             }
+            KeyCode::Backspace => p.retype(None),
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => p.retype(Some(c)),
             _ => {}
         }
     }
@@ -7755,7 +7772,11 @@ impl App {
                     self.new_document();
                 }
             }
-            excmd::Op::NewDiagram => self.new_diagram_file(arg.trim()),
+            excmd::Op::NewDiagram => {
+                if let Err(why) = self.new_diagram_file(arg.trim(), View::default(), None) {
+                    self.say(why, Tone::Bad);
+                }
+            }
             excmd::Op::Open => {
                 if arg.is_empty() {
                     self.say("usage: :open <path>", Tone::Bad);
@@ -11401,19 +11422,40 @@ mod tests {
         let at = a.new_at.get().expect("the header drew a +");
         assert_eq!(at.x, a.tabs_at.borrow().last().unwrap().right(), "straight after the last tab");
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 1, at.y);
-        assert_eq!(a.cmdline.as_ref().map(|c| c.buf.as_str()), Some("newdiagram "), "the line is open for the name, and esc is still a way out");
+        assert!(a.cmdline.is_none() && a.tabpick.as_ref().is_some_and(|p| p.makes == tabpick::Makes::File), "the new tab's own dialog, asking for a file");
+        assert!(drawn(&mut a).contains("new diagram file"));
+        // No name, no file: enter says what to type, and esc is still a way out.
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.tabpick.as_ref().and_then(|p| p.error.as_deref()), Some("type a name"));
+        assert_eq!(a.tabs.len(), 1);
         press(&mut a, "Orders");
         key(&mut a, KeyCode::Enter);
         let file = wb.root.canonicalize().unwrap().join("Orders.json");
         assert!(file.is_file(), "the file is made in the workbench's folder");
+        assert!(a.tabpick.is_none());
         assert_eq!(a.tabs.len(), 2, "beside what was open, which is still there");
         assert_eq!((a.tabs[a.tab].name.as_str(), a.tabs[a.tab].source.as_deref()), ("Orders", Some(file.as_path())));
         assert!(a.doc.elements.is_empty());
         a.switch_tab(0);
         assert_eq!(a.doc.elements.len(), 2, "what was drawn before was not replaced");
+        // The kind selected is the kind of diagram the file holds.
+        drawn(&mut a);
+        let at = a.new_at.get().unwrap();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 1, at.y);
+        key(&mut a, KeyCode::Down);
+        // A name the folder already has is refused on the dialog, which stays for another.
+        press(&mut a, "Orders");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.tabpick.as_ref().and_then(|p| p.error.as_deref()).is_some_and(|m| m.contains("already there")));
+        assert_eq!(a.tabs.len(), 2);
+        press(&mut a, "2");
+        key(&mut a, KeyCode::Enter);
+        assert!(wb.root.join("Orders2.json").is_file() && a.tabpick.is_none(), "{:?}", a.status);
+        assert_eq!((a.tabs.len(), a.doc.metadata.view, a.tab_name()), (3, View::Frame, "Orders2"));
+        a.switch_tab(0);
         // The same name again is someone's diagram, and is not written over.
         a.run_excmd("newdiagram Orders".into());
-        assert_eq!(a.tabs.len(), 2);
+        assert_eq!(a.tabs.len(), 3);
         assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("already there")), "{:?}", a.status);
         a.run_excmd("newdiagram".into());
         assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("usage")), "{:?}", a.status);
@@ -11434,7 +11476,7 @@ mod tests {
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 1, at.y);
         assert!(a.workbench.is_none(), "and W again");
         // While a name is being typed in the panel, W is a letter and the click is nothing.
-        press(&mut a, "Wn");
+        press(&mut a, "WN");
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 1, at.y);
         assert!(a.workbench.as_ref().is_some_and(|st| st.editing.is_some()));
     }
@@ -12059,7 +12101,9 @@ mod tests {
         persistence::save(&model, &wb.root.join("model.json")).unwrap();
         a.rescan_workbench();
         press(&mut a, "W");
+        // F raises the new tab's dialog with the frame selected.
         press(&mut a, "F");
+        assert_eq!(a.tabpick.as_ref().map(|p| p.picked()), Some(View::Frame));
         press(&mut a, "overview");
         key(&mut a, KeyCode::Enter);
         assert!(wb.root.join("overview.json").is_file(), "F in the panel makes a frame's file");
@@ -12127,7 +12171,7 @@ mod tests {
     }
 
     #[test]
-    fn a_click_on_a_tile_of_the_new_tab_question_makes_that_kind_of_tab_and_a_click_off_it_backs_out() {
+    fn a_click_on_a_tile_of_the_new_tab_question_selects_that_kind_and_a_click_off_it_backs_out() {
         let mut a = app();
         a.on_key(Stroke::ctrl('t').event());
         let out = drawn(&mut a);
@@ -12139,15 +12183,17 @@ mod tests {
         // Off the panel: gone, and no tab made.
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 0, 29);
         assert!(a.tabpick.is_none() && a.tabs.len() == 1);
-        // On the frame's tile — its picture, as much as its words: a frame, the line open
-        // for its name, as enter on that row leaves it.
+        // On the frame's tile — its picture, as much as its words: the frame is selected,
+        // and nothing is made until enter, with a name.
         a.on_key(Stroke::ctrl('t').event());
         drawn(&mut a);
         let (frame, _) = tiles[1];
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), frame.x + 3, frame.y + 2);
-        assert!(a.tabpick.is_none(), "{:?}", a.status);
-        assert_eq!((a.tabs.len(), a.doc.metadata.view), (2, View::Frame));
-        assert_eq!(a.cmdline.as_ref().map(|c| c.buf.as_str()), Some("tabrename "));
+        assert_eq!((a.tabpick.as_ref().map(|p| p.sel), a.tabs.len()), (Some(1), 1), "{:?}", a.status);
+        press(&mut a, "Checkout");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.tabpick.is_none() && a.cmdline.is_none(), "{:?}", a.status);
+        assert_eq!((a.tabs.len(), a.doc.metadata.view, a.tab_name()), (2, View::Frame, "Checkout"));
     }
 
     /// `cargo test eyeball_the_new_tab_question -- --ignored --nocapture`: the tiles, as text.
@@ -13696,21 +13742,37 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_t_asks_the_kind_makes_the_tab_and_opens_the_line_to_name_it() {
+    fn ctrl_t_asks_the_kind_and_the_name_and_makes_no_tab_without_a_name() {
         let mut a = app();
         two(&mut a);
         a.on_key(Stroke::ctrl('t').event());
         assert!(a.tabpick.is_some(), "asked which kind");
-        press(&mut a, "jj");
+        key(&mut a, KeyCode::Down);
+        key(&mut a, KeyCode::Down);
+        // Enter with no name, or with spaces for one, makes nothing and says what to type.
+        for blank in ["", "  "] {
+            press(&mut a, blank);
+            key(&mut a, KeyCode::Enter);
+            assert_eq!(a.tabs.len(), 1, "no tab without a name");
+            assert_eq!(a.tabpick.as_ref().and_then(|p| p.error.as_deref()), Some("type a name"));
+            assert!(drawn(&mut a).contains("type a name"));
+        }
+        // The letters are the name's — j and k among them — and the kind stays chosen.
+        key(&mut a, KeyCode::Backspace);
+        key(&mut a, KeyCode::Backspace);
+        press(&mut a, "jk:Payments");
+        assert_eq!(a.tabpick.as_ref().map(|p| (p.sel, p.name.as_str(), p.error.as_deref())), Some((2, "jk:Payments", None)));
+        for _ in 0.."jk:Payments".len() {
+            key(&mut a, KeyCode::Backspace);
+        }
+        press(&mut a, "Payments");
         key(&mut a, KeyCode::Enter);
+        assert!(a.tabpick.is_none() && a.cmdline.is_none(), "made, and no line left to fill in");
         assert_eq!(a.tabs.len(), 2);
         assert_eq!(a.tab, 1);
         assert_eq!(a.doc.metadata.view, View::Freeform, "the third row is the whiteboard");
         assert_eq!(a.layers().0, [View::Freeform], "which has no layers");
         assert!(a.doc.elements.is_empty(), "a fresh diagram");
-        assert_eq!(a.cmdline.as_ref().map(|c| c.buf.as_str()), Some("tabrename "));
-        press(&mut a, "Payments");
-        key(&mut a, KeyCode::Enter);
         assert_eq!(a.tab_name(), "Payments");
         // The first tab kept its diagram, cursor and undo.
         press(&mut a, "gT");
@@ -14713,8 +14775,14 @@ mod tests {
 
         // A new diagram, named as typed — opened at once, in front, the panel closed: not
         // left for a second enter on its row.
-        press(&mut a, "nCheckout Flow");
+        // It is asked for on the new tab's dialog, and nothing is made without a name.
+        press(&mut a, "n");
+        assert!(a.tabpick.as_ref().is_some_and(|p| matches!(p.makes, tabpick::Makes::FileIn(_))) && a.workbench.as_ref().unwrap().editing.is_none());
         key(&mut a, KeyCode::Enter);
+        assert_eq!(a.tabpick.as_ref().and_then(|p| p.error.as_deref()), Some("type a name"));
+        press(&mut a, "Checkout Flow");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.tabpick.is_none(), "{:?}", a.status);
         assert!(wb.root.join("Checkout Flow.json").exists());
         assert_eq!(a.tabs.len(), 1, "the blank starting tab is replaced, not added to");
         assert_eq!(a.tab_name(), "Checkout Flow");
@@ -14984,7 +15052,7 @@ mod tests {
         press(&mut a, "P");
         assert!(!a.workbench.as_ref().unwrap().pinned);
         // A name half typed is not walked away from by a click.
-        press(&mut a, "n");
+        press(&mut a, "N");
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 100, 20);
         assert!(a.workbench.as_ref().is_some_and(|st| st.editing.is_some()));
     }

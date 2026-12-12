@@ -165,7 +165,7 @@ In the app the diagram on screen lives in `App`'s own fields and every other one
 
 **Older files.** A version-3 tab held one diagram; a version-2 file was one bare diagram. Both still open. But a diagram from before the five layers was drawn in a vocabulary that no longer exists, whose lines crossed what are now layers, and there is no honest translation of that: a component realizing a service is not a request. So `legacy` rewrites the file's JSON before it is read, keeping the *picture* — each old kind becomes the plain shape it was drawn as, each old relation a plain link wearing its old notation — and the tab opens as a freeform sketch to model from, with the status line saying how many were converted. A tab that was only an ontology opens on the ontology layer, unchanged. The old names appear in that one file, as strings, and nowhere else.
 
-`^t` asks the kind with a two-row picker, makes the tab, and then opens the `:` line with `tabrename ` already typed — the name is the next thing anyone wants to type, so the line is ready for it. Closing a tab asks when its diagram is not on disk; the last tab cannot be closed, because a workspace with no diagram is not a workspace.
+`^t` asks the name and the kind in one dialog — a field over three tiles — and makes the tab on enter, which is refused until a name is typed: the name used to be asked afterwards on a `:tabrename` line, and esc there left a "diagram N" nobody chose. Closing a tab asks when its diagram is not on disk; the last tab cannot be closed, because a workspace with no diagram is not a workspace.
 
 ## Links: the plain line, and the three nodes
 

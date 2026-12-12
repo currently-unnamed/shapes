@@ -514,7 +514,7 @@ fn build_pages() -> Vec<Page> {
              >                 words beside it (→ or the pointer opens one, ←\n\
              >                 closes it). It opens with the workbench up, too; on the\n\
              >                 header's workbench button, show or hide it, as W; on the +\n\
-             >                 after the tabs, :newdiagram, open for the name; on the\n\
+             >                 after the tabs, the new diagram file's name and kind; on the\n\
              >                 empty canvas, take the cursor off everything — every shape\n\
              >                 is its own colour again, and the next key brings it back\n\
              >  hover          a shape under the pointer wears an arrow off each side\n\
@@ -948,8 +948,8 @@ fn build_pages() -> Vec<Page> {
              work.\n\
              \n\
              The + after the last tab is a new diagram in a file of its own: a click\n\
-             opens the command line on :newdiagram, and the name typed is the file's\n\
-             and the tab's. The file goes in the workbench's folder — or, with no\n\
+             opens the dialog ^t opens — type a name, select a kind, press enter — and\n\
+             the name typed is the file's and the tab's. The file goes in the workbench's folder — or, with no\n\
              workbench, the folder the app was started in — and opens beside what is\n\
              open. A name already taken is refused, not written over.\n\
              \n\
@@ -983,8 +983,8 @@ fn build_pages() -> Vec<Page> {
              |references|. The count beside ⚠ in the header is the whole tab's, and :lint\n\
              turns to whichever layer has something the rules refuse.\n\
              \n\
-             >  ^t                   a new tab — select its kind (j/k and enter, or a click on\n\
-             >                       one), then type its name on the line that opens\n\
+             >  ^t                   a new tab — type its name, select its kind (↑/↓, or a\n\
+             >                       click on one), then press enter. The name is required.\n\
              >  :tabnew <kind> [name] the same, in one line\n\
              >  :newdiagram <name>    a new diagram file, opened as a tab (:nd, or the +)\n\
              >  :tabrename <name>     rename this tab\n\
@@ -1348,8 +1348,9 @@ fn build_pages() -> Vec<Page> {
              out of that file with it, not only the one you are looking at. :w <path>\n\
              is still the whole session, to the path given.\n\
              \n\
-             n makes a new diagram and puts you in it the same way — the panel closed,\n\
-             the tab in front, ready to draw on.\n\
+             n makes a new diagram: it opens the dialog ^t opens — type a name, select a\n\
+             kind, press enter. The diagram opens the same way — the panel closed, the\n\
+             tab in front.\n\
              \n\
              >  j / k          move the selection (it comes round at either end)\n\
              >                 — the list moves only when the selection walks off an\n\
@@ -1361,9 +1362,10 @@ fn build_pages() -> Vec<Page> {
              >                 with the lines it has to what is already drawn there\n\
              >  → / ←          unfold / fold a folder, a group of the shapes, or the  \n\
              >                 actions under an object type\n\
-             >  n / N          a new diagram, opened at once / a new folder — in the\n\
-             >                 folder under the cursor, or beside the diagram under it\n\
-             >  F              a new file holding a |frame|, opened at once\n\
+             >  n / N          a new diagram (its name and kind are asked) / a new folder\n\
+             >                 — in the folder under the cursor, or beside the diagram\n\
+             >                 under it\n\
+             >  F              the same as n, with |frame| selected\n\
              >  r              rename the row under the cursor\n\
              >  m              take hold of the row under the cursor, to move it\n\
              >  p              put what m took into the folder under the cursor now\n\

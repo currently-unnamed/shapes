@@ -40,13 +40,11 @@ use ratatui::widgets::Paragraph;
 /// against, not a dialog, so on a narrow terminal it is clamped and the diagram gives way.
 pub const WIDTH: u16 = 40;
 
-/// What is being typed: a new diagram's or folder's name, going in wherever the cursor is, or
-/// the selected row's own new name.
+/// What is being typed: a new folder's name, going in wherever the cursor is, or the
+/// selected row's own new name. (A new diagram's is typed on the new tab's dialog,
+/// `tabpick`, where its kind is chosen too.)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Typing {
-    NewDiagram,
-    /// A new diagram file whose one tab is a frame.
-    NewFrame,
     NewFolder,
     Rename,
 }
@@ -559,7 +557,7 @@ impl Widget for Browser<'_> {
             lines.push(Line::styled(" empty — n adds a diagram, F a frame, N a folder", Style::new().fg(theme::t().dim)));
         }
         // A new name is typed on a line of its own under the rows, which costs the list one.
-        let naming = matches!(s.editing, Some((Typing::NewDiagram | Typing::NewFrame | Typing::NewFolder, _)));
+        let naming = matches!(s.editing, Some((Typing::NewFolder, _)));
         let view = (list.height as usize).saturating_sub(naming as usize);
         let off = s.scroll(all.len(), view);
         for (k, (i, row)) in all.iter().enumerate().skip(off).take(view).enumerate() {
@@ -621,13 +619,8 @@ impl Widget for Browser<'_> {
             }
             lines.push(Line::from(spans));
         }
-        if let Some((what @ (Typing::NewDiagram | Typing::NewFrame | Typing::NewFolder), t)) = &s.editing {
-            let word = match what {
-                Typing::NewFrame => "new frame",
-                Typing::NewFolder => "new folder",
-                _ => "new diagram",
-            };
-            lines.push(Line::styled(fit_end(&format!(" {word}: {t}█"), list.width as usize), Style::new().fg(theme::t().green).bold()));
+        if let Some((Typing::NewFolder, t)) = &s.editing {
+            lines.push(Line::styled(fit_end(&format!(" new folder: {t}█"), list.width as usize), Style::new().fg(theme::t().green).bold()));
         }
         Paragraph::new(lines).render(list, buf);
     }
