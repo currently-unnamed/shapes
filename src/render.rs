@@ -62,6 +62,7 @@ pub fn cells(doc: &Document, grid: bool, labels: bool, border: f64) -> Buffer {
         focus_rel: None,
         focus_node: Node::Centre,
         holding: None,
+        pulled: None,
         picked: &[],
         camera: origin(doc, border),
         letters: None,

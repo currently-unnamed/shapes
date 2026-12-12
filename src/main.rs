@@ -315,6 +315,8 @@ fn main() -> io::Result<()> {
     app.enhanced_keys = ENHANCED.load(Ordering::Relaxed);
     app.drafts = draft::folder();
     app.remember_workbenches(config.workbenches);
+    app.config_file = config::path();
+    app.remember_bench_width(config.workbench_width);
     app.remember_workbench_pair([config.home_workbench, config.personal_workbench], [std::env::var(config::HOME_WORKBENCH).ok(), std::env::var(config::PERSONAL_WORKBENCH).ok()]);
     if let Some(path) = args.first() {
         // A file on the command line skips the title screen and the start dialog: you asked
@@ -376,8 +378,18 @@ fn stale(event: &Event, another_waiting: bool) -> bool {
 }
 
 fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::Result<()> {
+    let mut pointer = ui::Pointer::Plain;
     loop {
         terminal.draw(|frame| app.draw(frame))?;
+        // After the draw, which is what says where the workbench's edge is.
+        let wanted = app.pointer_shape();
+        if wanted != pointer {
+            pointer = wanted;
+            set_pointer(match pointer {
+                ui::Pointer::Plain => "default",
+                ui::Pointer::Resize => "col-resize",
+            })?;
+        }
         // A draft is written in a pause, not on a clock of its own: the loop waits for a
         // key only as long as the draft can wait, and writes it if none came. With nothing
         // to write it waits as it always did, for as long as it takes.
@@ -436,7 +448,26 @@ fn init_terminal() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
     Terminal::new(CrosstermBackend::new(stdout))
 }
 
+/// Whether the pointer's shape was ever asked for, and so has to be given back.
+static POINTER_SET: AtomicBool = AtomicBool::new(false);
+
+/// Ask the terminal for a pointer shape, by its CSS name: OSC 22, which Ghostty, kitty,
+/// foot and xterm take, and a terminal that does not know it drops. The app only says
+/// which; this is the one place the sequence is written.
+fn set_pointer(name: &str) -> io::Result<()> {
+    use std::io::Write;
+    POINTER_SET.store(true, Ordering::Relaxed);
+    let mut out = io::stdout();
+    write!(out, "\x1b]22;{name}\x1b\\")?;
+    out.flush()
+}
+
 fn restore_terminal() -> io::Result<()> {
+    // The shell's pointer is the one for text; ours, left behind, would be an arrow over it.
+    if POINTER_SET.swap(false, Ordering::Relaxed) {
+        set_pointer("text")?;
+        POINTER_SET.store(false, Ordering::Relaxed);
+    }
     if ENHANCED.swap(false, Ordering::Relaxed) {
         execute!(io::stdout(), PopKeyboardEnhancementFlags)?;
     }

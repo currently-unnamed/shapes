@@ -8,7 +8,7 @@
 
 use super::canvas::Target;
 use crate::fonts;
-use crate::model::{Align, Document, Element, ElementId, Fill, GridStyle, Node, Page, Paper, Raise, Relation, Status, VAlign, Visibility};
+use crate::model::{Align, Document, Element, ElementId, Fill, GridStyle, Node, Page, Paper, Port, Raise, Relation, Status, VAlign, Visibility};
 use crate::ontology::{Colour, End, EndSize, LineStyle, Paint, RelationKind, Route, ShapeKind, LOOKS};
 
 /// What sort of value a field holds — which decides how it is typed, cycled and checked.
@@ -82,7 +82,7 @@ impl Unit {
             Unit::VAlign => "top / middle / bottom",
             Unit::Colour => "a name, a hex — enter picks",
             Unit::Width => "dots: 1, 2 or 3",
-            Unit::Port => "auto, or a handle: tl top tr right br bottom bl left",
+            Unit::Port => "auto, a handle: tl top tr right br bottom bl left, or a place: across% down%",
             Unit::Action => "enter runs it",
             Unit::Layer => "a drawing layer, by name (:stack)",
             Unit::YesNo => "yes / no — space flips it",
@@ -208,24 +208,32 @@ fn arrange_tail(doc: &Document, layer: u32, locked: bool) -> Vec<Field> {
 /// The eight handles by name, `auto` first — the order the sheet cycles them in.
 pub const PORTS: [&str; 9] = ["auto", "tl", "top", "tr", "right", "br", "bottom", "bl", "left"];
 
-fn port_name(p: Option<u8>) -> String {
+/// A port as the sheet shows it: `auto`, a handle's name, or a place on the outline as two
+/// per cents — across the shape, then down it. The shares are kept to a thousandth
+/// (`Element::port_at`), so a tenth of a per cent says all of one and reads back the same.
+fn port_name(p: Option<Port>) -> String {
+    let per_cent = |v: f64| (v * 1000.0).round() / 10.0;
     match p {
         None => "auto".into(),
-        Some(i) => PORTS[(i as usize + 1).min(8)].into(),
+        Some(Port::Handle(i)) => PORTS[(i as usize + 1).min(8)].into(),
+        Some(Port::At(across, down)) => format!("{}% {}%", per_cent(across), per_cent(down)),
     }
 }
 
-fn parse_port(s: &str) -> Result<Option<u8>, String> {
+fn parse_port(s: &str) -> Result<Option<Port>, String> {
     let want = s.trim().to_ascii_lowercase();
     if want.is_empty() || want == "auto" {
         return Ok(None);
     }
-    PORTS
-        .iter()
-        .position(|p| *p == want)
-        .filter(|i| *i > 0)
-        .map(|i| Some((i - 1) as u8))
-        .ok_or_else(|| format!("a port is auto, or one of tl top tr right br bottom bl left, not {want:?}"))
+    if let Some(i) = PORTS.iter().position(|p| *p == want).filter(|i| *i > 0) {
+        return Ok(Some(Port::Handle((i - 1) as u8)));
+    }
+    // A place: two per cents, across and down, the sign optional.
+    let shares: Vec<f64> = want.split_whitespace().filter_map(|w| w.trim_end_matches('%').parse::<f64>().ok()).filter(|v| (0.0..=100.0).contains(v)).collect();
+    match (shares.as_slice(), want.split_whitespace().count()) {
+        ([across, down], 2) => Ok(Some(Port::At(across / 100.0, down / 100.0))),
+        _ => Err(format!("a port is auto, one of tl top tr right br bottom bl left, or a place as two per cents — across down — not {want:?}")),
+    }
 }
 
 /// The sheet's three tabs. Every field belongs to one.
@@ -1321,13 +1329,13 @@ mod tests {
         let arrange: Vec<&str> = fs.iter().filter(|f| f.tab == Tab::Arrange).map(|f| f.name).collect();
         assert_eq!(arrange, ["from port", "to port", "elbow", "reverse", "to front", "to back", "bring forward", "send backward", "layer", "locked"]);
         assert!(apply(&mut doc, t, "from port", "top").is_ok());
-        assert_eq!(doc.relation(r).unwrap().from_port, Some(1));
+        assert_eq!(doc.relation(r).unwrap().from_port, Some(Port::Handle(1)));
         assert!(apply(&mut doc, t, "to port", "sideways").unwrap_err().contains("a port is auto"));
         assert!(apply(&mut doc, t, "to port", "auto").is_ok());
         assert!(apply(&mut doc, t, "reverse", "").is_ok());
         let rel = doc.relation(r).unwrap();
         assert_eq!((rel.from, rel.to), (b, a), "the ends swapped");
-        assert_eq!((rel.from_port, rel.to_port), (None, Some(1)), "and the ports with them");
+        assert_eq!((rel.from_port, rel.to_port), (None, Some(Port::Handle(1))), "and the ports with them");
         assert_eq!(rel.head_label.as_deref(), Some("1"), "and the end labels");
     }
 }

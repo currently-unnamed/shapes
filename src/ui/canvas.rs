@@ -33,6 +33,10 @@ pub struct Scene<'a> {
     pub focus_node: Node,
     /// The element a relation is being drawn from.
     pub holding: Option<ElementId>,
+    /// A line the mouse is pulling out of a shape, as the places it passes through: the
+    /// line that would be made if it were let go now. Drawn in place of the straight line
+    /// from the held element to the cursor, which is all a key can say.
+    pub pulled: Option<&'a [Point]>,
     pub picked: &'a [ElementId],
     pub camera: (f64, f64),
     /// `f` is pending: every element wears its letter.
@@ -288,14 +292,17 @@ impl Scene<'_> {
             let Some(pts) = self.doc.route(r) else { continue };
             paint_relation(ctx, &pts, &n, colour, flip);
         }
-        // The relation in hand: from the held element to wherever the cursor is.
-        if let (Some(from), Some(to)) = (self.holding, self.cursor)
+        // The relation in hand: where the mouse is pulling it, or else from the held element
+        // to wherever the cursor is.
+        let hand = crate::ontology::Notation { line: LineStyle::Dashed, tail: End::None, head: End::Arrow, width: 1, color: None, route: crate::ontology::Route::Straight, end_size: crate::ontology::EndSize::Normal, opacity: 100 };
+        if let Some(pts) = self.pulled {
+            paint_relation(ctx, pts, &hand, theme::t().yellow, flip);
+        } else if let (Some(from), Some(to)) = (self.holding, self.cursor)
             && from != to
             && let (Some(a), Some(b)) = (self.doc.element(from), self.doc.element(to))
         {
             let p1 = shapes::edge_point(a.x, a.y, a.w, a.h, b.center());
             let p2 = shapes::edge_point(b.x, b.y, b.w, b.h, a.center());
-            let hand = crate::ontology::Notation { line: LineStyle::Dashed, tail: End::None, head: End::Arrow, width: 1, color: None, route: crate::ontology::Route::Straight, end_size: crate::ontology::EndSize::Normal, opacity: 100 };
             paint_relation(ctx, &[p1, p2], &hand, theme::t().yellow, flip);
         }
         // The focused relation's three nodes, in braille: a small hollow diamond at each, and
@@ -711,7 +718,7 @@ mod page_tests {
         let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
         term.draw(|f| {
             f.render_widget(
-                Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, picked: &[], camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None },
+                Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None },
                 f.area(),
             )
         })
@@ -767,7 +774,7 @@ mod page_tests {
             let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
             term.draw(|f| {
                 f.render_widget(
-                    Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, picked: &[], camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None },
+                    Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None },
                     f.area(),
                 )
             })
@@ -842,7 +849,7 @@ mod tests {
             cursor: None,
             focus_rel: None,
             focus_node: Node::Centre,
-            holding: None,
+            holding: None, pulled: None,
             picked: &[],
             camera: (0.0, 0.0),
             letters: None,
@@ -993,7 +1000,7 @@ mod tests {
                 cursor: Some(a),
                 focus_rel: None,
                 focus_node: Node::Centre,
-                holding: None,
+                holding: None, pulled: None,
                 picked: &[],
                 camera: (0.0, 0.0),
                 letters: None,
@@ -1028,7 +1035,7 @@ mod tests {
             cursor: Some(a),
             focus_rel,
             focus_node: Node::Centre,
-            holding: None,
+            holding: None, pulled: None,
             picked: &[],
             camera: (0.0, 0.0),
             letters: None,
@@ -1076,7 +1083,7 @@ mod tests {
                 cursor: None,
                 focus_rel: None,
                 focus_node: Node::Centre,
-                holding: None,
+                holding: None, pulled: None,
                 picked: &[],
                 camera: (0.0, 0.0),
                 letters: None,
@@ -1139,7 +1146,7 @@ mod tests {
             cursor: Some(a),
             focus_rel: None,
             focus_node: Node::Centre,
-            holding: None,
+            holding: None, pulled: None,
             picked: &[],
             camera,
             letters: None,

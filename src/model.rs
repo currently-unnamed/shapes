@@ -132,6 +132,9 @@ impl Default for Workspace {
 
 /// The file format. Bumped when a saved file would no longer open the way it was saved.
 ///
+/// 3 (amended): a shape may be a `monolith` or a `serverless` — kinds of the application
+///    layer. Every file written before opens as it did. No bump: a file with neither in it
+///    is what it was, and an older build refuses one that has, by the name it does not know.
 /// 3 (amended): a shape may carry `description` and `aliases` — what an ontology type is, and
 ///    the other names it is found by — and a link type the facts `description`, `foreign key`
 ///    and `rid`. Each is absent from the file when empty, and an older file opens with none.
@@ -156,6 +159,30 @@ impl Default for Workspace {
 ///    `RelationKind`, and the document a `View`. (1 was a sketch with bare shapes and is not
 ///    read: nothing was ever saved in it outside this repository.)
 pub const CURRENT_VERSION: u32 = 3;
+
+/// How far a right-angled line runs straight out of a shape before it may turn, across and
+/// down, when nothing asks for more: enough to clear the outline and an arrowhead, and the
+/// same to the eye both ways — a cell is twice as tall as it is wide.
+const STUB: (f64, f64) = (4.0, 2.0);
+
+/// Where on its shape an end of a relation is held.
+///
+/// 3 (amended): an end may be held at any place on its shape's outline, written as a pair —
+/// `[across, down]`, each a share of the shape's box — where a handle is written as its
+/// number. Every file written before opens as it did. No bump: a file with no such end in
+/// it is what it was, and an older build refuses one that has, by the pair where it reads
+/// a number.
+///
+/// A share and not a place on the page, so that the end goes with its shape when the shape
+/// is moved and keeps its place along the side when the shape is resized.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(untagged)]
+pub enum Port {
+    /// One of the eight handles — see [`Element::handles`].
+    Handle(u8),
+    /// A place on the outline: how far across the shape's box, and how far down it, 0 to 1.
+    At(f64, f64),
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Document {
@@ -1311,6 +1338,44 @@ impl Element {
         [(x, y), (mx, y), (r, y), (r, my), (r, b), (mx, b), (x, b), (x, my)]
     }
 
+    /// Which way is out of this element at `p`, a place on its outline: off the side of its
+    /// box that `p` is on, or — on an outline that does not follow the box, an ellipse's —
+    /// off the side it is nearest, by its share of the way there from the middle. `None` at
+    /// a corner, which is two sides at once and so neither.
+    pub fn out_at(&self, p: (f64, f64)) -> Option<crate::shapes::Out> {
+        use crate::shapes::Out;
+        let (left, right) = ((p.0 - self.x).abs() < 0.5, (p.0 - self.right()).abs() < 0.5);
+        let (top, bottom) = ((p.1 - self.y).abs() < 0.5, (p.1 - self.bottom()).abs() < 0.5);
+        let (cx, cy) = self.center();
+        let (fx, fy) = (if self.w > 0.0 { (p.0 - cx) / self.w } else { 0.0 }, if self.h > 0.0 { (p.1 - cy) / self.h } else { 0.0 });
+        let sideways = if fx < 0.0 { Out::Left } else { Out::Right };
+        let upright = if fy < 0.0 { Out::Up } else { Out::Down };
+        match (left || right, top || bottom) {
+            (true, false) => Some(sideways),
+            (false, true) => Some(upright),
+            (true, true) => None,
+            (false, false) if fx.abs() > fy.abs() => Some(sideways),
+            (false, false) if fx.abs() < fy.abs() => Some(upright),
+            (false, false) => None,
+        }
+    }
+
+    /// Where a port of this element is on the page.
+    pub fn port_point(&self, p: Port) -> (f64, f64) {
+        match p {
+            Port::Handle(h) => self.handles()[(h as usize).min(7)],
+            Port::At(across, down) => (self.x + across * self.w, self.y + down * self.h),
+        }
+    }
+
+    /// The port that holds a line at `p`, a place on this element's outline. The shares are
+    /// kept to a thousandth: closer than a dot of the picture on any shape that fits a
+    /// screen, and short enough to read in the file and to type in the sheet.
+    pub fn port_at(&self, p: (f64, f64)) -> Port {
+        let share = |v: f64, from: f64, over: f64| if over > 0.0 { (((v - from) / over) * 1000.0).round() / 1000.0 } else { 0.5 };
+        Port::At(share(p.0, self.x, self.w), share(p.1, self.y, self.h))
+    }
+
     /// The handle nearest a point on the element's edge — which port an unanchored relation
     /// is drawn from.
     pub fn nearest_handle(&self, p: (f64, f64)) -> usize {
@@ -1349,12 +1414,13 @@ pub struct Relation {
     /// with; absent on every relation whose kind decides how it is drawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<Notation>,
-    /// Which handle of each element the relation is attached to — see `Element::handles`.
-    /// `None` is unanchored: the line leaves wherever the edge faces the other element.
+    /// Where on each element the relation is attached: a handle, or any place on its
+    /// outline — see [`Port`]. `None` is unanchored: the line leaves wherever the edge
+    /// faces the other element.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from_port: Option<u8>,
+    pub from_port: Option<Port>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub to_port: Option<u8>,
+    pub to_port: Option<Port>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub layer: u32,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1559,15 +1625,7 @@ impl Document {
         let (p1, p2) = self.end_points(r)?;
         // An orthogonal route leaves squarely from the edge it starts on: down from a top
         // or bottom edge, across from a side — not along the edge itself.
-        let across_first = self.element(r.from).map(|e| {
-            let on_top_or_bottom = (p1.1 - e.y).abs() < 0.5 || (p1.1 - e.bottom()).abs() < 0.5;
-            let on_side = (p1.0 - e.x).abs() < 0.5 || (p1.0 - e.right()).abs() < 0.5;
-            match (on_side, on_top_or_bottom) {
-                (true, false) => Some(true),
-                (false, true) => Some(false),
-                _ => None,
-            }
-        });
+        let across_first = self.element(r.from).map(|e| e.out_at(p1).map(|out| out.across()));
         // A line with bends goes where it is led, from each to the next. An orthogonal one
         // stays at right angles while it does: each leg is one corner — across, then up or
         // down, or the other way about, whichever way the line leaves its first shape — so
@@ -1591,7 +1649,37 @@ impl Document {
             }
             return Some(out);
         }
-        Some(crate::shapes::route_from(p1, p2, r.notation().route, r.elbow, across_first.flatten()))
+        Some(self.lead(self.element(r.from), p1, self.element(r.to), p2, r.notation().route, r.elbow))
+    }
+
+    /// The line from `p1` on one shape to `p2` on another, with no bends to lead it: the one
+    /// place that is drawn, for a relation and for a line still in the hand, so that what is
+    /// shown while it is pulled is what is made when it is let go. An end with no shape — the
+    /// pointer, on the way — is a place and nothing more.
+    ///
+    /// A right-angled line leaves and arrives squarely ([`crate::shapes::squared`]). How far
+    /// it runs out of a shape before it may turn is the `elbow`, at the tail, when there is
+    /// one; else half way to the other shape, where that shape is ahead of it, so the turn
+    /// is in the middle of the gap; else a short stub, enough to clear the outline.
+    pub fn lead(&self, from: Option<&Element>, p1: (f64, f64), to: Option<&Element>, p2: (f64, f64), route: ontology::Route, elbow: Option<i64>) -> Vec<(f64, f64)> {
+        use crate::shapes::Out;
+        let (out1, out2) = (from.and_then(|e| e.out_at(p1)), to.and_then(|e| e.out_at(p2)));
+        let plain = crate::shapes::route_from(p1, p2, route, elbow, out1.map(|o| o.across()));
+        if route != ontology::Route::Orthogonal {
+            return plain;
+        }
+        let reach = |out: Out, p: (f64, f64), other: Option<&Element>| {
+            let (stub, gap) = match out {
+                Out::Right => (STUB.0, other.map(|o| o.x - p.0)),
+                Out::Left => (STUB.0, other.map(|o| p.0 - o.right())),
+                Out::Down => (STUB.1, other.map(|o| o.y - p.1)),
+                Out::Up => (STUB.1, other.map(|o| p.1 - o.bottom())),
+            };
+            gap.filter(|g| *g > stub * 2.0).map_or(stub, |g| g / 2.0)
+        };
+        let tail = out1.map(|out| (out, elbow.map_or_else(|| reach(out, p1, to), |e| e as f64)));
+        let head = out2.map(|out| (out, reach(out, p2, from)));
+        crate::shapes::squared(p1, tail, p2, head, plain)
     }
 
     pub fn add(&mut self, kind: ShapeKind, label: impl Into<String>, x: f64, y: f64) -> ElementId {
@@ -1870,25 +1958,32 @@ impl Document {
             false => crate::shapes::edge_point(e.x, e.y, e.w, e.h, toward),
         };
         let p1 = match r.from_port {
-            Some(p) => a.handles()[(p as usize).min(7)],
+            Some(p) => a.port_point(p),
             None => leave(a, r.bends.first().copied().unwrap_or_else(|| b.center())),
         };
         let p2 = match r.to_port {
-            Some(p) => b.handles()[(p as usize).min(7)],
+            Some(p) => b.port_point(p),
             None => leave(b, r.bends.last().copied().unwrap_or_else(|| a.center())),
         };
         Some((p1, p2))
     }
 
     /// Which handle of `el` the relation is on — its port, or the handle nearest where its
-    /// unanchored line leaves. `None` if the relation does not touch the element.
+    /// line leaves, for an unanchored end and for one held at a place between handles.
+    /// `None` if the relation does not touch the element.
     pub fn port_on(&self, r: &Relation, el: ElementId) -> Option<usize> {
         let e = self.element(el)?;
         let (p1, p2) = self.end_points(r)?;
         if r.from == el {
-            Some(r.from_port.map_or_else(|| e.nearest_handle(p1), |p| p as usize))
+            Some(match r.from_port {
+                Some(Port::Handle(h)) => h as usize,
+                _ => e.nearest_handle(p1),
+            })
         } else if r.to == el {
-            Some(r.to_port.map_or_else(|| e.nearest_handle(p2), |p| p as usize))
+            Some(match r.to_port {
+                Some(Port::Handle(h)) => h as usize,
+                _ => e.nearest_handle(p2),
+            })
         } else {
             None
         }
@@ -2239,6 +2334,29 @@ mod tests {
     }
 
     #[test]
+    fn an_end_is_held_at_a_handle_or_at_any_place_on_the_outline_and_an_older_file_still_opens() {
+        let mut doc = Document::default();
+        let a = doc.add(ShapeKind::Service, "a", 10.0, 10.0);
+        let b = doc.add(ShapeKind::Service, "b", 60.0, 10.0);
+        let r = doc.connect(RelationKind::Request, a, b).unwrap();
+        let e = doc.element(a).unwrap().clone();
+        // A handle is written as its number, as it always was; a place as a pair.
+        doc.relation_mut(r).unwrap().from_port = Some(Port::Handle(3));
+        doc.relation_mut(r).unwrap().to_port = Some(Port::At(0.25, 1.0));
+        let json = serde_json::to_value(doc.relation(r).unwrap()).unwrap();
+        assert_eq!((json["from_port"].clone(), json["to_port"].clone()), (serde_json::json!(3), serde_json::json!([0.25, 1.0])));
+        let back: Relation = serde_json::from_value(json).unwrap();
+        assert_eq!(&back, doc.relation(r).unwrap());
+        // A place is a share of the box: it moves with the shape and keeps its share of a
+        // side that is resized.
+        assert_eq!(e.port_point(Port::At(0.25, 1.0)), (e.x + e.w / 4.0, e.bottom()));
+        assert_eq!(e.port_at((e.x + e.w / 4.0, e.bottom())), Port::At(0.25, 1.0));
+        // Between handles, the handle it is nearest is the one it shows on.
+        let near_left = doc.port_on(doc.relation(r).unwrap(), b);
+        assert_eq!(near_left, Some(doc.element(b).unwrap().nearest_handle(doc.end_points(doc.relation(r).unwrap()).unwrap().1)));
+    }
+
+    #[test]
     fn a_relation_leaves_from_its_port_when_it_has_one_and_the_facing_edge_when_not() {
         let mut doc = Document::default();
         let a = doc.add(Box, "", 0.0, 0.0);
@@ -2249,7 +2367,7 @@ mod tests {
         assert_eq!(p1, (16.0, 2.5), "unanchored: the right edge, facing b");
         assert_eq!(doc.port_on(&rel, a), Some(3), "…which is the right handle");
         assert_eq!(doc.at_port(a, 3), vec![r]);
-        doc.relation_mut(r).unwrap().from_port = Some(1);
+        doc.relation_mut(r).unwrap().from_port = Some(Port::Handle(1));
         let rel = doc.relation(r).unwrap().clone();
         assert_eq!(doc.end_points(&rel).unwrap().0, (8.0, 0.0), "anchored: the top handle");
         assert_eq!(doc.at_port(a, 3), Vec::<RelationId>::new());

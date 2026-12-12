@@ -72,6 +72,46 @@ pub fn patterned(prims: Vec<CurvePrimitive>, line: LineStyle) -> Vec<CurvePrimit
         .collect()
 }
 
+/// How far apart the places of a [`rim`] are, in cells: close enough that no cell the
+/// outline passes through is left without one, along a line at any slope.
+const RIM_STEP: f64 = 0.25;
+
+/// A shape's outline as places along it — where a line can be attached, and what "on the
+/// edge" is asked of. The outline as it is fitted and leaned, never as it is sketched: a
+/// wobble is how a line is drawn, not where the shape ends. A shape with no outline — a
+/// label on its own — has its box's.
+pub fn rim(page: &Page, e: &Element) -> Vec<Point> {
+    let mut prims = sheared(outline(page.shape(e.kind), e.x, e.y, e.w, e.h), (e.skew, e.skew_y), (e.x, e.y, e.w, e.h));
+    if prims.is_empty() {
+        prims = vec![CurvePrimitive::Lines(rectangle_lines(e.x, e.y, e.w, e.h))];
+    }
+    let mut out = Vec::new();
+    let mut walk = |a: Point, b: Point| {
+        let n = (((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt() / RIM_STEP).ceil().max(1.0) as usize;
+        out.extend((0..=n).map(|i| (a.0 + (b.0 - a.0) * i as f64 / n as f64, a.1 + (b.1 - a.1) * i as f64 / n as f64)));
+    };
+    for prim in &prims {
+        match prim {
+            CurvePrimitive::Lines(ls) => ls.iter().for_each(|(a, b)| walk(*a, *b)),
+            // A curve is sampled already, but by angle: on a large shape its points are
+            // more than a cell apart, so the stretch between two neighbours is walked too.
+            // Two that are far apart are not neighbours — a dash, and then the next one.
+            CurvePrimitive::Points(ps) => {
+                for w in ps.windows(2) {
+                    match (w[1].0 - w[0].0).abs() <= 3.0 && (w[1].1 - w[0].1).abs() <= 3.0 {
+                        true => walk(w[0], w[1]),
+                        false => walk(w[0], w[0]),
+                    }
+                }
+                if let Some(last) = ps.last() {
+                    walk(*last, *last);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The outline of `shape` fitted to the box `(x, y, w, h)`, y growing downward.
 pub fn outline(shape: Shape, x: f64, y: f64, w: f64, h: f64) -> Vec<CurvePrimitive> {
     match shape {
@@ -286,6 +326,30 @@ mod tests {
         assert_eq!(at((14.0, 40.0)), (14.0, 16.0), "below it: out of the bottom, in line with the bend");
         assert_eq!(at((27.0, 0.0)), (27.0, 10.0), "above, out of the top");
         assert_eq!(at((50.0, 40.0)), edge_point(10.0, 10.0, 20.0, 6.0, (50.0, 40.0)), "off a corner, as a straight line would leave it");
+    }
+
+    #[test]
+    fn a_rim_passes_through_every_cell_of_an_outline_and_a_place_on_it_is_kept_as_a_share_of_the_box() {
+        use crate::ontology::ShapeKind;
+        let mut doc = crate::model::Document::default();
+        for kind in ShapeKind::ALL {
+            let id = doc.add(kind, "", 10.0, 10.0);
+            let e = doc.element_mut(id).unwrap();
+            (e.w, e.h) = (40.0, 12.0);
+            let e = e.clone();
+            let rim = rim(&doc.metadata.page, &e);
+            assert!(!rim.is_empty(), "{kind:?}: a label on its own has its box's");
+            for p in &rim {
+                assert!(p.0 >= e.x - 1e-9 && p.0 <= e.right() + 1e-9 && p.1 >= e.y - 1e-9 && p.1 <= e.bottom() + 1e-9, "{kind:?}: {p:?} is off the shape");
+                let back = e.port_point(e.port_at(*p));
+                assert!((back.0 - p.0).abs() < 0.05 && (back.1 - p.1).abs() < 0.05, "{kind:?}: {p:?} came back as {back:?}");
+            }
+            // No gap wider than a cell between one place and the next along any stretch:
+            // every column the outline crosses has a place in it.
+            let cols: std::collections::BTreeSet<i64> = rim.iter().map(|p| p.0.floor() as i64).collect();
+            let (first, last) = (*cols.first().unwrap(), *cols.last().unwrap());
+            assert_eq!(cols.len() as i64, last - first + 1, "{kind:?}: a column is skipped");
+        }
     }
 
     const ALL: [Shape; 30] = [
@@ -569,6 +633,95 @@ fn shorten(a: Point, b: Point, by_a: f64, by_b: f64) -> (Point, Point) {
 /// A relation's drawing: straight segments and scattered points, in world cells. What the
 /// canvas paints in braille and the vector exports write as lines and dots — one geometry,
 /// so the picture on screen and the picture in the file agree.
+/// Which way is out of a shape, at a place on its outline: the way a right-angled line
+/// leaves it there, and the way it must not arrive from.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Out {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Out {
+    fn step(self) -> (i8, i8) {
+        match self {
+            Out::Left => (-1, 0),
+            Out::Right => (1, 0),
+            Out::Up => (0, -1),
+            Out::Down => (0, 1),
+        }
+    }
+
+    pub fn across(self) -> bool {
+        matches!(self, Out::Left | Out::Right)
+    }
+}
+
+/// A right-angled line as it is drawn, or `None` if it is not one worth drawing: the same
+/// corners with nothing said twice — no place repeated, no corner in the middle of a
+/// straight stretch — refused if it doubles back on itself, sets out any way but `d1`, or
+/// arrives any way but into `d2`.
+fn settle(pts: &[Point], d1: Option<Out>, d2: Option<Out>) -> Option<Vec<Point>> {
+    let heading = |a: Point, b: Point| {
+        let sign = |v: f64| if v.abs() < 1e-9 { 0 } else if v > 0.0 { 1 } else { -1 };
+        (sign(b.0 - a.0), sign(b.1 - a.1))
+    };
+    let mut out: Vec<Point> = Vec::new();
+    for &p in pts {
+        if out.last().is_some_and(|q| heading(*q, p) == (0, 0)) {
+            continue;
+        }
+        if out.len() >= 2 {
+            let (was, is) = (heading(out[out.len() - 2], out[out.len() - 1]), heading(out[out.len() - 1], p));
+            if was == is {
+                out.pop();
+            } else if was == (-is.0, -is.1) {
+                return None;
+            }
+        }
+        out.push(p);
+    }
+    if out.len() >= 2 {
+        let (first, last) = (heading(out[0], out[1]), heading(out[out.len() - 2], out[out.len() - 1]));
+        if d1.is_some_and(|d| d.step() != first) || d2.is_some_and(|d| (-d.step().0, -d.step().1) != last) {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// A right-angled line from `p1` to `p2` that leaves each shape squarely: straight out of
+/// the side it is attached on, and straight into the side it arrives at — never along an
+/// edge, and never through the shape it has just left. Each end says which way is out of
+/// its shape there and how far the line runs that way before it may turn; an end that says
+/// neither — the corner of a box, a place that is not on a shape — is reached any way.
+///
+/// `plain` is the three-legged line [`route_from`] draws, and is what comes back whenever it
+/// already does all of that: two shapes facing each other are joined as they always were.
+/// Otherwise the fewest corners that will do, of the ways a hand would draw it — one
+/// corner; out, across and in; or out, round and in.
+pub fn squared(p1: Point, out1: Option<(Out, f64)>, p2: Point, out2: Option<(Out, f64)>, plain: Vec<Point>) -> Vec<Point> {
+    let (d1, d2) = (out1.map(|o| o.0), out2.map(|o| o.0));
+    if settle(&plain, d1, d2).is_some() {
+        return plain;
+    }
+    let off = |p: Point, out: Option<(Out, f64)>| out.map_or(p, |(d, reach)| (p.0 + d.step().0 as f64 * reach, p.1 + d.step().1 as f64 * reach));
+    let (a, b) = (off(p1, out1), off(p2, out2));
+    let (mx, my) = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+    let ways = [
+        vec![p1, (p2.0, p1.1), p2],
+        vec![p1, (p1.0, p2.1), p2],
+        vec![p1, a, (b.0, a.1), b, p2],
+        vec![p1, a, (a.0, b.1), b, p2],
+        vec![p1, a, (mx, a.1), (mx, b.1), b, p2],
+        vec![p1, a, (a.0, my), (b.0, my), b, p2],
+    ];
+    // The first of the shortest: `min_by_key` keeps the earliest of equals, and the ways
+    // are listed plainest first.
+    ways.iter().filter_map(|w| settle(w, d1, d2)).min_by_key(|w| w.len()).unwrap_or(plain)
+}
+
 /// The line a relation takes from `p1` to `p2`, as the points it passes through.
 ///
 /// Straight is the two ends. Orthogonal leaves along the longer axis, turns at `elbow` cells

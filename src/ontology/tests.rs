@@ -57,7 +57,7 @@ fn slugs_are_unique_and_resolve_back_to_their_kind() {
 
 #[test]
 fn every_kind_lists_itself_exactly_once() {
-    assert_eq!(ShapeKind::ALL.len(), 61);
+    assert_eq!(ShapeKind::ALL.len(), 63);
     for (i, k) in ShapeKind::ALL.iter().enumerate() {
         assert!(!ShapeKind::ALL[i + 1..].contains(k), "{} appears twice", k.name());
     }
@@ -75,10 +75,11 @@ fn the_palette_order_is_by_layer() {
 #[test]
 fn the_palette_is_limited_to_a_handful_of_kinds_a_layer() {
     // The point of the five layers is that each is small enough to hold in the head. A layer
-    // that grows past this has stopped being a vocabulary and become a catalogue.
+    // that grows past this has stopped being a vocabulary and become a catalogue. (Eight,
+    // until the application layer took the monolith and the serverless function.)
     for l in Layer::FIVE {
         let n = ShapeKind::ALL.iter().filter(|k| k.layer() == l).count();
-        assert!((2..=8).contains(&n), "{} has {n} kinds", l.name());
+        assert!((2..=9).contains(&n), "{} has {n} kinds", l.name());
         let lines = RelationKind::ALL.iter().filter(|r| r.layer() == Some(l)).count();
         assert!(lines >= 2, "{} has {lines} kinds of line — a layer is its lines", l.name());
         let boxes = ShapeKind::ALL.iter().filter(|k| k.layer() == l && k.is_composite()).count();
@@ -238,6 +239,24 @@ fn the_application_layer_keeps_requests_and_events_apart() {
         }
     }
     ok(Request, Microservice, Microservice);
+    // And so are a monolith and a serverless function: what tells them apart is what each
+    // is, not what it may join.
+    for like in [Monolith, Serverless] {
+        for r in RelationKind::ALL {
+            for other in ShapeKind::ALL {
+                assert_eq!(allowed(r, like, other), allowed(r, Service, other), "{} to {other:?}", r.name());
+                assert_eq!(allowed(r, other, like), allowed(r, other, Service), "{} from {other:?}", r.name());
+            }
+        }
+        for other in ShapeKind::ALL {
+            assert_eq!(refers(like, other), refers(Service, other), "to {other:?}");
+            assert_eq!(refers(other, like), refers(other, Service), "from {other:?}");
+        }
+    }
+    let looks: Vec<Shape> = ShapeKind::ALL.iter().filter(|k| k.layer() == Layer::Application).map(|k| k.shape()).collect();
+    assert!(looks.iter().enumerate().all(|(i, s)| !looks[i + 1..].contains(s)), "and no two kinds of the layer are drawn alike: {looks:?}");
+    assert_eq!(ShapeKind::parse("function"), Some(Function), "the ontology's function keeps its word");
+    assert_eq!(ShapeKind::parse("serverless"), Some(Serverless));
     // A micro UI is where requests begin: it calls, and only another micro UI calls it.
     ok(Request, MicroUi, Api);
     ok(Request, MicroUi, Microservice);
@@ -582,7 +601,7 @@ fn references_cross_layers_and_only_layers_and_say_what_they_mean() {
     assert_eq!(verbs, ["applies", "is constructed by", "is embodied by", "outputs", "realizes", "runs on", "sits behind", "stores"], "a verb a step down the stack — on the two steps a transform is part of, its own — and two for where software is deployed");
     // Application qua deployment: software runs on a node and sits behind a gateway, said
     // straight to the infrastructure. A function runs on a node too.
-    for software in [Service, Microservice, Api, MicroUi] {
+    for software in [Service, Microservice, Monolith, Serverless, Api, MicroUi] {
         assert_eq!((says(software, Node), says(software, Gateway)), ("runs on", "sits behind"), "{software:?}");
         assert!(refers(software, Database).unwrap_err().contains("derived"), "{software:?}: what keeps its data is still reached through the object type");
     }
@@ -657,7 +676,10 @@ fn a_shape_suggests_its_specific_lines_and_not_what_fans_out() {
     assert!(s.contains(&(Implements, Interface)) && s.contains(&(LinkType, ObjectType)));
     assert!(s.iter().all(|(r, k)| r.is_specific() && allowed(*r, ObjectType, *k).is_ok()), "only allowed, specific lines");
     let s = suggestions(Service, View::Application);
-    assert!(s.contains(&(Publishes, Topic)) && s.contains(&(Subscribes, Topic)) && s.contains(&(Request, Api)));
+    assert!(s.contains(&(Publishes, Topic)) && s.contains(&(Subscribes, Topic)));
+    // A request reaches six kinds of software, and is offered below with the rest.
+    assert!(s.iter().all(|(r, _)| *r != Request && *r != Stream));
+    assert_eq!(suggestions(Monolith, View::Application), s, "a monolith suggests what a service does");
     // A network link reaches everything on the layer: allowed, offered below, not suggested.
     assert!(suggestions(Node, View::Infrastructure).iter().all(|(r, _)| *r != NetworkLink));
     assert!(suggestions(Box, View::Freeform).is_empty() && suggestions(Note, View::Data).is_empty(), "a plain shape has nothing to suggest");

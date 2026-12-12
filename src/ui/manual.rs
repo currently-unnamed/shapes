@@ -520,19 +520,30 @@ fn build_pages() -> Vec<Page> {
              >  hover          a shape under the pointer wears an arrow off each side\n\
              >  click an arrow a NEW shape that way, already related — as o does\n\
              >  drag an arrow  a line in hand, following the pointer: let go on another\n\
-             >                 shape to join the two (the picker asks which kind)\n\
+             >                 shape to join the two (the picker asks which kind). The\n\
+             >                 line shown while it is pulled is the line that is made\n\
              >  drag an end    of the line the cursor is on, where it meets its shape:\n\
-             >                 it goes to the nearest open point of that shape and is\n\
-             >                 attached there — click the line first, to say which\n\
+             >                 it goes along the shape's outline, in the cell the\n\
+             >                 pointer is in — or the nearest of the outline to it —\n\
+             >                 and is attached there. Pressed beside the end, it stays\n\
+             >                 that far from the pointer. Click the line first, to say\n\
+             >                 which\n\
              >  the picker     asked which kind of line: the wheel moves through the\n\
              >                 kinds, a click on one draws it, a click off it backs out\n\
-             >  drag a point   a shape under the pointer marks the middle of each side\n\
-             >                 with ×: press on one and pull to another shape, and the\n\
-             >                 line is attached at that point — and at the point of the\n\
-             >                 other shape it is let go on, or its nearest\n\
+             >  drag an edge   press anywhere on a shape's outline — the place under\n\
+             >                 the pointer is marked × — and pull to another shape: the\n\
+             >                 line is attached where it was pressed, and at the place\n\
+             >                 on the other shape's outline nearest where it is let go,\n\
+             >                 marked × while the line is over that shape. The line is\n\
+             >                 made at right angles, and is shown while it is pulled as\n\
+             >                 it will be made: straight out of the side it leaves and\n\
+             >                 straight into the side it arrives at. Each end keeps its\n\
+             >                 place on its shape when the shape is moved or resized.\n\
+             >                 To make it straight or curved, set route on its sheet.\n\
+             >                 Not a corner: a corner resizes\n\
              >  double click   type the shape's label, as t does; on a line, the label\n\
              >                 of the node nearest the pointer — its tail, middle or head\n\
-             >  drag a shape   move it, and whatever is drawn inside it\n\
+             >  drag a shape   by its inside: move it, and whatever is drawn inside it\n\
              >  drag a corner  resize it: the corner follows the pointer, and the\n\
              >                 opposite corner stays where it is\n\
              >  rest on a label  a line's label longer than 32 cells is cut short and\n\
@@ -580,6 +591,9 @@ fn build_pages() -> Vec<Page> {
              |expand| offers and among a g/ search's hits a click on a row is enter on\n\
              it and the wheel moves through them. The :import browser is the start\n\
              dialog's folder: a click stands on a row, a double click goes in or imports.\n\
+             A click off a dialog closes it, as esc does. The workbenches dialog\n\
+             stays up until both are set. Off the properties, a value half typed is\n\
+             kept first.\n\
              In any dialog, whatever a click would take is tinted while the pointer is\n\
              on it — a row, a tab, a field, a swatch, a picture — and so is a bar of\n\
              the architecture layers, down in the corner. The tint is not the\n\
@@ -1393,6 +1407,10 @@ fn build_pages() -> Vec<Page> {
              >                 move, delete; on a shape open or put in this diagram\n\
              >  P              pin the panel, or let it go — as the circle at the end of\n\
              >                 its title does (below)\n\
+             >  drag the edge  the panel's right edge, under its title: drag it left or\n\
+             >                 right to set the panel's width. The edge is tinted while\n\
+             >                 the pointer is on it. The width is saved to the config\n\
+             >                 file when the mouse lets go.\n\
              \n\
              # pinned, or not\n\
              \n\
@@ -1790,9 +1808,9 @@ fn build_pages() -> Vec<Page> {
         \n\
         A shape refers to shapes on the layers beneath its own, and only in the\n\
         pairs listed below, each with what it says. Most go one layer down. Where\n\
-        software is deployed goes further: a service, a microservice, an API or a\n\
-        micro UI RUNS ON a node and SITS BEHIND a gateway, and a function RUNS ON\n\
-        a node.\n\
+        software is deployed goes further: a service, a microservice, a monolith,\n\
+        a serverless function, an API or a micro UI RUNS ON a node and SITS\n\
+        BEHIND a gateway, and a function RUNS ON a node.\n\
         \n\
         References point at what a thing rests on, never back, and like the |rules|\n\
         they are advisory: one the table refuses is kept, written in red, counted in\n\

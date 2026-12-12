@@ -25,7 +25,7 @@
 //! | **data** | entities and their attributes | relationships, with a cardinality at each end |
 //! | **infrastructure** | nodes, databases, stores, gateways, networks | network links and routes, with a bandwidth |
 //! | **ontology** | object types, interfaces, action types | link types and their semantics |
-//! | **application** | services, microservices, micro UIs, APIs, topics | requests, events and streams |
+//! | **application** | services, microservices, monoliths, serverless functions, micro UIs, APIs, topics | requests, events and streams |
 //! | **business** | processes, tasks, events, decisions | sequence and triggers |
 //!
 //! **The layers never connect.** A line joins two things on one layer, and a line from a
@@ -73,8 +73,9 @@ pub enum Layer {
     /// The types a data platform's ontology is built from — object types, link types, action
     /// types, interfaces — the vocabulary of Palantir Foundry's Ontology, used unchanged.
     Ontology,
-    /// The software: services and microservices, the micro UIs people use them through, the
-    /// APIs they expose, the topics they publish to, and the requests and events between.
+    /// The software: services, microservices and monoliths, the micro UIs people use them
+    /// through, the APIs they expose, the topics they publish to, and the requests and
+    /// events between.
     Application,
     /// What the organisation does: processes, their tasks, and what triggers them.
     Business,
@@ -360,6 +361,14 @@ pub enum ShapeKind {
     Service,
     /// A small service that owns one capability and is deployed on its own.
     Microservice,
+    /// One application built and deployed whole: every capability in one unit, its user
+    /// interface and its API among them, on one host. Owning both is as much what makes it
+    /// a monolith as its size is — which is why neither is drawn beside it as a shape of
+    /// its own unless that part is deployed on its own.
+    Monolith,
+    /// Code deployed on its own and run on demand: a Lambda, an Azure Function. Not the
+    /// ontology's `Function`, which is Foundry's and is what an action calls.
+    Serverless,
     /// A piece of the user interface that is built and deployed on its own — a micro
     /// front end.
     MicroUi,
@@ -424,11 +433,11 @@ use ShapeKind::*;
 impl ShapeKind {
     /// Palette order: layer by layer, and within a layer the thing the layer is named for
     /// first and the box around things last.
-    pub const ALL: [ShapeKind; 61] = [
+    pub const ALL: [ShapeKind; 63] = [
         Entity, Schema,
         Node, Database, Storage, Gateway, External, Transform, Network,
         ObjectType, Interface, ActionType, Function, SharedProperty, ValueType, ObjectTypeGroup,
-        Service, Microservice, MicroUi, Api, Topic, ExternalSystem, System,
+        Service, Microservice, Monolith, Serverless, MicroUi, Api, Topic, ExternalSystem, System,
         Process, Task, Event, Decision, Role,
         Grouping,
         Box, RoundedBox, Circle, Diamond, Cylinder, Cloud, Parallelogram, Hexagon, Text,
@@ -455,6 +464,8 @@ impl ShapeKind {
             ObjectTypeGroup => "Object Type Group",
             Service => "Service",
             Microservice => "Microservice",
+            Monolith => "Monolith",
+            Serverless => "Serverless Function",
             MicroUi => "Micro UI",
             Api => "API",
             Topic => "Topic",
@@ -523,6 +534,8 @@ impl ShapeKind {
             ObjectTypeGroup => "group",
             Service => "service",
             Microservice => "microservice",
+            Monolith => "monolith",
+            Serverless => "serverless",
             MicroUi => "micro ui",
             Api => "api",
             Topic => "topic",
@@ -590,6 +603,8 @@ impl ShapeKind {
             ObjectTypeGroup => "object_type_group",
             Service => "service",
             Microservice => "microservice",
+            Monolith => "monolith",
+            Serverless => "serverless",
             MicroUi => "micro-ui",
             Api => "api",
             Topic => "topic",
@@ -663,7 +678,7 @@ impl ShapeKind {
             Entity | Schema => Layer::Data,
             Node | Database | Storage | Gateway | External | Transform | Network => Layer::Infrastructure,
             ObjectType | Interface | ActionType | Function | SharedProperty | ValueType | ObjectTypeGroup => Layer::Ontology,
-            Service | Microservice | MicroUi | Api | Topic | ExternalSystem | System => Layer::Application,
+            Service | Microservice | Monolith | Serverless | MicroUi | Api | Topic | ExternalSystem | System => Layer::Application,
             Process | Task | Event | Decision | Role => Layer::Business,
             Grouping => Layer::Sketch,
             Box | RoundedBox | Circle | Diamond | Cylinder | Cloud | Parallelogram | Hexagon | Text => Layer::Sketch,
@@ -673,7 +688,7 @@ impl ShapeKind {
 
     pub fn category(self) -> Category {
         match self {
-            Node | Gateway | External | Service | Microservice | MicroUi | ExternalSystem => Category::Active,
+            Node | Gateway | External | Service | Microservice | Monolith | Serverless | MicroUi | ExternalSystem => Category::Active,
             ActionType | Function | Transform | Process | Task | Event | Decision => Category::Behaviour,
             Entity | Database | Storage | ObjectType | Interface | SharedProperty | ValueType | Api | Topic => Category::Passive,
             Schema | Network | ObjectTypeGroup | System | Role | Grouping => Category::Composite,
@@ -710,6 +725,12 @@ impl ShapeKind {
             Service => Shape::Rectangle,
             // A microservice is the hexagon it is usually drawn as; a micro UI is a screen.
             Microservice => Shape::Hexagon,
+            // A monolith is one block: the cube, which neither of the other two is.
+            Monolith => Shape::Cube,
+            // A serverless function is there while it runs and gone after: the D of a delay,
+            // which nothing else on the layer is — and not the rounded box of the
+            // ontology's function, which an API already is here.
+            Serverless => Shape::Delay,
             MicroUi => Shape::Display,
             Api => Shape::RoundedRectangle,
             Topic => Shape::Parallelogram,
@@ -771,6 +792,10 @@ impl ShapeKind {
             SharedProperty | ValueType => (16.0, 4.0),
             Database | Storage => (14.0, 5.0),
             Microservice => (18.0, 5.0),
+            // The cube's depth takes a row and two columns off the face the label is on.
+            Monolith => (20.0, 6.0),
+            // Wide enough that the tag on its top edge ends before the curve begins.
+            Serverless => (24.0, 5.0),
             External => (16.0, 7.0),
             Event => (12.0, 5.0),
             Decision => (14.0, 5.0),
@@ -843,6 +868,8 @@ impl ShapeKind {
             ObjectTypeGroup => "a label that groups object types — a box around them",
             Service => "a deployable unit of software — an application, a back end, a job",
             Microservice => "a small service that owns one capability and is deployed on its own",
+            Monolith => "one application built and deployed whole — its UI and its API in it, on one host",
+            Serverless => "code deployed on its own and run on demand — a Lambda, an Azure Function",
             MicroUi => "a piece of the user interface, built and deployed on its own — a micro front end",
             Api => "what a service offers to callers — a REST API, a gRPC service, a GraphQL endpoint",
             Topic => "where events and messages wait — a topic, a queue, a stream",
@@ -909,6 +936,8 @@ impl ShapeKind {
             SharedProperty => "A property defined once and used on many object types, so a field means the same thing everywhere it appears. An object type's property row marks it; draw the shape when the diagram is about the sharing.",
             ValueType => "A semantic wrapper around a field type — its base type, plus constraints (a pattern, a range, allowed values) and meaning. A property adopts it and inherits its rules.",
             ObjectTypeGroup => "A label that categorizes object types. A dashed box: the object types inside it belong to the group, and move with it.",
+            Serverless => "Code deployed on its own and run on demand, with no server of its own kept running: an AWS Lambda, an Azure Function, a Cloud Function. It does everything a service does: it answers and makes requests, publishes and subscribes to topics; and it refers to the node it runs on, the gateway it sits behind and the object types it applies. Drawn as a delay, to tell it from a service. Use a service for software that is kept running — a worker, a back end. The ontology layer's function is a different kind: Foundry's code-based logic, which an action calls.",
+            Monolith => "One application that holds every capability — ordering, pricing, billing — together with its own user interface and its own API, in one codebase, built, deployed and scaled whole on one host. It does everything a service does: it answers and makes requests, publishes and subscribes to topics, holds streams open; and it refers to the node it runs on, the gateway it sits behind and the object types it applies. Its screens and its API are in it: draw a micro UI or an API beside it only for one that is deployed on its own. Drawn as a cube, to tell it from a service and a microservice. Use a service for a unit that is one of several, and a microservice for one that owns a single capability; a part that is deployed on its own is not in the monolith.",
             Microservice => "A service small enough to own one capability and nothing else — orders, pricing, notifications — deployed, scaled and replaced on its own, with its own data. It does everything a service does: it makes requests, publishes and subscribes to topics, holds streams open; and it refers to the node it runs on, the database it uses, the entities it reads and writes. Drawn as a hexagon, to tell it from a service. If two of them cannot be deployed apart, they are one service.",
             MicroUi => "A piece of the user interface that is built and deployed on its own and composed with others into what the person sees: a micro front end — the basket, the search box, an admin panel. It is where requests begin: it calls APIs and services, holds streams open for live updates, and loads other micro UIs; nothing calls it. It does not publish to a topic or read an entity itself — the service behind it does. It refers to the node or storage it is served from and to the object types and actions it uses, and on the business layer a task refers to the micro UI it is done in.",
             Service => "A unit of software that is deployed, scaled and replaced as one: an application, a back end, a scheduled job. It makes requests, publishes and subscribes to topics, and holds streams open. A service refers to the node it runs on, the entities it reads and writes, and the object types it uses — none of which it is joined to by a line.",
@@ -1972,7 +2001,10 @@ impl Family {
 /// object type implements an interface, an action calls a function, a service publishes to a
 /// topic — and those are the lines worth putting first. One that fans out across a whole
 /// layer is still offered, just not first: suggesting it would suggest everything. Four keeps
-/// an object type's whole schema and a service's calls.
+/// an object type's whole schema and a topic's two ends. (It kept a service's calls until
+/// the monolith was a kind: a request now reaches six — service, microservice, monolith,
+/// serverless function, API, external system — and is offered below with the rest. Five was tried, and made the
+/// network link, which reaches the whole infrastructure layer, a suggestion.)
 pub const SUGGEST_AT_MOST: usize = 4;
 
 /// The lines worth drawing first from a shape of kind `from`, on a diagram of `view`: each
@@ -2247,7 +2279,7 @@ pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static s
         return Err(match src {
             Function => "a function refers to the node it runs on — the object type refers to the database or storage that embodies it",
             ObjectType => "an object type refers to the database or storage that embodies it or the transform that constructs it, on the infrastructure layer directly beneath — the entity that backs it is derived from that",
-            Service | Microservice | Api | MicroUi => SOFTWARE,
+            Service | Microservice | Monolith | Serverless | Api | MicroUi => SOFTWARE,
             _ => "a database or a storage service refers to the entities it stores, and a transform to the ones it outputs, on the data layer directly beneath — and to nothing above it",
         });
     }
@@ -2263,14 +2295,14 @@ pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static s
         (ObjectType, _) => Err("an object type is embodied by what keeps it — a database or a storage service — or constructed by a transform; not by a node, a gateway or a network"),
         (Function, Node) => Ok("runs on"),
         (Function, _) => Err("a function refers to the node it runs on — the object type refers to the database or storage that embodies it"),
-        (Service | Microservice | Api | MicroUi, ObjectType | ActionType | Function) => Ok("applies"),
+        (Service | Microservice | Monolith | Serverless | Api | MicroUi, ObjectType | ActionType | Function) => Ok("applies"),
         // Where it is deployed: said straight to the infrastructure.
-        (Service | Microservice | Api | MicroUi, Node) => Ok("runs on"),
-        (Service | Microservice | Api | MicroUi, Gateway) => Ok("sits behind"),
-        (Service | Microservice | Api | MicroUi, Database | Storage | Transform | External) => Err("software runs on a node and sits behind a gateway — refer to those; the database or storage it uses is derived from the object types it applies"),
-        (Service | Microservice | Api | MicroUi, Entity) => Err(SOFTWARE),
-        (Service | Microservice | Api | MicroUi, _) => Err("software applies the ontology's object types, action types and functions — an interface, a shared property or a value type is applied through the object type that has it"),
-        (Process | Task, Service | Microservice | MicroUi | Api | ExternalSystem) => Ok("realizes"),
+        (Service | Microservice | Monolith | Serverless | Api | MicroUi, Node) => Ok("runs on"),
+        (Service | Microservice | Monolith | Serverless | Api | MicroUi, Gateway) => Ok("sits behind"),
+        (Service | Microservice | Monolith | Serverless | Api | MicroUi, Database | Storage | Transform | External) => Err("software runs on a node and sits behind a gateway — refer to those; the database or storage it uses is derived from the object types it applies"),
+        (Service | Microservice | Monolith | Serverless | Api | MicroUi, Entity) => Err(SOFTWARE),
+        (Service | Microservice | Monolith | Serverless | Api | MicroUi, _) => Err("software applies the ontology's object types, action types and functions — an interface, a shared property or a value type is applied through the object type that has it"),
+        (Process | Task, Service | Microservice | Monolith | Serverless | MicroUi | Api | ExternalSystem) => Ok("realizes"),
         (Process | Task, Topic) => Err("work is realized by software that does something — a service, a micro UI, an API, an external system; a topic only holds messages"),
         (Process | Task, _) => Err("work refers to the software that realizes it, on the application layer directly beneath — what it has to do with anything further down is derived from that"),
         _ => unreachable!("every other kind was refused above"),

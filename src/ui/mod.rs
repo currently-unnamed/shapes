@@ -53,7 +53,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::foundry_import::{Edge, Via};
 use crate::layout;
-use crate::model::{Ref, Referred, Document, Element, ElementId, Node, Relation, RelationId, Tab, Workspace};
+use crate::model::{Ref, Referred, Document, Element, ElementId, Node, Port, Relation, RelationId, Tab, Workspace};
 use crate::ontology::{idiom, Colour, Layer, RelationKind, ShapeKind, View};
 use crate::persistence;
 
@@ -218,15 +218,17 @@ enum Drag {
     /// where it was pressed, it opens a new shape that way, already related; dragged, it
     /// is a relation in hand, to be dropped on another shape.
     ///
-    /// `anchored` is the same pull begun on one of the shape's own connection points — the
-    /// middle of a side, marked while the pointer is over the shape — and `dir` is then
-    /// that handle: the line made is attached there, and at the point it is dropped on.
-    /// Let go where it was pressed it was only a click on the shape.
-    Arrow { from: ElementId, dir: usize, moved: bool, to: (f64, f64), anchored: bool },
+    /// `anchored` is the same pull begun on the shape's own outline — any place on it,
+    /// marked while the pointer is there — and is where: the line made is attached there,
+    /// and at the place on the other shape's outline it is dropped nearest. `dir` is not
+    /// read then. Let go where it was pressed it was only a click on the shape.
+    Arrow { from: ElementId, dir: usize, moved: bool, to: (f64, f64), anchored: Option<Port> },
     /// An end of the line the cursor is on, pressed where it meets its shape: dragged, it
-    /// goes to whichever open connection point of that shape the pointer is nearest, and
-    /// is attached there. `from` says which end.
-    End { rel: RelationId, from: bool, moved: bool },
+    /// goes along that shape's outline to the place nearest the pointer, and is attached
+    /// there. `from` says which end. `off` is how far from the end the pointer
+    /// was when it took hold — a press beside the end is still a hold of it — and is kept
+    /// the whole way: the end is that far from the pointer, and does not jump under it.
+    End { rel: RelationId, from: bool, moved: bool, off: (f64, f64) },
     /// A corner of the cursor's shape, by its handle: dragging it resizes the shape, the
     /// opposite corner staying where it is.
     Corner { handle: usize, last: (f64, f64), moved: bool },
@@ -348,6 +350,15 @@ impl TabSlot {
         }
     }
 }
+/// What the mouse's pointer looks like (`App::pointer_shape`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pointer {
+    /// Whatever the terminal shows over an app that has the mouse.
+    Plain,
+    /// Two arrows, left and right: a column's edge that a drag moves.
+    Resize,
+}
+
 pub struct App {
     /// The tabs, the current one's slot holding only its name.
     tabs: Vec<TabSlot>,
@@ -385,9 +396,9 @@ pub struct App {
     pending_label: Option<ElementId>,
     /// `o` or a `^`-direction from inside a shape: which handle the new shape opens out of.
     pending_port: Option<usize>,
-    /// With `pending_port`, the handle of the far shape the line was dropped on — a line
-    /// pulled from one connection point to another. `None` is the handle facing the port.
-    pending_far: Option<usize>,
+    /// A line pulled by the mouse from one shape's outline to another's: where it is
+    /// attached, tail and head, once the picker has said which kind it is.
+    pending_ends: Option<(Port, Port)>,
     visual: bool,
     selection: Vec<ElementId>,
     holding: Option<ElementId>,
@@ -455,6 +466,17 @@ pub struct App {
     /// A diagram's row of the workbench held by the mouse: the row as a thing on disk, which
     /// row it was pressed on, and whether the pointer has left that row since.
     bench_drag: Option<(crate::workbench::Entry, usize, bool)>,
+    /// How wide the workbench's panel is asked to be. The draw clamps it to the screen; a
+    /// drag of the panel's right edge sets it, and letting go keeps it in the config file.
+    bench_width: u16,
+    /// The panel's right edge is in hand, being dragged.
+    bench_sizing: bool,
+    /// How wide the screen under the header was at the last draw: what a drag of the
+    /// panel's edge is clamped by.
+    bench_room: u16,
+    /// The config file a width is kept in. `main` sets it; with none — as in a test that
+    /// names no file — nothing is written, so no test writes to the reader's own config.
+    pub config_file: Option<PathBuf>,
     /// Whether the press that took hold of that row was one that opens it when let go — the
     /// second of a double click, or a click with ctrl held — and not one that only selects.
     bench_open: bool,
@@ -496,6 +518,9 @@ pub struct App {
     ctx: Option<ctxmenu::State>,
     /// Where the properties dialog was last drawn: a click outside it closes it.
     sheet_area: Option<Rect>,
+    /// Where the dialog on top was put, written by the draw each frame: the ones that keep
+    /// no area of their own (`App::plain_dialog`) are backed out of by a click off this.
+    dialog_area: Option<Rect>,
     /// The architecture workbench — a live folder of diagrams, docked on the left — while
     /// its panel is up.
     workbench: Option<workbench::State>,
@@ -613,7 +638,7 @@ impl App {
             node: Node::Centre,
             pending_label: None,
             pending_port: None,
-            pending_far: None,
+            pending_ends: None,
             visual: false,
             selection: Vec::new(),
             holding: None,
@@ -652,6 +677,10 @@ impl App {
             brand_at: Default::default(),
             bar_at: Default::default(),
             bench_drag: None,
+            bench_width: workbench::WIDTH,
+            bench_sizing: false,
+            bench_room: 0,
+            config_file: None,
             bench_open: false,
             sheet: None,
             layers: None,
@@ -676,6 +705,7 @@ impl App {
             last_click: None,
             ctx: None,
             sheet_area: None,
+            dialog_area: None,
             workbench: None,
             workbench_root: None,
             user_home: crate::workbench::home(),
@@ -3053,8 +3083,8 @@ impl App {
         // of the new shape — so it stays put whichever way the shapes are later moved.
         let anchor = |doc: &mut Document, rid: RelationId| {
             if let (Some(p), Some(r)) = (port, doc.relation_mut(rid)) {
-                r.from_port = Some(p as u8);
-                r.to_port = Some(((p + 4) % 8) as u8);
+                r.from_port = Some(Port::Handle(p as u8));
+                r.to_port = Some(Port::Handle(((p + 4) % 8) as u8));
             }
         };
         self.reshape = None;
@@ -3101,10 +3131,21 @@ impl App {
             }
             None => match self.doc.connect(kind, pick.from, pick.to) {
                 Ok(id) => {
-                    let far = self.pending_far.take();
-                    if let (Some(p), Some(r)) = (self.pending_port.take(), self.doc.relation_mut(id)) {
-                        r.from_port = Some(p as u8);
-                        r.to_port = Some(far.unwrap_or((p + 4) % 8) as u8);
+                    // Where the mouse said, for a line it pulled from one outline to another;
+                    // else out of the handle a shape was opened from, to the one facing it.
+                    let facing = self.pending_port.take().map(|p| (Port::Handle(p as u8), Port::Handle(((p + 4) % 8) as u8)));
+                    // A line the mouse pulled from one outline to another is made at right
+                    // angles: held at two places that need not face each other, a straight
+                    // line would cut across a corner of one of the shapes, and squared it
+                    // leaves and arrives out of the sides it was put on. The route is the
+                    // line's own, on the sheet, to set back.
+                    let pulled = self.pending_ends.take();
+                    if let (Some((tail, head)), Some(r)) = (pulled.or(facing), self.doc.relation_mut(id)) {
+                        r.from_port = Some(tail);
+                        r.to_port = Some(head);
+                        if pulled.is_some() {
+                            r.style = Some(crate::ontology::Notation { route: crate::ontology::Route::Orthogonal, ..r.notation() });
+                        }
                     }
                     self.holding = None;
                     // Land on the new relation, from the element it was drawn to.
@@ -3741,7 +3782,7 @@ impl App {
                     }
                     self.checkpoint();
                     if let Some(r) = self.doc.relation_mut(rid) {
-                        if is_from { r.from_port = Some(rs.handle as u8) } else { r.to_port = Some(rs.handle as u8) }
+                        if is_from { r.from_port = Some(Port::Handle(rs.handle as u8)) } else { r.to_port = Some(Port::Handle(rs.handle as u8)) }
                     }
                     self.reshape = Some(Reshape { handle: rs.handle, held: false, moving: None });
                     self.say("moved", Tone::Note);
@@ -4601,6 +4642,96 @@ impl App {
             || self.conflictpick.is_some()
     }
 
+    /// Whether a dialog is up that keeps no area of its own to tell a click off it by. The
+    /// draw records where the one on top was put (`dialog_area`), and `on_mouse` backs out
+    /// of it on a click anywhere else. The other dialogs — the line picker, the new tab,
+    /// the problems, a schema, the properties, the colours, the workbenches, the planes —
+    /// hold their own area and answer for themselves there.
+    fn plain_dialog(&self) -> bool {
+        self.start.is_some()
+            || self.palette.is_some()
+            || self.refpick.is_some()
+            || self.trace.is_some()
+            || self.layers.is_some()
+            || self.help.is_some()
+            || self.export.is_some()
+            || self.importdlg.is_some()
+            || self.conflictpick.is_some()
+            || self.expandpick.is_some()
+            || self.tree.is_some()
+            || self.grep.is_some()
+    }
+
+    /// Whether a click landed off the dialog on top. Not while the `:` line or the footer's
+    /// question is up: esc would be theirs, and the dialog would stay.
+    fn off_dialog(&self, m: &MouseEvent) -> bool {
+        // Nor under a menu or a dialog that answers for itself: that one is on top, and
+        // the click is its own.
+        let under = self.ctx.is_some() || self.relpick.is_some() || self.tabpick.is_some() || self.issues.is_some() || self.prefs.is_some() || self.planesdlg.is_some();
+        !under
+            && self.cmdline.is_none()
+            && self.confirm.is_none()
+            && self.dialog_area.is_some_and(|a| m.column < a.x || m.column >= a.right() || m.row < a.y || m.row >= a.bottom())
+    }
+
+    /// A click off a dialog: out of it by esc's own path, so that whatever esc tidies is
+    /// tidied. Where esc first steps out of something inside the dialog — a search being
+    /// typed, the compass, a name — it is pressed again: the click means the whole dialog.
+    fn back_out(&mut self) {
+        let up = |a: &App| {
+            [
+                a.start.is_some(), a.palette.is_some(), a.refpick.is_some(), a.trace.is_some(), a.layers.is_some(), a.help.is_some(),
+                a.export.is_some(), a.importdlg.is_some(), a.conflictpick.is_some(), a.expandpick.is_some(), a.tree.is_some(), a.grep.is_some(),
+            ]
+        };
+        let before = up(self);
+        // Three is one more than the deepest any of them nests.
+        for _ in 0..3 {
+            self.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            if up(self) != before {
+                break;
+            }
+        }
+    }
+
+    /// The edge of the workbench's panel that a drag moves: its last column, under the
+    /// title strip — where the pin is — and the one place its width is taken hold of. The
+    /// column is the panel's own margin, so no row of the list is under it.
+    fn bench_grip(&self) -> Option<Rect> {
+        let a = self.workbench_area.filter(|a| a.width > 0 && a.height > 1)?;
+        Some(Rect { x: a.right() - 1, y: a.y + 1, width: 1, height: a.height - 1 })
+    }
+
+    /// The width the workbench's panel is asked to be: no narrower than its rows can be
+    /// read in, and leaving the diagram beside it some room where the screen has it.
+    fn set_bench_width(&mut self, w: u16) {
+        let most = self.bench_room.saturating_sub(workbench::LEAVES).max(workbench::MIN_WIDTH);
+        self.bench_width = w.clamp(workbench::MIN_WIDTH, most);
+    }
+
+    /// The width the config file had when the app started; none, and it is the default.
+    pub fn remember_bench_width(&mut self, w: Option<u16>) {
+        self.bench_width = w.unwrap_or(workbench::WIDTH).max(workbench::MIN_WIDTH);
+    }
+
+    /// The panel's width, written to the config file — once, when its edge is let go, and
+    /// not for every cell of the drag.
+    fn keep_bench_width(&mut self) {
+        let (Some(file), w) = (self.config_file.clone(), self.bench_width) else { return };
+        if let Err(why) = crate::config::save_to(&file, |c| c.workbench_width = Some(w)) {
+            self.say(format!("width not saved: {why}"), Tone::Bad);
+        }
+    }
+
+    /// What the mouse's pointer should look like: the arrows of a column being resized
+    /// while it is on the workbench's edge or has it in hand. `main` tells the terminal;
+    /// one that does not know how shows the pointer it always did, and the edge is tinted
+    /// either way.
+    pub fn pointer_shape(&self) -> Pointer {
+        let on = self.bench_sizing || (self.bench_grip().is_some() && self.pointed() == self.bench_grip());
+        if on { Pointer::Resize } else { Pointer::Plain }
+    }
+
     /// The place on the diagram under a screen cell, if the cell is on the diagram at all.
     fn world_at(&self, col: u16, row: u16) -> Option<(f64, f64)> {
         let (ox, oy) = self.view_origin;
@@ -4678,31 +4809,105 @@ impl App {
         })
     }
 
-    /// A shape's connection points — the middle of each side, as the handle it is and the
-    /// cell it is marked in. The corners are handles too, but a corner is what a drag
-    /// resizes by, so a line is pulled from a side.
+    /// The middle of each of a shape's sides, as the handle it is and the cell it is in.
+    /// A line attached in one of those cells is held by the handle, so that it stays in
+    /// the middle of its side however the shape is resized, and the keys that work a
+    /// handle from inside a shape work it. The corners are handles too, but a corner is
+    /// what a drag resizes by.
     fn ports(e: &Element) -> [(usize, (f64, f64)); 4] {
         let hs = e.handles();
-        [1, 3, 5, 7].map(|h| (h, (hs[h].0.floor(), hs[h].1.floor())))
+        [1, 3, 5, 7].map(|h| (h, Self::cell_of(hs[h])))
     }
 
-    /// The connection point at a place on the diagram: the cell it is marked in, or the one
-    /// either side of it, as an arrow is found. Never a box around things: it takes no lines.
-    fn port_at(&self, at: (f64, f64)) -> Option<(ElementId, usize)> {
-        let e = self.element_at(at).and_then(|id| self.doc.element(id)).filter(|e| !e.kind.is_composite())?;
-        Self::ports(e).into_iter().find(|(_, c)| (c.0 - at.0).abs() <= 1.0 && c.1 == at.1).map(|(h, _)| (e.id, h))
-    }
-
-    /// Which connection point of `onto` a line pulled from `from`'s `port` lands on when it
-    /// is let go at `at`: the one under the pointer, or else the one nearest where the line
-    /// set out from — measured as the eye sees it, a cell being twice as tall as it is wide.
-    fn landing_port(&self, from: ElementId, port: usize, onto: ElementId, at: (f64, f64)) -> Option<usize> {
-        if let Some((_, h)) = self.port_at(at).filter(|(id, _)| *id == onto) {
-            return Some(h);
+    /// The cell of the diagram a place is drawn in, by the ink in use: the lines ink draws
+    /// a place in the cell it is nearest, the braille ink in the cell it is inside — half a
+    /// cell's difference, and the whole of the difference between a line's end being under
+    /// the pointer and being beside it. Everything that asks what cell a place on an
+    /// outline is in — a press, the mark, a handle's cell — asks here.
+    fn cell_of(p: (f64, f64)) -> (f64, f64) {
+        match wire::ink() {
+            wire::Ink::Lines => (p.0.round(), p.1.round()),
+            wire::Ink::Braille => (p.0.floor(), p.1.floor()),
         }
-        let start = self.doc.element(from)?.handles()[port];
-        let far = |c: (f64, f64)| (c.0 - start.0).powi(2) + ((c.1 - start.1) * 2.0).powi(2);
-        Self::ports(self.doc.element(onto)?).into_iter().min_by(|a, b| far(a.1).total_cmp(&far(b.1))).map(|(h, _)| h)
+    }
+
+    /// The place a cell of the diagram stands for — the one place in it that [`App::cell_of`]
+    /// gives that cell back for whichever way a line then runs: the pointer, as a place.
+    fn middle_of(at: (f64, f64)) -> (f64, f64) {
+        match wire::ink() {
+            wire::Ink::Lines => at,
+            wire::Ink::Braille => (at.0 + 0.5, at.1 + 0.5),
+        }
+    }
+
+    /// The port that holds a line at `p`, a place on `e`'s outline: the handle whose cell it
+    /// is in, or else the place itself.
+    fn port_for(e: &Element, p: (f64, f64)) -> Port {
+        match Self::ports(e).into_iter().find(|(_, c)| *c == Self::cell_of(p)) {
+            Some((h, _)) => Port::Handle(h as u8),
+            None => e.port_at(p),
+        }
+    }
+
+    /// Of some places on an outline, the one nearest the middle of a cell of the diagram —
+    /// measured as the eye sees it, a cell being twice as tall as it is wide.
+    fn nearest_to_cell(places: impl Iterator<Item = (f64, f64)>, at: (f64, f64)) -> Option<(f64, f64)> {
+        let mid = Self::middle_of(at);
+        let far = |p: &(f64, f64)| (p.0 - mid.0).powi(2) + ((p.1 - mid.1) * 2.0).powi(2);
+        places.min_by(|a, b| far(a).total_cmp(&far(b)))
+    }
+
+    /// The place on `e`'s outline nearest a cell of the diagram, and the port that holds a
+    /// line there. Where a line pulled to a shape lands, and where an end dragged about its
+    /// own shape goes: anywhere on the outline, whichever part of it the pointer is nearest.
+    fn port_near(&self, e: &Element, at: (f64, f64)) -> Option<((f64, f64), Port)> {
+        let p = Self::nearest_to_cell(crate::shapes::rim(&self.doc.metadata.page, e).into_iter(), at)?;
+        Some((p, Self::port_for(e, p)))
+    }
+
+    /// The outline of a shape at a place on the diagram — the cell the outline passes
+    /// through, and no other — as the shape and the port that holds a line there. Never a
+    /// box around things: it takes no lines.
+    fn edge_at(&self, at: (f64, f64)) -> Option<(ElementId, Port)> {
+        let e = self.element_at(at).and_then(|id| self.doc.element(id)).filter(|e| !e.kind.is_composite())?;
+        let here = |p: &(f64, f64)| Self::cell_of(*p) == at;
+        let p = Self::nearest_to_cell(crate::shapes::rim(&self.doc.metadata.page, e).into_iter().filter(here), at)?;
+        Some((e.id, Self::port_for(e, p)))
+    }
+
+    /// The line the mouse is pulling out of a shape, as the places it passes through — the
+    /// line that would be made if the button came up now, so that what is in the hand on
+    /// the way across is what is on the diagram after. `None` unless one is being pulled.
+    ///
+    /// From where it was pressed, for a line pulled from the outline, or from wherever the
+    /// shape's edge faces where it is going, for one pulled from an arrow. To where it would
+    /// land on the shape it is over — [`App::port_near`], the same answer the drop takes —
+    /// or, over nothing, to the pointer. A line pulled from the outline is drawn at right
+    /// angles, as it is made ([`App::apply_relpick`]); one pulled from an arrow is the kind's
+    /// own line, which is straight.
+    fn pulled_route(&self) -> Option<Vec<(f64, f64)>> {
+        let Some(Drag::Arrow { from, moved: true, to, anchored, .. }) = self.drag else { return None };
+        let a = self.doc.element(from)?;
+        let onto = self.cursor.filter(|id| *id != from).and_then(|id| self.doc.element(id));
+        let pointer = Self::middle_of(to);
+        let p1 = match anchored {
+            Some(port) => a.port_point(port),
+            None => crate::shapes::edge_point(a.x, a.y, a.w, a.h, onto.map_or(pointer, |b| b.center())),
+        };
+        let p2 = match (onto, anchored) {
+            (Some(b), Some(_)) => b.port_point(self.port_near(b, to)?.1),
+            (Some(b), None) => crate::shapes::edge_point(b.x, b.y, b.w, b.h, a.center()),
+            (None, _) => pointer,
+        };
+        let route = if anchored.is_some() { crate::ontology::Route::Orthogonal } else { crate::ontology::Route::Straight };
+        Some(self.doc.lead(Some(a), p1, onto, p2, route, None))
+    }
+
+    /// Where a press takes hold of a line to pull: anywhere on a shape's outline but its
+    /// corners, which are what a drag resizes by. The one place that is decided — the
+    /// press asks it, and so does the mark under the pointer that says a press would.
+    fn pull_at(&self, at: (f64, f64)) -> Option<(ElementId, Port)> {
+        self.edge_at(at).filter(|(id, _)| self.corner_at(*id, at).is_none())
     }
 
     /// The end of the focused line at a place on the diagram — within a cell or so of where
@@ -4783,6 +4988,10 @@ impl App {
             return d.hovered(col, row).filter(|(_, hit)| !d.typing && !hit.is_button()).map(|(r, _)| r);
         }
         if let Some(st) = &self.workbench {
+            // Its edge, which a drag moves: the whole of it, so it shows where to take hold.
+            if let Some(grip) = self.bench_grip().filter(|g| self.bench_sizing || g.contains((col, row).into())) {
+                return Some(grip);
+            }
             // Whatever `workbench_mouse` leaves to the keyboard is not a click's to take.
             let live = st.editing.is_none() && self.confirm.is_none();
             let row = st.hovered(col, row).filter(|_| live).map(|(r, _)| r);
@@ -4833,9 +5042,9 @@ impl App {
             }
             _ => return,
         };
-        // Pressed and let go on a connection point: a click on the shape, which the press
-        // already stood on.
-        if !moved && anchored {
+        // Pressed and let go on the outline: a click on the shape, which the press already
+        // stood on.
+        if !moved && anchored.is_some() {
             return;
         }
         if !moved {
@@ -4852,17 +5061,16 @@ impl App {
         let onto = at.and_then(|at| self.element_at(at)).filter(|id| *id != from && self.cursor == Some(*id));
         match onto {
             Some(to) => {
-                // Pulled from a connection point, the line is attached there and where it
-                // was dropped — said before the drop, for whichever path makes the line.
-                if anchored {
-                    self.pending_port = Some(dir);
-                    self.pending_far = at.and_then(|at| self.landing_port(from, dir, to, at));
+                // Pulled from a place on the outline, the line is attached there and at the
+                // place on this shape's outline nearest where it was dropped — said before
+                // the drop, for whichever path makes the line.
+                if let Some(tail) = anchored {
+                    self.pending_ends = at.and_then(|at| self.port_near(self.doc.element(to)?, at)).map(|(_, head)| (tail, head));
                 }
                 self.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
                 // Nothing asked and nothing made: nothing is left waiting for a line.
                 if self.relpick.is_none() {
-                    self.pending_port = None;
-                    self.pending_far = None;
+                    self.pending_ends = None;
                 }
             }
             None => {
@@ -5293,21 +5501,19 @@ impl App {
                 self.set_cursor(over.unwrap_or(from));
                 self.drag = Some(Drag::Arrow { from, dir, moved: true, to, anchored });
             }
-            // A line's end goes to the connection point of its shape nearest the pointer —
-            // one nothing else is attached at, or the one it is on. Nothing changes until
-            // that is another point than it has, so a press that goes nowhere is no edit.
-            Some(Drag::End { rel, from, moved }) => {
+            // A line's end goes to the place on its shape's outline nearest the pointer.
+            // Nothing changes until that is another place than it has, so a press that
+            // goes nowhere is no edit.
+            Some(Drag::End { rel, from, moved, off }) => {
+                let to = (to.0 - off.0, to.1 - off.1);
                 if self.doc.relation_locked(rel) {
                     self.say(form::LOCKED, Tone::Bad);
                     self.drag = None;
                     return;
                 }
                 let Some(r) = self.doc.relation(rel) else { return };
-                let on = if from { r.from } else { r.to };
-                let (Some(e), has) = (self.doc.element(on), self.doc.port_on(r, on)) else { return };
-                let far = |c: (f64, f64)| (c.0 - to.0).powi(2) + ((c.1 - to.1) * 2.0).powi(2);
-                let open = |h: usize| Some(h) == has || self.doc.at_port(on, h).iter().all(|other| *other == rel);
-                let Some((nearest, _)) = Self::ports(e).into_iter().filter(|(h, _)| open(*h)).min_by(|a, b| far(a.1).total_cmp(&far(b.1))) else { return };
+                let (on, has) = if from { (r.from, r.from_port) } else { (r.to, r.to_port) };
+                let Some((_, nearest)) = self.doc.element(on).and_then(|e| self.port_near(e, to)) else { return };
                 if Some(nearest) == has {
                     return;
                 }
@@ -5315,9 +5521,9 @@ impl App {
                     self.checkpoint();
                 }
                 if let Some(r) = self.doc.relation_mut(rel) {
-                    if from { r.from_port = Some(nearest as u8) } else { r.to_port = Some(nearest as u8) }
+                    if from { r.from_port = Some(nearest) } else { r.to_port = Some(nearest) }
                 }
-                self.drag = Some(Drag::End { rel, from, moved: true });
+                self.drag = Some(Drag::End { rel, from, moved: true, off });
             }
             // A corner follows the pointer; the opposite corner stays. `drag_handle` is the
             // one place a handle is moved, from the keyboard or from here, and is where a
@@ -5437,6 +5643,11 @@ impl App {
             let outcome = d.release(m.column, m.row);
             return self.planes_decided(outcome);
         }
+        // The workbench's edge let go: the width it was dragged to is kept.
+        if m.kind == MouseEventKind::Up(MouseButton::Left) && self.bench_sizing {
+            self.bench_sizing = false;
+            return self.keep_bench_width();
+        }
         // A diagram's row held in the workbench is let go first: it is the panel's, and
         // nothing on the diagram was in hand.
         if m.kind == MouseEventKind::Up(MouseButton::Left)
@@ -5467,6 +5678,13 @@ impl App {
                 _ => {}
             }
             return;
+        }
+        // Every dialog that keeps no area of its own — the start, the palette, the
+        // references, the trace, the drawing layers, the command list, the export, the
+        // import, a conflict, and the lists a pick is made from: a click off it backs out,
+        // as esc does. The rest of what the mouse does in each is its own, below.
+        if left && self.plain_dialog() && self.off_dialog(&m) {
+            return self.back_out();
         }
         if let Some(st) = &mut self.start {
             match m.kind {
@@ -5613,7 +5831,8 @@ impl App {
             }
             return;
         }
-        // A conflict is answered by a key, and nothing under it is clicked through to.
+        // A conflict is answered by a key, and nothing under it is clicked through to. A
+        // click off it stops, as esc does: what is left is kept as it is drawn.
         if self.conflictpick.is_some() {
             return;
         }
@@ -5632,6 +5851,22 @@ impl App {
             // Its own button in the header hides it again, as `W` does there — unless a
             // name or a search is being typed, where `W` is a letter and a click is nothing.
             let typing = self.workbench.as_ref().is_some_and(|st| st.editing.is_some() || (st.filtering && !st.blurred));
+            // Its right edge in hand: the panel is as wide as where the pointer is, and
+            // nothing else is the mouse's until it is let go.
+            if self.bench_sizing {
+                if m.kind == MouseEventKind::Drag(MouseButton::Left) {
+                    let x = self.workbench_area.map_or(0, |a| a.x);
+                    self.set_bench_width((m.column + 1).saturating_sub(x));
+                }
+                return;
+            }
+            // A press on the edge takes it in hand — not while a name or a search is being
+            // typed, or a question is on the footer, which are not walked away from.
+            if left && !typing && self.confirm.is_none() && self.bench_grip().is_some_and(|g| g.contains((m.column, m.row).into())) {
+                self.bench_sizing = true;
+                self.hover = None;
+                return;
+            }
             if left && self.on_bench_button(&m) {
                 if !typing && self.confirm.is_none() {
                     self.close_workbench();
@@ -5893,7 +6128,9 @@ impl App {
                 // spot is also the shape's, and the line was selected to say which is meant.
                 if let Some((rel, from)) = self.end_at(at).filter(|_| !double) {
                     self.hover = None;
-                    self.drag = Some(Drag::End { rel, from, moved: false });
+                    // How far from the end the press was, in cells as they are drawn.
+                    let end = self.doc.relation(rel).and_then(|r| self.doc.end_points(r)).map_or(at, |(tail, head)| Self::cell_of(if from { tail } else { head }));
+                    self.drag = Some(Drag::End { rel, from, moved: false, off: (at.0 - end.0, at.1 - end.1) });
                     return;
                 }
                 // One of the hovered shape's arrows: stand on the shape, and hold the
@@ -5903,18 +6140,19 @@ impl App {
                         self.push_jump();
                         self.set_cursor(id);
                     }
-                    self.drag = Some(Drag::Arrow { from: id, dir, moved: false, to: at, anchored: false });
+                    self.drag = Some(Drag::Arrow { from: id, dir, moved: false, to: at, anchored: None });
                     return;
                 }
-                // One of a shape's connection points: stand on the shape and hold a line
-                // by that point, to be pulled to another shape. Let go without moving it
-                // was a click; the second click of a double still types the label.
-                if let Some((id, port)) = self.port_at(at).filter(|_| !double) {
+                // A shape's outline, anywhere along it: stand on the shape and hold a line by
+                // that place, to be pulled to another shape. Let go without moving it was a
+                // click; the second click of a double still types the label. A shape is
+                // moved by its inside, and resized by a corner.
+                if let Some((id, port)) = self.pull_at(at).filter(|_| !double) {
                     if self.cursor != Some(id) || self.focus != 0 {
                         self.push_jump();
                         self.set_cursor(id);
                     }
-                    self.drag = Some(Drag::Arrow { from: id, dir: port, moved: false, to: at, anchored: true });
+                    self.drag = Some(Drag::Arrow { from: id, dir: 0, moved: false, to: at, anchored: Some(port) });
                     return;
                 }
                 // A shape's schema marker: stand on the shape and open its schema — `P`, by
@@ -7269,7 +7507,7 @@ impl App {
             KeyCode::Esc => {
                 self.relpick = None;
                 self.pending_port = None;
-                self.pending_far = None;
+                self.pending_ends = None;
                 // Opened off a shape and not related after all: the shape stays, unlinked.
                 if let Some(id) = self.pending_label.take() {
                     self.set_cursor(id);
@@ -8312,6 +8550,7 @@ impl App {
         // light everywhere and not light text on whatever the terminal had.
         let whole = f.area();
         f.buffer_mut().set_style(whole, Style::new().bg(theme::t().ground));
+        self.dialog_area = None;
         if self.loading {
             f.render_widget(splash::Splash, f.area());
             return;
@@ -8328,6 +8567,7 @@ impl App {
                     focus_rel: None,
                     focus_node: Node::Centre,
                     holding: None,
+                    pulled: None,
                     picked: &[],
                     camera: self.camera,
                     letters: None,
@@ -8358,7 +8598,8 @@ impl App {
         // raised to fetch something and lies over the diagram, which stays exactly where it
         // was — a panel that comes and goes must not shove the picture aside and back each
         // time. Either way it is clamped to the screen and never floats elsewhere.
-        let dock = self.workbench.as_ref().map(|_| Rect { width: workbench::WIDTH.min(full.width), ..full });
+        self.bench_room = full.width;
+        let dock = self.workbench.as_ref().map(|_| Rect { width: self.bench_width.min(full.width), ..full });
         self.workbench_area = dock;
         let pinned = self.workbench.as_ref().is_some_and(|st| st.pinned);
         let full = dock.filter(|_| pinned).map_or(full, |d| Rect { x: d.right(), width: full.width - d.width, ..full });
@@ -8399,6 +8640,7 @@ impl App {
         let chips = self.chips();
         let letters = if self.pending_prefix == Some(Prefix::F) { Some(self.letters()) } else { None };
         let insert = self.insert.as_ref().map(|i| (i.target, i.buf.as_str()));
+        let pulled = self.pulled_route();
         f.render_widget(
             canvas::Scene {
                 doc: &self.doc,
@@ -8406,6 +8648,7 @@ impl App {
                 focus_rel: self.focused_relation(),
                 focus_node: self.node,
                 holding: self.holding,
+                pulled: pulled.as_deref(),
                 picked: &self.selection,
                 camera: self.camera,
                 letters: letters.as_deref(),
@@ -8431,24 +8674,28 @@ impl App {
                 }
             }
         }
-        // And its connection points, on its outline: press on one and pull, and the line
-        // made is attached there. While a line pulled from one is over another shape, that
-        // shape shows its own, to be dropped on.
-        let pulling = match self.drag {
-            Some(Drag::Arrow { from, moved: true, anchored: true, .. }) => self.cursor.filter(|id| *id != from),
-            // A line's end in hand: the points of its own shape, which are where it can go.
-            Some(Drag::End { rel, from, .. }) => self.doc.relation(rel).map(|r| if from { r.from } else { r.to }),
+        // And where a line would be attached, marked on the outline: under the pointer,
+        // while it rests anywhere on a shape's edge — press there and pull, and the line
+        // made is attached there — and, while a line pulled from an edge is over another
+        // shape, the place on that shape's outline it would land if let go.
+        let attach = match self.drag {
+            Some(Drag::Arrow { from, moved: true, anchored: Some(_), to, .. }) => {
+                self.cursor.filter(|id| *id != from).and_then(|id| self.doc.element(id)).and_then(|e| self.port_near(e, to)).map(|(p, _)| p)
+            }
             Some(_) => None,
-            None => self.hover.filter(|_| self.mode() == Mode::Normal && !self.modal()),
+            None => self
+                .hover
+                .filter(|_| self.mode() == Mode::Normal && !self.modal())
+                .and(self.pointer)
+                .and_then(|(col, row)| self.world_at(col, row))
+                .and_then(|at| self.pull_at(at))
+                .and_then(|(id, port)| Some(self.doc.element(id)?.port_point(port))),
         };
-        if let Some(e) = pulling.and_then(|id| self.doc.element(id)) {
-            let under = self.pointer.and_then(|(col, row)| self.world_at(col, row)).and_then(|at| self.port_at(at)).filter(|(id, _)| *id == e.id).map(|(_, h)| h);
-            for (h, at) in Self::ports(e) {
-                let (col, row) = (at.0 - self.camera.0 + body.x as f64, at.1 - self.camera.1 + body.y as f64);
-                if col >= body.x as f64 && row >= body.y as f64 && col < body.right() as f64 && row < body.bottom() as f64 {
-                    let style = Style::new().fg(theme::t().aqua).bold();
-                    f.buffer_mut().set_string(col as u16, row as u16, "×", if under == Some(h) { style.bg(theme::t().hover) } else { style });
-                }
+        if let Some(at) = attach {
+            let at = Self::cell_of(at);
+            let (col, row) = (at.0 - self.camera.0 + body.x as f64, at.1 - self.camera.1 + body.y as f64);
+            if col >= body.x as f64 && row >= body.y as f64 && col < body.right() as f64 && row < body.bottom() as f64 {
+                f.buffer_mut().set_string(col as u16, row as u16, "×", Style::new().fg(theme::t().aqua).bg(theme::t().hover).bold());
             }
         }
         // A reference under the pointer, or a schema's marker: lit, as a link is. A click
@@ -8464,28 +8711,6 @@ impl App {
                         let cell = &mut f.buffer_mut()[(c as u16, row as u16)];
                         cell.set_style(cell.style().bg(theme::t().hover).add_modifier(Modifier::BOLD | Modifier::UNDERLINED));
                     }
-                }
-            }
-        }
-        // A relation being pulled out of a shape by the mouse: a dotted line from the shape
-        // to the pointer, so there is something in the hand the whole way across. Over
-        // another shape the canvas draws the held relation itself, to that shape.
-        if let Some(Drag::Arrow { from, dir, moved: true, to, anchored }) = self.drag
-            && self.cursor == Some(from)
-            && let Some(e) = self.doc.element(from)
-        {
-            // From the connection point it was pulled out of, when it was pulled out of one.
-            let start = match Self::ports(e).into_iter().find(|(h, _)| anchored && *h == dir) {
-                Some((_, at)) => at,
-                None => crate::shapes::edge_point(e.x, e.y, e.w, e.h, to),
-            };
-            let steps = ((to.0 - start.0).abs().max((to.1 - start.1).abs())).ceil().max(1.0) as usize;
-            for i in 1..=steps {
-                let t = i as f64 / steps as f64;
-                let (wx, wy) = (start.0 + (to.0 - start.0) * t, start.1 + (to.1 - start.1) * t);
-                let (col, row) = ((wx - self.camera.0).round() + body.x as f64, (wy - self.camera.1).round() + body.y as f64);
-                if col >= body.x as f64 && row >= body.y as f64 && col < body.right() as f64 && row < body.bottom() as f64 {
-                    f.buffer_mut().set_string(col as u16, row as u16, if i == steps { "◆" } else { "·" }, Style::new().fg(theme::t().yellow).bold());
                 }
             }
         }
@@ -8541,6 +8766,7 @@ impl App {
                 chrome::centered(body, layers::WIDTH.max(48), layers_h)
             };
             f.render_widget(layers::Browser { state: st, doc: &self.doc, cursor_layer }, area);
+            self.dialog_area = Some(area);
         }
         if let Some(st) = &self.props {
             // Hanging from the shape it is the schema of.
@@ -8560,6 +8786,7 @@ impl App {
         if let Some(d) = &self.export {
             let area = chrome::centered(body, exportdlg::WIDTH, exportdlg::HEIGHT);
             f.render_widget(exportdlg::Dialog { state: d, doc: &self.doc }, area);
+            self.dialog_area = Some(area);
         }
         if let Some(d) = &self.planesdlg {
             let area = chrome::centered(body, planesdlg::WIDTH, planesdlg::height(d));
@@ -8572,23 +8799,28 @@ impl App {
         if let Some(st) = &self.tree {
             let area = chrome::centered(body, tree::WIDTH, tree::height(body.height));
             f.render_widget(tree::Browser { state: st, nodes: &self.model_tree }, area);
+            self.dialog_area = Some(area);
         }
         if let Some(st) = &self.grep {
             let area = chrome::centered(body, grep::WIDTH, grep::height(body.height));
             f.render_widget(grep::Browser { state: st, registry: self.registry.as_ref(), root: self.workbench_root.as_deref() }, area);
+            self.dialog_area = Some(area);
         }
         if let Some(d) = &self.expandpick {
             let area = chrome::centered(body, expandpick::WIDTH, expandpick::height(d.rows.len()));
             f.render_widget(expandpick::Dialog { state: d }, area);
+            self.dialog_area = Some(area);
         }
         if let Some(d) = &self.importdlg {
             let area = chrome::centered(body, importdlg::WIDTH, importdlg::HEIGHT);
             f.render_widget(importdlg::Dialog { state: d }, area);
+            self.dialog_area = Some(area);
         }
         // Over the tree its import opened: it is answered first.
         if let Some(d) = &self.conflictpick {
             let area = chrome::centered(body, conflictpick::WIDTH, conflictpick::HEIGHT);
             f.render_widget(conflictpick::Dialog { state: d }, area);
+            self.dialog_area = Some(area);
         }
         if self.debug {
             let rows = self.debug_rows();
@@ -8601,11 +8833,13 @@ impl App {
             // the window would be a different dialog every time.
             let area = chrome::centered(body, start::WIDTH, start::HEIGHT);
             f.render_widget(start::Dialog { state: st }, area);
+            self.dialog_area = Some(area);
         }
 
         if let Some(p) = &self.palette {
             let area = chrome::centered(body, palette::WIDTH, palette::height(body.height));
             f.render_widget(palette::Palette { state: p }, area);
+            self.dialog_area = Some(area);
         }
         if let Some(p) = &self.relpick {
             let area = chrome::centered(body, relpick::WIDTH, relpick::height(p, body.height));
@@ -8614,10 +8848,12 @@ impl App {
         if let Some(p) = &self.refpick {
             let area = chrome::centered(body, refpick::WIDTH, refpick::height(p, body.height));
             f.render_widget(refpick::Picker { state: p, doc: &self.doc }, area);
+            self.dialog_area = Some(area);
         }
         if let Some(t) = &self.trace {
             let area = chrome::centered(body, trace::WIDTH, trace::height(t, body.height));
             f.render_widget(trace::Panel { state: t }, area);
+            self.dialog_area = Some(area);
         }
         if let Some(p) = &self.issues {
             let area = chrome::centered(body, problems::WIDTH, problems::height(p, body.height));
@@ -8627,6 +8863,7 @@ impl App {
             let w = self.whereami();
             let area = chrome::centered(body, help::WIDTH, help::height(body.height));
             f.render_widget(help::Menu { state: h, w: &w, here: self.here_label() }, area);
+            self.dialog_area = Some(area);
         }
         if let Some(p) = &self.prefs {
             // On the whole screen, not the diagram's part: it is the app's, not a diagram's.
@@ -9813,7 +10050,7 @@ mod tests {
         a.enhanced_keys = true;
         let (x, y) = two(&mut a);
         let r = a.doc.connect(RelationKind::Request, x, y).unwrap();
-        a.doc.relation_mut(r).unwrap().from_port = Some(5);
+        a.doc.relation_mut(r).unwrap().from_port = Some(Port::Handle(5));
         let before = a.doc.element(x).unwrap().clone();
         let ends = a.doc.end_points(a.doc.relation(r).unwrap()).unwrap();
         a.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL | KeyModifiers::SHIFT));
@@ -10191,7 +10428,7 @@ mod tests {
         key(&mut a, KeyCode::Tab);
         assert_eq!(a.sheet.as_ref().unwrap().tab, form::Tab::Arrange);
         press(&mut a, "l");
-        assert_eq!(a.doc.relation(r).unwrap().from_port, Some(0), "auto → tl");
+        assert_eq!(a.doc.relation(r).unwrap().from_port, Some(Port::Handle(0)), "auto → tl");
         press(&mut a, "jjj");
         assert_eq!(a.sheet.as_ref().unwrap().field().unwrap().name, "reverse");
         key(&mut a, KeyCode::Enter);
@@ -10221,7 +10458,7 @@ mod tests {
         assert!(new.x >= from.right(), "to the right");
         assert_eq!(new.y, from.y, "level with it");
         let r = a.doc.relations[0].clone();
-        assert_eq!((r.from, r.to, r.from_port, r.to_port), (x, new.id, Some(3), Some(7)), "anchored right handle → left handle");
+        assert_eq!((r.from, r.to, r.from_port, r.to_port), (x, new.id, Some(Port::Handle(3)), Some(Port::Handle(7))), "anchored right handle → left handle");
         assert!(a.insert.is_some(), "and the label is next");
         key(&mut a, KeyCode::Esc);
         // A corner: ^n opens down-right, anchored at the bottom-right handle.
@@ -10233,7 +10470,7 @@ mod tests {
         key(&mut a, KeyCode::Enter);
         let corner = a.doc.elements[2].clone();
         assert!(corner.x >= from.right() && corner.y >= from.bottom(), "down and right: {:?}", (corner.x, corner.y));
-        assert_eq!(a.doc.relations[1].from_port, Some(4));
+        assert_eq!(a.doc.relations[1].from_port, Some(Port::Handle(4)));
         key(&mut a, KeyCode::Esc);
         // `o` on a handle opens out of that handle: walk to the top handle first.
         a.set_cursor(x);
@@ -10246,7 +10483,7 @@ mod tests {
         key(&mut a, KeyCode::Enter);
         let above = a.doc.elements[3].clone();
         assert!(above.bottom() <= from.y, "above");
-        assert_eq!(a.doc.relations[2].from_port, Some(1));
+        assert_eq!(a.doc.relations[2].from_port, Some(Port::Handle(1)));
     }
 
     #[test]
@@ -10273,7 +10510,7 @@ mod tests {
         let from = a.doc.element(x).unwrap().clone();
         let new = a.doc.elements[1].clone();
         assert!(new.x >= from.right() && new.y >= from.bottom(), "down-right, as finally chosen");
-        assert_eq!(a.doc.relations[0].from_port, Some(4));
+        assert_eq!(a.doc.relations[0].from_port, Some(Port::Handle(4)));
     }
 
     #[test]
@@ -10292,7 +10529,7 @@ mod tests {
         let from = a.doc.element(x).unwrap().clone();
         let new = a.doc.elements[1].clone();
         assert!(new.y >= from.bottom(), "below it");
-        assert_eq!(a.doc.relations[0].from_port, Some(5));
+        assert_eq!(a.doc.relations[0].from_port, Some(Port::Handle(5)));
         key(&mut a, KeyCode::Esc);
         a.set_cursor(x);
         a.on_key(Stroke::ctrl('u').event());
@@ -10318,14 +10555,14 @@ mod tests {
         assert!(a.reshape.unwrap().moving.is_some());
         press(&mut a, "kh");
         key(&mut a, KeyCode::Enter);
-        assert_eq!(a.doc.relation(r).unwrap().from_port, Some(1), "re-anchored at the top");
+        assert_eq!(a.doc.relation(r).unwrap().from_port, Some(Port::Handle(1)), "re-anchored at the top");
         assert!(a.reshape.unwrap().moving.is_none());
         assert!(a.doc.at_port(x, 3).is_empty() && a.doc.at_port(x, 1) == vec![r]);
         // Pick it up again and esc: back where it was.
         key(&mut a, KeyCode::Enter);
         press(&mut a, "jl");
         key(&mut a, KeyCode::Esc);
-        assert_eq!(a.doc.relation(r).unwrap().from_port, Some(1));
+        assert_eq!(a.doc.relation(r).unwrap().from_port, Some(Port::Handle(1)));
         assert_eq!(a.reshape.unwrap().handle, 1, "the cursor went back to the handle it took the end from");
         // x disconnects.
         press(&mut a, "x");
@@ -11690,6 +11927,55 @@ mod tests {
         assert_eq!((a.doc.metadata.view, a.cursor), (View::Infrastructure, Some(db)));
     }
 
+    /// Every dialog `App::plain_dialog` names, raised and then clicked off. The click is by
+    /// `on_mouse`, after a draw, since the draw is what says where the dialog is.
+    #[test]
+    fn a_click_off_any_dialog_backs_out_of_it_and_a_click_on_it_does_not() {
+        type Open = fn(&mut App);
+        type Up = fn(&App) -> bool;
+        let dialogs: [(&str, Open, Up); 12] = [
+            ("add", |a| press(a, "a"), |a| a.palette.is_some()),
+            ("references", |a| press(a, "R"), |a| a.refpick.is_some()),
+            ("commands", |a| press(a, "?"), |a| a.help.is_some()),
+            ("drawing layers", |a| a.run_excmd("stack".into()), |a| a.layers.is_some()),
+            ("export", |a| a.run_excmd("export".into()), |a| a.export.is_some()),
+            ("import", |a| a.run_excmd("import".into()), |a| a.importdlg.is_some()),
+            // The rest are raised by an export, a search or a model that a test would have
+            // to build first; where they are put and what closes them is the same.
+            ("start", |a| a.start = Some(start::State::new()), |a| a.start.is_some()),
+            ("model tree", |a| a.tree = Some(tree::State::new()), |a| a.tree.is_some()),
+            ("search", |a| a.grep = Some(grep::State::new()), |a| a.grep.is_some()),
+            ("expand", |a| a.expandpick = Some(expandpick::State::new(Vec::new())), |a| a.expandpick.is_some()),
+            ("trace", |a| a.trace = Some(trace::State::new(&crate::planes::compose(&a.layer_docs()), crate::ontology::Layer::Application, 1)), |a| a.trace.is_some()),
+            ("conflict", |a| a.conflictpick = Some(conflictpick::State::new(Default::default(), Vec::new())), |a| a.conflictpick.is_some()),
+        ];
+        for (name, open, up) in dialogs {
+            let mut a = app();
+            let (x, _) = two(&mut a);
+            open(&mut a);
+            assert!(up(&a), "{name}: raised");
+            drawn(&mut a);
+            let area = a.dialog_area.unwrap_or_else(|| panic!("{name}: the draw says where it is"));
+            click(&mut a, area.x + 1, area.y);
+            assert!(up(&a), "{name}: a click on its title strip is a click on it");
+            drawn(&mut a);
+            let off = if area.x > 0 { (area.x - 1, area.y + 1) } else { (area.right(), area.y + 1) };
+            click(&mut a, off.0, off.1);
+            assert!(!up(&a), "{name}: a click off it backs out");
+            assert!(!a.modal(), "{name}: and nothing else is left up");
+            assert_eq!((a.cursor, a.doc.elements.len()), (Some(x), 2), "{name}: and it was not a click on the diagram");
+        }
+        // Where esc first steps out of something inside the dialog, the click still means
+        // the whole dialog: the palette's compass, the command list's search.
+        let mut a = app();
+        two(&mut a);
+        press(&mut a, "?/re");
+        assert!(a.help.as_ref().unwrap().searching());
+        drawn(&mut a);
+        click(&mut a, 0, 12);
+        assert!(a.help.is_none(), "the search and the list, both");
+    }
+
     #[test]
     fn the_problems_open_by_key_and_by_name_close_on_a_click_off_them_and_have_nothing_to_list_when_clean() {
         let (mut a, db) = broken();
@@ -12495,7 +12781,8 @@ mod tests {
         key(&mut a, KeyCode::Esc);
         a.run_excmd("add".into());
         shown(&mut a);
-        click(&mut a, 1, 1);
+        let strip = a.dialog_area.unwrap();
+        click(&mut a, strip.x + 1, strip.y);
         assert_eq!(a.palette.as_ref().map(|p| p.sel), Some(0));
     }
 
@@ -12669,7 +12956,7 @@ mod tests {
         form::apply(&mut a.doc, Target::Relation(r, LinkNode::Centre), "route", "orthogonal").unwrap();
         // Held at the middle of each facing side, as a line pulled between two points is.
         let rel = a.doc.relation_mut(r).unwrap();
-        (rel.from_port, rel.to_port) = (Some(3), Some(7));
+        (rel.from_port, rel.to_port) = (Some(Port::Handle(3)), Some(Port::Handle(7)));
         let (tail, _) = a.doc.end_points(a.doc.relation(r).unwrap()).unwrap();
         assert_eq!(tail, (18.0, 4.5), "the middle of x's right-hand side");
         // The first leg, pressed a little out from x and pulled down a row and up one: the
@@ -12679,7 +12966,7 @@ mod tests {
         assert!(matches!(a.drag, Some(Drag::Line { .. })), "{:?}", a.drag);
         mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), col, row + 2);
         let rel = a.doc.relation(r).unwrap();
-        assert_eq!((rel.from_port, rel.to_port), (None, Some(7)), "the end beside the leg in hand is let go; the far one is held");
+        assert_eq!((rel.from_port, rel.to_port), (None, Some(Port::Handle(7))), "the end beside the leg in hand is let go; the far one is held");
         let (tail, head) = a.doc.end_points(rel).unwrap();
         assert_eq!(tail, (18.0, rel.bends[0].1), "out of the same side, level with the leg");
         assert_eq!(head, a.doc.element(y).unwrap().handles()[7]);
@@ -12697,7 +12984,7 @@ mod tests {
         // The whole of it — the bend made, the end let go — is one undo step.
         press(&mut a, "u");
         let rel = a.doc.relation(r).unwrap();
-        assert_eq!((rel.from_port, rel.bends.len()), (Some(3), 0));
+        assert_eq!((rel.from_port, rel.bends.len()), (Some(Port::Handle(3)), 0));
     }
 
     #[test]
@@ -12907,7 +13194,7 @@ mod tests {
         let new = a.doc.elements.last().unwrap().clone();
         assert_eq!(new.kind, Topic);
         let r = a.doc.relations.iter().find(|r| r.from == x && r.to == new.id).expect("related from the shape hovered");
-        assert_eq!((r.kind, r.from_port), (RelationKind::Publishes, Some(3)), "out of its right side");
+        assert_eq!((r.kind, r.from_port), (RelationKind::Publishes, Some(Port::Handle(3))), "out of its right side");
         assert!(a.doc.lint().is_empty());
         key(&mut a, KeyCode::Esc);
         // A key is the keyboard taking over: the arrows go until the pointer moves again.
@@ -12940,8 +13227,9 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
         term.draw(|f| a.draw(f)).unwrap();
         let buf = term.backend().buffer();
-        assert_eq!((buf[(40, 13)].symbol(), buf[(40, 13)].fg), ("◆", theme::t().yellow), "the end of the line is under the pointer");
-        assert!((19..40).any(|c| (6..14).any(|r| buf[(c, r)].symbol() == "·" && buf[(c, r)].fg == theme::t().yellow)), "and a dotted line leads back to the shape");
+        let inked = |c: u16, r: u16| buf[(c, r)].fg == theme::t().yellow && buf[(c, r)].symbol() != " ";
+        assert!((39..=41).any(|c| (12..=14).any(|r| inked(c, r))), "the end of the line is under the pointer");
+        assert!((21..38).all(|c| (6..14).any(|r| inked(c, r))), "and the line leads back to the shape, with no gap in it");
         // Over the other shape, and let go: the same drop enter makes — which kind of line?
         mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 66, 6);
         assert_eq!(a.cursor, Some(y), "the line follows the pointer onto it");
@@ -12963,7 +13251,7 @@ mod tests {
     }
 
     #[test]
-    fn a_line_pulled_from_a_connection_point_to_another_is_attached_at_both() {
+    fn a_line_pulled_from_anywhere_on_an_outline_to_anywhere_on_another_is_attached_at_both() {
         use ratatui::{backend::TestBackend, Terminal};
         let mut a = app();
         let (x, y) = two(&mut a);
@@ -12973,55 +13261,126 @@ mod tests {
             term.draw(|f| a.draw(f)).unwrap();
             term.backend().buffer().clone()
         };
-        // `x` is at (2, 2), sixteen by five, under the header's two rows: the middle of each
-        // of its sides is marked while the pointer is over it, and not before.
-        assert_ne!(frame(&mut a)[(18, 6)].symbol(), "×");
-        mouse(&mut a, MouseEventKind::Moved, 6, 6);
-        let buf = frame(&mut a);
-        for at in [(10, 4), (18, 6), (10, 9), (2, 6)] {
-            assert_eq!((buf[at].symbol(), buf[at].fg), ("×", theme::t().aqua), "{at:?}");
+        // `x` is at (2, 2), sixteen by five, under the header's two rows. Its outline is
+        // marked under the pointer, wherever on it the pointer is — and nowhere else: not
+        // inside the shape, which is what moves it, nor on a corner, which resizes it.
+        let marks = |a: &mut App| frame(a).content.iter().filter(|c| c.symbol() == "×").count();
+        assert_eq!(marks(&mut a), 0);
+        for inside_or_corner in [(6, 6), (2, 4), (18, 9)] {
+            mouse(&mut a, MouseEventKind::Moved, inside_or_corner.0, inside_or_corner.1);
+            assert_eq!(marks(&mut a), 0, "{inside_or_corner:?}");
         }
-        // Pressed and let go on one: a click on the shape, and nothing made.
+        for at in [(5, 4), (10, 4), (18, 5), (18, 6), (13, 9), (2, 7)] {
+            mouse(&mut a, MouseEventKind::Moved, at.0, at.1);
+            let buf = frame(&mut a);
+            assert_eq!((buf[at].symbol(), buf[at].fg, buf[at].bg), ("×", theme::t().aqua, theme::t().hover), "{at:?}");
+            assert_eq!(marks(&mut a), 1, "only where the pointer is: {at:?}");
+        }
+        // Pressed and let go on it: a click on the shape, and nothing made.
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 18, 6);
         mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 18, 6);
         assert!(a.palette.is_none() && a.relpick.is_none() && a.holding.is_none() && a.doc.relations.is_empty());
         assert_eq!(a.cursor, Some(x));
-        // Pulled from the right-hand point: a line in hand, leaving from that point.
+        // Pulled from the middle of the right-hand side — the cell a line from the middle of
+        // a side five high is drawn in: a line in hand, leaving from that point.
         a.last_click = None;
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 18, 6);
-        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 40, 6);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 18, 7);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 40, 7);
         assert_eq!((a.holding, a.cursor), (Some(x), Some(x)));
         let buf = frame(&mut a);
-        assert_eq!(buf[(40, 6)].symbol(), "◆");
-        assert!((19..40).all(|c| buf[(c, 6)].symbol() == "·"), "straight out of the point it was pulled from");
+        // Dashed, so not every cell of it is inked — but most are, and all on the one row.
+        // On the row a line made at that point is drawn on: the middle of a side five high
+        // is between two rows, and a line there is drawn on the lower.
+        assert!((20..40).filter(|c| buf[(*c, 7)].fg == theme::t().yellow && buf[(*c, 7)].symbol() != " ").count() >= 12, "straight out of the point it was pulled from, to the pointer");
         assert_eq!(a.doc.element(x).unwrap().x, 2.0, "and the shape was not moved by it");
-        // Over the other shape its own points show, and the one under the pointer is lit.
-        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 60, 6);
+        // Over the other shape, where on its outline the line would land is marked.
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 60, 7);
         assert_eq!(a.cursor, Some(y));
         let buf = frame(&mut a);
-        assert_eq!((buf[(60, 6)].symbol(), buf[(60, 6)].bg), ("×", theme::t().hover));
-        assert_eq!(buf[(76, 6)].symbol(), "×");
-        // Dropped on it: the picker asks which kind, and the line is attached at both points.
-        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 60, 6);
+        assert_eq!((buf[(60, 7)].symbol(), buf[(60, 7)].bg), ("×", theme::t().hover), "under the pointer");
+        assert_eq!(marks(&mut a), 1);
+        // Dropped on it: the picker asks which kind, and the line is attached at both places.
+        // The middle of a side is its handle, as a line opened out of that side has it.
+        let shown = a.pulled_route().unwrap();
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 60, 7);
         assert!(a.relpick.is_some(), "the same drop enter makes");
         key(&mut a, KeyCode::Enter);
         let r = &a.doc.relations[0];
-        assert_eq!((r.from, r.to, r.from_port, r.to_port), (x, y, Some(3), Some(7)), "right-hand point to left-hand point");
-        // Dropped on the shape and on none of its points: the point nearest where the line set out.
+        assert_eq!(a.doc.route(r).unwrap(), shown, "what was in the hand is what was made");
+        assert_eq!((r.from, r.to, r.from_port, r.to_port), (x, y, Some(Port::Handle(3)), Some(Port::Handle(7))), "right-hand point to left-hand point");
+        // From anywhere else on the outline — three cells along the top — and dropped inside
+        // the other shape: attached where it was pressed, and at the place on the other
+        // outline nearest where it was let go, which is its top edge, under the pointer.
         a.last_click = None;
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 10, 9);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 5, 4);
         mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 66, 5);
+        assert_eq!(frame(&mut a)[(66, 4)].symbol(), "×", "where it would land");
+        let shown = a.pulled_route().unwrap();
         mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 66, 5);
         key(&mut a, KeyCode::Enter);
-        let r = &a.doc.relations[1];
-        assert_eq!((r.from_port, r.to_port), (Some(5), Some(7)));
+        let r = a.doc.relations[1].clone();
+        assert_eq!(a.doc.route(&r).unwrap(), shown, "what was in the hand is what was made");
+        assert_eq!((r.from_port, r.to_port), (Some(Port::At(0.188, 0.0)), Some(Port::At(0.375, 0.0))));
+        let (tail, head) = a.doc.end_points(&r).unwrap();
+        assert_eq!(((tail.0.floor(), tail.1), (head.0.floor(), head.1)), ((5.0, 2.0), (66.0, 2.0)), "in the cells pressed and dropped over");
+        // The place is the shape's: it goes where the shape goes, and keeps its share of a
+        // side that grows.
+        let e = a.doc.element_mut(x).unwrap();
+        (e.x, e.y, e.w) = (12.0, 5.0, 32.0);
+        let (tail, _) = a.doc.end_points(&r).unwrap();
+        assert_eq!(tail, (12.0 + 0.188 * 32.0, 5.0));
+        let e = a.doc.element_mut(x).unwrap();
+        (e.x, e.y, e.w) = (2.0, 2.0, 16.0);
         // Backed out of at the picker: nothing is made, and nothing is left for the next line.
         a.last_click = None;
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 10, 4);
         mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 66, 5);
         mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 66, 5);
         key(&mut a, KeyCode::Esc);
-        assert_eq!((a.doc.relations.len(), a.pending_port, a.pending_far), (2, None, None));
+        assert_eq!((a.doc.relations.len(), a.pending_port, a.pending_ends), (2, None, None));
+    }
+
+    #[test]
+    fn a_line_in_the_hand_is_the_line_it_would_be_leaving_and_arriving_squarely() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        a.doc.element_mut(y).unwrap().x = 60.0;
+        // `x` is at (2, 2) and `y` at (60, 2), each sixteen by five. Pulled from the middle
+        // of `x`'s right side to the top of `y`: out of the side, up in the middle of the
+        // gap, across above `y`, and down into its top — not along the top edge, and not
+        // up into it from inside.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 18, 7);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 66, 5);
+        let shown = a.pulled_route().unwrap();
+        assert_eq!(shown, [(18.0, 4.5), (39.0, 4.5), (39.0, 0.0), (66.0, 0.0), (66.0, 2.0)]);
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        let inked = |c: u16, r: u16| buf[(c, r)].fg == theme::t().yellow && buf[(c, r)].symbol() != " ";
+        // Dashed, so not every cell of it is inked — but most are. The middle of a side five
+        // high is between two rows, and a line there is drawn on the lower.
+        assert!((20..38).filter(|c| inked(*c, 7)).count() >= 10, "out of the side");
+        assert!((3..7).filter(|r| inked(39, *r)).count() >= 3, "up, in the middle of the gap");
+        assert!((41..65).filter(|c| inked(*c, 2)).count() >= 14, "across, above the other shape");
+        // On the way there, over nothing, it is a line to the pointer: out of the side, and
+        // one step down, half way across.
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 40, 13);
+        assert_eq!(a.pulled_route().unwrap(), [(18.0, 4.5), (29.0, 4.5), (29.0, 11.0), (40.0, 11.0)]);
+        // Let go on the shape, it is made as it was shown, at right angles.
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 66, 5);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 66, 5);
+        key(&mut a, KeyCode::Enter);
+        let r = &a.doc.relations[0];
+        assert_eq!(r.notation().route, crate::ontology::Route::Orthogonal);
+        assert_eq!(a.doc.route(r).unwrap(), shown, "what was in the hand is what was made");
+        // And it stays square when the shapes are moved: the other way about, with `y` to
+        // the left of `x`, it goes round to come down into the same place.
+        a.doc.element_mut(y).unwrap().x = 2.0;
+        a.doc.element_mut(x).unwrap().x = 60.0;
+        let round = a.doc.route(&a.doc.relations[0]).unwrap();
+        assert_eq!((round[0], round[1].1, round[round.len() - 2].0, round[round.len() - 1]), ((76.0, 4.5), 4.5, 8.0, (8.0, 2.0)));
+        assert!(round[1].0 > 76.0 && round[round.len() - 2].1 < 2.0, "out of the right side first, and into the top from above: {round:?}");
     }
 
     #[test]
@@ -13069,44 +13428,88 @@ mod tests {
     }
 
     #[test]
-    fn the_end_of_a_selected_line_is_dragged_to_another_connection_point_of_its_shape() {
+    fn the_end_of_a_selected_line_is_dragged_anywhere_along_the_outline_of_its_shape() {
         let mut a = app();
         let (x, y) = two(&mut a);
         a.doc.element_mut(y).unwrap().x = 60.0;
         let r = a.doc.connect(RelationKind::Request, x, y).unwrap();
         let other = a.doc.connect(RelationKind::Request, x, y).unwrap();
-        a.doc.relation_mut(other).unwrap().from_port = Some(1);
+        a.doc.relation_mut(other).unwrap().from_port = Some(Port::Handle(1));
         // `x` is at (2, 2), sixteen by five; the line leaves its right-hand side. Not
-        // selected, a press on that end is the shape's connection point: a new line to pull.
+        // selected, a press on that end is a press on the shape's outline: a new line to pull.
         let (tail, _) = a.doc.end_points(a.doc.relation(r).unwrap()).unwrap();
-        let (col, row) = (tail.0.round() as u16, tail.1.floor() as u16 + 2);
+        // The cell that end is drawn in: half way down a side five high, the lower row.
+        let (col, row) = (tail.0.round() as u16, tail.1.round() as u16 + 2);
         assert_eq!(a.doc.port_on(a.doc.relation(r).unwrap(), x), Some(3));
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), col, row);
-        assert!(matches!(a.drag, Some(Drag::Arrow { anchored: true, .. })), "{:?}", a.drag);
+        assert!(matches!(a.drag, Some(Drag::Arrow { anchored: Some(_), .. })), "{:?}", a.drag);
         mouse(&mut a, MouseEventKind::Up(MouseButton::Left), col, row);
         // Selected, the same press takes hold of the end.
         a.set_cursor(x);
         a.focus = a.doc.incident(x).iter().position(|id| *id == r).unwrap() + 1;
         a.last_click = None;
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), col, row);
-        assert_eq!(a.drag, Some(Drag::End { rel: r, from: true, moved: false }));
-        // Its shape's points show while it is in hand; pressed and not moved, nothing changed.
-        let out = drawn(&mut a);
-        assert_eq!(out.chars().filter(|c| *c == '×').count(), 4);
+        assert_eq!(a.drag, Some(Drag::End { rel: r, from: true, moved: false, off: (0.0, 0.0) }));
+        // Pressed and not moved, nothing changed.
         assert!(a.undo.is_empty() && a.doc.relation(r).unwrap().from_port.is_none());
-        // Dragged toward the bottom of the shape: attached at the bottom point, one undo step.
-        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 11, 10);
-        assert_eq!(a.doc.relation(r).unwrap().from_port, Some(5));
-        // Toward the top, which another line has: the nearest point that is open instead.
+        // Dragged under the middle of the shape: attached in the middle of its bottom side.
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 10, 10);
+        assert_eq!(a.doc.relation(r).unwrap().from_port, Some(Port::Handle(5)));
+        // Along the bottom, and round to the top: wherever on the outline the pointer is
+        // nearest — a place another line is attached at included.
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 14, 10);
+        assert_eq!(a.doc.relation(r).unwrap().from_port, Some(Port::At(0.75, 1.0)));
+        assert_eq!(a.doc.end_points(a.doc.relation(r).unwrap()).unwrap().0, (14.0, 7.0), "in the column the pointer is in");
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 5, 3);
+        assert_eq!(a.doc.relation(r).unwrap().from_port, Some(Port::At(0.188, 0.0)));
         mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 10, 3);
-        assert_ne!(a.doc.relation(r).unwrap().from_port, Some(1), "a point another line is attached at is not taken");
-        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 1, 6);
-        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 1, 6);
-        assert_eq!((a.doc.relation(r).unwrap().from_port, a.doc.relation(r).unwrap().to_port), (Some(7), None), "the left-hand point, and the other end as it was");
+        assert_eq!(a.doc.relation(r).unwrap().from_port, Some(Port::Handle(1)));
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 1, 7);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 1, 7);
+        assert_eq!((a.doc.relation(r).unwrap().from_port, a.doc.relation(r).unwrap().to_port), (Some(Port::Handle(7)), None), "the left-hand point, and the other end as it was");
         assert!(a.drag.is_none());
         assert_eq!(a.undo.len(), 1, "the whole drag is one step");
         press(&mut a, "u");
         assert_eq!(a.doc.relation(r).unwrap().from_port, None);
+    }
+
+    #[test]
+    fn a_dragged_end_is_in_the_cell_the_pointer_is_in_or_as_far_from_it_as_it_was_taken_hold_of() {
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        a.doc.element_mut(y).unwrap().x = 60.0;
+        let r = a.doc.connect(RelationKind::Request, x, y).unwrap();
+        // `x` is at (2, 2), sixteen by five, under the header's two rows. The line's tail is
+        // on its bottom edge, at (10, 7) — the cell (10, 9) of the screen.
+        a.doc.relation_mut(r).unwrap().from_port = Some(Port::At(0.5, 1.0));
+        a.focus = a.doc.incident(x).iter().position(|id| *id == r).unwrap() + 1;
+        let tail = |a: &App| a.doc.end_points(a.doc.relation(r).unwrap()).unwrap().0;
+        // The cell the lines ink draws a place in, which is where the pointer has to be.
+        let drawn_in = |p: (f64, f64)| (p.0.round() as u16, p.1.round() as u16 + 2);
+        // Taken hold of where it is and dragged along the edge: at every step the end is in
+        // the pointer's own column — not the one beside it — and round a corner, in its row.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 10, 9);
+        for col in [11, 12, 15, 7, 4] {
+            mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), col, 9);
+            assert_eq!(drawn_in(tail(&a)), (col, 9), "under the pointer");
+        }
+        for row in [5, 6, 8] {
+            mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 18, row);
+            assert_eq!(drawn_in(tail(&a)), (18, row), "under the pointer, on the side");
+        }
+        // Let go, it stays there.
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 12, 9);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 12, 9);
+        assert_eq!(tail(&a), (12.0, 7.0));
+        // Taken hold of a cell to the right of the end: the end stays that one cell behind
+        // the pointer the whole way, and does not jump under it.
+        a.last_click = None;
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 13, 9);
+        assert_eq!(a.drag, Some(Drag::End { rel: r, from: true, moved: false, off: (1.0, 0.0) }));
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 14, 9);
+        assert_eq!(drawn_in(tail(&a)), (13, 9), "one step of the pointer is one step of the end");
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 9, 9);
+        assert_eq!(drawn_in(tail(&a)), (8, 9));
     }
 
     #[test]
@@ -13591,8 +13994,8 @@ mod tests {
         let lead = |a: &mut App| {
             let rel = a.doc.relation_mut(r).unwrap();
             rel.bends = vec![(20.0, 30.0), (26.0, 30.0)];
-            rel.from_port = Some(3);
-            rel.to_port = Some(1);
+            rel.from_port = Some(Port::Handle(3));
+            rel.to_port = Some(Port::Handle(1));
             rel.elbow = Some(5);
         };
         let led = |a: &App| {
@@ -13610,7 +14013,7 @@ mod tests {
         assert_eq!((a.doc.relation(r).unwrap().kind, a.doc.relation(r).unwrap().label.clone()), (kind, label), "what it is is not where it is");
         assert_eq!(a.undo.len(), before + 1, "one step");
         press(&mut a, "u");
-        assert_eq!(led(&a), (2, Some(3), Some(1), Some(5)), "and undo leads it back");
+        assert_eq!(led(&a), (2, Some(Port::Handle(3)), Some(Port::Handle(1)), Some(5)), "and undo leads it back");
         press(&mut a, "0");
         // Ctrl+click on it is the same, from anywhere: it stands on the line and resets it.
         lead(&mut a);
@@ -14784,6 +15187,59 @@ mod tests {
     }
 
     #[test]
+    fn the_workbench_s_right_edge_is_dragged_to_set_its_width_and_the_width_is_kept_in_the_config() {
+        let wb = bench("width");
+        let config = wb.root.join("config.json");
+        let mut a = app();
+        a.config_file = Some(config.clone());
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        drawn(&mut a);
+        let area = a.workbench_area.unwrap();
+        assert_eq!(area.width, workbench::WIDTH, "its width until it is dragged");
+        let edge = area.right() - 1;
+        // Over the edge the pointer asks to be a resizer, and the whole edge is tinted.
+        assert_eq!(a.pointer_shape(), Pointer::Plain);
+        mouse(&mut a, MouseEventKind::Moved, edge, 10);
+        assert_eq!(a.pointer_shape(), Pointer::Resize);
+        assert_eq!(a.pointed(), Some(Rect { x: edge, y: area.y + 1, width: 1, height: area.height - 1 }));
+        mouse(&mut a, MouseEventKind::Moved, edge - 1, 10);
+        assert_eq!(a.pointer_shape(), Pointer::Plain, "and beside it, it does not");
+        // Dragged, the panel is as wide as where the pointer is; nothing is written yet.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), edge, 10);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 59, 12);
+        drawn(&mut a);
+        assert_eq!(a.workbench_area.map(|r| r.width), Some(60));
+        assert_eq!(a.pointer_shape(), Pointer::Resize, "in hand, wherever the pointer has got to");
+        assert!(a.workbench.is_some() && !config.exists(), "the panel stays, and a drag half done writes nothing");
+        // Let go, it is kept — and only the width: what else the file holds is as it was.
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 59, 12);
+        assert_eq!(crate::config::load_from(&config).workbench_width, Some(60));
+        assert_eq!(a.pointer_shape(), Pointer::Resize, "the pointer is still on the edge");
+        // No narrower than its rows can be read in, and the diagram beside it keeps some room.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 59, 10);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 2, 10);
+        assert_eq!(a.bench_width, workbench::MIN_WIDTH);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 139, 10);
+        assert_eq!(a.bench_width, 140 - workbench::LEAVES);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 139, 10);
+        assert_eq!(crate::config::load_from(&config).workbench_width, Some(140 - workbench::LEAVES));
+        // The next run starts at the width the file has.
+        let mut b = app();
+        b.remember_bench_width(crate::config::load_from(&config).workbench_width);
+        b.run_excmd(format!("workbench {}", wb.root.display()));
+        drawn(&mut b);
+        assert_eq!(b.workbench_area.map(|r| r.width), Some(140 - workbench::LEAVES));
+        // With no config file named, nothing is written anywhere.
+        let mut c = app();
+        c.run_excmd(format!("workbench {}", wb.root.display()));
+        drawn(&mut c);
+        mouse(&mut c, MouseEventKind::Down(MouseButton::Left), edge, 10);
+        mouse(&mut c, MouseEventKind::Drag(MouseButton::Left), 50, 10);
+        mouse(&mut c, MouseEventKind::Up(MouseButton::Left), 50, 10);
+        assert!(c.bench_width == 51 && !matches!(c.status, Some((_, Tone::Bad))), "{:?}", c.status);
+    }
+
+    #[test]
     fn the_workbench_is_down_the_left_docked_only_when_pinned_and_opening_the_same_diagram_twice_switches_instead_of_duplicating() {
         let wb = bench("key");
         let mut a = app();
@@ -15571,8 +16027,10 @@ mod tests {
         let on = a.tree.as_ref().unwrap().sel;
         mouse(&mut a, MouseEventKind::ScrollDown, col, crm);
         assert_eq!(a.tree.as_ref().unwrap().sel, on, "and the wheel moves the list, not the cursor");
-        // Nothing under the tree is clicked through to.
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 1, 2);
+        // A click on the tree that is on no row is nothing, and nothing under it is clicked
+        // through to.
+        let strip = a.dialog_area.unwrap();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), strip.x + 1, strip.y);
         assert!(a.tree.is_some() && a.modal());
         let rows = rows_on_screen(&mut a, 120, 34);
         let order = rows.iter().position(|r| r.contains("●▸ Order")).expect("Order, with its own link folded under it") as u16;

@@ -242,13 +242,22 @@ pub struct Palette<'a> {
     pub state: &'a State,
 }
 
+/// The palette's own colour: the layer's it adds to. A freeform tab and a frame are no one
+/// layer, and take the colour of the plain shapes.
+fn accent(view: View) -> ratatui::style::Color {
+    theme::layer_color(view.layer().unwrap_or(Layer::Sketch))
+}
+
 impl Widget for Palette<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let title = match self.state.purpose {
             Purpose::Add => format!("add — kinds of shapes · {} view", self.state.view.name()),
             Purpose::Relate(from) => format!("open a shape off {} — kinds of shapes · {} view", from.name().to_ascii_lowercase(), self.state.view.name()),
         };
-        let inner = chrome::panel(buf, area, &title, theme::t().green);
+        // The dialog is in the colour of the layer it adds to, as that layer is everywhere
+        // else. It was green whatever the layer, which is infrastructure's.
+        let accent = accent(self.state.view);
+        let inner = chrome::panel(buf, area, &title, accent);
         if inner.height < 4 || inner.width < 30 {
             return;
         }
@@ -261,9 +270,9 @@ impl Widget for Palette<'_> {
         let body = chrome::hint(buf, inner, hint);
         // The search line on top.
         let query = Line::from(vec![
-            Span::styled(" > ", Style::new().fg(theme::t().green).bold()),
+            Span::styled(" > ", Style::new().fg(accent).bold()),
             Span::styled(self.state.filter.clone(), Style::new().fg(theme::t().ink)),
-            Span::styled("█", Style::new().fg(theme::t().green)),
+            Span::styled("█", Style::new().fg(accent)),
         ]);
         Paragraph::new(query).render(Rect { height: 1, ..body }, buf);
         let body = Rect { y: body.y + 1, height: body.height.saturating_sub(1), ..body };
@@ -319,7 +328,7 @@ impl Widget for Palette<'_> {
                     let room = (list.width as usize).saturating_sub(name.chars().count());
                     let tag: String = k.tagline().chars().take(room).collect();
                     let (ns, ts) = if on {
-                        (Style::new().fg(theme::t().inverse).bg(theme::t().green).bold(), Style::new().fg(theme::t().ink))
+                        (Style::new().fg(theme::t().inverse).bg(accent).bold(), Style::new().fg(theme::t().ink))
                     } else if !self.state.specific(*k) {
                         (Style::new().fg(theme::t().dim), Style::new().fg(theme::t().dim))
                     } else {
@@ -335,7 +344,7 @@ impl Widget for Palette<'_> {
         let detail = match self.state.dir {
             Some(dir) => {
                 let on = self.state.compass;
-                let title = Style::new().fg(if on { theme::t().green } else { theme::t().dim });
+                let title = Style::new().fg(if on { accent } else { theme::t().dim });
                 buf.set_stringn(detail.x, detail.y, format!("{}direction   {}", chrome::marker(on), DIRS[dir].2), detail.width as usize, title);
                 let cells = [[0usize, 1, 2], [7, 8, 3], [6, 5, 4]];
                 for (row, line) in cells.iter().enumerate() {
@@ -348,7 +357,7 @@ impl Widget for Palette<'_> {
                         let (glyph, style) = if i == 8 {
                             ("·", Style::new().fg(theme::t().dim))
                         } else if i == dir {
-                            (DIRS[i].1, Style::new().fg(theme::t().inverse).bg(if on { theme::t().green } else { theme::t().yellow }).bold())
+                            (DIRS[i].1, Style::new().fg(theme::t().inverse).bg(if on { accent } else { theme::t().yellow }).bold())
                         } else {
                             (DIRS[i].1, Style::new().fg(if on { theme::t().bright } else { theme::t().dim }))
                         };
@@ -424,6 +433,33 @@ mod tests {
         term.draw(|f| f.render_widget(Palette { state: &s }, f.area())).unwrap();
         let out: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
         assert!(!out.chars().any(|ch| ('\u{2801}'..='\u{28ff}').contains(&ch)) && out.contains("Circle"), "{out}");
+    }
+
+    #[test]
+    fn the_palette_is_in_the_colour_of_the_layer_it_adds_to() {
+        let views = [
+            (View::Data, Layer::Data),
+            (View::Infrastructure, Layer::Infrastructure),
+            (View::Ontology, Layer::Ontology),
+            (View::Application, Layer::Application),
+            (View::Business, Layer::Business),
+            // No one layer: the plain shapes' colour.
+            (View::Freeform, Layer::Sketch),
+            (View::Frame, Layer::Sketch),
+        ];
+        for (view, layer) in views {
+            let s = State::new(view);
+            let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+            term.draw(|f| f.render_widget(Palette { state: &s }, f.area())).unwrap();
+            let buf = term.backend().buffer();
+            // Either mode's: another test may be switching the mode, which is one global.
+            let colours = theme::layer_colors(layer);
+            assert!(colours.contains(&buf[(1, 0)].bg), "{view:?}: the title strip");
+            let on = buf.content.iter().find(|c| c.symbol() == "▸").unwrap_or_else(|| panic!("{view:?}: a row is picked"));
+            assert!(colours.contains(&on.bg), "{view:?}: the picked row");
+        }
+        let [a, b] = [Layer::Infrastructure, Layer::Application].map(theme::layer_colors);
+        assert_ne!(a, b, "and the layers' colours are not one colour");
     }
 
     #[test]

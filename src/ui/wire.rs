@@ -1218,8 +1218,20 @@ pub fn paint(scene: &Scene, area: Rect, buf: &mut Buffer) {
             draw_end(&mut g, n.tail, cells[0], tail_dir, colour);
         }
     }
-    // The relation in hand.
-    if let (Some(from), Some(to)) = (scene.holding, scene.cursor)
+    // The relation in hand: where the mouse is pulling it — the line that would be made,
+    // corner for corner — or else from the held element to the cursor.
+    if let Some(pts) = scene.pulled {
+        let cells: Vec<(i64, i64)> = pts.iter().map(|p| cell(*p)).collect();
+        for pair in cells.windows(2) {
+            g.segment(pair[0], pair[1], Weight::Dashed, theme::t().yellow);
+        }
+        for turn in cells.windows(3) {
+            g.round(turn[1].0, turn[1].1);
+        }
+        if let [.., before, tip] = cells[..] {
+            g.fixed(tip.0, tip.1, end_glyph(End::Arrow, (tip.0 - before.0, tip.1 - before.1)).unwrap_or('▶'), theme::t().yellow);
+        }
+    } else if let (Some(from), Some(to)) = (scene.holding, scene.cursor)
         && from != to
         && let (Some(a), Some(b)) = (doc.element(from), doc.element(to))
     {

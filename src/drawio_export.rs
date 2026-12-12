@@ -239,9 +239,10 @@ fn relation_cell(doc: &Document, r: &Relation, sketch: bool) -> String {
     if n.opacity < 100 {
         style.push_str(&format!("opacity={};", n.opacity));
     }
-    // An elbow set by hand is a waypoint: the route's first turn, in pixels.
+    // An elbow set by hand is a waypoint: the route's first turn, in pixels. However many
+    // corners follow it — a line that goes round to arrive squarely has more than two.
     let points = match (n.route, r.elbow, doc.route(r)) {
-        (Route::Orthogonal, Some(_), Some(pts)) if pts.len() == 4 => {
+        (Route::Orthogonal, Some(_), Some(pts)) if pts.len() >= 4 => {
             format!("\n            <Array as=\"points\">\n              <mxPoint x=\"{}\" y=\"{}\"/>\n            </Array>", pts[1].0 * CELL_W, pts[1].1 * CELL_H)
         }
         _ => String::new(),
@@ -337,7 +338,7 @@ mod tests {
             look.end_size = crate::ontology::EndSize::Small;
             look.opacity = 60;
             rel.style = Some(look);
-            rel.elbow = Some(4);
+            rel.elbow = Some(1);
         }
         let xml = to_xml(&doc);
         assert!(xml.contains("edgeStyle=orthogonalEdgeStyle;") && xml.contains("startSize=4.5;endSize=4.5;opacity=60;"), "{xml}");

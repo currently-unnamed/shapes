@@ -40,6 +40,13 @@ use ratatui::widgets::Paragraph;
 /// against, not a dialog, so on a narrow terminal it is clamped and the diagram gives way.
 pub const WIDTH: u16 = 40;
 
+/// The narrowest the panel is dragged to: a name and its marker can still be read.
+pub const MIN_WIDTH: u16 = 24;
+
+/// How much of the screen a drag leaves the diagram beside the panel, where there is that
+/// much: enough for one shape at its default size.
+pub const LEAVES: u16 = 20;
+
 /// What is being typed: a new folder's name, going in wherever the cursor is, or the
 /// selected row's own new name. (A new diagram's is typed on the new tab's dialog,
 /// `tabpick`, where its kind is chosen too.)

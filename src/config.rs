@@ -49,6 +49,10 @@ pub struct Config {
     /// the file reads the same whatever order the workbenches were visited in.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sessions: BTreeMap<String, WorkbenchSession>,
+    /// How wide the workbench's panel is, in cells: set by dragging its right edge. Absent
+    /// until it has been dragged, and the panel is then its default width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workbench_width: Option<u16>,
 }
 
 /// What was left open in one workbench, at the last quit.
