@@ -277,7 +277,7 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
             items.push(Item::Dot { p: (px(p.0), py(p.1)), color });
         }
         for node in Node::ALL {
-            if let (Some(text), Some((cx, cy))) = (r.caption(node), doc.label_point(r, node)) {
+            if let (Some(text), Some((cx, cy))) = (doc.caption(r, node), doc.label_point(r, node)) {
                 let w = text.chars().count() as f64;
                 let t = &r.text;
                 let color = t.color.map(|c| c.on(light)).unwrap_or(color);
@@ -321,6 +321,16 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
         }
         let ink = rgb(Color::White, light);
         let dim = rgb(Color::DarkGray, light);
+        // On a frame, the layer a shape is of: a chip in the layer's colour on its top edge,
+        // as the screen has it — after a boundary's tag, in the middle of anything else.
+        if let Some(layer) = doc.layer_mark(e) {
+            let chip = format!(" {} ", layer.tag());
+            let x = match e.kind.is_composite() {
+                true => e.x + 4.0 + e.kind.short().chars().count() as f64,
+                false => e.x + (e.w - chip.chars().count() as f64) / 2.0,
+            };
+            items.push(Item::Text { x: px(x), y: py(e.y), text: chip, color: ground_rgb, font: None, size: 14.0 * s, bold: true, italic: false, underline: false, band: Some(rgb(theme::layer_color(layer), light)) });
+        }
         if e.kind.is_composite() {
             items.push(Item::Text { x: px(e.x + 3.0), y: py(e.y), text: e.kind.short().into(), color: dim, font: None, size: 14.0 * s, bold: false, italic: false, underline: false, band: None });
             if !e.label.is_empty() {

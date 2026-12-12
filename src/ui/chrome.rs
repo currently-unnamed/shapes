@@ -25,6 +25,37 @@ pub fn hit<T: Copy>(drawn: &[(Rect, T)], col: u16, row: u16) -> Option<(Rect, T)
     drawn.iter().find(|(r, _)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom()).copied()
 }
 
+/// How far what lies under the app's menu is faded toward the ground, in parts of 100:
+/// enough that the menu is plainly the thing in front, and little enough that the diagram
+/// behind it can still be read — the menu is often opened to do something to what is there.
+pub const FADE: u16 = 45;
+
+/// Fade everything in `area` toward the ground: each cell's ink and its own ground, a part
+/// of the way, so that what is drawn after — a menu — stands in front of it. The palette's
+/// colours are all RGB, and those are blended; a cell left in the terminal's own colour
+/// has nothing to blend from and is dimmed the terminal's way instead.
+pub fn fade(buf: &mut Buffer, area: Rect) {
+    let Color::Rgb(gr, gg, gb) = theme::t().ground else { return };
+    let toward = |from: u8, to: u8| ((from as u16 * (100 - FADE) + to as u16 * FADE) / 100) as u8;
+    let faded = |c: Color| match c {
+        Color::Rgb(r, g, b) => Some(Color::Rgb(toward(r, gr), toward(g, gg), toward(b, gb))),
+        _ => None,
+    };
+    let area = area.intersection(buf.area);
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            let cell = &mut buf[(x, y)];
+            match faded(cell.fg) {
+                Some(c) => cell.fg = c,
+                None => cell.modifier.insert(Modifier::DIM),
+            }
+            if let Some(c) = faded(cell.bg) {
+                cell.bg = c;
+            }
+        }
+    }
+}
+
 /// The tint under the thing the pointer is resting on: laid on the panel's own ground only,
 /// so the row the keyboard is on keeps its accent, a chosen picture its ground and a swatch
 /// its colour — the pointer says "this is what a click would take", never "this is picked".
@@ -101,6 +132,57 @@ pub fn centered(area: Rect, w: u16, h: u16) -> Rect {
     }
 }
 
+/// How far a list that does not fit has been scrolled: the first of its lines on screen.
+///
+/// Two things move it, and they are kept apart. The wheel moves it, and nothing else — the
+/// selection stays on the row it was on, even when that row goes out of sight; only a click
+/// or a key picks another. And the selection moving brings it back: when the selected line
+/// is not the one last seen, the list is moved just far enough to show it, and no further,
+/// so a click on a row in view leaves every row where it was.
+///
+/// It was once worked out from the selection alone, each time, with the selection held
+/// about the middle: the wheel had to move the selection to move the list, and a click on
+/// a row slid the list out from under the pointer.
+///
+/// Written by the draw, as a dialog's `drawn` is: only the draw knows how many lines fit.
+#[derive(Default, Debug)]
+pub struct Scroll {
+    top: std::cell::Cell<usize>,
+    /// The selected line and how many lines there were when it was last drawn: either
+    /// changing means the list is not the one the wheel was turned on.
+    seen: std::cell::Cell<Option<(usize, usize)>>,
+}
+
+impl Scroll {
+    /// How many lines a notch of the wheel moves the list.
+    pub const NOTCH: usize = 3;
+
+    /// The first line to draw, of `n`, when `view` fit and line `sel` is the selected one.
+    pub fn offset(&self, sel: usize, n: usize, view: usize) -> usize {
+        if view == 0 {
+            return 0;
+        }
+        let mut top = self.top.get().min(n.saturating_sub(view));
+        if self.seen.get() != Some((sel, n)) {
+            if sel < top {
+                top = sel;
+            } else if sel >= top + view {
+                top = sel + 1 - view;
+            }
+            self.seen.set(Some((sel, n)));
+        }
+        self.top.set(top);
+        top
+    }
+
+    /// A notch of the wheel: the list goes a few lines, the selection nowhere. The draw
+    /// stops it at the end of the list.
+    pub fn wheel(&self, down: bool) {
+        let top = self.top.get();
+        self.top.set(if down { top.saturating_add(Self::NOTCH) } else { top.saturating_sub(Self::NOTCH) });
+    }
+}
+
 /// Break `text` into lines no wider than `width`, on spaces. A word longer than the width is
 /// cut rather than overflowing.
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
@@ -161,6 +243,36 @@ mod tests {
         assert_eq!(inner.height, 9);
         assert_eq!(inner.y, 1);
         assert_eq!(inner.width, 28, "a column of margin either side");
+    }
+
+    #[test]
+    fn the_wheel_moves_a_list_and_not_its_selection_and_the_selection_moving_brings_it_back() {
+        let s = Scroll::default();
+        assert_eq!(s.offset(0, 40, 10), 0);
+        // The wheel: three lines a notch, the selection where it was — and out of sight.
+        s.wheel(true);
+        s.wheel(true);
+        assert_eq!(s.offset(0, 40, 10), 6, "the list moved under a selection that did not");
+        // A click on a line in view selects it, and nothing moves.
+        assert_eq!(s.offset(9, 40, 10), 6);
+        // A key walking off the bottom moves it by that much; off the top, the same.
+        assert_eq!(s.offset(16, 40, 10), 7);
+        assert_eq!(s.offset(2, 40, 10), 2);
+        // The wheel stops at either end.
+        for _ in 0..30 {
+            s.wheel(true);
+        }
+        assert_eq!(s.offset(2, 40, 10), 30);
+        for _ in 0..30 {
+            s.wheel(false);
+        }
+        assert_eq!(s.offset(2, 40, 10), 0);
+        // A list that changed under it — a search typed — shows its selection again.
+        s.wheel(true);
+        assert_eq!(s.offset(2, 5, 10), 0);
+        s.wheel(true);
+        s.wheel(true);
+        assert_eq!(s.offset(2, 40, 10), 2, "forty again is not the forty it was scrolled in: back to the selection");
     }
 
     #[test]

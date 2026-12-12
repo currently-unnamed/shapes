@@ -1,5 +1,6 @@
 mod clean;
 mod config;
+mod draft;
 mod drawio_export;
 mod drawio_import;
 mod export;
@@ -36,9 +37,10 @@ use ratatui::Terminal;
 use ui::App;
 
 const USAGE: &str = "\
-shapes — architecture diagrams, driven like vim
+shapes — architecture diagrams in five layers, in the terminal
 
   shapes [file.json]        open the app (empty, or on a file)
+  shapes <folder>           open that folder as a workbench, its panel up
   shapes --light | --dark   the palette for this run; :theme sets and keeps one
   shapes --check <file>     lint a file and exit
   shapes --mock <file> [order]
@@ -48,9 +50,10 @@ shapes — architecture diagrams, driven like vim
                             the tab's layers as one stack, in words: what rests on what, and exit
   shapes --ontology         the whole ontology, as JSON, and exit
   shapes --gallery <dir>    a picture of every kind and line, layer by layer, and exit
-  shapes --render <file> <out.png> [--tab N] [--layer <name>] [--clean | --planes [--derived]] [--px 20] [--font <path>]
+  shapes --render <file> <out.png> [--tab N] [--layer <name>] [--clean | --planes [--derived | --only data,ontology]] [--px 20] [--font <path>]
                                 render one layer to a PNG — through a monospace font, or --clean as V shows
-                                it — or with --planes the whole tab, its layers stood over one another
+                                it — or with --planes the whole tab, its layers stood over one another;
+                                --only keeps the layers named, joined through the ones left out
 ";
 
 fn main() -> io::Result<()> {
@@ -125,8 +128,25 @@ fn main() -> io::Result<()> {
                     eprintln!("{} is a freeform sketch — it has no layers to stand over one another", t.name);
                     std::process::exit(1);
                 }
-                // What was said, a layer down each; --derived adds what follows from it, dashed.
-                let p = planes::picture(&stack, &docs, args.iter().any(|a| a == "--derived"), &export::Options::preview());
+                // --only data,ontology keeps the planes of the layers named: what is joined
+                // by way of one left out is still joined, and says what it is linked through.
+                let p = match flag("--only") {
+                    Some(named) => {
+                        let mut keep: Vec<ontology::Layer> = Vec::new();
+                        for word in named.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+                            match ontology::Layer::FIVE.into_iter().find(|l| l.name().starts_with(&word.to_ascii_lowercase())) {
+                                Some(l) => keep.push(l),
+                                None => {
+                                    eprintln!("{word:?} is not a layer — {}", ontology::Layer::FIVE.map(|l| l.name()).join(", "));
+                                    std::process::exit(1);
+                                }
+                            }
+                        }
+                        planes::picture(&stack.only(&keep), &docs, true, &export::Options::preview())
+                    }
+                    // What was said, a layer down each; --derived adds what follows from it, dashed.
+                    None => planes::picture(&stack, &docs, args.iter().any(|a| a == "--derived"), &export::Options::preview()),
+                };
                 return match export::write_picture(&p, &t.name, std::path::Path::new(out)) {
                     Ok(said) => {
                         println!("{}: {said}", t.name);
@@ -171,7 +191,7 @@ fn main() -> io::Result<()> {
             let path = std::path::Path::new(file);
             // It is a file to keep working in, and what is at that path may be one too.
             if path.exists() {
-                eprintln!("{file} is already there — the mock is written to a new file");
+                eprintln!("{file} already exists — name a file that does not");
                 std::process::exit(1);
             }
             // Which one: the company, unless another is named.
@@ -286,33 +306,103 @@ fn main() -> io::Result<()> {
 
     let mut app = App::new();
     app.enhanced_keys = ENHANCED.load(Ordering::Relaxed);
+    app.drafts = draft::folder();
     app.remember_workbenches(config.workbenches);
+    app.remember_workbench_pair([config.home_workbench, config.personal_workbench], [std::env::var(config::HOME_WORKBENCH).ok(), std::env::var(config::PERSONAL_WORKBENCH).ok()]);
     if let Some(path) = args.first() {
         // A file on the command line skips the title screen and the start dialog: you asked
-        // for the diagram.
+        // for the diagram. A folder is a workbench, and comes up with its panel showing.
         app.loading = false;
-        if let Err(e) = app.open_path(std::path::PathBuf::from(path)) {
+        if let Err(e) = app.open_given(std::path::PathBuf::from(path)) {
             restore_terminal()?;
             eprintln!("{path}: {e}");
             std::process::exit(1);
         }
+        app.offer_drafts();
+    } else {
+        // Nothing named: straight to the home workbench, no title screen — or, until both
+        // workbenches are set and there, the dialog that asks for them and will not be
+        // closed without them.
+        app.boot();
     }
 
-    let result = run(&mut terminal, &mut app);
-    restore_terminal()?;
+    // Caught, so that the session can be written as a draft on the way down: the panic
+    // hook has the terminal to put right and cannot reach the app. What the app holds in
+    // the middle of an edit that panicked may be half made; it is written all the same and
+    // checked like any file when it is read back, which is the worst a draft can be.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut terminal, &mut app)));
+    let kept = !matches!(result, Ok(Ok(()))) && app.keep_draft();
+    // The lock on the draft goes with the app: the next start is free to offer it.
+    drop(app);
+    let result = match result {
+        Ok(result) => {
+            restore_terminal()?;
+            result
+        }
+        Err(panic) => {
+            if kept {
+                eprintln!("{DRAFT_KEPT}");
+            }
+            std::panic::resume_unwind(panic)
+        }
+    };
+    if result.is_err() && kept {
+        eprintln!("{DRAFT_KEPT}");
+    }
     result
+}
+
+/// Said on the way out of a run that ended some way other than a quit.
+const DRAFT_KEPT: &str = "unsaved work is kept as a draft — start shapes to restore it";
+
+/// How many events are answered before the screen is drawn again, at most: enough that a
+/// burst is caught up with in one frame, and few enough that a frame always comes.
+const BURST: usize = 64;
+
+/// Whether an event is not worth answering because another is already waiting behind it:
+/// the pointer moving with no button down. Only where the pointer is *now* is drawn, and a
+/// terminal sends a move for every cell crossed — far faster than a frame can be drawn — so
+/// answering each in turn is what made the tint under the pointer trail the pointer. A
+/// press, a release, a drag, the wheel and every key are always answered: those are edits.
+fn stale(event: &Event, another_waiting: bool) -> bool {
+    another_waiting && matches!(event, Event::Mouse(m) if m.kind == event::MouseEventKind::Moved)
 }
 
 fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::Result<()> {
     loop {
         terminal.draw(|frame| app.draw(frame))?;
-        match event::read()? {
-            Event::Key(key) if key.kind == KeyEventKind::Press => app.on_key(key),
-            Event::Mouse(mouse) => app.on_mouse(mouse),
-            _ => {}
+        // A draft is written in a pause, not on a clock of its own: the loop waits for a
+        // key only as long as the draft can wait, and writes it if none came. With nothing
+        // to write it waits as it always did, for as long as it takes.
+        if let Some(wait) = app.draft_wait(std::time::Instant::now())
+            && !event::poll(wait)?
+        {
+            app.write_draft();
+            continue;
+        }
+        // Wait for one event, then take whatever else has arrived meanwhile before drawing
+        // again: one frame for a burst, not a frame an event with the rest queued behind.
+        let mut next = event::read()?;
+        let mut answered = 0;
+        loop {
+            let waiting = event::poll(std::time::Duration::ZERO)?;
+            if !stale(&next, waiting) {
+                match next {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => app.on_key(key),
+                    Event::Mouse(mouse) => app.on_mouse(mouse),
+                    _ => {}
+                }
+            }
+            answered += 1;
+            // Stopped before the next is read, never after: an event read is one answered.
+            if !waiting || app.should_quit || answered >= BURST {
+                break;
+            }
+            next = event::read()?;
         }
         if app.should_quit {
             app.persist_workbench_session();
+            app.end_draft();
             return Ok(());
         }
     }
@@ -359,4 +449,22 @@ fn install_panic_hook() {
         let _ = restore_terminal();
         default_hook(info);
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    #[test]
+    fn only_a_pointer_move_with_something_waiting_behind_it_goes_unanswered() {
+        let mouse = |kind| Event::Mouse(MouseEvent { kind, column: 4, row: 2, modifiers: KeyModifiers::NONE });
+        assert!(stale(&mouse(MouseEventKind::Moved), true), "where the pointer was is not drawn");
+        assert!(!stale(&mouse(MouseEventKind::Moved), false), "the last move is where the pointer is");
+        // Everything that does something is answered, however much is waiting.
+        for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left), MouseEventKind::Drag(MouseButton::Left), MouseEventKind::ScrollDown] {
+            assert!(!stale(&mouse(kind), true), "{kind:?}");
+        }
+        assert!(!stale(&Event::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)), true));
+    }
 }

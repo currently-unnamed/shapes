@@ -17,6 +17,7 @@ pub mod debug;
 pub mod excmd;
 pub mod expandpick;
 pub mod exportdlg;
+pub mod planesdlg;
 pub mod form;
 pub mod grep;
 pub mod help;
@@ -33,6 +34,7 @@ pub mod relpick;
 pub mod sheet;
 pub mod splash;
 pub mod start;
+pub mod prefs;
 pub mod tabpick;
 pub mod trace;
 pub mod tree;
@@ -43,6 +45,7 @@ pub mod workbench;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::prelude::*;
@@ -51,7 +54,7 @@ use ratatui::widgets::Paragraph;
 use crate::foundry_import::{Edge, Via};
 use crate::layout;
 use crate::model::{Ref, Referred, Document, Element, ElementId, Node, Relation, RelationId, Tab, Workspace};
-use crate::ontology::{idiom, Colour, RelationKind, ShapeKind, View};
+use crate::ontology::{idiom, Colour, Layer, RelationKind, ShapeKind, View};
 use crate::persistence;
 
 /// A tab's name as a scratch file's stem.
@@ -96,6 +99,15 @@ fn known(e: &crate::model::Element) -> String {
 use canvas::Target;
 use keymap::{Avail, Focus, Mode, Prefix, Resolved, Spot, Where};
 
+/// How long after the last change a draft is written. Long enough that a run of keys — a
+/// shape nudged ten cells, a label typed — is one write and not ten; short enough that
+/// what a crash costs is the last thought, not the last minute.
+const DRAFT_PAUSE: Duration = Duration::from_secs(2);
+
+/// How long a draft is put off at most, however steadily the edits keep coming: a drag
+/// that never pauses for two seconds is still written twice a minute.
+const DRAFT_LONGEST: Duration = Duration::from_secs(30);
+
 /// How many undo steps are kept.
 const UNDO_DEPTH: usize = 200;
 
@@ -110,6 +122,13 @@ enum Confirm {
     Discard(Pending),
     /// `d` in the workbench panel — a real `rm`, of a file or of a folder and all in it.
     DeleteWorkbenchEntry(crate::workbench::Entry),
+    /// A draft no running session is writing: restore it, delete it, or leave it. `said`
+    /// is the question, made once when it is asked — how old the draft is and what has
+    /// changed on disk since are read off the disk, and the footer is drawn every frame.
+    Recover { file: PathBuf, said: String },
+    /// `d` on that question. A draft is the only copy of the work in it, so it does not
+    /// go on the one key.
+    DeleteDraft(PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -118,6 +137,8 @@ enum Pending {
     New,
     Open(PathBuf),
     Import(PathBuf),
+    /// Restore the draft in this file.
+    Restore(PathBuf),
 }
 
 impl Pending {
@@ -127,6 +148,7 @@ impl Pending {
             Pending::New => "start a new diagram",
             Pending::Open(_) => "open another",
             Pending::Import(_) => "import another",
+            Pending::Restore(_) => "restore the draft",
         }
     }
 }
@@ -195,7 +217,16 @@ enum Drag {
     /// One of the arrows a hovered shape wears, on the side `dir` (a handle index). Let go
     /// where it was pressed, it opens a new shape that way, already related; dragged, it
     /// is a relation in hand, to be dropped on another shape.
-    Arrow { from: ElementId, dir: usize, moved: bool, to: (f64, f64) },
+    ///
+    /// `anchored` is the same pull begun on one of the shape's own connection points — the
+    /// middle of a side, marked while the pointer is over the shape — and `dir` is then
+    /// that handle: the line made is attached there, and at the point it is dropped on.
+    /// Let go where it was pressed it was only a click on the shape.
+    Arrow { from: ElementId, dir: usize, moved: bool, to: (f64, f64), anchored: bool },
+    /// An end of the line the cursor is on, pressed where it meets its shape: dragged, it
+    /// goes to whichever open connection point of that shape the pointer is nearest, and
+    /// is attached there. `from` says which end.
+    End { rel: RelationId, from: bool, moved: bool },
     /// A corner of the cursor's shape, by its handle: dragging it resizes the shape, the
     /// opposite corner staying where it is.
     Corner { handle: usize, last: (f64, f64), moved: bool },
@@ -203,6 +234,29 @@ enum Drag {
     /// view, the diagram staying under the pointer as if the page itself were held. Let go
     /// without having moved, it was a click, and a click on the canvas deselects.
     Canvas { last: (u16, u16), moved: bool },
+}
+
+/// The most rows the header takes, however many tabs there are: past this the last row is
+/// cut at the edge of the screen, and `:tabs` lists what does not fit.
+const HEADER_ROWS: u16 = 5;
+
+/// The header, laid out ([`App::header_plan`]): places are counted from its own top-left
+/// corner, a row for each line of it.
+struct HeaderPlan {
+    rows: u16,
+    /// The workbench's button and the file's name, each with where it starts, on the row
+    /// under the menu bar.
+    fixed: Vec<(u16, Span<'static>)>,
+    bench: Rect,
+    brand_w: u16,
+    tabs: Vec<(Rect, Span<'static>)>,
+    plus: (Rect, Span<'static>),
+    freeform: Option<(Rect, Span<'static>)>,
+    /// The run at the right-hand end of the first row, and where it starts — `None` when
+    /// the screen is too narrow for it.
+    right: Vec<Span<'static>>,
+    right_x: Option<u16>,
+    badge_w: u16,
 }
 
 /// Where on a line the mouse took hold of it.
@@ -229,12 +283,20 @@ struct Parked {
     camera: (f64, f64),
     undo: Vec<Document>,
     redo: Vec<Document>,
-    back: Vec<ElementId>,
-    forward: Vec<ElementId>,
 }
 
-/// A tab: its name, its diagrams, and which of them is showing. A freeform tab has one
-/// diagram; an architecture tab has five, one a layer, in `View::FIVE`'s order.
+/// Somewhere the cursor has been: a tab, a layer of it, and the shape it was on there.
+/// What `^o` and `^i` walk. Tabs are named by their place in the header, so the lists are
+/// put right whenever a tab is taken away (`App::forget_tab`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Place {
+    tab: usize,
+    layer: usize,
+    cursor: Option<ElementId>,
+}
+
+/// A tab: its name, its diagrams, and which of them is showing. A freeform tab and a frame
+/// have one diagram; an architecture tab has five, one a layer, in `View::FIVE`'s order.
 ///
 /// Each layer is parked whole, with its own cursor, camera and undo — switching layer is
 /// the same swap switching tab is, one level down. That is what keeps the layers apart
@@ -251,12 +313,16 @@ struct TabSlot {
     /// fresh session starts with included, and matching on that once landed a real file on
     /// an unrelated blank tab, looking exactly as if the file had nothing in it.
     source: Option<PathBuf>,
+    /// Its one diagram is a frame. Kept here, as the number of layers is, because the
+    /// diagram on screen is not in its slot to be asked.
+    frame: bool,
 }
 
 impl TabSlot {
     fn of(tab: Tab) -> TabSlot {
         let layer = tab.layer.min(tab.layers.len().saturating_sub(1));
-        TabSlot { name: tab.name, layers: tab.layers.into_iter().map(|doc| Parked { doc, ..Default::default() }).collect(), layer, source: None }
+        let frame = tab.layers.len() == 1 && tab.layers[0].metadata.view.is_frame();
+        TabSlot { name: tab.name, layers: tab.layers.into_iter().map(|doc| Parked { doc, ..Default::default() }).collect(), layer, source: None, frame }
     }
 
     /// A workspace's tabs, as the app keeps them — whether they are about to be all the
@@ -275,7 +341,11 @@ impl TabSlot {
     /// The views of its diagrams, in order. Read off how many there are rather than off the
     /// diagrams, because the one on screen is not in its slot.
     fn views(&self) -> &'static [View] {
-        if self.layers.len() == View::FIVE.len() { &View::FIVE } else { &[View::Freeform] }
+        match (self.layers.len() == View::FIVE.len(), self.frame) {
+            (true, _) => &View::FIVE,
+            (false, true) => &[View::Frame],
+            (false, false) => &[View::Freeform],
+        }
     }
 }
 pub struct App {
@@ -287,6 +357,24 @@ pub struct App {
     /// this, so undoing back to the saved state correctly reports clean.
     saved: String,
     pub path: Option<PathBuf>,
+    /// The folder drafts are written to and looked for in (see [`crate::draft`]). `None`
+    /// writes and offers none: `main` sets it, so an `App` made by a test never touches
+    /// the folder beside the real config file.
+    pub drafts: Option<PathBuf>,
+    /// This session's hold on its own draft, taken the first time one is written.
+    draft: Option<crate::draft::Session>,
+    /// The session as it was the last time it was looked at for a draft. Its own baseline
+    /// and not `saved`: saving one workbench file calls the whole session saved, so `dirty`
+    /// goes quiet over edits in every other tab, and a draft that listened to it would stop
+    /// being written exactly when it was the only copy.
+    draft_seen: String,
+    /// When the session was first seen changed since the last draft, and when last: a
+    /// draft is due a pause after the last change, or a while after the first.
+    draft_pending: Option<(Instant, Instant)>,
+    /// A draft could not be written, and that has been said. Said once: the folder that
+    /// refused it will refuse the next, two seconds later, over whatever the status line
+    /// was saying.
+    draft_refused: bool,
     pub cursor: Option<ElementId>,
     /// 0 is the element itself; n is its n-th relation, in `Document::incident` order.
     focus: usize,
@@ -297,6 +385,9 @@ pub struct App {
     pending_label: Option<ElementId>,
     /// `o` or a `^`-direction from inside a shape: which handle the new shape opens out of.
     pending_port: Option<usize>,
+    /// With `pending_port`, the handle of the far shape the line was dropped on — a line
+    /// pulled from one connection point to another. `None` is the handle facing the port.
+    pending_far: Option<usize>,
     visual: bool,
     selection: Vec<ElementId>,
     holding: Option<ElementId>,
@@ -329,12 +420,44 @@ pub struct App {
     /// can come back. Across layers, so it cannot live in a layer's own jump list.
     trail: Vec<(usize, usize, Option<ElementId>)>,
     tabpick: Option<tabpick::State>,
+    /// The preferences dialog, while it is up (`:preferences`).
+    prefs: Option<prefs::State>,
+    /// The home workbench, as the config file has it: where the app opens to when it is
+    /// started with nothing named. Kept here so the preferences dialog can mark it without
+    /// reading the file; `App::set_home` is the only thing that changes it, and writes both.
+    home: Option<PathBuf>,
+    /// The home workbench the environment names (`HOME_WORKBENCH`), if it names one: read
+    /// once, at startup, and what the app opens to over the config file's.
+    home_env: Option<PathBuf>,
+    /// The personal workbench, the same two ways: the config file's, and the environment's
+    /// (`PERSONAL_WORKBENCH`).
+    personal: Option<PathBuf>,
+    personal_env: Option<PathBuf>,
     trace: Option<trace::State>,
     /// The list of what the rules refuse, while it is up.
     issues: Option<problems::State>,
     /// Where the header's ⚠ was drawn, for a click to find: written by the header's draw,
     /// which is the only thing that knows — the header is laid out from its right-hand end.
     problems_at: std::cell::Cell<Option<Rect>>,
+    /// Where the header drew each tab's name, in the tabs' own order, for a click to find:
+    /// written by the header's draw, as the ⚠'s place is. A tab the header had no room
+    /// for is an empty rectangle, so a click never lands on what is not there.
+    tabs_at: std::cell::RefCell<Vec<Rect>>,
+    /// Where the header drew the `+` after the tabs, for a click to find — `None` when
+    /// there was no room for it.
+    new_at: std::cell::Cell<Option<Rect>>,
+    /// Where the header drew the workbench's button, for a click to find.
+    bench_at: std::cell::Cell<Option<Rect>>,
+    /// Where the header drew the app's name, top left: a click there raises the app's menu.
+    brand_at: std::cell::Cell<Rect>,
+    /// Where each word of the menu bar was drawn, the app's name first.
+    bar_at: std::cell::RefCell<Vec<Rect>>,
+    /// A diagram's row of the workbench held by the mouse: the row as a thing on disk, which
+    /// row it was pressed on, and whether the pointer has left that row since.
+    bench_drag: Option<(crate::workbench::Entry, usize, bool)>,
+    /// Whether the press that took hold of that row was one that opens it when let go — the
+    /// second of a double click, or a click with ctrl held — and not one that only selects.
+    bench_open: bool,
     sheet: Option<sheet::State>,
     layers: Option<layers::State>,
     /// The model tree — the type groups the workbench's Foundry ontology export came in,
@@ -356,6 +479,8 @@ pub struct App {
     /// Colours picked this session, newest first — the picker's recent row.
     recent_colours: Vec<Colour>,
     export: Option<exportdlg::State>,
+    /// The planes exporter, while it is up (`gx`, or the legend's button).
+    planesdlg: Option<planesdlg::State>,
     confirm: Option<Confirm>,
     status: Option<(String, Tone)>,
     /// World coordinates of the top-left cell of the view.
@@ -378,6 +503,10 @@ pub struct App {
     /// panel closes. One session, one workbench — closing the panel only hides it, and a
     /// bare `:workbench` or `W` comes straight back to this folder instead of asking.
     workbench_root: Option<PathBuf>,
+    /// The home folder, as the environment had it when the app started: what renders are
+    /// kept under (`App::renders_folder`). Kept here so that a test can say where home is.
+    /// Not `home`, which is the home *workbench*.
+    user_home: Option<PathBuf>,
     /// The panel as it was when it was last hidden — cursor, open folders, filter — so that
     /// coming back is coming back to where you were, not to the top of the tree.
     workbench_parked: Option<workbench::State>,
@@ -430,8 +559,17 @@ pub struct App {
     /// dropped when it closes — and `:add <kind>` never reads it.
     add_at: Option<(f64, f64)>,
     search: Option<String>,
-    back: Vec<ElementId>,
-    forward: Vec<ElementId>,
+    /// Where the cursor has been, across every layer and tab, oldest first — `^o` goes back
+    /// along it and `^i` forward again, as in vim. One list for the whole app: it was one a
+    /// layer once, kept with the layer's cursor, and so `^o` after following a reference or
+    /// turning to another layer did nothing, the list of the layer just arrived on being
+    /// empty — exactly when "back" is what is wanted.
+    back: Vec<Place>,
+    forward: Vec<Place>,
+    /// Set while the app itself is moving between layers or tabs — retracing a jump, or
+    /// visiting a layer to draw on it and coming straight back — so that is not recorded
+    /// as somewhere the reader went.
+    retracing: bool,
     /// The title screen is up. Any key takes it down.
     pub loading: bool,
     pub should_quit: bool,
@@ -465,11 +603,17 @@ impl App {
             doc,
             saved: String::new(),
             path: None,
+            drafts: None,
+            draft: None,
+            draft_seen: String::new(),
+            draft_pending: None,
+            draft_refused: false,
             cursor: None,
             focus: 0,
             node: Node::Centre,
             pending_label: None,
             pending_port: None,
+            pending_far: None,
             visual: false,
             selection: Vec::new(),
             holding: None,
@@ -494,9 +638,21 @@ impl App {
             refpick: None,
             trail: Vec::new(),
             tabpick: None,
+            prefs: None,
+            home: None,
+            home_env: None,
+            personal: None,
+            personal_env: None,
             trace: None,
             issues: None,
             problems_at: Default::default(),
+            tabs_at: Default::default(),
+            new_at: Default::default(),
+            bench_at: Default::default(),
+            brand_at: Default::default(),
+            bar_at: Default::default(),
+            bench_drag: None,
+            bench_open: false,
             sheet: None,
             layers: None,
             model_tree: Vec::new(),
@@ -509,6 +665,7 @@ impl App {
             placing: false,
             viewing: false,
             panned: false,
+            planesdlg: None,
             export: None,
             confirm: None,
             status: None,
@@ -521,6 +678,7 @@ impl App {
             sheet_area: None,
             workbench: None,
             workbench_root: None,
+            user_home: crate::workbench::home(),
             workbench_parked: None,
             workbench_area: None,
             registry: None,
@@ -534,11 +692,12 @@ impl App {
             hover: None,
             pointer: None,
             legend_area: None,
-            view_origin: (0, 1),
+            view_origin: (0, 2),
             add_at: None,
             search: None,
             back: Vec::new(),
             forward: Vec::new(),
+            retracing: false,
             loading: true,
             should_quit: false,
         };
@@ -566,7 +725,7 @@ impl App {
                 layer: t.layer,
             })
             .collect();
-        Workspace { version: crate::model::WORKSPACE_VERSION, grid: true, current: self.tab, tabs }
+        Workspace { version: crate::model::WORKSPACE_VERSION, grid: true, current: self.tab, tabs, deprecated: false }
     }
 
     fn serialized(&self) -> String {
@@ -585,6 +744,9 @@ impl App {
         self.selection.clear();
         self.insert = None;
         self.trail.clear();
+        // Another file's tabs: nowhere in the lists is anywhere now.
+        self.back.clear();
+        self.forward.clear();
         // Park nothing: the app's fields are about to be filled from the slot we switch to.
         self.tab = usize::MAX;
         self.switch_tab(current.min(self.tabs.len() - 1));
@@ -601,8 +763,6 @@ impl App {
             slot.camera = self.camera;
             slot.undo = std::mem::take(&mut self.undo);
             slot.redo = std::mem::take(&mut self.redo);
-            slot.back = std::mem::take(&mut self.back);
-            slot.forward = std::mem::take(&mut self.forward);
         }
         self.holding = None;
         self.visual = false;
@@ -619,8 +779,6 @@ impl App {
         self.camera = slot.camera;
         self.undo = std::mem::take(&mut slot.undo);
         self.redo = std::mem::take(&mut slot.redo);
-        self.back = std::mem::take(&mut slot.back);
-        self.forward = std::mem::take(&mut slot.forward);
         self.ensure_cursor();
         self.follow_camera();
     }
@@ -629,6 +787,9 @@ impl App {
     fn switch_tab(&mut self, to: usize) {
         if to >= self.tabs.len() {
             return;
+        }
+        if to != self.tab {
+            self.leave_a_place();
         }
         self.park();
         self.tab = to;
@@ -642,6 +803,7 @@ impl App {
         if to >= tab.layers.len() || to == tab.layer {
             return;
         }
+        self.leave_a_place();
         self.park();
         self.tabs[self.tab].layer = to;
         self.unpark();
@@ -780,11 +942,15 @@ impl App {
     /// `R`: the reference picker, on the cursor's shape.
     fn open_refpick(&mut self) {
         let Some(e) = self.cursor_element() else {
-            self.say("put the cursor on a shape — a shape refers to things on the other layers", Tone::Bad);
+            self.say("put the cursor on a shape — R sets what it refers to", Tone::Bad);
             return;
         };
+        if self.doc.metadata.view.is_frame() {
+            self.say("a frame draws a reference as a line — v on this shape, carry the line to the other, and pick reference", Tone::Bad);
+            return;
+        }
         if self.layers().0.len() == 1 {
-            self.say("a freeform tab has no other layers to refer to — references belong to an architecture tab", Tone::Bad);
+            self.say("a freeform tab has no other layers to refer to — :tabnew architecture starts a model", Tone::Bad);
             return;
         }
         self.refpick = Some(refpick::State::new(e, &self.doc, &self.layer_docs()));
@@ -812,7 +978,7 @@ impl App {
                     self.refpick = Some(refpick::State::new(e, &self.doc, &self.layer_docs()).keep(Some(to)));
                 }
                 match (now, says) {
-                    (true, Ok(verb)) => self.say(format!("{who} {verb} {name}{}", if grew { " — and is taller, to hold it" } else { "" }), Tone::Good),
+                    (true, Ok(verb)) => self.say(format!("{who} {verb} {name}{}", if grew { " — and is taller" } else { "" }), Tone::Good),
                     (true, Err(why)) => self.say(format!("kept, and marked — {why}"), Tone::Bad),
                     (false, _) => self.say(format!("{who} no longer refers to {name}"), Tone::Note),
                 }
@@ -856,17 +1022,23 @@ impl App {
             r.elbow = None;
         }
         self.bending = None;
-        self.say("reset — the line runs its own way again, between the sides that face each other", Tone::Note);
+        self.say("reset — the line is routed between the sides that face each other", Tone::Note);
     }
 
     /// `gs`: the cursor's shape, traced through the stack.
     fn open_trace(&mut self) {
         let Some(layer) = self.doc.metadata.view.layer() else {
-            self.say("a freeform tab has no other layers to trace through — the stack belongs to an architecture tab", Tone::Bad);
+            self.say(
+                match self.doc.metadata.view.is_frame() {
+                    true => "a frame has no layers to trace through — the lines on it say what a shape rests on",
+                    false => "a freeform tab has no other layers to trace through — :tabnew architecture starts a model",
+                },
+                Tone::Bad,
+            );
             return;
         };
         let Some(id) = self.cursor_element().map(|e| e.id) else {
-            self.say("put the cursor on a shape — the trace is of one thing", Tone::Bad);
+            self.say("put the cursor on a shape to trace it", Tone::Bad);
             return;
         };
         let state = trace::State::new(&crate::planes::compose(&self.layer_docs()), layer, id);
@@ -902,34 +1074,165 @@ impl App {
 
     /// The tab's layers stood one over another, drawn — `None` on a freeform tab, which has
     /// none to stand.
+    #[cfg(test)]
     fn planes_picture(&self) -> Option<crate::export::Picture> {
+        self.planes_picture_of(&[])
+    }
+
+    /// The same of only some of the layers — `keep`, or all of them when it names none.
+    /// Things joined by way of a layer left out are still joined in it, by a dashed riser
+    /// that says through what (`planes::Stack::only`).
+    fn planes_picture_of(&self, keep: &[Layer]) -> Option<crate::export::Picture> {
         let docs = self.layer_docs();
         let stack = crate::planes::compose(&docs);
-        (!stack.planes.is_empty()).then(|| crate::planes::picture(&stack, &docs, false, &crate::export::Options::preview()))
+        if stack.planes.is_empty() {
+            return None;
+        }
+        Some(match keep.is_empty() {
+            true => crate::planes::picture(&stack, &docs, false, &crate::export::Options::preview()),
+            // What is made for the layers left out is derived, and is what is being asked for.
+            false => crate::planes::picture(&stack.only(keep), &docs, true, &crate::export::Options::preview()),
+        })
     }
 
     /// `gV`: the planes as a PNG, in a scratch file, opened with whatever opens pictures
     /// here — `V`, for the whole stack. A terminal's cells cannot lean a sheet legibly, so
     /// the stack is a picture; the trace (`gs`) is its reading in the terminal.
     fn planes_preview(&mut self) {
-        let Some(p) = self.planes_picture() else {
+        self.planes_preview_of("");
+    }
+
+    /// `:planes data ontology business`: the planes of the layers named, and no others —
+    /// each by its name or the start of it. None named is all of them.
+    fn planes_preview_of(&mut self, named: &str) {
+        let mut keep: Vec<Layer> = Vec::new();
+        // A word with a dot in it is a file to write, in the format its ending names — an
+        // export to keep, where none given is a preview to look at.
+        let mut out: Option<PathBuf> = None;
+        for word in named.split_whitespace() {
+            let want = word.to_ascii_lowercase();
+            match Layer::FIVE.into_iter().find(|l| l.name().starts_with(&want)) {
+                Some(l) if !keep.contains(&l) => keep.push(l),
+                Some(_) => {}
+                None if word.contains('.') && out.is_none() => out = Some(PathBuf::from(word)),
+                None => return self.say(format!("{word:?} is not a layer — {}; a name with a dot is a file to write (.png .svg .pdf .html)", Layer::FIVE.map(|l| l.name()).join(", ")), Tone::Bad),
+            }
+        }
+        self.planes_render(&keep, out);
+    }
+
+    /// The planes of the layers in `keep` — all of them, if it names none — written to
+    /// `out` in the format its ending asks for, or, with nowhere to write, to a scratch
+    /// PNG that is opened. The one place it is done: `:planes`, `gV` and the exporter's
+    /// two buttons all come here, so the look and the file are the same picture.
+    fn planes_render(&mut self, keep: &[Layer], out: Option<PathBuf>) -> bool {
+        let Some(p) = self.planes_picture_of(keep) else {
             self.say("a freeform tab has no layers to stand over one another — V previews it as it is", Tone::Bad);
-            return;
+            return false;
         };
+        if let Some(path) = out {
+            return match self.ready_for_render(&path).and_then(|()| crate::export::write_picture(&p, self.tab_name(), &path)) {
+                Ok(said) => {
+                    self.say(format!("planes {said}"), Tone::Good);
+                    true
+                }
+                Err(e) => {
+                    self.say(e, Tone::Bad);
+                    false
+                }
+            };
+        }
         let mut path = std::env::temp_dir();
-        path.push(format!("shapes-planes-{}.png", exportdlg_slug(self.tab_name())));
+        // Named after what is in it, so one of some layers does not replace one of all.
+        let which: String = Layer::FIVE.into_iter().filter(|l| keep.contains(l)).map(|l| format!("-{}", l.name())).collect();
+        path.push(format!("shapes-planes-{}{which}.png", exportdlg_slug(self.tab_name())));
         match crate::export::write_picture(&p, self.tab_name(), &path) {
             Ok(said) => match crate::export::open_with_system(&path) {
-                Ok(()) => self.say(format!("planes {said}"), Tone::Good),
-                Err(e) => self.say(format!("rendered {said} — but {e}"), Tone::Bad),
+                Ok(()) => {
+                    self.say(format!("planes {said}"), Tone::Good);
+                    true
+                }
+                Err(e) => {
+                    self.say(format!("rendered {said} — but {e}"), Tone::Bad);
+                    false
+                }
             },
-            Err(e) => self.say(e, Tone::Bad),
+            Err(e) => {
+                self.say(e, Tone::Bad);
+                false
+            }
+        }
+    }
+
+    /// `gx`, and the legend's button: the planes exporter, on this tab's layers.
+    fn open_planes_dialog(&mut self) {
+        let layers = self.legend_layers();
+        if layers.len() < 2 {
+            return self.say("a freeform tab has no layers to stand over one another — V previews it as it is", Tone::Bad);
+        }
+        self.hover = None;
+        self.planesdlg = Some(planesdlg::State::new(&layers, self.renders_folder(), format!("{}-planes", exportdlg_slug(self.tab_name()))));
+    }
+
+    /// Where a picture written to disk goes unless another place is chosen: a folder named
+    /// after the workbench, under `shapes` in the home folder — `~/shapes/architecture` —
+    /// so that what is rendered is kept apart from the diagrams it is rendered from, and
+    /// one workbench's pictures from another's. With no workbench it is `~/shapes` itself.
+    /// The one place it is decided: the export dialog and the planes exporter both start
+    /// here. (They started in the workbench's own folder once, and the pictures piled up
+    /// among the diagrams.)
+    ///
+    /// With no home folder to be found it is what it was: beside the file that is open, or
+    /// where the app was started.
+    fn renders_folder(&self) -> PathBuf {
+        Self::renders_under(self.user_home.clone(), self.workbench_root.as_deref())
+            .or_else(|| self.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)).filter(|p| !p.as_os_str().is_empty()))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+    }
+
+    /// [`App::renders_folder`], given where home is.
+    fn renders_under(home: Option<PathBuf>, workbench: Option<&Path>) -> Option<PathBuf> {
+        let shapes = home?.join("shapes");
+        Some(match workbench.and_then(Path::file_name) {
+            Some(name) => shapes.join(name),
+            None => shapes,
+        })
+    }
+
+    /// Make the renders folder if `path` is to be written in it and it is not there yet.
+    /// Only that folder: a path somebody typed is theirs, and a folder made for a
+    /// misspelling would hide the mistake.
+    fn ready_for_render(&self, path: &Path) -> Result<(), String> {
+        let folder = self.renders_folder();
+        match path.parent() {
+            Some(dir) if dir.starts_with(&folder) && !dir.exists() => std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display())),
+            _ => Ok(()),
+        }
+    }
+
+    /// What the exporter asked for: a look, which leaves it up to choose again; the file,
+    /// which closes it once written; or to go.
+    fn planes_decided(&mut self, outcome: planesdlg::Outcome) {
+        let Some(d) = &self.planesdlg else { return };
+        let (keep, path) = (d.chosen(), d.path());
+        match outcome {
+            planesdlg::Outcome::Nothing => {}
+            planesdlg::Outcome::Close => self.planesdlg = None,
+            planesdlg::Outcome::Preview | planesdlg::Outcome::Export if keep.is_empty() => self.say("no layer is ticked — space on one, or a for all of them", Tone::Bad),
+            planesdlg::Outcome::Preview => {
+                self.planes_render(&keep, None);
+            }
+            planesdlg::Outcome::Export => {
+                if self.planes_render(&keep, Some(path)) {
+                    self.planesdlg = None;
+                }
+            }
         }
     }
 
     /// Go to what a reference points at: turn to its layer and put the cursor on it. Where
-    /// you came from is kept, so `gR` comes back — it is another layer, and that layer's
-    /// own jump list knows nothing of this one.
+    /// you came from is kept, so `gR` comes back — and `^o` does too, since turning to a
+    /// layer is a jump like any other; `gR` is the one that is only ever about references.
     fn follow_ref(&mut self, to: Ref) {
         let (views, showing) = self.layers();
         let at = views.iter().position(|v| *v == View::of(to.layer));
@@ -993,15 +1296,19 @@ impl App {
     }
 
     /// The tab's layers in their own order, each with how many shapes are drawn on it: what
-    /// the legend shows. Empty for a freeform tab, which has none.
+    /// the legend shows. Empty for a freeform tab, which has none. A frame has all five on
+    /// its one diagram, and the count is of its shapes of each.
     fn legend_layers(&self) -> Vec<(crate::ontology::Layer, usize)> {
+        if self.doc.metadata.view.is_frame() {
+            return crate::ontology::Layer::FIVE.into_iter().map(|l| (l, self.doc.elements.iter().filter(|e| e.kind.layer() == l).count())).collect();
+        }
         self.layer_docs().iter().filter_map(|d| d.metadata.view.layer().map(|l| (l, d.elements.len()))).collect()
     }
 
     /// `gk`: fold the legend to its chip, or open it again.
     fn toggle_legend(&mut self) {
-        if self.layers().0.len() == 1 {
-            self.say("a freeform tab has no layers, and so no legend of them", Tone::Bad);
+        if self.layers().0.len() == 1 && !self.doc.metadata.view.is_frame() {
+            self.say("a freeform tab has no layers to list in a legend", Tone::Bad);
             return;
         }
         self.legend_open = !self.legend_open;
@@ -1021,8 +1328,10 @@ impl App {
                 let drawn = if n == 0 { String::new() } else { format!(" · {n} element{}", if n == 1 { "" } else { "s" }) };
                 self.say(format!("{} — {}{drawn}", view.name(), view.tagline()), view.layer().map_or(Tone::Good, Tone::Layer));
             }
+            None if views == [View::Frame] => self.say("a frame has no layers — its shapes are on one diagram; :tabnew architecture starts a model beside it", Tone::Bad),
             None if views.len() == 1 => self.say("a freeform tab has no layers — :tabnew architecture starts a model beside it", Tone::Bad),
-            None => self.say("an architecture tab is its five layers — :tabnew freeform opens a whiteboard beside it", Tone::Bad),
+            None if view.is_frame() => self.say("an architecture tab has no frame layer — :tabnew frame opens a frame beside it", Tone::Bad),
+            None => self.say("an architecture tab has no freeform layer — :tabnew freeform opens a whiteboard beside it", Tone::Bad),
         }
     }
     pub fn tab_name(&self) -> &str {
@@ -1047,7 +1356,11 @@ impl App {
         let name = self.tab_name().to_string();
         // The trail names tabs by their place, and the places are about to shift.
         self.trail.clear();
+        // Not somewhere to come back to: the tab left is the one going.
+        let was = std::mem::replace(&mut self.retracing, true);
         self.switch_tab(if closing == 0 { 1 } else { closing - 1 });
+        self.retracing = was;
+        self.forget_tab(closing);
         self.tabs.remove(closing);
         if closing < self.tab {
             self.tab -= 1;
@@ -1077,6 +1390,7 @@ impl App {
         }
         // The trail names tabs by their place, and the places are about to shift.
         self.trail.clear();
+        self.forget_tab(idx);
         self.tabs.remove(idx);
         if idx < self.tab {
             self.tab -= 1;
@@ -1091,9 +1405,12 @@ impl App {
     /// another always does; nothing that comes through here has either.)
     fn visiting<T>(&mut self, at: usize, f: impl FnOnce(&mut App) -> T) -> T {
         let here = self.tabs[self.tab].layer;
+        // The app's errand, not the reader's: ^o must not lead to a layer never looked at.
+        let was = std::mem::replace(&mut self.retracing, true);
         self.switch_layer(at);
         let out = f(self);
         self.switch_layer(here);
+        self.retracing = was;
         out
     }
 
@@ -1209,7 +1526,242 @@ impl App {
         }
         self.set_cursor(new_id);
         self.follow_camera();
-        self.say(format!("{} — e to expand what it connects to", entry.name), Tone::Good);
+        // What it is really joined to, of what is already drawn here, is drawn with it: the
+        // same step, so one undo takes the shape and its lines back together.
+        let linked = self.link_to_what_is_here(new_id);
+        match linked {
+            0 => self.say(format!("{} — e to expand what it connects to", entry.name), Tone::Good),
+            n => self.say(format!("{} — joined to {n} shape{} already here; e for the rest it connects to", entry.name, if n == 1 { "" } else { "s" }), Tone::Good),
+        }
+    }
+
+    /// Draw every line the export, or the workbench's other diagrams, have between `id`
+    /// and a shape already on this diagram — in the direction each means, a link type with
+    /// its cardinality and labels — and say how many. Only what is not drawn yet, and only
+    /// lines: what crosses to another layer is a reference, and `e` offers those.
+    fn link_to_what_is_here(&mut self, id: ElementId) -> usize {
+        let Some(raw) = self.doc.element(id).map(known) else { return 0 };
+        let here: std::collections::HashMap<String, ElementId> = self.doc.elements.iter().filter(|o| o.id != id).map(|o| (known(o), o.id)).collect();
+        // The export's own first — it knows the labels — and then what a diagram draws that
+        // the export does not say, as `e` lists them.
+        let mut edges: Vec<Edge> = self.ontology.as_ref().map(|index| index.edges_of(&raw).cloned().collect()).unwrap_or_default();
+        for drawn in self.registry.iter().flat_map(|reg| reg.edges.iter()).filter(|e| e.from != e.to && (e.from == raw || e.to == raw)) {
+            let same = |e: &Edge| e.via == drawn.via && ((e.from == drawn.from && e.to == drawn.to) || (e.from == drawn.to && e.to == drawn.from));
+            if !edges.iter().any(same) {
+                edges.push(drawn.clone());
+            }
+        }
+        let frame = self.doc.metadata.view.is_frame();
+        let mut joined: Vec<ElementId> = Vec::new();
+        for edge in edges {
+            let kind = match edge.via {
+                Via::Line(kind) => kind,
+                // On a frame the thing referred to is on the same diagram, and the
+                // reference is a line.
+                Via::Reference if frame => RelationKind::Refers,
+                _ => continue,
+            };
+            let outward = edge.from == raw;
+            let Some(&other) = here.get(if outward { &edge.to } else { &edge.from }) else { continue };
+            let (from, to) = if outward { (id, other) } else { (other, id) };
+            if self.doc.relations.iter().any(|r| r.kind == kind && r.from == from && r.to == to) {
+                continue;
+            }
+            let Ok(rel) = self.doc.connect(kind, from, to) else { continue };
+            if kind == RelationKind::LinkType {
+                crate::foundry_import::apply_link_notation(&mut self.doc, rel, &edge);
+            }
+            if !joined.contains(&other) {
+                joined.push(other);
+            }
+        }
+        // And on a frame, what follows from references in a row, to the shapes here that
+        // it reaches only by way of things the frame leaves out: a service and its
+        // database, with no object type between them. Not where a line already joins them.
+        if frame {
+            let placed: HashSet<&str> = here.keys().map(String::as_str).collect();
+            for down in [true, false] {
+                for far in self.derived_ends(&raw, &placed, down) {
+                    let Some(&other) = here.get(&far) else { continue };
+                    let (from, to) = if down { (id, other) } else { (other, id) };
+                    let said = |doc: &Document| Some(crate::ontology::says(doc.element(from)?.kind, doc.element(to)?.kind).ok()?.derived);
+                    if said(&self.doc) != Some(true) || self.doc.relations.iter().any(|r| (r.from == from && r.to == to) || (r.from == to && r.to == from)) {
+                        continue;
+                    }
+                    if self.doc.connect(RelationKind::Derived, from, to).is_ok() && !joined.contains(&other) {
+                        joined.push(other);
+                    }
+                }
+            }
+        }
+        joined.len()
+    }
+
+    // ─── frames ─────────────────────────────────────────────────────────────
+
+    /// Every reference the workbench has — the export's, and the ones the layers of its
+    /// diagrams make — by what each end is known as. `down` is the way a reference goes,
+    /// each thing with what it refers to; otherwise each thing with what refers to it.
+    fn workbench_references(&self, down: bool) -> std::collections::HashMap<&str, Vec<&str>> {
+        let mut out: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
+        let export = self.ontology.iter().flat_map(|index| index.edges().iter());
+        let drawn = self.registry.iter().flat_map(|reg| reg.edges.iter());
+        for e in export.chain(drawn).filter(|e| e.via == Via::Reference && e.from != e.to) {
+            let (a, b) = if down { (e.from.as_str(), e.to.as_str()) } else { (e.to.as_str(), e.from.as_str()) };
+            let ends = out.entry(a).or_default();
+            if !ends.contains(&b) {
+                ends.push(b);
+            }
+        }
+        out
+    }
+
+    /// What `raw` has to do with by references in a row: everything reached from it in two
+    /// steps or more — down the stack, or up it — going on only through things that are
+    /// not in `placed`. It is `planes::Stack::only`'s walk, over the whole workbench: two
+    /// things are joined by way of what is left out, and a thing on the frame is where a
+    /// chain stops, since the frame's own lines say the rest from there.
+    fn derived_ends(&self, raw: &str, placed: &HashSet<&str>, down: bool) -> Vec<String> {
+        let next = self.workbench_references(down);
+        let mut seen: HashSet<&str> = HashSet::from([raw]);
+        let mut walk: Vec<(&str, usize)> = vec![(raw, 0)];
+        let mut ends = Vec::new();
+        while let Some((at, depth)) = walk.pop() {
+            for &to in next.get(at).into_iter().flatten() {
+                if !seen.insert(to) {
+                    continue;
+                }
+                if depth >= 1 {
+                    ends.push(to.to_string());
+                }
+                if !placed.contains(to) {
+                    walk.push((to, depth + 1));
+                }
+            }
+        }
+        ends
+    }
+
+    /// What a frame draws that the workbench's layers do not say: a reference no layer
+    /// makes, a derived line no chain of references bears out — each with the line. Only
+    /// of lines whose two ends the workbench knows; a shape it does not have is counted
+    /// apart, since a frame may be drawn ahead of the model. Nothing, with no workbench.
+    fn not_borne_out(&self) -> (Vec<RelationId>, usize) {
+        if !self.doc.metadata.view.is_frame() || (self.registry.is_none() && self.ontology.is_none()) {
+            return (Vec::new(), 0);
+        }
+        let has = |raw: &str| self.registry.as_ref().is_some_and(|r| r.by_token(raw).is_some()) || self.ontology.as_ref().is_some_and(|i| i.defines(raw));
+        let strangers = self.doc.elements.iter().filter(|e| !e.kind.is_sketch() && !e.kind.is_composite() && !has(&known(e))).count();
+        let said = self.workbench_references(true);
+        let mut lines = Vec::new();
+        for r in self.doc.relations.iter().filter(|r| r.kind.family() == crate::ontology::Family::Crossing) {
+            let (Some(a), Some(b)) = (self.doc.element(r.from), self.doc.element(r.to)) else { continue };
+            // A reference goes down, whichever way the line was drawn.
+            let (upper, lower) = if b.kind.layer().is_above(a.kind.layer()) { (known(b), known(a)) } else { (known(a), known(b)) };
+            if !has(&upper) || !has(&lower) {
+                continue;
+            }
+            let holds = match r.kind {
+                RelationKind::Refers => said.get(upper.as_str()).is_some_and(|ends| ends.contains(&lower.as_str())),
+                _ => self.derived_ends(&upper, &HashSet::new(), true).contains(&lower),
+            };
+            if !holds {
+                lines.push(r.id);
+            }
+        }
+        (lines, strangers)
+    }
+
+    /// `gf`, `:frame`: a frame of the cursor's shape — a new tab holding it, everything it
+    /// rests on down the stack and everything that rests on it, each reference between
+    /// them drawn as a line, and whatever lines its layers have between two of them. A
+    /// copy, arranged a layer to a row with the business at the top: the frame is its own
+    /// diagram from here, and the five layers are not touched.
+    ///
+    /// With no shape under the cursor, or on a tab with no layers to read, it is an empty
+    /// frame — what `:tabnew frame` makes.
+    fn frame_of_cursor(&mut self, name: &str) {
+        use crate::ontology::Layer;
+        let start = self.cursor_element().and_then(|e| Some(Ref { layer: self.doc.metadata.view.layer()?, id: e.id }));
+        let Some(start) = start else {
+            self.new_tab(View::Frame);
+            if !name.is_empty() {
+                self.tabs[self.tab].name = name.to_string();
+            }
+            self.say(format!("new frame tab: {} — i in the workbench puts a shape on it, a adds one", self.tab_name()), Tone::Good);
+            return;
+        };
+        let mut frame = Document::on(View::Frame);
+        let mut made: Vec<(Ref, ElementId)> = Vec::new();
+        {
+            let docs = self.layer_docs();
+            let stack = crate::planes::compose(&docs);
+            // Down from it, and up from it: what was said, and holds.
+            let mut held: Vec<Ref> = vec![start];
+            for down in [true, false] {
+                let mut walk = vec![start];
+                while let Some(at) = walk.pop() {
+                    for r in stack.risers.iter().filter(|r| !r.derived && r.says.is_ok() && if down { r.from == at } else { r.to == at }) {
+                        let next = if down { r.to } else { r.from };
+                        if !held.contains(&next) {
+                            held.push(next);
+                            walk.push(next);
+                        }
+                    }
+                }
+            }
+            let doc_of = |l: Layer| stack.planes.iter().find(|(p, _)| *p == l).map(|(_, d)| *d);
+            // A layer to a row, the business at the top, each row in the middle of the widest.
+            const GAP_X: f64 = 6.0;
+            // Room between two rows for a line, its verb, and the marker under a shape with a schema.
+            const GAP_Y: f64 = 7.0;
+            let rows: Vec<Vec<(Ref, &Element)>> = Layer::FIVE
+                .iter()
+                .rev()
+                .map(|l| held.iter().filter(|r| r.layer == *l).filter_map(|r| Some((*r, doc_of(*l)?.element(r.id)?))).collect::<Vec<_>>())
+                .filter(|row: &Vec<(Ref, &Element)>| !row.is_empty())
+                .collect();
+            let width = |row: &Vec<(Ref, &Element)>| row.iter().map(|(_, e)| e.w).sum::<f64>() + GAP_X * (row.len() as f64 - 1.0);
+            let widest = rows.iter().map(width).fold(0.0, f64::max);
+            let mut y = 2.0;
+            for row in &rows {
+                let mut x = (4.0 + (widest - width(row)) / 2.0).round();
+                for (at, e) in row {
+                    let id = frame.alloc_element_id();
+                    // Its references are lines here, and its drawing layer was its own diagram's.
+                    frame.elements.push(Element { id, x, y, refs: Vec::new(), layer: 0, ..(*e).clone() });
+                    made.push((*at, id));
+                    x += e.w + GAP_X;
+                }
+                y += row.iter().map(|(_, e)| e.h).fold(0.0, f64::max) + GAP_Y;
+            }
+            let new = |at: Ref| made.iter().find(|(r, _)| *r == at).map(|(_, id)| *id);
+            for r in stack.risers.iter().filter(|r| !r.derived && r.says.is_ok()) {
+                if let (Some(from), Some(to)) = (new(r.from), new(r.to)) {
+                    let _ = frame.connect(RelationKind::Refers, from, to);
+                }
+            }
+            // The layers' own lines between two things that are both here, as they are drawn
+            // there — but not their bends, which were places on another page.
+            for (layer, doc) in &stack.planes {
+                for r in &doc.relations {
+                    if let (Some(from), Some(to)) = (new(Ref { layer: *layer, id: r.from }), new(Ref { layer: *layer, id: r.to })) {
+                        let id = frame.alloc_relation_id();
+                        frame.relations.push(Relation { id, from, to, layer: 0, bends: Vec::new(), from_port: None, to_port: None, elbow: None, ..r.clone() });
+                    }
+                }
+            }
+        }
+        let called = self.cursor_element().map(|e| e.display()).unwrap_or_default();
+        let (shapes, layers) = (frame.elements.len(), Layer::FIVE.iter().filter(|l| made.iter().any(|(r, _)| r.layer == **l)).count());
+        let title = if name.is_empty() { format!("{called} frame") } else { name.to_string() };
+        self.tabs.push(TabSlot::of(Tab { name: title, layers: vec![frame], layer: 0 }));
+        self.switch_tab(self.tabs.len() - 1);
+        if let Some((_, id)) = made.iter().find(|(r, _)| *r == start) {
+            self.set_cursor(*id);
+        }
+        self.center_camera();
+        self.say(format!("a frame of {called} — {shapes} shape{} of {layers} layer{}, with what it rests on and what rests on it", if shapes == 1 { "" } else { "s" }, if layers == 1 { "" } else { "s" }), Tone::Good);
     }
 
     /// `e` — expand: every real connection `source` has, in the export it came out of or in
@@ -1247,6 +1799,22 @@ impl App {
         // from here. A line somebody drew between the same two things the same way is the
         // export's own connection, drawn: offered once, as the export has it — it knows the
         // labels and the cardinality, and a drawn line only that it is there.
+        let frame = self.doc.metadata.view.is_frame();
+        // On a frame, after what is said of it: what follows from references in a row, to
+        // things reached only by way of what the frame leaves out — each read from here,
+        // down the stack and up it.
+        let derived: Vec<expandpick::Row> = [true, false]
+            .into_iter()
+            .filter(|_| frame)
+            .flat_map(|down| self.derived_ends(&raw, &placed, down).into_iter().map(move |far| (down, far)))
+            .filter(|(_, far)| !placed.contains(far.as_str()))
+            .filter_map(|(down, far)| {
+                let (other_kind, other_label) = self.known_as(&far, Via::Reference)?;
+                let verb = crate::ontology::says(here.kind, other_kind).ok().filter(|s| s.derived)?.verb;
+                let (from, to) = if down { (raw.clone(), far) } else { (far, raw.clone()) };
+                Some(expandpick::Row { edge: crate::foundry_import::plain_edge(Via::Derived, from, to), verb, other_kind, other_label })
+            })
+            .collect();
         let mut edges: Vec<Edge> = self.ontology.as_ref().map(|index| index.connections(&raw, &placed).into_iter().cloned().collect()).unwrap_or_default();
         for drawn in self.registry.as_ref().map(|reg| reg.connections(&raw, &placed)).unwrap_or_default() {
             let same = |e: &Edge| e.via == drawn.via && ((e.from == drawn.from && e.to == drawn.to) || (e.from == drawn.to && e.to == drawn.from));
@@ -1261,8 +1829,14 @@ impl App {
                 let (other_kind, other_label) = self.known_as(if outward { &edge.to } else { &edge.from }, edge.via)?;
                 let verb = match edge.via {
                     Via::Line(kind) => kind.verb(),
+                    // Worked out below, for a frame, and never among the edges read here.
+                    Via::Derived => return None,
                     Via::Reference => {
-                        self.layer_of_kind(other_kind)?;
+                        // On a layer the far end goes on its own layer of the tab; on a
+                        // frame it goes on the frame.
+                        if !frame {
+                            self.layer_of_kind(other_kind)?;
+                        }
                         match outward {
                             true => crate::ontology::refers(here.kind, other_kind).ok()?,
                             false => crate::ontology::read_back(crate::ontology::refers(other_kind, here.kind).ok()?)?,
@@ -1271,6 +1845,7 @@ impl App {
                 };
                 Some(expandpick::Row { edge, verb, other_kind, other_label })
             })
+            .chain(derived)
             .collect()
     }
 
@@ -1306,10 +1881,25 @@ impl App {
                 self.place_expanded(source, other, edge.prefers_vertical());
                 Some(other)
             }
+            // On a frame both things are on the one diagram, and what crosses is a line:
+            // the reference, or what follows from references in a row.
+            Via::Reference | Via::Derived if self.doc.metadata.view.is_frame() => {
+                let other = self.place_known(other_raw, Via::Reference)?;
+                let (from, to) = if outward { (source, other) } else { (other, source) };
+                let kind = if edge.via == Via::Derived { RelationKind::Derived } else { RelationKind::Refers };
+                if !self.doc.relations.iter().any(|r| r.kind == kind && r.from == from && r.to == to) {
+                    let _ = self.doc.connect(kind, from, to);
+                }
+                // Under what it rests on, over what rests on it — the way the stack is read.
+                self.place_expanded(source, other, true);
+                Some(other)
+            }
             Via::Reference => {
                 self.add_ontology_reference(source, other_raw, outward);
                 None
             }
+            // Only a frame offers one.
+            Via::Derived => None,
         }
     }
 
@@ -1525,7 +2115,7 @@ impl App {
             KeyCode::Enter => {
                 if let Some(hit) = hits.into_iter().nth(st.sel) {
                     self.grep = None;
-                    self.close_workbench();
+                    self.leave_workbench();
                     self.workbench_open_diagram(hit.path);
                 }
             }
@@ -1536,11 +2126,23 @@ impl App {
     // ─── the document ───────────────────────────────────────────────────────
 
     /// Open a file, replacing whatever is here. The caller has already decided that is fine.
+    /// What was named on the command line: a folder is a workbench — opened as `:workbench`
+    /// opens one, its panel up — and anything else is a diagram's file.
+    pub fn open_given(&mut self, path: PathBuf) -> Result<(), String> {
+        if path.is_dir() {
+            self.open_workbench(path);
+            return Ok(());
+        }
+        self.open_path(path)
+    }
+
     pub fn open_path(&mut self, path: PathBuf) -> Result<(), String> {
         let (ws, converted) = persistence::load_noting(&path).map_err(|e| e.to_string())?;
         self.load_workspace(ws);
         self.saved = self.serialized();
         self.path = Some(path.clone());
+        // Another file in place of the session: the draft was of what it replaced.
+        self.clear_draft();
         let (said, tone) = Self::opened(&path, converted);
         self.say(said, tone);
         Ok(())
@@ -1552,7 +2154,7 @@ impl App {
         match converted {
             0 => (format!("opened {}", path.display()), Tone::Good),
             // Said once, at the moment it happened: the file on disk is untouched until :w.
-            n => (format!("opened {} — drawn before the five layers: {n} shapes and lines are now plain ones, the picture kept; :help layers", path.display()), Tone::Note),
+            n => (format!("opened {} — an older format: {n} shapes and lines are now plain ones; :help layers", path.display()), Tone::Note),
         }
     }
 
@@ -1601,7 +2203,7 @@ impl App {
     /// marked, for `:lint` to go to. Everything is matched by RID and by nothing else.
     fn import_ontology(&mut self, path: PathBuf) -> Result<(), String> {
         let Some(root) = self.workbench_root.clone().filter(|_| self.registry.is_some()) else {
-            return Err("a Foundry ontology import is kept in the workbench and registers into its elements — :workbench <dir> first, then :import that export again".into());
+            return Err("no workbench is open to keep a Foundry ontology export in — :workbench <dir> first, then :import that export again".into());
         };
         let index = crate::foundry_import::import(&path).map_err(|e| e.to_string())?;
         // Kept before anything is changed: an export that cannot be kept is not half
@@ -1766,6 +2368,8 @@ impl App {
         self.load_workspace(Workspace::new());
         self.saved = self.serialized();
         self.path = None;
+        // What the draft held was thrown away, or saved first.
+        self.clear_draft();
     }
 
     pub fn dirty(&self) -> bool {
@@ -2030,6 +2634,7 @@ impl App {
             dirty: self.dirty(),
             tabs: self.tabs.len(),
             layers: self.tabs[self.tab].layers.len(),
+            frame: self.tabs[self.tab].frame,
             refs: self.cursor_element().map_or(0, |e| e.refs.len()),
             trail: !self.trail.is_empty(),
             problems: self.problems(),
@@ -2147,33 +2752,99 @@ impl App {
         }
     }
 
+    /// How many places `^o` remembers: more than anyone retraces, and an end to a list
+    /// that a day of clicking would otherwise grow without one. Vim keeps a hundred.
+    const JUMPS: usize = 100;
+
+    /// Where the cursor is now, as somewhere to come back to.
+    fn here(&self) -> Place {
+        Place { tab: self.tab, layer: self.tabs.get(self.tab).map_or(0, |t| t.layer), cursor: self.cursor }
+    }
+
+    /// Remember where the cursor is, before it goes somewhere else: the place `^o` comes
+    /// back to. Going somewhere new forgets the way forward, as in vim; standing still —
+    /// the same place twice — is not a step.
+    fn remember_here(&mut self) {
+        let here = self.here();
+        if self.back.last() != Some(&here) {
+            self.back.push(here);
+            if self.back.len() > Self::JUMPS {
+                self.back.remove(0);
+            }
+        }
+        self.forward.clear();
+    }
+
+    /// The cursor is about to jump to another shape on this diagram — a search, a letter,
+    /// a click, the far end of a line.
     fn push_jump(&mut self) {
-        if let Some(id) = self.cursor {
-            self.back.push(id);
-            self.forward.clear();
+        if self.cursor.is_some() {
+            self.remember_here();
         }
     }
 
-    fn jump_back(&mut self) {
-        while let Some(id) = self.back.pop() {
-            if self.doc.element(id).is_some() {
-                if let Some(cur) = self.cursor {
-                    self.forward.push(cur);
-                }
-                self.set_cursor(id);
-                return;
+    /// The reader is turning to another layer or another tab, however they asked to: a
+    /// key, the legend, a tab's name, a reference followed. Called by the two functions
+    /// every one of those goes through, so none can be forgotten — and not while the app
+    /// is the one moving.
+    fn leave_a_place(&mut self) {
+        // No tab on screen: a file is being loaded, and there is nowhere being left.
+        if !self.retracing && self.tab < self.tabs.len() {
+            self.remember_here();
+        }
+    }
+
+    /// A tab is about to be taken away: the places on it are nowhere now, and the tabs
+    /// after it are each one place along.
+    fn forget_tab(&mut self, gone: usize) {
+        for list in [&mut self.back, &mut self.forward] {
+            list.retain(|p| p.tab != gone);
+            for p in list.iter_mut().filter(|p| p.tab > gone) {
+                p.tab -= 1;
             }
         }
     }
 
+    /// Whether a place can still be gone to: its tab and layer are there, and so is the
+    /// shape the cursor was on — one since deleted is passed over, as it always was.
+    fn still_there(&self, p: Place) -> bool {
+        let Some(tab) = self.tabs.get(p.tab) else { return false };
+        let Some(slot) = tab.layers.get(p.layer) else { return false };
+        let doc = if p.tab == self.tab && p.layer == tab.layer { &self.doc } else { &slot.doc };
+        p.cursor.is_none_or(|id| doc.element(id).is_some())
+    }
+
+    /// Go to a place: its tab, its layer, its shape — without that being a jump itself.
+    fn go_to_place(&mut self, p: Place) {
+        let was = std::mem::replace(&mut self.retracing, true);
+        self.switch_tab(p.tab);
+        self.switch_layer(p.layer);
+        self.retracing = was;
+        if let Some(id) = p.cursor {
+            self.set_cursor(id);
+        }
+        self.follow_camera();
+    }
+
+    /// `^o`: back to where the cursor was before the last jump, on whatever layer and tab
+    /// that was; where it is now becomes somewhere `^i` can return to.
+    fn jump_back(&mut self) {
+        while let Some(p) = self.back.pop() {
+            if self.still_there(p) && p != self.here() {
+                let here = self.here();
+                self.forward.push(here);
+                return self.go_to_place(p);
+            }
+        }
+    }
+
+    /// `^i`: forward again along what `^o` came back over.
     fn jump_forward(&mut self) {
-        while let Some(id) = self.forward.pop() {
-            if self.doc.element(id).is_some() {
-                if let Some(cur) = self.cursor {
-                    self.back.push(cur);
-                }
-                self.set_cursor(id);
-                return;
+        while let Some(p) = self.forward.pop() {
+            if self.still_there(p) && p != self.here() {
+                let here = self.here();
+                self.back.push(here);
+                return self.go_to_place(p);
             }
         }
     }
@@ -2430,9 +3101,10 @@ impl App {
             }
             None => match self.doc.connect(kind, pick.from, pick.to) {
                 Ok(id) => {
+                    let far = self.pending_far.take();
                     if let (Some(p), Some(r)) = (self.pending_port.take(), self.doc.relation_mut(id)) {
                         r.from_port = Some(p as u8);
-                        r.to_port = Some(((p + 4) % 8) as u8);
+                        r.to_port = Some(far.unwrap_or((p + 4) % 8) as u8);
                     }
                     self.holding = None;
                     // Land on the new relation, from the element it was drawn to.
@@ -2506,8 +3178,13 @@ impl App {
         let r = es.iter().map(|e| e.right()).fold(f64::NEG_INFINITY, f64::max) + 2.0;
         let b = es.iter().map(|e| e.bottom()).fold(f64::NEG_INFINITY, f64::max) + 1.0;
         // Every layer's box has a name of its own — a schema, a network, a system, a lane —
-        // and the view says which; on a freeform diagram it is a plain grouping.
-        let kind = self.doc.metadata.view.grouping();
+        // and the view says which; on a freeform diagram it is a plain grouping. On a frame
+        // it is the box of the layer everything in it is of, and a plain grouping around
+        // things of more than one: no layer's boundary is the name for that.
+        let kind = match (self.doc.metadata.view.is_frame(), es.first().map(|e| e.kind.layer())) {
+            (true, Some(l)) if crate::ontology::Layer::FIVE.contains(&l) && es.iter().all(|e| e.kind.layer() == l) => View::of(l).grouping(),
+            _ => self.doc.metadata.view.grouping(),
+        };
         self.checkpoint();
         let id = self.doc.add(kind, "", x, y);
         if let Some(g) = self.doc.element_mut(id) {
@@ -2668,7 +3345,10 @@ impl App {
         let mut map: Vec<(ElementId, ElementId)> = Vec::new();
         for e in &elements {
             let id = self.doc.alloc_element_id();
-            self.doc.elements.push(Element { id, x: e.x - bx + x, y: e.y - by + y, ..e.clone() });
+            // A reference names a thing on another layer of the tab it was made in. A frame
+            // has no other layers, and says the same with a line: it is not carried there.
+            let refs = if self.doc.metadata.view.is_frame() { Vec::new() } else { e.refs.clone() };
+            self.doc.elements.push(Element { id, x: e.x - bx + x, y: e.y - by + y, refs, ..e.clone() });
             map.push((e.id, id));
         }
         let new = |old| map.iter().find(|(o, _)| *o == old).map(|(_, n)| *n);
@@ -2743,9 +3423,29 @@ impl App {
                 return;
             }
             // An ontology has more to get right than its lines: the schema's own checks.
-            let schema = crate::ontology::doc::check(&self.doc);
+            // They are a layer's: a frame is some of a model, drawn to be read, and an
+            // object type on it with its properties left off is not an unfinished schema.
+            let schema = if self.doc.metadata.view.is_frame() { Vec::new() } else { crate::ontology::doc::check(&self.doc) };
             if let Some(first) = schema.first() {
                 self.say(format!("{first}{}", if schema.len() > 1 { format!(" — and {} more (--check lists them)", schema.len() - 1) } else { String::new() }), Tone::Bad);
+                return;
+            }
+            // A frame is judged by the rules like any diagram, and that is done. What is
+            // left is whether the workbench's layers say what it draws: not a refusal — a
+            // frame may be drawn ahead of the model — so it is said here and counted nowhere.
+            let (unsaid, strangers) = self.not_borne_out();
+            if let Some(r) = unsaid.first().and_then(|id| self.doc.relation(*id)).cloned() {
+                self.push_jump();
+                self.set_cursor(r.from);
+                self.focus = self.doc.incident(r.from).iter().position(|&x| x == r.id).map_or(0, |i| i + 1);
+                self.follow_camera();
+                let called = |id| self.doc.element(id).map(|e| e.display()).unwrap_or_default();
+                let more = if unsaid.len() > 1 { format!(" — and {} more", unsaid.len() - 1) } else { String::new() };
+                self.say(format!("nothing the rules refuse; no layer in the workbench says {} → {}{more} — draw it on the layers, or keep it as a sketch", called(r.from), called(r.to)), Tone::Note);
+                return;
+            }
+            if strangers > 0 {
+                self.say(format!("nothing the rules refuse; {strangers} shape{} here {} not in the workbench's layers", if strangers == 1 { "" } else { "s" }, if strangers == 1 { "is" } else { "are" }), Tone::Note);
                 return;
             }
             let msg = match outside {
@@ -2853,7 +3553,7 @@ impl App {
                     r.bends.clear();
                 }
                 self.bending = None;
-                self.say("straightened — the line takes its own route again", Tone::Note);
+                self.say("straightened — the bends are removed", Tone::Note);
             }
             KeyCode::Left => drag(self, -n, 0.0),
             KeyCode::Right => drag(self, n, 0.0),
@@ -3114,7 +3814,7 @@ impl App {
     /// the panel on it.
     fn open_workbench(&mut self, path: PathBuf) {
         if path.is_file() {
-            self.say(format!("{} is a file — :workbench wants a folder; :open it instead, or :workbench the folder it is in", path.display()), Tone::Bad);
+            self.say(format!("{} is a file, not a folder — :open it, or :workbench the folder it is in", path.display()), Tone::Bad);
             return;
         }
         if let Err(e) = std::fs::create_dir_all(&path) {
@@ -3139,14 +3839,27 @@ impl App {
             }
             _ => workbench::State::opened(path.clone()),
         });
+        let which = self.which_workbench(&path);
+        if let Some(st) = &mut self.workbench {
+            st.which = which;
+        }
         self.workbench_root = Some(path.clone());
         // The ontology export this workbench keeps, if it keeps one — read when the session
         // comes to the workbench, not every time its panel is raised: a real export is
         // megabytes, and `W` is pressed all day.
-        let unread = if switching || self.ontology.is_none() { self.load_kept_export() } else { None };
-        // What is drawn under the root, compiled with the folder's listing: both are what is
-        // on disk now, and the cursor is kept on a row of the two together.
-        self.compile_registry();
+        //
+        // What is drawn under the root is compiled with the folder's listing: both are what
+        // is on disk now, and the cursor is kept on a row of the two together. The export
+        // and the diagrams are two readings of the disk that need nothing of each other
+        // until both are done, so the diagrams are read on other cores while the export —
+        // one large document, which cannot be shared out — is parsed on this one.
+        let reload = switching || self.ontology.is_none();
+        let (built, unread) = std::thread::scope(|scope| {
+            let building = scope.spawn(|| crate::registry::build(&path));
+            let unread = if reload { self.load_kept_export() } else { None };
+            (building.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)), unread)
+        });
+        self.take_registry(built);
         if let Some(st) = &mut self.workbench {
             st.keep_in_range(self.registry.as_ref());
         }
@@ -3192,9 +3905,8 @@ impl App {
         if let Some(i) = session.current.as_deref().and_then(|cur| self.tabs.iter().position(|t| t.source.as_deref() == Some(Path::new(cur)))) {
             self.switch_tab(i);
         }
-        // Landing on the diagrams, the panel closed, is what picking one row does — here
-        // there may be several to land among.
-        self.close_workbench();
+        // The panel stays up: coming into a workbench is coming to its folder, and what
+        // was open last time is behind it, a click away.
         if clean {
             self.saved = self.serialized();
         }
@@ -3206,6 +3918,26 @@ impl App {
     /// the folds and the filter are where they were the next time it is raised.
     fn close_workbench(&mut self) {
         self.workbench_parked = self.workbench.take();
+        // Raised again, it has the keys again.
+        if let Some(st) = &mut self.workbench_parked {
+            st.blurred = false;
+        }
+    }
+
+    /// Going from the panel to the diagram — something was opened from it, or the diagram
+    /// was clicked. Not pinned, the panel hides: it was raised to fetch something. Pinned,
+    /// it stays where it is and the diagram takes the keys and the mouse.
+    fn leave_workbench(&mut self) {
+        match &mut self.workbench {
+            Some(st) if st.pinned => st.blurred = true,
+            _ => self.close_workbench(),
+        }
+    }
+
+    /// Whether the panel is up and has the keys and the mouse — as opposed to up, pinned,
+    /// and left for the diagram beside it.
+    fn bench_focused(&self) -> bool {
+        self.workbench.as_ref().is_some_and(|st| !st.blurred)
     }
 
     /// `W` and a bare `:workbench`: hide the panel if it is up (the session stays in its
@@ -3217,6 +3949,9 @@ impl App {
             self.close_workbench();
         } else if let Some(root) = self.workbench_root.clone() {
             self.open_workbench(root);
+        } else if let Some(home) = self.home_workbench().filter(|h| h.is_dir()).map(Path::to_path_buf) {
+            // Not in one yet this run: home is where the app works unless told otherwise.
+            self.open_workbench(home);
         } else if self.workbenches.is_empty() {
             self.say("usage: :workbench <path> — no workbench opened before to pick from", Tone::Bad);
         } else {
@@ -3271,6 +4006,43 @@ impl App {
         }
     }
 
+    /// Where `:newdiagram` puts a file: the workbench's folder, so that it is a row there —
+    /// or, with no workbench, the folder the app was started in.
+    fn new_diagram_dir(&self) -> Result<PathBuf, String> {
+        match &self.workbench_root {
+            Some(root) => Ok(root.clone()),
+            None => std::env::current_dir().map_err(|e| format!("no folder to put it in: {e}")),
+        }
+    }
+
+    /// `:newdiagram <name>`, and the `+` after the tabs: an empty diagram written as
+    /// `<name>.json` and opened as a tab beside what is open — nothing is replaced, so
+    /// nothing is asked about unsaved work. A name already taken is refused rather than
+    /// written over: the file there is someone's diagram.
+    fn new_diagram_file(&mut self, name: &str) {
+        if name.is_empty() {
+            return self.say("usage: :newdiagram <name> — names the file and the tab", Tone::Bad);
+        }
+        let dir = match self.new_diagram_dir() {
+            Ok(dir) => dir,
+            Err(e) => return self.say(e, Tone::Bad),
+        };
+        let name = name.strip_suffix(".json").unwrap_or(name);
+        let taken = dir.join(format!("{}.json", crate::workbench::sanitize(name)));
+        if taken.exists() {
+            return self.say(format!("{} is already there — :open it, or give the new one another name", taken.display()), Tone::Bad);
+        }
+        match crate::workbench::new_diagram(&dir, name, View::default()) {
+            Ok(path) => {
+                if self.workbench_root.is_some() {
+                    self.rescan_workbench();
+                }
+                self.workbench_open_diagram(path);
+            }
+            Err(e) => self.say(format!("{}: {e}", taken.display()), Tone::Bad),
+        }
+    }
+
     /// The registry, compiled from what is on disk under the workbench's root. What a
     /// resident ontology export defines and nothing draws yet is put back after: it was
     /// registered when the export was read, and reading the folder again — a diagram made,
@@ -3280,7 +4052,13 @@ impl App {
     /// from.)
     fn compile_registry(&mut self) {
         let Some(root) = &self.workbench_root else { return };
-        let mut registry = crate::registry::build(root);
+        let registry = crate::registry::build(root);
+        self.take_registry(registry);
+    }
+
+    /// A registry just compiled from the disk, made the workbench's: with what the resident
+    /// export defines put into it.
+    fn take_registry(&mut self, mut registry: crate::registry::Registry) {
         if let Some(index) = &self.ontology {
             registry.absorb(index);
         }
@@ -3351,7 +4129,8 @@ impl App {
     /// `selected` — whichever `what` says.
     fn workbench_commit_name(&mut self, what: workbench::Typing, text: String, dir: Option<PathBuf>, selected: Option<crate::workbench::Entry>) {
         let made = match (what, dir, selected) {
-            (workbench::Typing::NewDiagram, Some(d), _) => crate::workbench::new_diagram(&d, &text),
+            (workbench::Typing::NewDiagram, Some(d), _) => crate::workbench::new_diagram(&d, &text, View::default()),
+            (workbench::Typing::NewFrame, Some(d), _) => crate::workbench::new_diagram(&d, &text, View::Frame),
             (workbench::Typing::NewFolder, Some(d), _) => crate::workbench::new_folder(&d, &text),
             (workbench::Typing::Rename, _, Some(entry)) => crate::workbench::rename(&entry, &text),
             (workbench::Typing::Rename, ..) => return self.say("nothing selected", Tone::Bad),
@@ -3366,8 +4145,8 @@ impl App {
             // A new diagram is opened at once, not left for a second enter on its row:
             // making one from here and having it in front, ready to draw on, is the point
             // of making it from here.
-            workbench::Typing::NewDiagram => {
-                self.close_workbench();
+            workbench::Typing::NewDiagram | workbench::Typing::NewFrame => {
+                self.leave_workbench();
                 self.workbench_open_diagram(path);
             }
             workbench::Typing::NewFolder => self.say(format!("{text} added"), Tone::Good),
@@ -3389,20 +4168,125 @@ impl App {
                 return;
             }
         };
-        if dest.starts_with(&grabbed.path) {
+        self.workbench_move(grabbed, dest);
+    }
+
+    /// Move a row into a folder — `p` after `m`, or a diagram dragged there. The one place
+    /// it is done: a folder is not moved into itself, nothing is moved onto something of
+    /// its own name, and a diagram open in a tab goes on being saved to where it now is.
+    fn workbench_move(&mut self, entry: crate::workbench::Entry, dest: PathBuf) {
+        self.workbench_move_saying(entry, dest, "moved");
+    }
+
+    /// The move itself, and whether it was made — `done` being the word for it, since a
+    /// row promoted into the home workbench is moved by this same path and is not "moved".
+    fn workbench_move_saying(&mut self, entry: crate::workbench::Entry, dest: PathBuf, done: &str) -> bool {
+        if dest.starts_with(&entry.path) {
             self.say("a folder cannot be moved into itself", Tone::Bad);
-            return;
+            return false;
         }
-        match crate::workbench::move_to(&grabbed, &dest) {
-            Ok(_) => {
+        if entry.path.parent() == Some(dest.as_path()) {
+            if let Some(st) = &mut self.workbench {
                 st.grabbed = None;
-                st.expand(&dest);
+            }
+            self.say(format!("{} is already there", entry.name), Tone::Note);
+            return false;
+        }
+        match crate::workbench::move_to(&entry, &dest) {
+            Ok(to) => {
+                // A tab opened from the file — or from one inside a folder moved — knows it
+                // by its path, and `:w` goes there: the path is the new one from now.
+                for tab in &mut self.tabs {
+                    if let Some(rest) = tab.source.as_ref().and_then(|src| src.strip_prefix(&entry.path).ok().map(Path::to_path_buf)) {
+                        tab.source = Some(if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) });
+                    }
+                }
+                if let Some(st) = &mut self.workbench {
+                    st.grabbed = None;
+                    st.expand(&dest);
+                }
                 // A file moved is the same diagrams at another path: the registry names
                 // the files an element is drawn in, so it is compiled again with the list.
                 self.rescan_workbench();
-                self.say(format!("{} moved", grabbed.name), Tone::Good);
+                self.say(format!("{} {done}", entry.name), Tone::Good);
+                true
             }
-            Err(e) => self.say(format!("{}: {e}", grabbed.name), Tone::Bad),
+            Err(e) => {
+                self.say(format!("{}: {e}", entry.name), Tone::Bad);
+                false
+            }
+        }
+    }
+
+    /// `D` on a diagram's row: mark it deprecated, or take the mark off. The file stays and
+    /// still opens; its row is struck through, so the folder says which one to use.
+    fn workbench_deprecate(&mut self, entry: crate::workbench::Entry) {
+        let now = !self.registry.as_ref().is_some_and(|r| r.deprecated.contains(&entry.path));
+        match crate::workbench::set_deprecated(&entry.path, now) {
+            Ok(()) => {
+                self.rescan_workbench();
+                self.say(if now { format!("{} marked deprecated — D takes the mark off", entry.name) } else { format!("{} is no longer marked deprecated", entry.name) }, Tone::Note);
+            }
+            Err(e) => self.say(format!("{}: {e}", entry.name), Tone::Bad),
+        }
+    }
+
+    /// The menu a right click raises over the workbench's panel, for the row under the
+    /// cursor: everything that can happen to a diagram or a folder, from being made to
+    /// being deleted. Each entry is one of the panel's own keys, replayed.
+    fn open_bench_ctx(&mut self, at: (u16, u16)) {
+        use workbench::RowKind as K;
+        let Some(st) = &self.workbench else { return };
+        if st.root.is_none() {
+            return;
+        }
+        let row = st.selected(self.registry.as_ref());
+        let deprecated = row.as_ref().is_some_and(|r| self.registry.as_ref().is_some_and(|reg| reg.deprecated.contains(&r.path)));
+        let (enter, ch) = (KeyCode::Enter, KeyCode::Char);
+        let new: [(&str, &'static str, KeyCode); 3] = [("New diagram here…", "n", ch('n')), ("New frame here…", "F", ch('F')), ("New folder here…", "N", ch('N'))];
+        // Only where it can be done: on a row of the personal workbench.
+        let promote: Option<(&str, &'static str, KeyCode)> = (st.which == Some("personal")).then_some(("Promote to home", "U", ch('U')));
+        let (title, wanted): (String, Vec<(&str, &'static str, KeyCode)>) = match row.as_ref().map(|r| (&r.kind, r.name.clone())) {
+            Some((K::Diagram, name)) => (
+                name,
+                [("Open", "enter", enter), ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), (if deprecated { "Unmark deprecated" } else { "Mark deprecated" }, "D", ch('D')), ("Delete…", "d", ch('d'))].into_iter().chain(promote).chain(new).collect(),
+            ),
+            Some((K::Folder { .. }, name)) => (name, new.into_iter().chain([("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), ("Delete…", "d", ch('d'))]).chain(promote).collect()),
+            Some((K::Element { .. }, name)) => (name, vec![("Open in a tab of its own", "enter", enter), ("Put in the diagram open", "i", ch('i'))]),
+            _ => ("workbench".into(), new.to_vec()),
+        };
+        let entries = wanted.into_iter().map(|(label, keys, key)| ctxmenu::Entry { label: label.into(), act: ctxmenu::Act::Bench { keys, key }, avail: Avail::Yes }).collect();
+        self.ctx = Some(ctxmenu::State::new(title, theme::t().aqua, at, entries));
+    }
+
+    /// The left button came up with a diagram's row in hand. Let go where it was pressed,
+    /// it was a click: enter on the row. Dragged, it is moved into the folder it was let go
+    /// on — or the folder of the diagram it was let go on, or the workbench's own folder
+    /// below the rows — and let go off the panel, it is put back.
+    fn bench_released(&mut self, entry: crate::workbench::Entry, moved: bool, m: &MouseEvent) {
+        if !moved {
+            // A click selects, and the press already did; the second of a double, or one
+            // with ctrl held, opens it.
+            if std::mem::take(&mut self.bench_open) {
+                self.workbench_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
+            return;
+        }
+        self.bench_open = false;
+        let Some(st) = &mut self.workbench else { return };
+        st.grabbed = None;
+        let on_panel = self.workbench_area.is_some_and(|a| m.column >= a.x && m.column < a.right() && m.row >= a.y && m.row < a.bottom());
+        let rows = st.rows(self.registry.as_ref());
+        let dest = match st.row_at(m.column, m.row).and_then(|i| rows.get(i)) {
+            Some(row) if matches!(row.kind, workbench::RowKind::Folder { .. }) => Some(row.path.clone()),
+            Some(row) if row.kind == workbench::RowKind::Diagram => row.path.parent().map(Path::to_path_buf),
+            Some(_) => None,
+            None if on_panel => st.root.clone(),
+            None => None,
+        };
+        match dest {
+            Some(dest) => self.workbench_move(entry, dest),
+            None => self.say(format!("{} was not moved — let go of it on a folder", entry.name), Tone::Note),
         }
     }
 
@@ -3488,7 +4372,7 @@ impl App {
         // out of the diagrams that draw it, and is nothing to rename, move or delete.
         let on_disk = sel.as_ref().and_then(|row| row.entry());
         let among_elements = sel.is_some() && on_disk.is_none();
-        const NOT_A_FILE: &str = "an element is read out of the diagrams that draw it, not kept as a file — enter opens it in a tab of its own, i puts it in this one, g/ finds the diagrams it is in";
+        const NOT_A_FILE: &str = "a shape is not a file — enter opens it in a tab of its own, i puts it in this one, g/ finds the diagrams it is in";
         match k.code {
             // Esc backs off one step at a time: a row in hand is let go, then a search left
             // narrowing the tree is cleared, and only then does it mean "leave".
@@ -3509,22 +4393,29 @@ impl App {
             KeyCode::Char('i') => match sel.map(|row| row.kind) {
                 Some(workbench::RowKind::Element { key, .. }) => {
                     self.place_registry_resource(&key);
-                    self.close_workbench();
+                    self.leave_workbench();
                 }
-                _ => self.say("i puts an element in the diagram already open — stand on one under elements, below the files", Tone::Bad),
+                _ => self.say("i puts a shape in the diagram already open — stand on one under shapes, below the files", Tone::Bad),
             },
             KeyCode::Right => match sel.map(|row| (row.kind, row.path)) {
                 Some((workbench::RowKind::Folder { expanded: false }, path)) => st.expand(&path),
                 Some((workbench::RowKind::Group { id, expanded: false }, _)) => st.expand_group(id),
+                Some((workbench::RowKind::Element { key, actions: Some(false), .. }, _)) => st.toggle_group(workbench::GroupId::Actions(key.token())),
                 _ => {}
             },
             KeyCode::Left => match sel.map(|row| (row.kind, row.path)) {
                 Some((workbench::RowKind::Folder { expanded: true }, path)) => st.toggle_expanded(&path),
                 Some((workbench::RowKind::Group { id, expanded: true }, _)) => st.toggle_group(id),
+                Some((workbench::RowKind::Element { key, actions: Some(true), .. }, _)) => st.toggle_group(workbench::GroupId::Actions(key.token())),
                 _ => {}
             },
-            KeyCode::Char('n' | 'N' | 'r' | 'm' | 'd') if among_elements => self.say(NOT_A_FILE, Tone::Bad),
+            KeyCode::Char('n' | 'N' | 'F' | 'r' | 'm' | 'd' | 'U') if among_elements => self.say(NOT_A_FILE, Tone::Bad),
+            KeyCode::Char('U') => match on_disk {
+                Some(entry) => self.workbench_promote(entry),
+                None => self.say("nothing here to promote — stand on a diagram or a folder", Tone::Bad),
+            },
             KeyCode::Char('n') => st.editing = Some((workbench::Typing::NewDiagram, String::new())),
+            KeyCode::Char('F') => st.editing = Some((workbench::Typing::NewFrame, String::new())),
             KeyCode::Char('N') => st.editing = Some((workbench::Typing::NewFolder, String::new())),
             KeyCode::Char('r') => match on_disk {
                 Some(entry) => {
@@ -3538,6 +4429,15 @@ impl App {
                 None => self.say("nothing here to move — n adds a diagram, N a folder", Tone::Bad),
             },
             KeyCode::Char('p') => self.workbench_put(),
+            KeyCode::Char('D') => match on_disk {
+                Some(entry) if entry.kind == crate::workbench::NodeKind::Diagram => self.workbench_deprecate(entry),
+                _ => self.say("only a diagram is marked deprecated — stand on one", Tone::Bad),
+            },
+            KeyCode::Char('P') => {
+                st.pinned = !st.pinned;
+                let pinned = st.pinned;
+                self.say(if pinned { "workbench pinned — it stays up when the diagram is clicked; P or the pin lets it go" } else { "workbench not pinned — a click on the diagram hides it" }, Tone::Note);
+            }
             KeyCode::Char('d') => match on_disk {
                 Some(entry) => self.confirm = Some(Confirm::DeleteWorkbenchEntry(entry)),
                 None => self.say("nothing here to delete", Tone::Bad),
@@ -3561,7 +4461,7 @@ impl App {
             }
             workbench::RowKind::Diagram => {
                 self.workbench_open_diagram(row.path);
-                self.close_workbench();
+                self.leave_workbench();
             }
             workbench::RowKind::Group { id, .. } => {
                 if let Some(st) = &mut self.workbench {
@@ -3570,7 +4470,7 @@ impl App {
             }
             workbench::RowKind::Element { key, .. } => {
                 self.open_registry_resource(&key);
-                self.close_workbench();
+                self.leave_workbench();
             }
             workbench::RowKind::Gap => {}
         }
@@ -3580,52 +4480,95 @@ impl App {
     /// `enter` on it, by `enter`'s own path. Nothing while a name or a search is being typed
     /// — those are the keyboard's — or while the footer is asking whether to delete: a click
     /// that opened a diagram then would leave the question standing over something else.
-    fn workbench_mouse(&mut self, m: &MouseEvent) {
+    fn workbench_mouse(&mut self, m: &MouseEvent, double: bool) {
         let Some(st) = &mut self.workbench else { return };
-        if st.editing.is_some() || st.filtering || self.confirm.is_some() {
+        // A search being typed does not hold the mouse off: the rows it has narrowed to are
+        // there to be clicked, and a click on one is enter on the search — the term kept,
+        // the typing over — and then enter on the row.
+        if st.editing.is_some() || self.confirm.is_some() {
             return;
         }
         match m.kind {
-            MouseEventKind::ScrollDown => st.page_by(1, self.registry.as_ref()),
-            MouseEventKind::ScrollUp => st.page_by(-1, self.registry.as_ref()),
+            // The wheel moves the list and leaves the cursor on its row: a click picks.
+            MouseEventKind::ScrollDown => st.scroll.wheel(true),
+            MouseEventKind::ScrollUp => st.scroll.wheel(false),
+            // The pin, at the end of the title strip: `P`, by that key's path.
+            MouseEventKind::Down(MouseButton::Left) if !st.filtering && st.pin_at.get().is_some_and(|r| m.row == r.y && m.column >= r.x && m.column < r.right()) => {
+                self.workbench_key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::NONE));
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(i) = st.row_at(m.column, m.row) {
                     st.sel = i;
+                    st.filtering = false;
                     // A chord half typed is not finished by a click.
                     st.pending_g = false;
-                    self.workbench_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                    // A click only selects what can be brought in — a diagram, a shape — and
+                    // the press has done that. The second click of a double brings it in:
+                    // a diagram is opened, a shape is put in the diagram that is open (`i`),
+                    // joined to what it belongs with there. Ctrl held, it is opened in a tab
+                    // of its own (`enter`). A folder or a group has nothing to bring in, and
+                    // folds on the click, as it did.
+                    let ctrl = m.modifiers.contains(KeyModifiers::CONTROL);
+                    let row = st.selected(self.registry.as_ref());
+                    match row.as_ref().map(|r| &r.kind) {
+                        // Held until the button comes up: dragged meanwhile, it is moved.
+                        Some(workbench::RowKind::Diagram) => {
+                            self.bench_open = double || ctrl;
+                            self.bench_drag = row.and_then(|r| r.entry()).map(|entry| (entry, i, false));
+                        }
+                        Some(workbench::RowKind::Element { .. }) if ctrl => self.workbench_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                        Some(workbench::RowKind::Element { .. }) if double => self.workbench_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE)),
+                        Some(workbench::RowKind::Element { .. }) => {}
+                        _ => self.workbench_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                    }
                 }
+            }
+            // A right click stands on the row and raises the menu of what can be done there.
+            MouseEventKind::Down(MouseButton::Right) => {
+                if let Some(i) = st.row_at(m.column, m.row) {
+                    st.sel = i;
+                }
+                st.filtering = false;
+                st.pending_g = false;
+                self.open_bench_ctx((m.column, m.row));
             }
             _ => {}
         }
     }
 
     /// The mouse in whichever pick-list is up — asked in the order the keyboard is given to
-    /// them. The wheel is the list's own step, and a click puts the cursor on the row under
-    /// it and then presses enter, so a row means the same whichever picked it.
+    /// them. The wheel moves the list and leaves the cursor on its row; a click puts the
+    /// cursor on the row under it and then presses enter, so a row means the same whichever
+    /// picked it.
     fn list_mouse(&mut self, m: &MouseEvent) {
-        let (step, enter) = (|down: bool| KeyEvent::new(if down { KeyCode::Down } else { KeyCode::Up }, KeyModifiers::NONE), KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         let wheel = match m.kind {
-            MouseEventKind::ScrollDown => Some(step(true)),
-            MouseEventKind::ScrollUp => Some(step(false)),
+            MouseEventKind::ScrollDown => Some(true),
+            MouseEventKind::ScrollUp => Some(false),
             _ => None,
         };
         let click = m.kind == MouseEventKind::Down(MouseButton::Left);
         if let Some(st) = &mut self.expandpick {
-            let hit = st.hovered(m.column, m.row).filter(|_| click).map(|(_, i)| st.sel = i);
-            if let Some(k) = wheel.or(hit.map(|_| enter)) {
-                let outcome = st.key(k);
+            if let Some(down) = wheel {
+                return st.scroll.wheel(down);
+            }
+            if st.hovered(m.column, m.row).filter(|_| click).map(|(_, i)| st.sel = i).is_some() {
+                let outcome = st.key(enter);
                 self.expand_decided(outcome);
             }
         } else if let Some(st) = &mut self.tree {
-            let hit = st.hovered(m.column, m.row).filter(|_| click).map(|(_, i)| st.sel = i);
-            if let Some(k) = wheel.or(hit.map(|_| enter)) {
-                self.tree_key(k);
+            if let Some(down) = wheel {
+                return st.scroll.wheel(down);
+            }
+            if st.hovered(m.column, m.row).filter(|_| click).map(|(_, i)| st.sel = i).is_some() {
+                self.tree_key(enter);
             }
         } else if let Some(st) = &mut self.grep {
-            let hit = st.hovered(m.column, m.row).filter(|_| click).map(|(_, i)| st.sel = i);
-            if let Some(k) = wheel.or(hit.map(|_| enter)) {
-                self.grep_key(k);
+            if let Some(down) = wheel {
+                return st.scroll.wheel(down);
+            }
+            if st.hovered(m.column, m.row).filter(|_| click).map(|(_, i)| st.sel = i).is_some() {
+                self.grep_key(enter);
             }
         }
     }
@@ -3644,13 +4587,15 @@ impl App {
             || self.refpick.is_some()
             || self.ctx.is_some()
             || self.tabpick.is_some()
+            || self.prefs.is_some()
             || self.trace.is_some()
             || self.issues.is_some()
             || self.layers.is_some()
             || self.props.is_some()
             || self.colour.is_some()
             || self.export.is_some()
-            || self.workbench.is_some()
+            || self.planesdlg.is_some()
+            || self.bench_focused()
             || self.tree.is_some()
             || self.grep.is_some()
             || self.importdlg.is_some()
@@ -3735,6 +4680,51 @@ impl App {
         })
     }
 
+    /// A shape's connection points — the middle of each side, as the handle it is and the
+    /// cell it is marked in. The corners are handles too, but a corner is what a drag
+    /// resizes by, so a line is pulled from a side.
+    fn ports(e: &Element) -> [(usize, (f64, f64)); 4] {
+        let hs = e.handles();
+        [1, 3, 5, 7].map(|h| (h, (hs[h].0.floor(), hs[h].1.floor())))
+    }
+
+    /// The connection point at a place on the diagram: the cell it is marked in, or the one
+    /// either side of it, as an arrow is found. Never a box around things: it takes no lines.
+    fn port_at(&self, at: (f64, f64)) -> Option<(ElementId, usize)> {
+        let e = self.element_at(at).and_then(|id| self.doc.element(id)).filter(|e| !e.kind.is_composite())?;
+        Self::ports(e).into_iter().find(|(_, c)| (c.0 - at.0).abs() <= 1.0 && c.1 == at.1).map(|(h, _)| (e.id, h))
+    }
+
+    /// Which connection point of `onto` a line pulled from `from`'s `port` lands on when it
+    /// is let go at `at`: the one under the pointer, or else the one nearest where the line
+    /// set out from — measured as the eye sees it, a cell being twice as tall as it is wide.
+    fn landing_port(&self, from: ElementId, port: usize, onto: ElementId, at: (f64, f64)) -> Option<usize> {
+        if let Some((_, h)) = self.port_at(at).filter(|(id, _)| *id == onto) {
+            return Some(h);
+        }
+        let start = self.doc.element(from)?.handles()[port];
+        let far = |c: (f64, f64)| (c.0 - start.0).powi(2) + ((c.1 - start.1) * 2.0).powi(2);
+        Self::ports(self.doc.element(onto)?).into_iter().min_by(|a, b| far(a.1).total_cmp(&far(b.1))).map(|(h, _)| h)
+    }
+
+    /// The end of the focused line at a place on the diagram — within a cell or so of where
+    /// it meets its shape — as the line and whether it is its tail. Only the line the
+    /// cursor is on: on any other, that spot is the shape's, or a connection point to pull
+    /// a new line from, and which was meant could not be told.
+    fn end_at(&self, at: (f64, f64)) -> Option<(RelationId, bool)> {
+        let rel = self.focused_relation()?;
+        let (tail, head) = self.doc.end_points(self.doc.relation(rel)?)?;
+        let far = |p: (f64, f64)| ((p.0 - at.0).abs(), (p.1 - at.1).abs());
+        let near = |p: (f64, f64)| far(p).0 <= GRAB && far(p).1 <= 1.0;
+        let score = |p: (f64, f64)| far(p).0 + far(p).1 * 2.0;
+        match (near(tail), near(head)) {
+            (true, true) => Some((rel, score(tail) <= score(head))),
+            (true, false) => Some((rel, true)),
+            (false, true) => Some((rel, false)),
+            (false, false) => None,
+        }
+    }
+
     /// The hovered shape's arrow at a place on the diagram — the cell it is in, or the one
     /// either side of it: an arrow is one cell, and a pointer is not that exact.
     fn arrow_at(&self, at: (f64, f64)) -> Option<(ElementId, usize)> {
@@ -3765,6 +4755,9 @@ impl App {
         if self.ctx.is_some() {
             return None;
         }
+        if let Some(p) = &self.prefs {
+            return p.hovered(col, row).map(|(r, _)| r);
+        }
         if let Some(st) = &self.importdlg {
             return st.hovered(col, row).map(|(r, _)| r);
         }
@@ -3781,10 +4774,25 @@ impl App {
         if let Some(st) = &self.grep {
             return st.hovered(col, row).map(|(r, _)| r);
         }
+        if let Some(p) = &self.relpick {
+            return p.hovered(col, row).map(|(r, _)| r);
+        }
+        if let Some(p) = &self.tabpick {
+            return p.hovered(col, row).map(|(r, _)| r);
+        }
+        if let Some(d) = &self.planesdlg {
+            // Its rows are tinted as any dialog's are; its buttons answer for themselves.
+            return d.hovered(col, row).filter(|(_, hit)| !d.typing && !hit.is_button()).map(|(r, _)| r);
+        }
         if let Some(st) = &self.workbench {
             // Whatever `workbench_mouse` leaves to the keyboard is not a click's to take.
-            let live = st.editing.is_none() && !st.filtering && self.confirm.is_none();
-            return st.hovered(col, row).filter(|_| live).map(|(r, _)| r);
+            let live = st.editing.is_none() && self.confirm.is_none();
+            let row = st.hovered(col, row).filter(|_| live).map(|(r, _)| r);
+            // Left for the diagram, only its own rows are its: the dialogs after it are
+            // the diagram's, and are asked.
+            if row.is_some() || !st.blurred {
+                return row;
+            }
         }
         if let Some(st) = &self.props {
             // A row being typed is the keyboard's: a click does nothing there.
@@ -3813,8 +4821,8 @@ impl App {
 
     /// The left button came up: whatever the mouse had hold of is let go.
     fn released(&mut self, at: Option<(f64, f64)>) {
-        let (from, dir, moved) = match self.drag.take() {
-            Some(Drag::Arrow { from, dir, moved, .. }) => (from, dir, moved),
+        let (from, dir, moved, anchored) = match self.drag.take() {
+            Some(Drag::Arrow { from, dir, moved, anchored, .. }) => (from, dir, moved, anchored),
             // The canvas, pressed and let go without moving: a click on nothing. The
             // cursor comes off everything, and every shape is its own colour again; where
             // it was is kept for the keyboard to come back to.
@@ -3827,6 +4835,11 @@ impl App {
             }
             _ => return,
         };
+        // Pressed and let go on a connection point: a click on the shape, which the press
+        // already stood on.
+        if !moved && anchored {
+            return;
+        }
         if !moved {
             // Pressed and let go on the arrow: a new shape that way, already related. It is
             // `o` out of that side, and is refused where `o` is.
@@ -3840,7 +4853,20 @@ impl App {
         // drop `enter` makes, so the picker asks which kind. Dropped anywhere else, let go.
         let onto = at.and_then(|at| self.element_at(at)).filter(|id| *id != from && self.cursor == Some(*id));
         match onto {
-            Some(_) => self.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(to) => {
+                // Pulled from a connection point, the line is attached there and where it
+                // was dropped — said before the drop, for whichever path makes the line.
+                if anchored {
+                    self.pending_port = Some(dir);
+                    self.pending_far = at.and_then(|at| self.landing_port(from, dir, to, at));
+                }
+                self.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                // Nothing asked and nothing made: nothing is left waiting for a line.
+                if self.relpick.is_none() {
+                    self.pending_port = None;
+                    self.pending_far = None;
+                }
+            }
             None => {
                 self.holding = None;
                 self.set_cursor(from);
@@ -3877,6 +4903,7 @@ impl App {
                 }
                 if self.layers().0.len() > 1 {
                     v.push(("Refers to…".into(), "R"));
+                    v.push(("Frame of this shape".into(), "gf"));
                 }
                 if e.takes_rows() {
                     let rows = e.rows_word();
@@ -3895,37 +4922,195 @@ impl App {
                 let mut named = keymap::COMMANDS.iter().filter(|c| c.keys == keys && c.prefix.is_none());
                 let first = named.next()?;
                 let cmd = std::iter::once(first).chain(named).find(|c| (c.avail)(&w).ok()).unwrap_or(first);
-                Some(ctxmenu::Entry { label, cmd, avail: (cmd.avail)(&w) })
+                Some(ctxmenu::Entry { label, act: ctxmenu::Act::Table(cmd), avail: (cmd.avail)(&w) })
             })
             .collect();
         self.ctx = Some(ctxmenu::State::new(title, accent, at, entries));
     }
 
-    /// Do what the menu's entry `at` says: the menu goes, and the entry's command is run
-    /// the way `?` runs one — by its own keys, through the dispatcher.
+    /// The words of the app's menu bar, the header's first row: its name, and then a word
+    /// for each of the menus the commands of the command line are filed in.
+    fn bar_words() -> Vec<&'static str> {
+        std::iter::once("shapes").chain(excmd::Menu::ALL.into_iter().map(|m| m.name())).collect()
+    }
+
+    /// The menu bar as it stands with nothing open: its words, none of them picked. Drawn
+    /// along the header's first row every frame; the same thing, with a menu open under a
+    /// word, is what `open_app_ctx` makes — so the bar closed and the bar open are one
+    /// layout, and cannot come to sit a cell apart.
+    fn closed_bar(at: (u16, u16)) -> ctxmenu::State {
+        let entries = Self::bar_words().into_iter().map(|w| ctxmenu::Entry { label: w.into(), act: ctxmenu::Act::Menu(Vec::new()), avail: Avail::Yes }).collect();
+        ctxmenu::State { across: true, dropped: true, sel: usize::MAX, ..ctxmenu::State::new(String::new(), theme::t().aqua, at, entries) }
+    }
+
+    /// Which word of the menu bar a press is on, if it is on one.
+    fn bar_word(&self, m: &MouseEvent) -> Option<usize> {
+        self.bar_at.borrow().iter().position(|r| m.row == r.y && m.column >= r.x && m.column < r.right())
+    }
+
+    /// One of the app's own menus, opened under its word on the menu bar — `word` counted
+    /// along the bar, the app's name being the first. Under the name itself, what is
+    /// reached for most — another workbench, saving everything, quitting — and under each
+    /// of the others the commands of the command line filed in it (`excmd::Op::menu`,
+    /// [`App::app_menu`]).
+    fn open_app_ctx(&mut self, word: usize) {
+        let ex = |(label, shown, line, run): (&str, &str, &str, bool)| ctxmenu::Entry { label: label.into(), act: ctxmenu::Act::Ex { shown: shown.into(), line: line.into(), run }, avail: Avail::Yes };
+        let own: Vec<ctxmenu::Entry> = [("Open workbench…", ":wb", "workbench ", false), ("Save all", ":wa", "wall", true), ("Save all and quit", ":wqa", "wqall", true), ("Quit", ":q", "q", true)].into_iter().map(ex).collect();
+        let menu = |label: &str, entries| ctxmenu::Entry { label: label.into(), act: ctxmenu::Act::Menu(entries), avail: Avail::Yes };
+        let entries = std::iter::once(menu("shapes", own)).chain(excmd::Menu::ALL.into_iter().map(|m| menu(m.name(), Self::app_menu(m)))).collect();
+        // The bar itself, where the header draws it, with the word clicked picked and its
+        // menu open under it.
+        let brand = self.brand_at.get();
+        let mut bar = ctxmenu::State { across: true, dropped: true, ..ctxmenu::State::new(String::new(), theme::t().aqua, (brand.x, brand.y), entries) };
+        bar.sel = word.min(bar.entries.len() - 1);
+        bar.open();
+        self.ctx = Some(bar);
+    }
+
+    /// The entries of one of the app's menus: the commands filed under it.
+    ///
+    /// Nothing here is the menu's own. Which commands, and what each is called in a word
+    /// or a few, are the command table's (`excmd::Op::menu`, `Op::label`). One that takes
+    /// a word from a short list — on or off, a theme, a layer — is a menu of those words;
+    /// one that does something as it stands is run; one that wants something typed after
+    /// it is put on the command line to be finished, and says so with `…`.
+    fn app_menu(within: excmd::Menu) -> Vec<ctxmenu::Entry> {
+        let ex = |label: String, shown: String, line: String, run: bool| ctxmenu::Entry { label, act: ctxmenu::Act::Ex { shown, line, run }, avail: Avail::Yes };
+        excmd::COMMANDS
+            .iter()
+            .filter(|c| c.op.menu().0 == within)
+            .map(|cmd| {
+                let (label, words) = (cmd.op.label(), cmd.words());
+                match (words.is_empty(), cmd.op.menu().1) {
+                    (false, _) => ctxmenu::Entry {
+                        label: label.into(),
+                        act: ctxmenu::Act::Menu(words.iter().map(|w| ex((*w).into(), format!(":{} {w}", cmd.name), format!("{} {w}", cmd.name), true)).collect()),
+                        avail: Avail::Yes,
+                    },
+                    (true, true) => ex(label.into(), format!(":{}", cmd.name), cmd.name.into(), true),
+                    (true, false) => ex(format!("{label}…"), format!(":{}", cmd.name), format!("{} ", cmd.name), false),
+                }
+            })
+            .collect()
+    }
+
+    /// The menu a right click raises on the empty canvas: add a shape at the place clicked,
+    /// or render what is drawn — this layer, the planes of all of them, or the planes of
+    /// some. Commands of the command table, and one of the command line; the place goes
+    /// with the menu, for the palette "add" opens.
+    fn open_canvas_ctx(&mut self, place: (f64, f64), at: (u16, u16)) {
+        let w = self.whereami();
+        let entries: Vec<ctxmenu::Entry> = [("Add a shape here…", "a"), ("Render a preview", "V"), ("Render the planes", "gV"), ("Export planes…", "gx")]
+            .into_iter()
+            .filter_map(|(label, keys)| {
+                let cmd = keymap::COMMANDS.iter().find(|c| c.keys == keys)?;
+                Some(ctxmenu::Entry { label: label.into(), act: ctxmenu::Act::Table(cmd), avail: (cmd.avail)(&w) })
+            })
+            .collect();
+        self.ctx = Some(ctxmenu::State { place: Some(place), ..ctxmenu::State::new("diagram".into(), theme::t().ink, at, entries) }.fitted());
+    }
+
+    /// The context menu for the tab on screen, raised by a right click on its name in the
+    /// header. Like the one for a shape, it lists commands from the command table and
+    /// decides nothing itself.
+    fn open_tab_ctx(&mut self, at: (u16, u16)) {
+        let w = self.whereami();
+        let entries = [("Rename…", "gn"), ("Close", "gc")]
+            .into_iter()
+            .filter_map(|(label, keys)| {
+                let cmd = keymap::COMMANDS.iter().find(|c| c.keys == keys)?;
+                Some(ctxmenu::Entry { label: label.into(), act: ctxmenu::Act::Table(cmd), avail: (cmd.avail)(&w) })
+            })
+            .collect();
+        self.ctx = Some(ctxmenu::State::new(self.tab_name().to_string(), theme::t().ink, at, entries));
+    }
+
+    /// Choose the menu's entry `at`: by `enter`'s own path, as if the cursor had been put
+    /// there — it is run and the menu goes, or, if it is a menu itself, it opens.
     fn run_ctx(&mut self, at: usize) {
-        let Some(menu) = self.ctx.take() else { return };
-        if let Some(e) = menu.entries.get(at) {
-            self.run_cmd(e.cmd, e.avail);
+        let Some(menu) = &mut self.ctx else { return };
+        menu.sub = None;
+        menu.sel = at.min(menu.entries.len().saturating_sub(1));
+        self.ctx_enter();
+    }
+
+    /// `enter` on whatever is picked in the innermost menu that is open: a menu opens
+    /// beside its entry and the rest stay; anything else is done, and every menu goes.
+    fn ctx_enter(&mut self) {
+        let Some(menu) = &mut self.ctx else { return };
+        let inner = menu.deepest();
+        let Some(entry) = inner.entries.get(inner.sel).cloned() else { return };
+        if matches!(entry.act, ctxmenu::Act::Menu(_)) {
+            return inner.open();
+        }
+        self.run_entry(entry);
+    }
+
+    /// Do what an entry says, and close the menus: a command of the command table by its
+    /// own keys, through the dispatcher, the way `?` runs one; a command of the command
+    /// line run, or put on the line to be finished; a key of the workbench's panel, sent
+    /// to it.
+    fn run_entry(&mut self, e: ctxmenu::Entry) {
+        // A place the menu was raised at is for what it raises next, and nothing after.
+        let place = self.ctx.take().and_then(|menu| menu.place);
+        match (e.act, e.avail) {
+            (ctxmenu::Act::Table(cmd), avail) => self.run_cmd(cmd, avail),
+            (ctxmenu::Act::Ex { .. }, Avail::No(why)) => self.say(why, Tone::Bad),
+            (ctxmenu::Act::Ex { line, run: true, .. }, _) => self.run_excmd(line),
+            (ctxmenu::Act::Ex { line, run: false, .. }, _) => {
+                let mut cl = cmdline::State::new(':');
+                cl.buf = line;
+                self.cmdline = Some(cl);
+            }
+            (ctxmenu::Act::Menu(_), _) => {}
+            (ctxmenu::Act::Bench { .. }, Avail::No(why)) => self.say(why, Tone::Bad),
+            (ctxmenu::Act::Bench { key, .. }, Avail::Yes) => self.workbench_key(KeyEvent::new(key, KeyModifiers::NONE)),
+        }
+        if self.palette.is_some() {
+            self.add_at = place;
         }
     }
 
+    /// The menu's keys, which are the innermost open menu's: j and k walk it, enter or →
+    /// opens the menu an entry is — enter does anything else that is picked — and ← closes
+    /// it, back to the entry it hangs from. Esc closes one menu at a time, and then all.
     fn ctx_key(&mut self, k: KeyEvent) {
         let Some(menu) = &mut self.ctx else { return };
+        // On a bar the menu under a word is not "within" anything to step back out of: ←
+        // and → there go along the bar, as they do in any program's menus — → only when
+        // the entry it is on is not a menu to open — and esc closes the lot.
+        let nested = if menu.across { menu.depth() > 1 } else { menu.sub.is_some() };
+        let on_menu = {
+            let inner = menu.deepest();
+            matches!(inner.entries.get(inner.sel).map(|e| &e.act), Some(ctxmenu::Act::Menu(_)))
+        };
         match k.code {
+            KeyCode::Left | KeyCode::Char('h') if menu.across && !nested => menu.step(-1),
+            KeyCode::Right | KeyCode::Char('l') if menu.across && !nested && (!on_menu || menu.sub.is_none()) => menu.step(1),
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Left | KeyCode::Char('h') if nested => {
+                menu.close_deepest();
+            }
             KeyCode::Esc | KeyCode::Char('q') => self.ctx = None,
-            KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => menu.move_by(1),
-            KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => menu.move_by(-1),
-            KeyCode::Enter | KeyCode::Char(' ') => {
-                let at = menu.sel;
-                self.run_ctx(at);
+            KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => menu.deepest().move_by(1),
+            KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => menu.deepest().move_by(-1),
+            KeyCode::Enter | KeyCode::Char(' ') => self.ctx_enter(),
+            KeyCode::Right | KeyCode::Char('l') => {
+                let inner = menu.deepest();
+                if matches!(inner.entries.get(inner.sel).map(|e| &e.act), Some(ctxmenu::Act::Menu(_))) {
+                    inner.open();
+                }
             }
             // An entry's own key does it too: the menu shows the keys so they can be used.
-            _ => {
-                if let Some(at) = menu.entries.iter().position(|e| e.cmd.on.iter().any(|s| s.matches(&k))) {
+            _ if !nested && !menu.across => {
+                if let Some(at) = menu.entries.iter().position(|e| match &e.act {
+                    ctxmenu::Act::Table(cmd) => cmd.on.iter().any(|s| s.matches(&k)),
+                    ctxmenu::Act::Bench { key, .. } => *key == k.code && !k.modifiers.contains(KeyModifiers::CONTROL),
+                    ctxmenu::Act::Ex { .. } | ctxmenu::Act::Menu(_) => false,
+                }) {
                     self.run_ctx(at);
                 }
             }
+            _ => {}
         }
     }
 
@@ -3972,9 +5157,60 @@ impl App {
     fn line_label_at(&self, at: (f64, f64)) -> Option<(RelationId, Node)> {
         self.doc.relations_in_order().into_iter().rev().filter(|r| self.doc.relation_visible(r.id)).find_map(|r| {
             Node::ALL.into_iter().find(|&node| {
-                r.caption(node).filter(|t| !t.is_empty()).is_some_and(|t| self.on_line_label(r.id, node, t.chars().count() as f64, at))
+                // As wide as it is written, which for a long one is not as long as it is.
+                self.doc.caption(r, node).filter(|t| !t.is_empty()).is_some_and(|t| self.on_line_label(r.id, node, canvas::abbreviated(&t).chars().count() as f64, at))
             }).map(|node| (r.id, node))
         })
+    }
+
+    /// The label the screen has cut short that is to be shown whole: the one the pointer is
+    /// resting on, or else the one at the node the cursor is on. With where its words start
+    /// on the diagram, and all of them. `None` while something else has the screen.
+    fn peeked_label(&self) -> Option<((f64, f64), String)> {
+        if self.modal() || self.insert.is_some() || self.drag.is_some() {
+            return None;
+        }
+        // On the words themselves — the cells they are written in, and no row either side.
+        // Taking hold of a label to drag it is forgiving by a row, since a hand is not
+        // exact; a look that came up from the row above or below the words came up for
+        // something the pointer was not on.
+        let pointed = self.pointer.and_then(|(col, row)| self.world_at(col, row)).and_then(|at| self.line_label_at(at)).filter(|(rel, node)| {
+            let (Some((col, row)), Some(r)) = (self.pointer, self.doc.relation(*rel)) else { return false };
+            let Some(at) = self.world_at(col, row) else { return false };
+            let (Some(text), Some(p)) = (self.doc.caption(r, *node), self.doc.label_point(r, *node)) else { return false };
+            let width = canvas::abbreviated(&text).chars().count() as f64;
+            let (x, y) = canvas::line_label_at(p, width);
+            // Where the canvas writes them: each rounded to a cell from the view's corner.
+            let (x, y) = ((x - self.camera.0).round() + self.camera.0, (y - self.camera.1).round() + self.camera.1);
+            at.1 == y && at.0 >= x && at.0 < x + width
+        });
+        let (rel, node) = pointed.or_else(|| self.focused_relation().map(|r| (r, self.node)))?;
+        let r = self.doc.relation(rel)?;
+        let text = self.doc.caption(r, node).filter(|t| t.chars().count() > canvas::LINE_LABEL)?;
+        let at = canvas::line_label_at(self.doc.label_point(r, node)?, canvas::LINE_LABEL as f64);
+        Some((at, text))
+    }
+
+    /// The whole of a label the screen has cut short, in a small panel under the words:
+    /// wrapped, and kept on the screen. It is there while the pointer rests on the label or
+    /// the cursor is on it, and gone when either moves off — a look, not a dialog.
+    fn draw_peek(&self, f: &mut Frame, body: Rect) {
+        const WIDTH: usize = 48;
+        let Some(((x, y), text)) = self.peeked_label() else { return };
+        let lines = chrome::wrap(&text, WIDTH.min((body.width as usize).saturating_sub(2)).max(8));
+        let (w, h) = (lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as u16 + 2, lines.len() as u16);
+        if w > body.width || h + 1 > body.height {
+            return;
+        }
+        let (col, row) = ((x - self.camera.0).round() + body.x as f64, (y - self.camera.1).round() + body.y as f64 + 1.0);
+        let col = (col.max(body.x as f64) as u16).min(body.right() - w);
+        // Under the words; over them when there is no room under.
+        let row = row.max(body.y as f64) as u16;
+        let row = if row + h > body.bottom() { row.saturating_sub(h + 1).max(body.y).min(body.bottom() - h) } else { row };
+        let style = Style::new().fg(theme::t().ink).bg(theme::t().panel);
+        for (i, line) in lines.iter().enumerate() {
+            f.buffer_mut().set_string(col, row + i as u16, format!(" {line:<pad$} ", pad = w as usize - 2), style);
+        }
     }
 
     /// A double click types the label of what the cursor is on: it is `t`, and is refused
@@ -4052,12 +5288,38 @@ impl App {
             }
             // An arrow pulled off its shape is a relation in hand: it follows the pointer
             // from shape to shape, as it follows the cursor when `enter` took hold of it.
-            Some(Drag::Arrow { from, dir, .. }) => {
+            Some(Drag::Arrow { from, dir, anchored, .. }) => {
                 self.holding = Some(from);
                 self.hover = None;
                 let over = self.element_at(to).filter(|id| self.doc.element(*id).is_some_and(|e| !e.kind.is_composite()));
                 self.set_cursor(over.unwrap_or(from));
-                self.drag = Some(Drag::Arrow { from, dir, moved: true, to });
+                self.drag = Some(Drag::Arrow { from, dir, moved: true, to, anchored });
+            }
+            // A line's end goes to the connection point of its shape nearest the pointer —
+            // one nothing else is attached at, or the one it is on. Nothing changes until
+            // that is another point than it has, so a press that goes nowhere is no edit.
+            Some(Drag::End { rel, from, moved }) => {
+                if self.doc.relation_locked(rel) {
+                    self.say(form::LOCKED, Tone::Bad);
+                    self.drag = None;
+                    return;
+                }
+                let Some(r) = self.doc.relation(rel) else { return };
+                let on = if from { r.from } else { r.to };
+                let (Some(e), has) = (self.doc.element(on), self.doc.port_on(r, on)) else { return };
+                let far = |c: (f64, f64)| (c.0 - to.0).powi(2) + ((c.1 - to.1) * 2.0).powi(2);
+                let open = |h: usize| Some(h) == has || self.doc.at_port(on, h).iter().all(|other| *other == rel);
+                let Some((nearest, _)) = Self::ports(e).into_iter().filter(|(h, _)| open(*h)).min_by(|a, b| far(a.1).total_cmp(&far(b.1))) else { return };
+                if Some(nearest) == has {
+                    return;
+                }
+                if !moved {
+                    self.checkpoint();
+                }
+                if let Some(r) = self.doc.relation_mut(rel) {
+                    if from { r.from_port = Some(nearest as u8) } else { r.to_port = Some(nearest as u8) }
+                }
+                self.drag = Some(Drag::End { rel, from, moved: true });
             }
             // A corner follows the pointer; the opposite corner stays. `drag_handle` is the
             // one place a handle is moved, from the keyboard or from here, and is where a
@@ -4102,6 +5364,14 @@ impl App {
                     },
                     g => g,
                 };
+                // The end beside the bend in hand comes along: let go of its port, it
+                // leaves its shape level with the bend and slides along the edge as the
+                // bend is dragged — so a leg pulled level with a shape runs straight out of
+                // it, where an end held at the middle of a side would jog to get there.
+                // Part of the drag's one undo step.
+                if !moved && let Grip::Bend(i) = grip {
+                    self.doc.loosen_ends_at(rel, i);
+                }
                 match grip {
                     Grip::Bend(i) => {
                         if let Some(b) = self.doc.relation_mut(rel).and_then(|r| r.bends.get_mut(i)) {
@@ -4144,7 +5414,7 @@ impl App {
     ///
     /// On the diagram a left click stands on the shape under it and a double click types
     /// its label (`t`); a right click adds a shape there — it is `a`, with the place chosen —
-    /// and the wheel pans. While a label is being typed, a click anywhere off that shape
+    /// and the wheel does nothing: dragging the empty canvas moves the view. While a label is being typed, a click anywhere off that shape
     /// finishes the typing, as `esc` does — so a shape just added can be left unnamed by
     /// clicking away. In the palette the wheel moves through the list, a click picks a row
     /// and a double click adds it, as `enter` does. In the start dialog a click picks a
@@ -4152,10 +5422,30 @@ impl App {
     ///
     /// Whatever a click does that a key does, it does by that key's own path: gated by the
     /// command table where the key is, and refused with the same reason.
+    fn on_bench_button(&self, m: &MouseEvent) -> bool {
+        self.bench_at.get().is_some_and(|r| m.row == r.y && m.column >= r.x && m.column < r.right())
+    }
+
+
     pub fn on_mouse(&mut self, m: MouseEvent) {
         self.pointer = Some((m.column, m.row));
         let left = m.kind == MouseEventKind::Down(MouseButton::Left);
         let double = left && self.double_click(&m);
+        // A button of the planes exporter is done when the mouse's button comes up on it:
+        // held until then, pushed in, so that it can be slid off and thought better of.
+        if m.kind == MouseEventKind::Up(MouseButton::Left)
+            && let Some(d) = &mut self.planesdlg
+        {
+            let outcome = d.release(m.column, m.row);
+            return self.planes_decided(outcome);
+        }
+        // A diagram's row held in the workbench is let go first: it is the panel's, and
+        // nothing on the diagram was in hand.
+        if m.kind == MouseEventKind::Up(MouseButton::Left)
+            && let Some((entry, _, moved)) = self.bench_drag.take()
+        {
+            return self.bench_released(entry, moved, &m);
+        }
         // The button coming up lets go, wherever and whenever.
         if m.kind == MouseEventKind::Up(MouseButton::Left) {
             let at = self.world_at(m.column, m.row);
@@ -4163,6 +5453,21 @@ impl App {
             return;
         }
         if self.loading {
+            return;
+        }
+        // The manual owns the mouse as it owns the keyboard: the wheel scrolls it, a click
+        // follows a link or presses a button of its title strip, and nothing reaches the
+        // diagram it covers — which it used to, unseen, shapes moving under the page.
+        if let Some(man) = &mut self.manual {
+            if self.cmdline.is_some() {
+                return;
+            }
+            match m.kind {
+                MouseEventKind::ScrollDown => man.wheel(true),
+                MouseEventKind::ScrollUp => man.wheel(false),
+                MouseEventKind::Down(MouseButton::Left) if man.click(m.column, m.row) => self.manual = None,
+                _ => {}
+            }
             return;
         }
         if let Some(st) = &mut self.start {
@@ -4179,8 +5484,8 @@ impl App {
         }
         if let Some(p) = &mut self.palette {
             match m.kind {
-                MouseEventKind::ScrollDown => p.move_by(1),
-                MouseEventKind::ScrollUp => p.move_by(-1),
+                MouseEventKind::ScrollDown => p.scroll.wheel(true),
+                MouseEventKind::ScrollUp => p.scroll.wheel(false),
                 MouseEventKind::Down(MouseButton::Left) => {
                     if let Some(entry) = p.entry_at(m.column, m.row) {
                         p.sel = entry;
@@ -4193,13 +5498,62 @@ impl App {
             }
             return;
         }
+        // The planes exporter has the mouse while it is up: a click ticks a layer, turns
+        // the format, starts the name, or presses a button; off the dialog, it closes.
+        if let Some(d) = &mut self.planesdlg {
+            match m.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let outcome = d.press(m.column, m.row);
+                    self.planes_decided(outcome);
+                }
+                MouseEventKind::ScrollDown => d.wheel(true),
+                MouseEventKind::ScrollUp => d.wheel(false),
+                _ => {}
+            }
+            return;
+        }
+        // The new-tab question has the mouse while it is up: a click on a tile makes that
+        // kind of tab — enter on it, by enter's own path — and a click off the panel backs
+        // out, as esc does.
+        if let Some(p) = &mut self.tabpick {
+            if let MouseEventKind::Down(MouseButton::Left) = m.kind {
+                match p.hovered(m.column, m.row) {
+                    Some((_, i)) => {
+                        p.sel = i;
+                        self.tabpick_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                    }
+                    None if !p.contains(m.column, m.row) => self.tabpick_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                    None => {}
+                }
+            }
+            return;
+        }
+        // The relation picker has the mouse while it is up: the wheel moves through the
+        // kinds, a click on one draws it — enter on that row, by enter's own path — and a
+        // click off the panel backs out, as esc does. A heading is nothing to click.
+        if let Some(p) = &mut self.relpick {
+            match m.kind {
+                MouseEventKind::ScrollDown => p.scroll.wheel(true),
+                MouseEventKind::ScrollUp => p.scroll.wheel(false),
+                MouseEventKind::Down(MouseButton::Left) => match p.hovered(m.column, m.row) {
+                    Some((_, i)) => {
+                        p.sel = i;
+                        self.relpick_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                    }
+                    None if !p.contains(m.column, m.row) => self.relpick_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                    None => {}
+                },
+                _ => {}
+            }
+            return;
+        }
         // The problems have the mouse while they are up: the wheel moves through them, a
         // click picks one — so its reason can be read — a double click goes to it, and a
         // click anywhere off the panel closes it.
         if let Some(p) = &mut self.issues {
             match m.kind {
-                MouseEventKind::ScrollDown => p.move_by(1),
-                MouseEventKind::ScrollUp => p.move_by(-1),
+                MouseEventKind::ScrollDown => p.scroll.wheel(true),
+                MouseEventKind::ScrollUp => p.scroll.wheel(false),
                 MouseEventKind::Down(MouseButton::Left) => match p.row_at(m.column, m.row) {
                     Some(i) => {
                         p.sel = i;
@@ -4218,18 +5572,35 @@ impl App {
         // the selection, a click on an entry does it, and a click anywhere else closes it.
         if let Some(menu) = &mut self.ctx {
             match m.kind {
+                // Over an entry: it is picked, the menu that hung from the last one goes,
+                // and one that hangs from this one opens — as a dropdown's do.
                 MouseEventKind::Moved => {
-                    if let Some(i) = menu.entry_at(m.column, m.row) {
-                        menu.sel = i;
-                    }
+                    menu.point(m.column, m.row, false);
                 }
-                MouseEventKind::Down(MouseButton::Left) => match menu.entry_at(m.column, m.row) {
-                    Some(i) => self.run_ctx(i),
-                    None if !menu.contains(m.column, m.row) => self.ctx = None,
-                    None => {}
+                // A click on the word of the bar whose menu is open closes it, as a click on
+                // an open menu's name does anywhere.
+                MouseEventKind::Down(MouseButton::Left) if menu.across && menu.sub.is_some() && menu.entry_at(m.column, m.row) == Some(menu.sel) => self.ctx = None,
+                MouseEventKind::Down(MouseButton::Left) => match menu.point(m.column, m.row, true) {
+                    ctxmenu::Point::Run(entry) => self.run_entry(entry),
+                    ctxmenu::Point::Outside => self.ctx = None,
+                    ctxmenu::Point::Inside => {}
                 },
                 MouseEventKind::Down(MouseButton::Right) => self.ctx = None,
                 _ => {}
+            }
+            return;
+        }
+        // The workbenches dialog has the mouse while it is up: a click on a field puts the
+        // keys there, one on its button sets the two, and a click off it closes it — unless
+        // the run cannot go on without them.
+        if let Some(p) = &mut self.prefs {
+            if left {
+                match p.hovered(m.column, m.row) {
+                    Some((_, prefs::Hit::Field(i))) => p.sel = i,
+                    Some((_, prefs::Hit::Save)) => self.submit_workbenches(),
+                    None if !p.required && !p.contains(m.column, m.row) => self.prefs = None,
+                    None => {}
+                }
             }
             return;
         }
@@ -4258,11 +5629,85 @@ impl App {
             self.list_mouse(&m);
             return;
         }
-        // The workbench has the mouse while it is up, as it has the keyboard: the diagram
-        // beside it is not clicked through to.
+        // The workbench has the mouse over its own column, always. Beside it, it depends:
+        // not pinned, a click on the diagram hides it; pinned, the diagram is used as if
+        // the panel were not there — clicked, dragged, its layers turned to — and the keys
+        // go with the mouse, until the panel is clicked again.
         if self.workbench.is_some() {
-            self.workbench_mouse(&m);
-            return;
+            // Its own button in the header hides it again, as `W` does there — unless a
+            // name or a search is being typed, where `W` is a letter and a click is nothing.
+            let typing = self.workbench.as_ref().is_some_and(|st| st.editing.is_some() || (st.filtering && !st.blurred));
+            if left && self.on_bench_button(&m) {
+                if !typing && self.confirm.is_none() {
+                    self.close_workbench();
+                }
+                return;
+            }
+            // And a word of the menu bar opens its menu, as it does with no panel up: the
+            // header is above the panel and is nobody's but the app's. It used to fall
+            // through to "a click beside the panel", which hid the panel or did nothing.
+            // The same exception as the button's — a name half typed is not walked away from.
+            if (left || m.kind == MouseEventKind::Down(MouseButton::Right))
+                && let Some(word) = self.bar_word(&m)
+            {
+                if !typing && self.confirm.is_none() {
+                    self.hover = None;
+                    self.open_app_ctx(word);
+                }
+                return;
+            }
+            // A diagram's row in hand: it is being carried once the pointer is off the row
+            // it was pressed on, and the row under the pointer is where it would land.
+            if let Some((entry, from, moved)) = self.bench_drag.clone() {
+                if m.kind == MouseEventKind::Drag(MouseButton::Left)
+                    && let Some(st) = &mut self.workbench
+                {
+                    let over = st.row_at(m.column, m.row);
+                    if moved || over != Some(from) {
+                        st.grabbed = Some(entry.clone());
+                        st.sel = over.unwrap_or(st.sel);
+                        self.bench_drag = Some((entry, from, true));
+                    }
+                }
+                return;
+            }
+            let (pinned, blurred) = self.workbench.as_ref().map_or((false, false), |st| (st.pinned, st.blurred));
+            let naming = self.workbench.as_ref().is_some_and(|st| st.editing.is_some());
+            let beside = self.workbench_area.is_none_or(|a| m.column < a.x || m.column >= a.right() || m.row < a.y || m.row >= a.bottom());
+            let press = matches!(m.kind, MouseEventKind::Down(_));
+            if !beside {
+                // On the panel: a press takes the keys back, and is then the panel's own.
+                if press && let Some(st) = &mut self.workbench {
+                    st.blurred = false;
+                }
+                self.hover = None;
+                self.workbench_mouse(&m, double);
+                return;
+            }
+            // A name half typed or a question on the footer is not walked away from.
+            if !blurred && (naming || self.confirm.is_some()) {
+                return;
+            }
+            if !pinned {
+                // It was raised to fetch something, and going back to the diagram says
+                // that is done. The click is spent on that — nothing under it is selected
+                // by surprise.
+                if left && self.world_at(m.column, m.row).is_some() {
+                    self.close_workbench();
+                }
+                return;
+            }
+            // Pinned: a press beside it hands the keys to the diagram, and whatever the
+            // mouse did is the diagram's to answer, below. Until one, the panel keeps the
+            // keys and the pointer passing over the diagram lights nothing.
+            if !blurred {
+                if !press {
+                    return;
+                }
+                if let Some(st) = &mut self.workbench {
+                    st.blurred = true;
+                }
+            }
         }
         // A shape's schema has the mouse while it is up: the wheel moves through its rows, a
         // click on a row stands on it, and a click off the dialog — on the marker it hangs
@@ -4368,15 +5813,63 @@ impl App {
             }
             return;
         }
+        // A click on a tab's name in the header turns to it, as `:tab N` does. The one you
+        // are on is left alone: parking it and taking it out again would drop what is held.
+        if left {
+            let on = self.tabs_at.borrow().iter().position(|r| m.row == r.y && m.column >= r.x && m.column < r.right());
+            if let Some(i) = on {
+                if i != self.tab {
+                    self.switch_tab(i);
+                }
+                return;
+            }
+        }
+        // A right click on a tab's name turns to it and raises the menu of what can be done
+        // to a tab: rename it, close it.
+        if m.kind == MouseEventKind::Down(MouseButton::Right) {
+            let on = self.tabs_at.borrow().iter().position(|r| m.row == r.y && m.column >= r.x && m.column < r.right());
+            if let Some(i) = on {
+                if i != self.tab {
+                    self.switch_tab(i);
+                }
+                self.hover = None;
+                return self.open_tab_ctx((m.column, m.row));
+            }
+        }
+        // A click on a word of the menu bar opens the menu under it.
+        if (left || m.kind == MouseEventKind::Down(MouseButton::Right))
+            && let Some(word) = self.bar_word(&m)
+        {
+            self.hover = None;
+            return self.open_app_ctx(word);
+        }
+        // A click on the workbench's button is `W`: by that key's path, gated by the table.
+        if left && self.on_bench_button(&m) {
+            if let Some(cmd) = keymap::COMMANDS.iter().find(|c| c.keys == "W") {
+                match (cmd.avail)(&self.whereami()) {
+                    Avail::Yes => self.on_key(KeyEvent::new(KeyCode::Char('W'), KeyModifiers::NONE)),
+                    Avail::No(why) => self.say(why, Tone::Bad),
+                }
+            }
+            return;
+        }
+        // A click on the `+` after the tabs opens the command line on `:newdiagram`, ready
+        // for the name: the command is what makes the file, and esc is still a way out.
+        if left && self.new_at.get().is_some_and(|r| m.row == r.y && m.column >= r.x && m.column < r.right()) {
+            let mut line = cmdline::State::new(':');
+            line.buf = "newdiagram ".into();
+            self.cmdline = Some(line);
+            return;
+        }
         match m.kind {
             MouseEventKind::Moved => {
                 let at = self.world_at(m.column, m.row);
                 self.hovered(at);
             }
-            MouseEventKind::ScrollDown => self.pan(0.0, PAN_Y),
-            MouseEventKind::ScrollUp => self.pan(0.0, -PAN_Y),
-            MouseEventKind::ScrollRight => self.pan(PAN_X, 0.0),
-            MouseEventKind::ScrollLeft => self.pan(-PAN_X, 0.0),
+            // The wheel does nothing on the diagram, on purpose. A trackpad sends it for two
+            // fingers resting or brushing past, and the view slid about under the hand. The
+            // view is moved by dragging the empty canvas, or by the keys; in a list or a
+            // dialog the wheel still walks the rows.
             MouseEventKind::Drag(MouseButton::Left) => {
                 // The canvas is dragged in screen cells: the place under the pointer is
                 // the one thing that does not change while the view moves.
@@ -4394,13 +5887,22 @@ impl App {
                 self.drag = None;
                 // The legend first: it sits over the diagram, so a click on it is for it.
                 let stack = self.legend_layers();
-                let legend = legend::Legend { layers: &stack, showing: self.tabs[self.tab].layer, open: self.legend_open };
+                let legend = legend::Legend { layers: &stack, showing: self.tabs[self.tab].layer, open: self.legend_open, frame: self.doc.metadata.view.is_frame() };
                 match self.legend_area.and_then(|area| legend.hit(area, m.column, m.row)) {
                     Some(legend::Hit::Toggle) => return self.toggle_legend(),
                     Some(legend::Hit::Layer(at)) => return self.look_at(self.layers().0[at]),
+                    Some(legend::Hit::Export) => return self.open_planes_dialog(),
                     None => {}
                 }
                 let Some(at) = self.world_at(m.column, m.row) else { return };
+                // An end of the line the cursor is on, where it meets its shape: held, to be
+                // dragged to another of that shape's connection points. Asked first — the
+                // spot is also the shape's, and the line was selected to say which is meant.
+                if let Some((rel, from)) = self.end_at(at).filter(|_| !double) {
+                    self.hover = None;
+                    self.drag = Some(Drag::End { rel, from, moved: false });
+                    return;
+                }
                 // One of the hovered shape's arrows: stand on the shape, and hold the
                 // arrow — to open a shape that way on release, or to be pulled to another.
                 if let Some((id, dir)) = self.arrow_at(at) {
@@ -4408,7 +5910,18 @@ impl App {
                         self.push_jump();
                         self.set_cursor(id);
                     }
-                    self.drag = Some(Drag::Arrow { from: id, dir, moved: false, to: at });
+                    self.drag = Some(Drag::Arrow { from: id, dir, moved: false, to: at, anchored: false });
+                    return;
+                }
+                // One of a shape's connection points: stand on the shape and hold a line
+                // by that point, to be pulled to another shape. Let go without moving it
+                // was a click; the second click of a double still types the label.
+                if let Some((id, port)) = self.port_at(at).filter(|_| !double) {
+                    if self.cursor != Some(id) || self.focus != 0 {
+                        self.push_jump();
+                        self.set_cursor(id);
+                    }
+                    self.drag = Some(Drag::Arrow { from: id, dir: port, moved: false, to: at, anchored: true });
                     return;
                 }
                 // A shape's schema marker: stand on the shape and open its schema — `P`, by
@@ -4523,14 +6036,10 @@ impl App {
                     self.drag = None;
                     return self.open_ctx((m.column, m.row));
                 }
-                let add = keymap::COMMANDS.iter().find(|c| c.keys == "a").map(|c| (c.avail)(&self.whereami()));
-                match add {
-                    Some(Avail::No(why)) => self.say(why, Tone::Bad),
-                    _ => {
-                        self.palette = Some(palette::State::new(self.doc.metadata.view));
-                        self.add_at = Some(at);
-                    }
-                }
+                // On the empty canvas: the menu of what can be done with the diagram itself
+                // — a shape added here, where the click was, or the diagram rendered.
+                self.hover = None;
+                self.open_canvas_ctx(at, (m.column, m.row));
             }
             _ => {}
         }
@@ -4629,6 +6138,10 @@ impl App {
             self.ctx_key(k);
             return;
         }
+        if self.prefs.is_some() {
+            self.prefs_key(k);
+            return;
+        }
         if self.tabpick.is_some() {
             self.tabpick_key(k);
             return;
@@ -4674,7 +6187,7 @@ impl App {
             self.grep_key(k);
             return;
         }
-        if self.workbench.is_some() {
+        if self.bench_focused() {
             // `d` on a row raises the footer's question while the panel stays up: answer it
             // here, since this branch is reached before the one that would.
             if self.confirm.is_some() {
@@ -4695,6 +6208,11 @@ impl App {
         }
         if self.export.is_some() {
             self.export_key(k);
+            return;
+        }
+        if let Some(d) = &mut self.planesdlg {
+            let outcome = d.key(k);
+            self.planes_decided(outcome);
             return;
         }
         if self.cmdline.is_some() {
@@ -4736,13 +6254,14 @@ impl App {
         let given = self.count;
         let count = self.count.take().unwrap_or(1);
 
-        // A terminal without the kitty protocol sends shift+ctrl+h as ctrl+h — and ctrl+h as
-        // Backspace. On the diagram that has to be the MOVE: it is the foundational control,
-        // and a linked shape still has o, the corners, and i then a side.
+        // A terminal without the kitty protocol sends shift+ctrl+h as ctrl+h. On the diagram
+        // that has to be the MOVE: it is the foundational control, and a linked shape still
+        // has o, the corners, and i then a side. (Backspace was folded in here too, as if it
+        // were how ctrl+h arrived. It is not — ctrl+h is 0x08 and comes as ctrl+h, backspace
+        // is 0x7f — and it made the key everyone reaches for to remove a shape shove it left.)
         let k = if !self.enhanced_keys && self.reshape.is_none() {
             let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
             match k.code {
-                KeyCode::Backspace => KeyEvent::new(KeyCode::Char('H'), KeyModifiers::CONTROL),
                 KeyCode::Char(c @ ('h' | 'j' | 'k' | 'l')) if ctrl => KeyEvent::new(KeyCode::Char(c.to_ascii_uppercase()), KeyModifiers::CONTROL),
                 _ => k,
             }
@@ -4750,6 +6269,13 @@ impl App {
             k
         };
         let w = self.whereami();
+        // Space leads a chord in the diagram, as g does — armed here and not found by the
+        // table, where space alone is the pick and is refused outside picking.
+        if self.pending_prefix.is_none() && k.code == KeyCode::Char(' ') && w.normal() {
+            self.pending_prefix = Some(Prefix::Leader);
+            self.last_resolved = "leader".into();
+            return;
+        }
         let resolved = keymap::resolve(&k, self.pending_prefix, &w);
         self.last_resolved = match &resolved {
             Resolved::Allow => "allowed".into(),
@@ -4858,9 +6384,17 @@ impl App {
             (None, KeyCode::Char('R')) => self.open_refpick(),
             // The stack: gs traces one shape through it, gV stands the whole of it up.
             (Some(Prefix::G), KeyCode::Char('s')) => self.open_trace(),
+            (Some(Prefix::G), KeyCode::Char('f')) => self.frame_of_cursor(""),
             (Some(Prefix::G), KeyCode::Char('!')) => self.open_problems(),
             (Some(Prefix::G), KeyCode::Char('V')) => self.planes_preview(),
             (Some(Prefix::G), KeyCode::Char('k')) => self.toggle_legend(),
+            (Some(Prefix::G), KeyCode::Char('x')) => self.open_planes_dialog(),
+            (Some(Prefix::G), KeyCode::Char('n')) => {
+                let mut line = cmdline::State::new(':');
+                line.buf = "tabrename ".into();
+                self.cmdline = Some(line);
+            }
+            (Some(Prefix::G), KeyCode::Char('c')) => self.run_excmd("tabclose".into()),
             // A count names the layer, as it names the tab in vim: 3gl is the third.
             (Some(Prefix::G), KeyCode::Char('l')) | (Some(Prefix::G), KeyCode::Char('L')) => {
                 let (views, showing) = self.layers();
@@ -4873,6 +6407,14 @@ impl App {
                 self.look_at(views[to]);
             }
             (_, KeyCode::Char('t')) if ctrl => self.tabpick = Some(tabpick::State::new()),
+            // Close the tab, by the same path as `gc` and `:tabclose`: unsaved work is asked about.
+            (None, KeyCode::Char('w')) if ctrl => self.run_excmd("tabclose".into()),
+            // The workbench from anywhere in the diagram. Up and pinned with the keys over
+            // here, it is gone to rather than hidden: that is the way back to it by key.
+            (Some(Prefix::Leader), KeyCode::Char('w')) => match &mut self.workbench {
+                Some(st) if st.blurred => st.blurred = false,
+                _ => self.toggle_workbench(),
+            },
             (Some(Prefix::Z), KeyCode::Char('Z')) => self.run_excmd("wq".into()),
             (Some(Prefix::Z), KeyCode::Char('Q')) => self.run_excmd("q!".into()),
             (Some(Prefix::Zz), KeyCode::Char('z')) => self.center_camera(),
@@ -4953,7 +6495,8 @@ impl App {
             (_, KeyCode::Char('b')) if !ctrl => self.start_bend(),
             (None, KeyCode::Char('0')) => self.reset_line(),
             (_, KeyCode::Char('s')) if !ctrl => self.cycle_route(),
-            (_, KeyCode::Char('x')) => {
+            // Delete and backspace on a line are x: the table lets them through only there.
+            (_, KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace) if k.code == KeyCode::Char('x') || self.focused_relation().is_some() => {
                 if let Some(r) = self.focused_relation() {
                     self.checkpoint();
                     self.doc.remove_relation(r);
@@ -4974,7 +6517,7 @@ impl App {
                 Some(sh) => sh.focused = true,
                 None => self.sheet = Some(sheet::State::open(&self.doc, self.sheet_target(), &self.selection)),
             },
-            (_, KeyCode::Char('d')) => {
+            (_, KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace) => {
                 if self.visual {
                     self.confirm = Some(Confirm::DeletePicked);
                 } else if let Some(id) = self.cursor {
@@ -5544,8 +7087,25 @@ impl App {
 
     fn confirm_key(&mut self, k: KeyEvent) {
         let Some(c) = self.confirm.take() else { return };
+        if let Confirm::Recover { file, .. } = &c {
+            match k.code {
+                KeyCode::Char('r') | KeyCode::Char('R') if self.dirty() => self.confirm = Some(Confirm::Discard(Pending::Restore(file.clone()))),
+                KeyCode::Char('r') | KeyCode::Char('R') => self.restore_draft(file),
+                KeyCode::Char('d') | KeyCode::Char('D') => self.confirm = Some(Confirm::DeleteDraft(file.clone())),
+                _ => self.say("draft kept — :recover", Tone::Note),
+            }
+            return;
+        }
+        // Closing a tab over unsaved work has a third answer: save, and then close — and
+        // only if the save went through, so nothing is closed on a write that failed.
+        if c == Confirm::CloseTab && matches!(k.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+            if self.write("") {
+                self.close_tab();
+            }
+            return;
+        }
         // `dd` deletes the picked set: the second d is the yes.
-        let again = c == Confirm::DeletePicked && k.code == KeyCode::Char('d');
+        let again = c == Confirm::DeletePicked && matches!(k.code, KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace);
         if !again && !matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
             self.say("cancelled", Tone::Note);
             return;
@@ -5556,12 +7116,21 @@ impl App {
             Confirm::CloseTab => self.close_tab(),
             Confirm::Discard(p) => self.discard_then(p),
             Confirm::DeleteWorkbenchEntry(entry) => self.workbench_delete(entry),
+            Confirm::DeleteDraft(file) => {
+                crate::draft::delete(&file);
+                // The next one, if there is one; the status line is this one's either way.
+                self.offer_drafts();
+                self.say("draft deleted", Tone::Note);
+            }
+            // Answered above, by its own keys.
+            Confirm::Recover { .. } => {}
         }
     }
 
     fn discard_then(&mut self, p: Pending) {
         match p {
             Pending::Quit => self.should_quit = true,
+            Pending::Restore(file) => self.restore_draft(&file),
             Pending::New => self.new_document(),
             Pending::Open(path) => {
                 if let Err(e) = self.open_path(path) {
@@ -5708,6 +7277,7 @@ impl App {
             KeyCode::Esc => {
                 self.relpick = None;
                 self.pending_port = None;
+                self.pending_far = None;
                 // Opened off a shape and not related after all: the shape stays, unlinked.
                 if let Some(id) = self.pending_label.take() {
                     self.set_cursor(id);
@@ -5723,6 +7293,216 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// The workbenches dialog's keys: what is typed goes into the field the keys are on,
+    /// tab and the arrows go to the other, and enter sets the two — from the first field
+    /// it goes on to the second, so two paths are two enters. Esc leaves them as they were;
+    /// on the dialog a run started with, which is required, a second esc quits instead.
+    fn prefs_key(&mut self, k: KeyEvent) {
+        let Some(p) = &mut self.prefs else { return };
+        match k.code {
+            KeyCode::Esc if !p.required => self.prefs = None,
+            KeyCode::Esc if p.leaving => self.should_quit = true,
+            KeyCode::Esc => {
+                p.leaving = true;
+                p.error = Some("both workbenches are required — esc again quits".into());
+            }
+            KeyCode::Tab | KeyCode::Down => p.move_by(1),
+            KeyCode::BackTab | KeyCode::Up => p.move_by(-1),
+            KeyCode::Enter if p.sel == 0 && p.paths[1].trim().is_empty() => p.move_by(1),
+            KeyCode::Enter => self.submit_workbenches(),
+            KeyCode::Backspace => p.retype(None),
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => p.retype(Some(c)),
+            _ => {}
+        }
+    }
+
+    /// The two paths on the dialog, set — or said, on the dialog, to be no good.
+    fn submit_workbenches(&mut self) {
+        let Some(p) = &self.prefs else { return };
+        let (paths, required) = (p.paths.clone(), p.required);
+        match self.set_workbenches(&paths[0], &paths[1]) {
+            Ok(()) => {
+                self.prefs = None;
+                // The run that was waiting for them goes where it would have gone.
+                if required {
+                    self.open_home();
+                    self.offer_drafts();
+                }
+            }
+            Err(why) => {
+                if let Some(p) = &mut self.prefs {
+                    p.error = Some(why);
+                }
+            }
+        }
+    }
+
+    /// The two workbenches as the config file had them when the app started — home, then
+    /// personal — and as the environment has them (`HOME_WORKBENCH`, `PERSONAL_WORKBENCH`):
+    /// taken as arguments, not read here, so that a test need not set a variable the whole
+    /// process shares. Empty is unset, for all four.
+    pub fn remember_workbench_pair(&mut self, config: [Option<String>; 2], env: [Option<String>; 2]) {
+        let folder = |s: Option<String>| s.filter(|h| !h.trim().is_empty()).map(PathBuf::from);
+        let ([home, personal], [home_env, personal_env]) = (config.map(folder), env.map(folder));
+        (self.home, self.personal, self.home_env, self.personal_env) = (home, personal, home_env, personal_env);
+    }
+
+    /// Where the home workbench is: the environment's, before the config file's — it is
+    /// the more deliberate of the two, set for this shell.
+    fn home_workbench(&self) -> Option<&Path> {
+        self.home_env.as_deref().or(self.home.as_deref())
+    }
+
+    /// Where the personal workbench is, the same way.
+    fn personal_workbench(&self) -> Option<&Path> {
+        self.personal_env.as_deref().or(self.personal.as_deref())
+    }
+
+    /// Which of the two workbenches a folder is, if it is one of them.
+    fn which_workbench(&self, root: &Path) -> Option<&'static str> {
+        let is = |w: Option<&Path>| w.is_some_and(|w| w == root || w.canonicalize().is_ok_and(|c| c == root));
+        if is(self.home_workbench()) {
+            Some("home")
+        } else if is(self.personal_workbench()) {
+            Some("personal")
+        } else {
+            None
+        }
+    }
+
+    /// What stands between the app and its two workbenches, if anything does: one not set,
+    /// or one whose folder is not there now — a drive not mounted, a checkout moved. Said
+    /// on the dialog that asks for them. (A folder that has gone is not quietly made again
+    /// here: an empty folder conjured where the team's workbench should be would look like
+    /// the work was gone. Typed on the dialog, it is made, because it was asked for.)
+    fn workbenches_wanting(&self) -> Option<String> {
+        for (name, at, var, from_env) in [
+            ("home", self.home_workbench(), crate::config::HOME_WORKBENCH, self.home_env.is_some()),
+            ("personal", self.personal_workbench(), crate::config::PERSONAL_WORKBENCH, self.personal_env.is_some()),
+        ] {
+            match at {
+                None => return Some(format!("select a {name} workbench")),
+                Some(p) if !p.is_dir() && from_env => return Some(format!("{name} workbench folder not found: {} — change {var} in the environment", p.display())),
+                Some(p) if !p.is_dir() => return Some(format!("{name} workbench folder not found: {} — type its path", p.display())),
+                Some(_) => {}
+            }
+        }
+        None
+    }
+
+    /// Started with nothing named: to the home workbench, if both workbenches are set and
+    /// there — past the title screen, its panel up, what was left open in it open again.
+    /// `false` when either is wanting, and nothing is opened.
+    pub fn open_home(&mut self) -> bool {
+        if self.workbenches_wanting().is_some() {
+            return false;
+        }
+        let Some(home) = self.home_workbench().map(Path::to_path_buf) else { return false };
+        self.loading = false;
+        self.open_workbench(home);
+        true
+    }
+
+    /// What a run started with nothing named does first: open to the home workbench — or,
+    /// while either workbench is wanting, raise the dialog that asks for the two and cannot
+    /// be closed without them. There is no start dialog any more: there is nothing to
+    /// choose before the two workbenches are known, and nothing to ask once they are.
+    pub fn boot(&mut self) {
+        if self.open_home() {
+            self.offer_drafts();
+            return;
+        }
+        self.loading = false;
+        self.open_prefs(true);
+    }
+
+    /// Raise the workbenches dialog on the two paths as the config file has them — or, for
+    /// one not set yet, on somewhere sensible to put it — saying what is wanting.
+    fn open_prefs(&mut self, required: bool) {
+        let shown = |p: &Option<PathBuf>, suggest: &str| p.as_ref().map_or_else(|| suggest.to_string(), |p| p.display().to_string());
+        let mut st = prefs::State::new([shown(&self.home, "~/shapes/home"), shown(&self.personal, "~/shapes/personal")], required);
+        // A path suggested is not a path set: the keys start on the first one still to say.
+        st.sel = if self.home.is_none() { 0 } else if self.personal.is_none() { 1 } else { 0 };
+        st.env = [self.home_env.clone(), self.personal_env.clone()];
+        st.error = self.workbenches_wanting();
+        self.prefs = Some(st);
+    }
+
+    /// Set the two workbenches from two paths as typed: a `~` is the home folder, a folder
+    /// not there is made, and both are kept in the config file as their canonical paths.
+    /// The one place they are changed. Refused, with what to do instead, when one is
+    /// blank, when they are the same folder, or when one is inside the other — the panel
+    /// lists everything under its folder, so a workbench inside a workbench would show
+    /// one's diagrams as the other's.
+    fn set_workbenches(&mut self, home: &str, personal: &str) -> Result<(), String> {
+        let here = std::env::current_dir().unwrap_or_default();
+        let mut made = Vec::new();
+        for (name, typed) in [("home", home), ("personal", personal)] {
+            if typed.trim().is_empty() {
+                return Err(format!("type a folder path for the {name} workbench"));
+            }
+            let path = crate::workbench::typed_folder(typed, &here, crate::workbench::home());
+            if path.is_file() {
+                return Err(format!("{} is a file — type a folder path for the {name} workbench", path.display()));
+            }
+            std::fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            made.push(path.canonicalize().unwrap_or(path));
+        }
+        let (home, personal) = (made.remove(0), made.remove(0));
+        if home == personal {
+            return Err("choose two different folders".into());
+        }
+        if home.starts_with(&personal) || personal.starts_with(&home) {
+            return Err("one folder is inside the other — choose two separate folders".into());
+        }
+        crate::config::set_workbenches(&home, &personal).map_err(|why| format!("not kept: {why}"))?;
+        self.say(format!("workbenches saved — home: {}  personal: {}", home.display(), personal.display()), Tone::Good);
+        (self.home, self.personal) = (Some(home), Some(personal));
+        // The panel that is up says which of the two it is, by where they now are.
+        let which = self.workbench_root.clone().and_then(|root| self.which_workbench(&root));
+        if let Some(st) = &mut self.workbench {
+            st.which = which;
+        }
+        Ok(())
+    }
+
+    /// `:home` and `:personal`: switch to that workbench — its panel up, what was left open
+    /// in it open again, as opening any workbench does.
+    fn go_workbench(&mut self, personal: bool) {
+        let (name, at) = if personal { ("personal", self.personal_workbench()) } else { ("home", self.home_workbench()) };
+        match at.map(Path::to_path_buf) {
+            Some(path) => self.open_workbench(path),
+            None => self.say(format!("no {name} workbench is set — select one in :preferences"), Tone::Bad),
+        }
+    }
+
+    /// `U` on a row of the personal workbench: promote it into home — the diagram, or the
+    /// folder and all in it, moved to the same place under home's folder, so that what was
+    /// worked out in private becomes part of the shared model and is no longer in two
+    /// places to drift apart. A tab open on it follows it, as with any move. Refused where
+    /// home already has one of that name: promoting must never write over the model of
+    /// record.
+    fn workbench_promote(&mut self, entry: crate::workbench::Entry) {
+        let (Some(home), Some(personal)) = (self.home_workbench().map(Path::to_path_buf), self.personal_workbench().map(Path::to_path_buf)) else {
+            self.say("select a home and a personal workbench in :preferences before promoting", Tone::Bad);
+            return;
+        };
+        let root = self.workbench_root.clone().unwrap_or_default();
+        if self.which_workbench(&root) != Some("personal") {
+            self.say("promote from the personal workbench — :personal switches to it", Tone::Bad);
+            return;
+        }
+        // The same folders under home as it is under here.
+        let personal = personal.canonicalize().unwrap_or(personal);
+        let within = entry.path.parent().and_then(|dir| dir.strip_prefix(&personal).ok()).map(Path::to_path_buf).unwrap_or_default();
+        let dest = home.join(within);
+        if let Err(e) = std::fs::create_dir_all(&dest) {
+            self.say(format!("{}: {e}", dest.display()), Tone::Bad);
+            return;
+        }
+        self.workbench_move_saying(entry, dest, "promoted to home — :home switches to it");
     }
 
     fn tabpick_key(&mut self, k: KeyEvent) {
@@ -5799,6 +7579,135 @@ impl App {
         }
     }
 
+    // ─── drafts ─────────────────────────────────────────────────────────────
+
+    /// How long the loop may wait for a key before a draft is due — `None` when there is
+    /// nothing to write, and the loop waits as long as it likes. Called once a turn of the
+    /// loop, and it is where a change is noticed: by comparing, as dirtiness is, so that an
+    /// undo back to what the last draft held is not a change.
+    pub fn draft_wait(&mut self, now: Instant) -> Option<Duration> {
+        self.drafts.as_ref()?;
+        let is = self.serialized();
+        // Nothing to keep: the session is as its files are, and has no draft to bring up
+        // to date. A session that has one keeps it current until it is cleared, clean or
+        // not — `saved` is reset by saving a single file (see `draft_seen`).
+        let wanted = is != self.saved || self.draft.as_ref().is_some_and(|d| d.written());
+        if is != self.draft_seen {
+            self.draft_seen = is;
+            let first = self.draft_pending.map_or(now, |(first, _)| first);
+            self.draft_pending = Some((first, now));
+        }
+        if !wanted {
+            self.draft_pending = None;
+        }
+        let (first, last) = self.draft_pending?;
+        Some((last + DRAFT_PAUSE).min(first + DRAFT_LONGEST).saturating_duration_since(now))
+    }
+
+    /// Write the session's draft, as it stands. The loop calls this when [`Self::draft_wait`]
+    /// runs out with no key pressed.
+    pub fn write_draft(&mut self) {
+        self.draft_pending = None;
+        let Some(dir) = self.drafts.clone() else { return };
+        let draft = crate::draft::Draft::of(&self.workspace(), self.path.clone(), self.workbench_root.clone(), self.tabs.iter().map(|t| t.source.clone()).collect());
+        let written = match &self.draft {
+            Some(session) => session.write(&draft),
+            None => crate::draft::Session::begin(&dir).and_then(|session| {
+                let written = session.write(&draft);
+                self.draft = Some(session);
+                written
+            }),
+        };
+        if let Err(e) = written
+            && !self.draft_refused
+        {
+            self.draft_refused = true;
+            self.say(format!("draft not written to {}: {e} — save with :w", dir.display()), Tone::Bad);
+        }
+    }
+
+    /// The draft written one last time, as the app goes down some way other than a quit —
+    /// a panic, a terminal that has gone. Whether a draft is on disk to be restored.
+    pub fn keep_draft(&mut self) -> bool {
+        if self.drafts.is_some() && (self.dirty() || self.draft.as_ref().is_some_and(|d| d.written())) {
+            self.write_draft();
+        }
+        self.draft.as_ref().is_some_and(|d| d.written())
+    }
+
+    /// Take this session's draft away: what it held is in its files, or was thrown away
+    /// by choice.
+    fn clear_draft(&mut self) {
+        if let Some(session) = &self.draft {
+            session.clear();
+        }
+        self.draft_pending = None;
+    }
+
+    /// A quit: nothing is left to restore, and the session lets go of its name.
+    pub fn end_draft(&mut self) {
+        self.clear_draft();
+        self.draft = None;
+    }
+
+    /// After a save that leaves the draft in place: write it again. The draft records when
+    /// each file was last changed on disk, to say which have changed since, and a save has
+    /// just changed one — left alone, the draft would call the user's own save a change.
+    fn redraft(&mut self) {
+        if self.draft.as_ref().is_some_and(|d| d.written()) {
+            self.draft_seen.clear();
+        }
+    }
+
+    /// Ask about the newest draft that no running session is writing: restore it, delete
+    /// it, or leave it. `false` when there is none.
+    pub fn offer_drafts(&mut self) -> bool {
+        let Some(dir) = &self.drafts else { return false };
+        let Some((file, draft)) = crate::draft::orphans(dir).into_iter().next() else { return false };
+        let tabs = draft.tabs();
+        let stale = draft.stale();
+        let changed = if stale.is_empty() { String::new() } else { format!(", {} changed on disk since", stale.join(", ")) };
+        let said = format!(" draft from {}: {tabs} tab{}{changed} — r restore   d delete   esc keep for later ", draft.age(), if tabs == 1 { "" } else { "s" });
+        self.confirm = Some(Confirm::Recover { file, said });
+        true
+    }
+
+    /// Put a draft back as the session: its tabs, the file each belongs to, the workbench
+    /// it was in. Nothing is written to a diagram's file — what comes back is unsaved, and
+    /// `:w` is still the only thing that saves it.
+    fn restore_draft(&mut self, file: &Path) {
+        let read = std::fs::read_to_string(file).map_err(|e| e.to_string()).and_then(|text| serde_json::from_str::<crate::draft::Draft>(&text).map_err(|e| e.to_string()));
+        let draft = match read {
+            Ok(draft) => draft,
+            Err(why) => return self.say(format!("draft not restored: {why}"), Tone::Bad),
+        };
+        let ws = match persistence::from_value(draft.workspace.clone(), "diagram 1".into()) {
+            Ok((ws, _)) => ws,
+            Err(why) => return self.say(format!("draft not restored: {why}"), Tone::Bad),
+        };
+        let stale = draft.stale();
+        if let Some(root) = draft.workbench.as_ref().filter(|root| self.workbench_root.as_ref() != Some(*root) && root.is_dir()) {
+            self.open_workbench(root.clone());
+        }
+        self.load_workspace(ws);
+        for (slot, source) in self.tabs.iter_mut().zip(draft.sources) {
+            slot.source = source;
+        }
+        self.path = draft.path;
+        // None of it is on disk: whatever the session is compared against, it differs.
+        self.saved = String::new();
+        // This session's own draft first, and the one restored is deleted only once that
+        // is on disk — there is no moment with the work in memory alone.
+        self.write_draft();
+        if self.draft.as_ref().is_some_and(|d| d.written()) {
+            crate::draft::delete(file);
+        }
+        match stale.as_slice() {
+            [] => self.say("draft restored — not saved until :w", Tone::Note),
+            names => self.say(format!("draft restored — {} changed on disk since: :w replaces what is there", names.join(", ")), Tone::Note),
+        }
+    }
+
     // ─── ex-commands ────────────────────────────────────────────────────────
 
     pub fn run_excmd(&mut self, line: String) {
@@ -5814,6 +7723,14 @@ impl App {
             excmd::Op::Write => {
                 self.write(&arg);
             }
+            excmd::Op::WriteAll => {
+                self.write_all();
+            }
+            excmd::Op::WqAll => {
+                if self.write_all() {
+                    self.should_quit = true;
+                }
+            }
             excmd::Op::Wq => {
                 if self.write(&arg) {
                     self.should_quit = true;
@@ -5826,6 +7743,11 @@ impl App {
                     self.should_quit = true;
                 }
             }
+            excmd::Op::Recover => {
+                if !self.offer_drafts() {
+                    self.say("no drafts to recover", Tone::Note);
+                }
+            }
             excmd::Op::New => {
                 if self.dirty() && !bang {
                     self.confirm = Some(Confirm::Discard(Pending::New));
@@ -5833,6 +7755,7 @@ impl App {
                     self.new_document();
                 }
             }
+            excmd::Op::NewDiagram => self.new_diagram_file(arg.trim()),
             excmd::Op::Open => {
                 if arg.is_empty() {
                     self.say("usage: :open <path>", Tone::Bad);
@@ -5876,7 +7799,7 @@ impl App {
                     // An idiom is drawn in a layer's lines, so the list is this layer's.
                     let names: Vec<&str> = idiom::IDIOMS.iter().filter(|i| i.view == view).map(|i| i.name).collect();
                     if names.is_empty() {
-                        self.say(format!("no idioms on a {} diagram — they are worked shapes of the architecture's layers; :help idioms", view.name()), Tone::Note);
+                        self.say(format!("no idioms on a {} diagram — idioms are for the layers of an architecture tab; :help idioms", view.name()), Tone::Note);
                     } else {
                         self.say(format!("idioms on the {} layer: {} — :idiom <name>, or :help idioms", view.name(), names.join(", ")), Tone::Note);
                     }
@@ -5960,8 +7883,9 @@ impl App {
             excmd::Op::Lint => self.lint(),
             excmd::Op::Refer => self.open_refpick(),
             excmd::Op::Trace => self.open_trace(),
+            excmd::Op::Frame => self.frame_of_cursor(arg.trim()),
             excmd::Op::Problems => self.open_problems(),
-            excmd::Op::Planes => self.planes_preview(),
+            excmd::Op::Planes => self.planes_preview_of(&arg),
             excmd::Op::Legend => self.toggle_legend(),
             excmd::Op::Layer => {
                 let (views, showing) = self.layers();
@@ -5991,7 +7915,7 @@ impl App {
                 // Bare, the dialog; with a path, the format its extension names, at the
                 // defaults — the way :w with a path skips the question.
                 if arg.is_empty() {
-                    self.export = Some(exportdlg::State::new(self.tab_name(), self.doc.metadata.page.grid));
+                    self.export = Some(exportdlg::State::new(self.tab_name(), self.doc.metadata.page.grid, &self.renders_folder()));
                     return;
                 }
                 let path = PathBuf::from(&arg);
@@ -6013,9 +7937,10 @@ impl App {
                         return;
                     }
                     "freeform" | "f" => View::Freeform,
+                    "frame" | "fr" => View::Frame,
                     "architecture" | "a" | "arch" => View::Data,
                     other => {
-                        self.say(format!("a tab is freeform or architecture, not {other:?}"), Tone::Bad);
+                        self.say(format!("a tab is architecture, frame or freeform, not {other:?}"), Tone::Bad);
                         return;
                     }
                 };
@@ -6061,7 +7986,7 @@ impl App {
                 };
                 self.checkpoint();
                 self.doc.metadata.page.grid = on;
-                self.say(if on { "grid on" } else { "grid off — it is the diagram's setting: :diagram has the rest" }, Tone::Note);
+                self.say(if on { "grid on" } else { "grid off — :diagram has the diagram's other settings" }, Tone::Note);
             }
             excmd::Op::Render => {
                 let mut words = arg.split_whitespace();
@@ -6081,6 +8006,9 @@ impl App {
                 Some(_) => {}
                 None => self.open_props(),
             },
+            excmd::Op::Preferences => self.open_prefs(false),
+            excmd::Op::Home => self.go_workbench(false),
+            excmd::Op::Personal => self.go_workbench(true),
             excmd::Op::Stack => {
                 self.layers = match self.layers.take() {
                     Some(_) => None,
@@ -6191,7 +8119,7 @@ impl App {
         let title = self.doc.metadata.title.clone().unwrap_or_else(|| self.tab_name().to_string());
         // An export is of one layer; what it refers to is on the others, so it is told.
         let o = &crate::export::Options { referred: self.referred(), ..o.clone() };
-        match crate::export::write(&self.doc, &title, o, path) {
+        match self.ready_for_render(path).and_then(|()| crate::export::write(&self.doc, &title, o, path)) {
             Ok(said) => self.say(format!("exported {said}"), Tone::Good),
             Err(e) => self.say(e, Tone::Bad),
         }
@@ -6270,6 +8198,7 @@ impl App {
             Ok(()) => {
                 self.saved = self.serialized();
                 self.path = Some(path.clone());
+                self.redraft();
                 // A file written into the workbench's folder is the disk changing under it,
                 // as much as one the panel made: what it draws is the workbench's from now.
                 if self.workbench_root.as_ref().is_some_and(|root| path.canonicalize().is_ok_and(|p| p.starts_with(root))) {
@@ -6285,6 +8214,44 @@ impl App {
         }
     }
 
+    /// `:wall`: every open diagram back in its own file. A workbench's tabs each belong to
+    /// a file — `:w` saves the one on screen's — and the tabs that belong to none are the
+    /// session's own file, if it has one. Says what could not be saved, and is `false`
+    /// then, so that nothing quits on the strength of it.
+    fn write_all(&mut self) -> bool {
+        let mut sources: Vec<PathBuf> = Vec::new();
+        for src in self.tabs.iter().filter_map(|t| t.source.clone()) {
+            if !sources.contains(&src) {
+                sources.push(src);
+            }
+        }
+        let mut saved = 0;
+        for src in &sources {
+            if !self.write_workbench_source(src) {
+                return false;
+            }
+            saved += 1;
+        }
+        // The tabs no file of the workbench's holds: the session's own file has them.
+        let loose = (0..self.tabs.len()).any(|i| self.tabs[i].source.is_none() && !self.tab_is_blank(i));
+        if loose {
+            let Some(path) = self.path.clone() else {
+                self.say(format!("saved {saved} — but {:?} has no file yet: :w <path> on it", self.tabs.iter().find(|t| t.source.is_none()).map_or("a tab", |t| t.name.as_str())), Tone::Bad);
+                return false;
+            };
+            if let Err(e) = persistence::save(&self.workspace(), &path) {
+                self.say(format!("could not save {}: {e}", path.display()), Tone::Bad);
+                return false;
+            }
+            saved += 1;
+        }
+        self.saved = self.serialized();
+        // Every open diagram is in its file: there is nothing left for a draft to hold.
+        self.clear_draft();
+        self.say(if saved == 0 { "nothing to save".to_string() } else { format!("saved {saved} file{}", if saved == 1 { "" } else { "s" }) }, Tone::Good);
+        true
+    }
+
     /// Every tab that came out of `source` — the whole family a file of several tabs was
     /// opened as, not only the one on screen — saved back into that file, showing whichever
     /// of them is in front. Saving the tab on screen alone would drop the others from the
@@ -6294,12 +8261,16 @@ impl App {
         let current = family.iter().position(|&i| i == self.tab).unwrap_or(0);
         let all = self.workspace();
         let tabs: Vec<Tab> = family.iter().map(|&i| all.tabs[i].clone()).collect();
-        match persistence::save(&Workspace { current, tabs, ..all }, source) {
+        // The mark is the file's and not the session's: what is on disk has it, and saving
+        // the diagram again does not take it off.
+        let deprecated = self.registry.as_ref().is_some_and(|r| r.deprecated.contains(source));
+        match persistence::save(&Workspace { current, tabs, deprecated, ..all }, source) {
             Ok(()) => {
                 // Saving one workbench file does not put every other tab of the session on
                 // disk too. Calling the session settled all the same is what a plain `:w`
                 // does, and what opening a workbench tab without asking already assumed.
                 self.saved = self.serialized();
+                self.redraft();
                 // What is on disk under the root is what the registry is compiled from: an
                 // element deleted from this file, or added to it, is in or out of the
                 // workbench's elements from now, not from the next time the panel is raised.
@@ -6354,15 +8325,24 @@ impl App {
             );
             return;
         }
-        let [top, full, foot] = Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)]).areas(f.area());
-        // The workbench holds a column down the left, and the diagram and everything laid
-        // over it have what is left. It never floats, as the drawing layers' browser does on
-        // a narrow terminal: it is a folder being worked against, not a dialog — so it is
-        // clamped, and the diagram gives way.
+        // The header is a row, and a row more each time its tabs wrap; the diagram has what
+        // is left.
+        // Laid out once a frame, for the layout here and the drawing below: it counts what
+        // the rules refuse, which is not something to do twice.
+        let plan = self.header_plan(f.area().width);
+        let header = plan.rows.min(f.area().height.saturating_sub(2).max(1));
+        let [top, full, foot] = Layout::vertical([Constraint::Length(header), Constraint::Min(0), Constraint::Length(1)]).areas(f.area());
+        // The workbench is a column down the left, and how it sits there says how long it
+        // is staying. Pinned, it is part of the layout: the diagram and everything laid
+        // over it have what is left, and nothing is hidden behind it. Not pinned, it was
+        // raised to fetch something and lies over the diagram, which stays exactly where it
+        // was — a panel that comes and goes must not shove the picture aside and back each
+        // time. Either way it is clamped to the screen and never floats elsewhere.
         let dock = self.workbench.as_ref().map(|_| Rect { width: workbench::WIDTH.min(full.width), ..full });
         self.workbench_area = dock;
-        let full = dock.map_or(full, |d| Rect { x: d.right(), width: full.width - d.width, ..full });
-        if let (Some(st), Some(area)) = (&self.workbench, dock) {
+        let pinned = self.workbench.as_ref().is_some_and(|st| st.pinned);
+        let full = dock.filter(|_| pinned).map_or(full, |d| Rect { x: d.right(), width: full.width - d.width, ..full });
+        if let (Some(st), Some(area), true) = (&self.workbench, dock, pinned) {
             f.render_widget(workbench::Browser { state: st, registry: self.registry.as_ref() }, area);
         }
         // The sheet follows the cursor: point it at whatever is under the cursor now.
@@ -6384,11 +8364,13 @@ impl App {
             self.view_size = (body.width, body.height);
             self.follow_camera();
         }
-        self.draw_header(f, top);
+        self.draw_header(f, top, plan);
 
         if let Some(m) = &mut self.manual {
             m.view = body.height.saturating_sub(2) as usize;
-            f.render_widget(manual::Manual { state: m }, body);
+            // The pointer is the manual's while it is up — unless the command line is over it.
+            let pointer = self.pointer.filter(|_| self.cmdline.is_none());
+            f.render_widget(manual::Manual { state: m, pointer }, body);
             self.draw_footer(f, foot);
             return;
         }
@@ -6429,6 +8411,26 @@ impl App {
                 }
             }
         }
+        // And its connection points, on its outline: press on one and pull, and the line
+        // made is attached there. While a line pulled from one is over another shape, that
+        // shape shows its own, to be dropped on.
+        let pulling = match self.drag {
+            Some(Drag::Arrow { from, moved: true, anchored: true, .. }) => self.cursor.filter(|id| *id != from),
+            // A line's end in hand: the points of its own shape, which are where it can go.
+            Some(Drag::End { rel, from, .. }) => self.doc.relation(rel).map(|r| if from { r.from } else { r.to }),
+            Some(_) => None,
+            None => self.hover.filter(|_| self.mode() == Mode::Normal && !self.modal()),
+        };
+        if let Some(e) = pulling.and_then(|id| self.doc.element(id)) {
+            let under = self.pointer.and_then(|(col, row)| self.world_at(col, row)).and_then(|at| self.port_at(at)).filter(|(id, _)| *id == e.id).map(|(_, h)| h);
+            for (h, at) in Self::ports(e) {
+                let (col, row) = (at.0 - self.camera.0 + body.x as f64, at.1 - self.camera.1 + body.y as f64);
+                if col >= body.x as f64 && row >= body.y as f64 && col < body.right() as f64 && row < body.bottom() as f64 {
+                    let style = Style::new().fg(theme::t().aqua).bold();
+                    f.buffer_mut().set_string(col as u16, row as u16, "×", if under == Some(h) { style.bg(theme::t().hover) } else { style });
+                }
+            }
+        }
         // A reference under the pointer, or a schema's marker: lit, as a link is. A click
         // there goes to what it names, and until now nothing on the diagram said so — the
         // words looked like a caption. The tint is the one a dialog's row wears; the
@@ -6448,11 +8450,15 @@ impl App {
         // A relation being pulled out of a shape by the mouse: a dotted line from the shape
         // to the pointer, so there is something in the hand the whole way across. Over
         // another shape the canvas draws the held relation itself, to that shape.
-        if let Some(Drag::Arrow { from, moved: true, to, .. }) = self.drag
+        if let Some(Drag::Arrow { from, dir, moved: true, to, anchored }) = self.drag
             && self.cursor == Some(from)
             && let Some(e) = self.doc.element(from)
         {
-            let start = crate::shapes::edge_point(e.x, e.y, e.w, e.h, to);
+            // From the connection point it was pulled out of, when it was pulled out of one.
+            let start = match Self::ports(e).into_iter().find(|(h, _)| anchored && *h == dir) {
+                Some((_, at)) => at,
+                None => crate::shapes::edge_point(e.x, e.y, e.w, e.h, to),
+            };
             let steps = ((to.0 - start.0).abs().max((to.1 - start.1).abs())).ceil().max(1.0) as usize;
             for i in 1..=steps {
                 let t = i as f64 / steps as f64;
@@ -6481,13 +8487,20 @@ impl App {
         }
         // The legend, over the diagram's bottom-right corner and under every panel.
         let stack = self.legend_layers();
-        let legend = legend::Legend { layers: &stack, showing: self.tabs[self.tab].layer, open: self.legend_open };
+        let legend = legend::Legend { layers: &stack, showing: self.tabs[self.tab].layer, open: self.legend_open, frame: self.doc.metadata.view.is_frame() };
         self.legend_area = legend.area(body);
         if let Some(area) = self.legend_area {
             // Only while a click there would be the legend's: with a dialog up, or a label
             // being typed, the mouse is theirs and the legend shows nothing.
             let live = !self.modal() && self.mode() == Mode::Normal && self.ctx.is_none() && self.props.is_none() && self.issues.is_none() && self.sheet.is_none() && self.colour.is_none();
             legend.draw(area, f.buffer_mut(), self.pointer.filter(|_| live));
+        }
+        self.draw_counts(f, body);
+        self.draw_peek(f, body);
+        // Not pinned, the workbench lies over the diagram: drawn after it and after what is
+        // marked on it, and before every dialog, which lie over the panel in turn.
+        if let (Some(st), Some(area), false) = (&self.workbench, dock, pinned) {
+            f.render_widget(workbench::Browser { state: st, registry: self.registry.as_ref() }, area);
         }
         if let Some(p) = &self.tabpick {
             let area = chrome::centered(body, tabpick::WIDTH, tabpick::HEIGHT);
@@ -6514,9 +8527,6 @@ impl App {
             let area = props::place(body, self.on_screen(Some(Target::Element(st.target)), body), props::WIDTH, props_h);
             f.render_widget(props::Browser { state: st, doc: &self.doc }, area);
         }
-        if let Some(menu) = &self.ctx {
-            f.render_widget(ctxmenu::Menu { state: menu }, full);
-        }
         // The properties dialog, right beside what it is about.
         if let Some(sh) = &self.sheet {
             let area = sheet::place(full, self.on_screen(sh.target, body), sheet::WIDTH, sheet::height(sh, full.height));
@@ -6530,6 +8540,14 @@ impl App {
         if let Some(d) = &self.export {
             let area = chrome::centered(body, exportdlg::WIDTH, exportdlg::HEIGHT);
             f.render_widget(exportdlg::Dialog { state: d, doc: &self.doc }, area);
+        }
+        if let Some(d) = &self.planesdlg {
+            let area = chrome::centered(body, planesdlg::WIDTH, planesdlg::height(d));
+            // What the choice has come to is worked out from the stack itself, each frame:
+            // the dialog only chooses, and cannot come to disagree with what is drawn.
+            let docs = self.layer_docs();
+            let linked = crate::planes::compose(&docs).only(&d.chosen()).risers.iter().filter(|r| !r.through.is_empty()).count();
+            f.render_widget(planesdlg::Dialog { state: d, linked, pointer: self.pointer }, area);
         }
         if let Some(st) = &self.tree {
             let area = chrome::centered(body, tree::WIDTH, tree::height(body.height));
@@ -6590,6 +8608,27 @@ impl App {
             let area = chrome::centered(body, help::WIDTH, help::height(body.height));
             f.render_widget(help::Menu { state: h, w: &w, here: self.here_label() }, area);
         }
+        if let Some(p) = &self.prefs {
+            // On the whole screen, not the diagram's part: it is the app's, not a diagram's.
+            let area = chrome::centered(whole, prefs::WIDTH, prefs::height(p, whole.height));
+            f.render_widget(prefs::Dialog { state: p }, area);
+        }
+        // A menu is over everything: drawn after every panel and dialog, whichever is up,
+        // and placed on the whole screen above the footer, not on the diagram's part of it.
+        // Kept inside the diagram, the app's own was pushed down below the tabs once they
+        // wrapped to a second row — away from the name it hangs from — and to the right of
+        // a pinned workbench; drawn where it used to be, a dialog open with it lay over it.
+        if let Some(menu) = &self.ctx {
+            let over = Rect { x: whole.x, y: whole.y, width: whole.width, height: full.bottom().saturating_sub(whole.y) };
+            // Under the app's own menu the app is faded: a bar across the header and menus
+            // hanging from it are the whole program's, and what is behind them is not what
+            // the next key or click is for. A menu raised on a shape fades nothing — it is
+            // about the shape, which has to stay as plain as it was.
+            if menu.across {
+                chrome::fade(f.buffer_mut(), over);
+            }
+            f.render_widget(ctxmenu::Menu { state: menu }, over);
+        }
         // What the pointer is resting on, tinted — after every dialog has drawn, since each
         // draw is what says where its rows are.
         if let Some(rect) = self.pointed() {
@@ -6647,7 +8686,9 @@ impl App {
             (self.help.is_some(), "help"),
             (self.manual.is_some(), "manual"),
             (self.export.is_some(), "export"),
+            (self.planesdlg.is_some(), "planes"),
             (self.tabpick.is_some(), "tabpick"),
+            (self.prefs.is_some(), "preferences"),
             (self.start.is_some(), "start"),
             (self.confirm.is_some(), "confirm"),
             (self.cmdline.is_some(), "cmdline"),
@@ -6684,28 +8725,20 @@ impl App {
         ]
     }
 
-    fn draw_header(&self, f: &mut Frame, area: Rect) {
+    /// The header laid out for a screen `width` wide: what is on it, and where.
+    ///
+    /// The app's name, the workbench's button and the file's name lead the first row and
+    /// are never moved. What follows — a tab each, the `+`, the word for a freeform tab — is
+    /// set down left to right and goes onto a row of its own when the next would not fit:
+    /// on the first row that is before the run on the right (the ⚠ and the layer of what
+    /// the cursor is on), which the tabs used to run under; on the rows after, the edge of
+    /// the screen. So the header is as many rows as its tabs need, and the diagram has the
+    /// rest — worked out here, once, for the layout and the drawing both.
+    fn header_plan(&self, width: u16) -> HeaderPlan {
         let badge = |text: String, bg: Color| Span::styled(text, Style::new().fg(theme::t().inverse).bg(bg).bold());
-        let mut left: Vec<Span> = vec![badge(" shapes ".into(), theme::t().aqua), Span::raw(" ")];
-        let name = match (&self.doc.metadata.title, &self.path) {
-            (Some(t), _) => t.clone(),
-            (None, Some(p)) => p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-            (None, None) => "[no name]".into(),
-        };
-        left.push(Span::styled(format!("{name}{}", if self.dirty() { " +" } else { "" }), Style::new().fg(theme::t().bright)));
-        // The tabs, numbered in `:tab N`'s order: the one you are on is a solid block, the
-        // others plain text. The colour is the indicator, and it moves the moment you gt away.
-        left.push(Span::raw("  "));
-        for (i, t) in self.tabs.iter().enumerate() {
-            let text = format!(" {} {} ", i + 1, t.name);
-            left.push(if i == self.tab {
-                Span::styled(text, Style::new().fg(theme::t().inverse).bg(theme::t().ink).bold())
-            } else {
-                Span::styled(text, Style::new().fg(theme::t().dim))
-            });
-        }
-        left.push(Span::raw(" "));
-        let mut right: Vec<Span> = Vec::new();
+        let live = !self.modal() && self.mode() == Mode::Normal;
+        // The right-hand run first: the first row ends where it starts.
+        let mut right: Vec<Span<'static>> = Vec::new();
         let problems = self.problems();
         if problems > 0 {
             right.push(badge(format!(" ⚠ {problems} "), theme::t().red));
@@ -6713,30 +8746,157 @@ impl App {
         }
         // The ⚠ is first on the right, so it starts where the right-hand run does.
         let badge_w = right.first().filter(|_| problems > 0).map_or(0, |s| s.width() as u16);
-        let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
-        right.push(Span::styled(
-            format!(" {} · {} ", plural(self.doc.elements.len(), "element"), plural(self.doc.relations.len(), "relation")),
-            Style::new().fg(theme::t().dim),
-        ));
+        // How much is drawn is not said here: it ran over the tabs. It is at the foot of the
+        // diagram, bottom left ([`App::draw_counts`]).
         if let Some(e) = self.cursor_element() {
-            right.push(Span::raw(" "));
             right.push(badge(format!(" {} ", e.kind.layer().name()), theme::layer_color(e.kind.layer())));
         }
         let right_w: u16 = right.iter().map(|s| s.width() as u16).sum();
-        // Which layer this is is the legend's to say, bottom right — the header was too
-        // full with it. A freeform tab has no legend, so it says what it is here, in a word.
-        if !self.doc.metadata.view.is_architecture() {
-            left.push(Span::styled(" freeform ", Style::new().fg(theme::t().inverse).bg(theme::t().sand).bold()));
-        }
-        f.render_widget(Paragraph::new(Line::from(left)), area);
-        self.problems_at.set(None);
-        if right_w < area.width {
-            let r = Rect { x: area.x + area.width - right_w, width: right_w, ..area };
-            if badge_w > 0 {
-                self.problems_at.set(Some(Rect { width: badge_w, ..r }));
+        let right_x = (right_w < width).then(|| width - right_w);
+
+        // The first row is the menu bar's, and its first word the app's name. Everything
+        // else of the header starts on the row under it, at the left-hand edge: the
+        // workbench's button directly under the name.
+        let brand_w = " shapes ".chars().count() as u16;
+        // The workbench's button: a click is `W`. Solid while the panel is up, as the tab
+        // you are on is — the button says which way the next click goes.
+        let button = Span::raw(" ≡ workbench ");
+        let bench = Rect { x: 0, y: 1, width: button.width() as u16, height: 1 };
+        let over = |r: Rect| live && self.pointer.is_some_and(|(col, row)| row == r.y && col >= r.x && col < r.right());
+        let button = button.style(if self.workbench.is_some() {
+            Style::new().fg(theme::t().inverse).bg(theme::t().yellow).bold()
+        } else if over(bench) {
+            Style::new().fg(theme::t().ink).bg(theme::t().hover)
+        } else {
+            Style::new().fg(theme::t().yellow)
+        });
+        let name = match (&self.doc.metadata.title, &self.path) {
+            (Some(t), _) => t.clone(),
+            (None, Some(p)) => p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            (None, None) => "[no name]".into(),
+        };
+        // Unsaved work is a dot, as an editor's tab wears one: a `+` here read as something
+        // to click, and the `+` that is one is after the tabs.
+        let name = Span::styled(format!("{name}{}", if self.dirty() { " ●" } else { "" }), Style::new().fg(theme::t().bright));
+        let lead = bench.right() + 1 + name.width() as u16 + 2;
+        let fixed = vec![(bench.x, button), (bench.right() + 1, name)];
+
+        // What wraps. The tabs begin on the workbench button's row, after the file's name,
+        // and a row after that starts under the button. The right-hand run is at the end
+        // of that first row of theirs — the menu bar has the whole of the row above — so
+        // the tabs on it stop short of the run, and the rows after have the whole width.
+        let indent = bench.x;
+        let (mut x, mut row) = (lead, bench.y);
+        let mut place = |gap: u16, w: u16| {
+            x = x.saturating_add(gap);
+            let limit = if row == bench.y { right_x.map_or(width, |r| r.saturating_sub(1)) } else { width };
+            let start = if row == bench.y { lead } else { indent };
+            if x + w > limit && x > start && row + 1 < HEADER_ROWS {
+                row += 1;
+                x = indent;
             }
-            f.render_widget(Paragraph::new(Line::from(right)), r);
+            let limit = if row == bench.y { right_x.map_or(width, |r| r.saturating_sub(1)) } else { width };
+            // Cut at the row's end: a name is only as clickable as it is visible.
+            let at = Rect { x, y: row, width: limit.saturating_sub(x).min(w), height: 1 };
+            x = x.saturating_add(w);
+            at
+        };
+        // The tabs, numbered in `:tab N`'s order: the one you are on is a solid block, the
+        // others plain text. Each is also something to click, and the one under the pointer
+        // is tinted, as whatever a click would take is in a dialog.
+        let mut tabs = Vec::with_capacity(self.tabs.len());
+        for (i, t) in self.tabs.iter().enumerate() {
+            let text = format!(" {} {} ", i + 1, t.name);
+            let at = place(0, Span::raw(text.as_str()).width() as u16);
+            let style = if i == self.tab {
+                Style::new().fg(theme::t().inverse).bg(theme::t().ink).bold()
+            } else if over(at) {
+                Style::new().fg(theme::t().ink).bg(theme::t().hover)
+            } else {
+                Style::new().fg(theme::t().dim)
+            };
+            tabs.push((at, Span::styled(text, style)));
         }
+        // After the last tab, where a new one goes: a click is `:newdiagram`, the line
+        // open for the name.
+        let new_at = place(0, 3);
+        let plus = Span::styled(" + ", if over(new_at) { Style::new().fg(theme::t().ink).bg(theme::t().hover).bold() } else { Style::new().fg(theme::t().aqua).bold() });
+        // Which layer this is is the legend's to say, bottom right — the header was too
+        // full with it. A freeform tab has no legend, so it says what it is here, in a word;
+        // and a frame, whose legend names no layer it is on, says so here too.
+        let freeform = (!self.doc.metadata.view.is_architecture()).then(|| {
+            let word = Span::styled(format!(" {} ", self.doc.metadata.view.kind()), Style::new().fg(theme::t().inverse).bg(theme::t().sand).bold());
+            (place(1, word.width() as u16), word)
+        });
+        HeaderPlan { rows: row + 1, fixed, bench, brand_w, tabs, plus: (new_at, plus), freeform, right, right_x, badge_w }
+    }
+
+    fn draw_header(&self, f: &mut Frame, area: Rect, plan: HeaderPlan) {
+        let buf = f.buffer_mut();
+        let mut put = |at: Rect, span: &Span| {
+            let (x, y) = (area.x + at.x, area.y + at.y);
+            if at.width > 0 && y < area.bottom() && x < area.right() {
+                buf.set_stringn(x, y, span.content.as_ref(), at.width.min(area.right() - x) as usize, span.style);
+            }
+        };
+        for (x, span) in &plan.fixed {
+            put(Rect { x: *x, y: plan.bench.y, width: span.width() as u16, height: 1 }, span);
+        }
+        for (at, span) in &plan.tabs {
+            put(*at, span);
+        }
+        put(plan.plus.0, &plan.plus.1);
+        if let Some((at, span)) = &plan.freeform {
+            put(*at, span);
+        }
+        // Where each thing a click takes was put, on the screen: only the draw knows.
+        let on_screen = |r: Rect| Rect { x: area.x + r.x, y: area.y + r.y, ..r };
+        self.brand_at.set(on_screen(Rect { x: 0, y: 0, width: plan.brand_w.min(area.width), height: 1 }));
+        // The menu bar, along the first row — unless a menu of it is open, when the open
+        // bar is drawn in its place, last of all, over whatever else is up. Its name is
+        // the app's, and wears the app's colour while nothing is open.
+        let closed = Self::closed_bar((area.x, area.y));
+        let row = Rect { height: 1.min(area.height), ..area };
+        if !self.ctx.as_ref().is_some_and(|m| m.across) {
+            f.render_widget(ctxmenu::Menu { state: &closed }, row);
+            let brand = self.brand_at.get().intersection(row);
+            f.buffer_mut().set_style(brand, Style::new().bold());
+        }
+        let words: Vec<Rect> = (0..closed.entries.len()).filter_map(|i| closed.word_at(i, row)).collect();
+        // The word under the pointer is tinted, as anything a click would take is.
+        if self.ctx.is_none()
+            && self.cmdline.is_none()
+            && let Some((col, r)) = self.pointer
+            && let Some(word) = words.iter().find(|w| r == w.y && col >= w.x && col < w.right())
+        {
+            // As the open word is drawn: dark, with the bar's colour for ink.
+            f.buffer_mut().set_style(*word, Style::new().fg(theme::t().aqua).bg(theme::t().inverse));
+        }
+        *self.bar_at.borrow_mut() = words;
+        self.bench_at.set(Some(on_screen(plan.bench)).filter(|r| r.right() <= area.right()));
+        *self.tabs_at.borrow_mut() = plan.tabs.iter().map(|(at, _)| on_screen(*at)).collect();
+        self.new_at.set(Some(on_screen(plan.plus.0)).filter(|r| r.width > 0));
+        self.problems_at.set(None);
+        if let Some(x) = plan.right_x {
+            // On the row under the menu bar, which has the whole of the first.
+            let r = Rect { x: area.x + x, y: area.y + plan.bench.y, width: area.width - x, height: 1 };
+            if plan.badge_w > 0 {
+                self.problems_at.set(Some(Rect { width: plan.badge_w, ..r }));
+            }
+            f.render_widget(Paragraph::new(Line::from(plan.right)), r);
+        }
+    }
+
+    /// How much is drawn on the diagram on screen, on the diagram's last row, bottom left —
+    /// just above the footer, across from the legend. It was in the header, where it ran
+    /// over the tabs once there were a few. Not drawn on a body too short to spare the row.
+    fn draw_counts(&self, f: &mut Frame, body: Rect) {
+        if body.height < 3 || body.width < 4 {
+            return;
+        }
+        let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+        let text = format!(" {} · {} ", plural(self.doc.elements.len(), "element"), plural(self.doc.relations.len(), "relation"));
+        f.buffer_mut().set_stringn(body.x, body.bottom() - 1, text, body.width as usize, Style::new().fg(theme::t().dim).bg(theme::t().ground));
     }
 
     fn draw_footer(&self, f: &mut Frame, foot: Rect) {
@@ -6749,8 +8909,10 @@ impl App {
                     format!(" delete {name:?} and {n} relation{}? y/n ", if n == 1 { "" } else { "s" })
                 }
                 Confirm::DeletePicked => format!(" delete {} picked elements and their relations? d again, or y/n ", self.selection.len()),
-                Confirm::CloseTab => format!(" close {:?} — its diagram is not saved. close anyway? y/n ", self.tab_name()),
+                Confirm::CloseTab => format!(" close {:?} — there are unsaved changes: s save and close   y close without saving   n keep it ", self.tab_name()),
                 Confirm::Discard(p) => format!(" unsaved changes — {} anyway? y/n ", p.verb()),
+                Confirm::Recover { said, .. } => said.clone(),
+                Confirm::DeleteDraft(_) => " delete the draft? it is the only copy of that work — y/n ".to_string(),
                 Confirm::DeleteWorkbenchEntry(entry) => match entry.kind {
                     crate::workbench::NodeKind::Folder => format!(" delete the folder {:?} and everything in it, from disk? y/n ", entry.name),
                     crate::workbench::NodeKind::Diagram => format!(" delete {:?} from disk? y/n ", entry.name),
@@ -6913,7 +9075,8 @@ mod tests {
         let mut path = std::env::temp_dir();
         path.push(format!("shapes-dlg-{}.svg", std::process::id()));
         press(&mut a, "jji");
-        for _ in 0..40 {
+        // The field starts with the renders folder and the tab's name: all of it goes.
+        for _ in 0..a.export.as_ref().unwrap().file.display().to_string().chars().count() {
             key(&mut a, KeyCode::Backspace);
         }
         press(&mut a, &path.display().to_string());
@@ -7164,6 +9327,163 @@ mod tests {
         assert!(a.dirty());
         press(&mut a, "u");
         assert!(!a.dirty(), "back to the saved state is clean");
+    }
+
+    /// A folder to keep a test's drafts in, empty, and never the one beside the config.
+    fn drafts(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("shapes-drafts-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The files in a drafts folder that are drafts.
+    fn drafts_in(dir: &Path) -> usize {
+        std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "draft")).count()
+    }
+
+    #[test]
+    fn a_draft_is_written_a_pause_after_an_edit_and_a_quit_takes_it_away() {
+        let dir = drafts("pause");
+        let mut a = app();
+        a.drafts = Some(dir.clone());
+        let t = Instant::now();
+        assert_eq!(a.draft_wait(t), None, "a clean session has nothing to write: the loop waits as long as it likes");
+        a.run_excmd("add service".into());
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.draft_wait(t), Some(DRAFT_PAUSE), "an edit: due a pause from now");
+        assert_eq!(a.draft_wait(t + Duration::from_secs(1)), Some(Duration::from_secs(1)), "and nothing has changed since, so the pause runs down");
+        // Edits that keep coming put it off — but only so long.
+        let mut now = t;
+        while now < t + DRAFT_LONGEST - Duration::from_secs(1) {
+            now += Duration::from_secs(1);
+            press(&mut a, "L");
+            assert!(a.draft_wait(now).is_some_and(|wait| wait > Duration::ZERO), "{:?} in", now - t);
+        }
+        press(&mut a, "L");
+        assert_eq!(a.draft_wait(t + DRAFT_LONGEST), Some(Duration::ZERO), "half a minute of edits with no pause is long enough");
+        assert_eq!(drafts_in(&dir), 0, "nothing is written until the loop says the wait ran out");
+        a.write_draft();
+        assert_eq!(drafts_in(&dir), 1);
+        assert_eq!(a.draft_wait(now), None, "written: nothing is due until the next change");
+        assert!(crate::workbench::scan(&dir).is_empty(), "and no draft is a row, were the folder ever raised as a workbench");
+        // Undo all the way back: clean, but the draft is of the edit, so it is brought up to date.
+        while a.dirty() {
+            press(&mut a, "u");
+        }
+        assert!(a.draft_wait(now).is_some(), "the draft on disk is not what the session holds");
+        a.write_draft();
+        // A quit — asked about, and answered — leaves nothing to restore.
+        a.run_excmd("add service".into());
+        key(&mut a, KeyCode::Esc);
+        a.run_excmd("q".into());
+        press(&mut a, "y");
+        assert!(a.should_quit);
+        a.end_draft();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "neither the draft nor its lock");
+        let mut b = app();
+        b.drafts = Some(dir);
+        assert!(!b.offer_drafts() && b.confirm.is_none());
+    }
+
+    #[test]
+    fn a_restored_draft_is_unsaved_until_it_is_written() {
+        let dir = drafts("restore");
+        let file = dir.join("orders.json");
+        let mut a = app();
+        a.drafts = Some(dir.clone());
+        two(&mut a);
+        a.run_excmd(format!("w {}", file.display()));
+        a.run_excmd("add service".into());
+        key(&mut a, KeyCode::Esc);
+        a.run_excmd("tabnew freeform notes".into());
+        assert!(a.draft_wait(Instant::now()).is_some());
+        a.write_draft();
+        let held = a.workspace();
+        // A running session's draft is its own: a second shapes started beside it is not asked.
+        let mut b = app();
+        b.drafts = Some(dir.clone());
+        assert!(!b.offer_drafts(), "the session that wrote it is still running");
+        // The session ends with no quit — as a crash ends it: the lock goes, the draft stays.
+        drop(a);
+        assert!(b.offer_drafts());
+        let Some(Confirm::Recover { said, .. }) = &b.confirm else { panic!("{:?}", b.confirm) };
+        assert_eq!(said, " draft from less than a minute ago: 2 tabs — r restore   d delete   esc keep for later ");
+        press(&mut b, "r");
+        assert_eq!(serde_json::to_value(b.workspace()).unwrap(), serde_json::to_value(&held).unwrap(), "every tab, as it was");
+        assert_eq!(b.path.as_deref(), Some(file.as_path()), "and the file it belongs to");
+        assert!(b.dirty(), "none of it is on disk");
+        assert!(matches!(&b.status, Some((m, Tone::Note)) if m == "draft restored — not saved until :w"), "{:?}", b.status);
+        assert_eq!(persistence::load(&file).unwrap().tabs.len(), 1, "restoring wrote nothing to the diagram's file");
+        assert_eq!(drafts_in(&dir), 1, "the draft is this session's now, and the one restored is gone");
+        let mut c = app();
+        c.drafts = Some(dir.clone());
+        assert!(!c.offer_drafts(), "it is b's, and b is running");
+        // :w saves it, and the draft stays until everything open is saved.
+        b.run_excmd("w".into());
+        assert_eq!(persistence::load(&file).unwrap().tabs.len(), 2);
+        assert_eq!(drafts_in(&dir), 1);
+        b.run_excmd("wa".into());
+        assert_eq!(drafts_in(&dir), 0, "every open diagram is in its file");
+    }
+
+    #[test]
+    fn a_draft_names_the_files_saved_since_and_is_deleted_only_on_a_second_answer() {
+        let dir = drafts("stale");
+        let file = dir.join("orders.json");
+        let mut a = app();
+        a.drafts = Some(dir.clone());
+        two(&mut a);
+        a.run_excmd(format!("w {}", file.display()));
+        a.run_excmd("add service".into());
+        key(&mut a, KeyCode::Esc);
+        a.write_draft();
+        // The app's own save is not a change: the draft is written again after it.
+        a.run_excmd("w".into());
+        assert!(a.draft_wait(Instant::now()).is_some(), "the draft still says the file is as it was before the save");
+        a.write_draft();
+        drop(a);
+        let mut b = app();
+        b.drafts = Some(dir.clone());
+        assert!(b.offer_drafts());
+        assert!(matches!(&b.confirm, Some(Confirm::Recover { said, .. }) if !said.contains("changed on disk")), "{:?}", b.confirm);
+        // Somebody else saves the file.
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+        key(&mut b, KeyCode::Esc);
+        assert!(b.confirm.is_none() && matches!(&b.status, Some((m, _)) if m == "draft kept — :recover"), "{:?}", b.status);
+        b.run_excmd("recover".into());
+        assert!(matches!(&b.confirm, Some(Confirm::Recover { said, .. }) if said.contains("1 tab, orders.json changed on disk since — r restore")), "{:?}", b.confirm);
+        // d asks again; anything but y keeps it.
+        press(&mut b, "d");
+        assert!(matches!(b.confirm, Some(Confirm::DeleteDraft(_))));
+        press(&mut b, "n");
+        assert_eq!(drafts_in(&dir), 1);
+        b.run_excmd("recover".into());
+        press(&mut b, "dy");
+        assert_eq!(drafts_in(&dir), 0);
+        assert!(matches!(&b.status, Some((m, _)) if m == "draft deleted"), "{:?}", b.status);
+        b.run_excmd("recover".into());
+        assert!(matches!(&b.status, Some((m, _)) if m == "no drafts to recover"), "{:?}", b.status);
+    }
+
+    #[test]
+    fn restoring_a_draft_over_unsaved_work_asks_first() {
+        let dir = drafts("over");
+        let mut a = app();
+        a.drafts = Some(dir.clone());
+        two(&mut a);
+        a.write_draft();
+        drop(a);
+        let mut b = app();
+        b.drafts = Some(dir);
+        b.run_excmd("add service".into());
+        key(&mut b, KeyCode::Esc);
+        b.run_excmd("recover".into());
+        press(&mut b, "r");
+        assert!(matches!(b.confirm, Some(Confirm::Discard(Pending::Restore(_)))), "{:?}", b.confirm);
+        assert_eq!(b.doc.elements.len(), 1, "not yet");
+        press(&mut b, "y");
+        assert_eq!(b.doc.elements.len(), 2, "the draft's two shapes, in place of the one");
     }
 
     #[test]
@@ -7485,16 +9805,16 @@ mod tests {
         a.on_key(Stroke::ctrl('j').event());
         assert!(a.palette.is_some(), "ctrl alone: the linked shape");
         key(&mut a, KeyCode::Esc);
-        // A plain terminal: ctrl+j is all that arrives, and ctrl+h comes as Backspace. Both
-        // move; the linked shape keeps its corners.
+        // A plain terminal: ctrl+j is all that arrives, and it moves; the linked shape
+        // keeps its corners.
         let mut a = app();
         let (x, _) = two(&mut a);
         let before = a.doc.element(x).unwrap().clone();
         a.on_key(Stroke::ctrl('j').event());
         assert!(a.palette.is_none(), "no dialog on a plain terminal");
         assert_eq!(a.doc.element(x).unwrap().y, before.y + BIG_STEP);
-        key(&mut a, KeyCode::Backspace);
-        assert_eq!(a.doc.element(x).unwrap().x, before.x - BIG_STEP, "backspace is ctrl+h there");
+        a.on_key(Stroke::ctrl('h').event());
+        assert_eq!(a.doc.element(x).unwrap().x, before.x - BIG_STEP, "and ctrl+h, which arrives as itself");
         a.on_key(Stroke::ctrl('u').event());
         assert!(a.palette.is_some(), "a corner still opens a linked shape");
         key(&mut a, KeyCode::Esc);
@@ -7661,7 +9981,7 @@ mod tests {
         assert_eq!(a.view_size.0, 120, "the diagram keeps its columns");
         // Right beside the shape it is about: level with its top, a gap to its right.
         let (area, e) = (a.sheet_area.unwrap(), a.doc.element(1).unwrap().clone());
-        assert_eq!((area.x, area.y, area.width), (e.right() as u16 + 3, e.y as u16 + 1, sheet::WIDTH), "{area:?}");
+        assert_eq!((area.x, area.y, area.width), (e.right() as u16 + 3, e.y as u16 + 2, sheet::WIDTH), "{area:?}");
         let title: String = (area.x..area.right()).map(|x| term.backend().buffer()[(x, area.y)].symbol().to_string()).collect();
         assert!(title.trim_start().starts_with("Contacts API"), "named for the shape, and nothing more: {title:?}");
         assert!(area.height <= 12, "and no taller than its fields: {area:?}");
@@ -8165,7 +10485,7 @@ mod tests {
         // And the other way: an architecture tab does not turn into a whiteboard.
         press(&mut a, "gT");
         a.run_excmd("view freeform".into());
-        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("five layers")), "{:?}", a.status);
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("no freeform layer") && m.contains(":tabnew freeform")), "{:?}", a.status);
         assert_eq!(a.doc.metadata.view, View::Application);
     }
 
@@ -8278,7 +10598,7 @@ mod tests {
         // A freeform tab has no layers: no legend, the word in the header, and gk says why.
         a.run_excmd("tabnew freeform".into());
         let rows = screen(&mut a, 120, 30);
-        assert!(a.legend_area.is_none() && rows[0].contains(" freeform "), "{}", rows[0]);
+        assert!(a.legend_area.is_none() && rows[1].contains(" freeform "), "{}", rows[1]);
         press(&mut a, "gk");
         assert!(a.legend_open, "refused by the table, so nothing changed");
     }
@@ -8517,7 +10837,8 @@ mod tests {
         use ratatui::{backend::TestBackend, Terminal};
         let mut term = Terminal::new(TestBackend::new(140, 20)).unwrap();
         term.draw(|f| a.draw(f)).unwrap();
-        let top: String = (0..140).map(|x| term.backend().buffer()[(x, 0)].symbol().to_string()).collect();
+        // On the row under the menu bar, which has the whole of the first.
+        let top: String = (0..140).map(|x| term.backend().buffer()[(x, 1)].symbol().to_string()).collect();
         assert!(top.contains("⚠ 1"), "{top}");
         // And :lint, from here, turns to the layer that has the problem and stands on it.
         a.run_excmd("lint".into());
@@ -8545,6 +10866,754 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
         term.draw(|f| a.draw(f)).unwrap();
         term.backend().buffer().content.iter().map(|c| c.symbol()).collect()
+    }
+
+    #[test]
+    fn a_click_on_a_tab_s_name_in_the_header_turns_to_that_tab() {
+        let mut a = app();
+        two(&mut a);
+        a.run_excmd("tabnew freeform second".into());
+        a.run_excmd("tabnew freeform third".into());
+        assert_eq!((a.tabs.len(), a.tab), (3, 2));
+        drawn(&mut a);
+        let at = a.tabs_at.borrow().clone();
+        assert_eq!(at.len(), 3, "a place a tab, in the tabs' own order");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at[0].x + 1, at[0].y);
+        assert_eq!(a.tab, 0, "a click on the first name is :tab 1");
+        assert_eq!(a.doc.elements.len(), 2, "and its diagram is the one on screen");
+        // The names moved nowhere, so the same places still answer; the last cell of a
+        // name is the name, and the cell after it is the next one's.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at[1].right() - 1, at[1].y);
+        assert_eq!(a.tab, 1);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at[1].right(), at[1].y);
+        assert_eq!(a.tab, 2);
+        // A click on the tab you are on changes nothing, and nor does one under a dialog.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at[2].x + 1, at[2].y);
+        assert_eq!(a.tab, 2);
+        press(&mut a, "a");
+        assert!(a.palette.is_some());
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at[0].x + 1, at[0].y);
+        assert_eq!(a.tab, 2, "the palette has the mouse while it is up");
+    }
+
+    #[test]
+    fn a_right_click_on_a_tab_offers_rename_and_close_and_close_asks_to_save_what_is_unsaved() {
+        let mut a = app();
+        let wb = bench("tabmenu");
+        let file = wb.root.join("work.json");
+        two(&mut a);
+        a.run_excmd(format!("w {}", file.display()));
+        a.run_excmd("tabnew freeform second".into());
+        a.run_excmd("w".into());
+        assert!(!a.dirty());
+        drawn(&mut a);
+        let at = a.tabs_at.borrow().clone();
+        // On the first tab's name: turned to, and the menu of what can be done to a tab.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), at[0].x + 1, at[0].y);
+        assert_eq!(a.tab, 0);
+        let labels: Vec<String> = a.ctx.as_ref().expect("the menu").entries.iter().map(|e| e.label.clone()).collect();
+        assert_eq!(labels, ["Rename…", "Close"]);
+        // Rename: the command line, open on the command that does it.
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.cmdline.as_ref().map(|c| c.buf.as_str()), Some("tabrename "));
+        press(&mut a, "first");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.tab_name(), "first");
+        // Close, with nothing unsaved but the name just given: it asks, and s saves first.
+        assert!(a.dirty());
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), at[0].x + 1, at[0].y);
+        press(&mut a, "j");
+        key(&mut a, KeyCode::Enter);
+        assert!(matches!(a.confirm, Some(Confirm::CloseTab)), "unsaved changes: asked first");
+        press(&mut a, "s");
+        assert_eq!(a.tabs.len(), 1, "closed");
+        let on_disk = std::fs::read_to_string(&file).unwrap();
+        assert!(on_disk.contains("first"), "after the save, which has the tab as it was closed");
+        // n keeps it; with nothing unsaved there is nothing to ask.
+        a.run_excmd("tabnew freeform third".into());
+        two(&mut a);
+        press(&mut a, "gc");
+        assert!(matches!(a.confirm, Some(Confirm::CloseTab)));
+        press(&mut a, "n");
+        assert_eq!(a.tabs.len(), 2);
+        a.run_excmd("w".into());
+        press(&mut a, "gc");
+        assert!(a.confirm.is_none());
+        assert_eq!(a.tabs.len(), 1);
+        // ^w is the same key by another name: it closes a saved tab, asks about an unsaved
+        // one, and is refused on the last tab with the reason gc gives.
+        a.run_excmd("tabnew freeform fourth".into());
+        a.run_excmd("w".into());
+        a.on_key(Stroke::ctrl('w').event());
+        assert_eq!(a.tabs.len(), 1, "closed");
+        a.run_excmd("tabnew freeform fifth".into());
+        two(&mut a);
+        a.on_key(Stroke::ctrl('w').event());
+        assert!(matches!(a.confirm, Some(Confirm::CloseTab)), "unsaved changes: asked first");
+        press(&mut a, "y");
+        assert_eq!(a.tabs.len(), 1);
+        a.on_key(Stroke::ctrl('w').event());
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("the only tab")), "{:?}", a.status);
+    }
+
+    #[test]
+    fn the_manual_is_read_with_the_mouse_and_nothing_reaches_the_diagram_under_it() {
+        let mut a = app();
+        let (x, _) = two(&mut a);
+        let before = a.doc.clone();
+        a.run_excmd("help".into());
+        drawn(&mut a);
+        let at = |a: &App, want: manual::Hit| a.manual.as_ref().unwrap().drawn.borrow().iter().find(|(_, h)| *h == want).map(|(r, _)| *r);
+        // A click and a drag where a shape lies under the page: the page's, and nothing's.
+        let (sx, sy) = (a.doc.element(x).unwrap().x as u16 + 3, a.doc.element(x).unwrap().y as u16 + 3);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), sx, sy);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), sx + 9, sy + 4);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), sx + 9, sy + 4);
+        mouse(&mut a, MouseEventKind::ScrollDown, sx, sy);
+        assert!(a.manual.is_some() && a.doc == before, "still reading, and the diagram as it was");
+        // A link, by a click; then back and close, on the strip.
+        mouse(&mut a, MouseEventKind::ScrollUp, sx, sy);
+        drawn(&mut a);
+        let link = at(&a, manual::Hit::Link(0)).expect("a link on the contents page");
+        click(&mut a, link.x, link.y);
+        assert_eq!(a.manual.as_ref().unwrap().page_name(), "intro");
+        drawn(&mut a);
+        let back = at(&a, manual::Hit::Back).expect("back, once a link has been followed");
+        click(&mut a, back.x, back.y);
+        assert_eq!(a.manual.as_ref().unwrap().page_name(), "help.txt");
+        let close = at(&a, manual::Hit::Close).unwrap();
+        click(&mut a, close.x, close.y);
+        assert!(a.manual.is_none() && a.doc == before);
+    }
+
+    #[test]
+    fn delete_and_backspace_remove_what_d_and_x_remove() {
+        for code in [KeyCode::Delete, KeyCode::Backspace] {
+            // One shape: asked first, as d asks, and it has not been shoved left meanwhile.
+            let mut a = app();
+            let (x, y) = two(&mut a);
+            let r = a.doc.connect(RelationKind::Link, x, y).unwrap();
+            let before = a.doc.element(x).unwrap().x;
+            key(&mut a, code);
+            assert_eq!(a.confirm, Some(Confirm::DeleteElement(x)), "{code:?}");
+            assert_eq!(a.doc.element(x).unwrap().x, before, "{code:?} is not a move");
+            press(&mut a, "y");
+            assert!(a.doc.element(x).is_none() && a.doc.relation(r).is_none(), "{code:?}");
+            press(&mut a, "u");
+            // A line: gone, as x takes it, and the shapes stay.
+            a.set_cursor(x);
+            key(&mut a, KeyCode::Tab);
+            assert!(a.focused_relation().is_some());
+            key(&mut a, code);
+            assert!(a.doc.relations.is_empty() && a.doc.elements.len() == 2, "{code:?}");
+            // A picked set: the key, and the key again for the yes — dd.
+            key(&mut a, KeyCode::Esc);
+            a.set_cursor(x);
+            press(&mut a, "vl ");
+            assert_eq!(a.selection.len(), 2);
+            key(&mut a, code);
+            assert_eq!(a.confirm, Some(Confirm::DeletePicked), "{code:?}");
+            key(&mut a, code);
+            assert!(a.doc.elements.is_empty(), "{code:?}");
+            // On nothing, it says what d says.
+            key(&mut a, code);
+            let said = a.last_resolved.clone();
+            press(&mut a, "d");
+            assert_eq!(said, a.last_resolved, "{code:?}");
+        }
+    }
+
+    #[test]
+    fn the_app_s_menu_opens_with_the_workbench_up_and_hangs_from_its_name_over_wrapped_tabs() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "appmenuover");
+        for i in 0..14 {
+            let name = format!("a-diagram-with-a-long-name-{i}");
+            crate::workbench::new_diagram(&wb.root, &name, View::default()).unwrap();
+            a.rescan_workbench();
+            a.workbench_open_diagram(wb.root.join(format!("{name}.json")));
+        }
+        drawn(&mut a);
+        assert!(a.tabs_at.borrow().iter().any(|t| t.y > 0), "the tabs have wrapped to a second row");
+        let at = a.brand_at.get();
+        for pinned in [false, true] {
+            if a.workbench.is_none() {
+                press(&mut a, "W");
+            }
+            a.workbench.as_mut().expect("the workbench is up").pinned = pinned;
+            drawn(&mut a);
+            click(&mut a, at.x + 1, at.y);
+            assert!(a.workbench.is_some(), "the panel is not hidden by it");
+            let menu = a.ctx.as_ref().expect("the app's menu, panel or no panel");
+            assert!(menu.across && menu.entries[0].label == "shapes");
+            drawn(&mut a);
+            let (bar, own) = (a.ctx.as_ref().unwrap().drawn.get(), a.ctx.as_ref().unwrap().sub.as_ref().expect("its own menu, open").drawn.get());
+            assert_eq!((bar.x, bar.y), (at.x, at.y), "the bar starts on the name, over the tabs beside it (pinned: {pinned})");
+            assert_eq!((own.x, own.y), (at.x, at.bottom()), "and its menu is under the name: over the tabs' second row and over the panel (pinned: {pinned})");
+            key(&mut a, KeyCode::Esc);
+        }
+    }
+
+    #[test]
+    fn a_run_with_no_workbenches_set_asks_for_both_and_then_opens_to_home() {
+        // The config folder and a place for the two, kept apart from any other test's.
+        let wb = bench("boot");
+        let (home, personal) = (wb.root.join("team"), wb.root.join("mine"));
+        let mut a = App::new();
+        a.remember_workbench_pair([None, None], [None, None]);
+        a.boot();
+        // Not the title screen and not the start dialog: the two workbenches, required.
+        assert!(!a.loading && a.start.is_none() && a.workbench.is_none());
+        let p = a.prefs.as_ref().expect("the dialog that asks for them");
+        assert!(p.required && p.sel == 0 && p.error.as_deref().is_some_and(|e| e.contains("select a home workbench")), "{:?}", p.error);
+        assert!(drawn(&mut a).contains("please select your workbenches"));
+        // It cannot be walked away from: a click beside it, a key that is not a path's.
+        click(&mut a, 0, 29);
+        assert!(a.prefs.is_some());
+        key(&mut a, KeyCode::Esc);
+        assert!(a.prefs.as_ref().is_some_and(|p| p.leaving) && !a.should_quit, "one esc warns");
+        // Typing is the paths': the suggestion is cleared a character at a time, as text is.
+        let retype = |a: &mut App, text: &str| {
+            let n = a.prefs.as_ref().unwrap().paths[a.prefs.as_ref().unwrap().sel].chars().count();
+            for _ in 0..n {
+                key(a, KeyCode::Backspace);
+            }
+            press(a, text);
+        };
+        retype(&mut a, &home.display().to_string());
+        assert!(a.prefs.as_ref().is_some_and(|p| !p.leaving), "typing takes the warning back");
+        // The same folder twice is refused, and one inside the other.
+        key(&mut a, KeyCode::Tab);
+        retype(&mut a, &home.display().to_string());
+        key(&mut a, KeyCode::Enter);
+        assert!(a.prefs.as_ref().unwrap().error.as_deref().is_some_and(|e| e.contains("two different folders")));
+        retype(&mut a, &home.join("inner").display().to_string());
+        key(&mut a, KeyCode::Enter);
+        assert!(a.prefs.as_ref().unwrap().error.as_deref().is_some_and(|e| e.contains("inside the other")));
+        assert!(crate::config::load().home_workbench.is_none(), "nothing kept until both are good");
+        // Two folders, neither there yet: made, kept, and the app opens to home.
+        retype(&mut a, &personal.display().to_string());
+        key(&mut a, KeyCode::Enter);
+        assert!(a.prefs.is_none(), "{:?}", a.status);
+        let (home, personal) = (home.canonicalize().unwrap(), personal.canonicalize().unwrap());
+        let c = crate::config::load();
+        assert_eq!((c.home_workbench.map(PathBuf::from), c.personal_workbench.map(PathBuf::from)), (Some(home.clone()), Some(personal.clone())));
+        assert_eq!(a.workbench_root.as_deref(), Some(home.as_path()));
+        assert!(drawn(&mut a).contains(" workbench — home: "), "the panel says which of the two it is");
+
+        // The next run: straight to home, nothing asked.
+        let mut next = App::new();
+        let c = crate::config::load();
+        next.remember_workbench_pair([c.home_workbench, c.personal_workbench], [None, None]);
+        next.boot();
+        assert!(next.prefs.is_none() && next.start.is_none() && !next.loading);
+        assert_eq!(next.workbench_root.as_deref(), Some(home.as_path()));
+
+        // One of the two gone — the folder, here — and the run asks again, saying which.
+        std::fs::remove_dir_all(&personal).unwrap();
+        let mut lost = App::new();
+        let c = crate::config::load();
+        lost.remember_workbench_pair([c.home_workbench.clone(), c.personal_workbench.clone()], [None, None]);
+        lost.boot();
+        let p = lost.prefs.as_ref().expect("asked again");
+        assert!(p.required && p.error.as_deref().is_some_and(|e| e.contains("personal workbench folder not found")), "{:?}", p.error);
+        assert!(lost.workbench.is_none() && !personal.exists(), "and it is not made behind the reader's back");
+        // Two escapes on the required dialog quit.
+        key(&mut lost, KeyCode::Esc);
+        key(&mut lost, KeyCode::Esc);
+        assert!(lost.should_quit);
+
+        // The environment's come first, and an empty one is as good as unset.
+        let other = wb.root.join("env-home");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&personal).unwrap();
+        let mut env = App::new();
+        env.remember_workbench_pair([c.home_workbench, c.personal_workbench], [Some(other.display().to_string()), Some("  ".into())]);
+        env.boot();
+        assert_eq!(env.workbench_root, Some(other.canonicalize().unwrap()));
+        env.run_excmd("preferences".into());
+        assert!(drawn(&mut env).contains("HOME_WORKBENCH is set and is used instead"));
+        // From preferences the dialog is not required: esc leaves things as they were.
+        key(&mut env, KeyCode::Esc);
+        assert!(env.prefs.is_none() && !env.should_quit);
+    }
+
+    #[test]
+    fn the_personal_workbench_is_switched_to_and_a_diagram_promoted_from_it_into_home() {
+        let wb = bench("promote");
+        let (home, personal) = (wb.root.join("team"), wb.root.join("mine"));
+        let mut a = app();
+        a.set_workbenches(&home.display().to_string(), &personal.display().to_string()).unwrap();
+        let (home, personal) = (home.canonicalize().unwrap(), personal.canonicalize().unwrap());
+        // Both are on the Workbench menu, and each is a command.
+        let menu: Vec<String> = App::app_menu(excmd::Menu::Workbench).iter().map(|e| format!("{} [{}]", e.label, e.keys())).collect();
+        assert!(menu.contains(&"Home [:home]".to_string()) && menu.contains(&"Personal [:personal]".to_string()), "{menu:?}");
+        // W with no workbench yet this run is home; :personal switches, :home comes back.
+        press(&mut a, "W");
+        assert_eq!(a.workbench_root.as_deref(), Some(home.as_path()));
+        a.run_excmd("personal".into());
+        assert_eq!(a.workbench_root.as_deref(), Some(personal.as_path()));
+        assert!(drawn(&mut a).contains(" workbench — personal: "));
+        // Something worked on in private, in a folder of its own, and open as a tab.
+        std::fs::create_dir_all(personal.join("drafts")).unwrap();
+        crate::workbench::new_diagram(&personal.join("drafts"), "billing", View::default()).unwrap();
+        crate::workbench::new_diagram(&personal, "scratch", View::default()).unwrap();
+        a.rescan_workbench();
+        a.workbench_open_diagram(personal.join("drafts").join("billing.json"));
+        if a.workbench.is_none() {
+            press(&mut a, "W");
+        }
+        // U on its row promotes it: to the same place under home, and gone from here.
+        walk_to(&mut a, "drafts");
+        if a.workbench.as_ref().unwrap().selected(a.registry.as_ref()).is_some_and(|r| matches!(r.kind, workbench::RowKind::Folder { expanded: false })) {
+            key(&mut a, KeyCode::Enter);
+        }
+        walk_to(&mut a, "billing.json");
+        press(&mut a, "U");
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.contains("promoted to home")), "{:?}", a.status);
+        assert!(home.join("drafts").join("billing.json").is_file() && !personal.join("drafts").join("billing.json").exists());
+        assert!(a.tabs.iter().any(|t| t.source.as_deref() == Some(home.join("drafts").join("billing.json").as_path())), "the tab open on it follows it");
+        // Home already having one of that name is never written over.
+        crate::workbench::new_diagram(&home, "scratch", View::default()).unwrap();
+        walk_to(&mut a, "scratch.json");
+        press(&mut a, "U");
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("already has one of that name")), "{:?}", a.status);
+        assert!(personal.join("scratch.json").is_file());
+        // It is on the row's menu here, and not in home, where there is nowhere to promote to.
+        let labels = |a: &App| a.ctx.as_ref().expect("the menu").entries.iter().map(|e| e.label.clone()).collect::<Vec<_>>();
+        a.open_bench_ctx((0, 0));
+        assert!(labels(&a).contains(&"Promote to home".to_string()), "{:?}", labels(&a));
+        a.ctx = None;
+        a.run_excmd("home".into());
+        walk_to(&mut a, "scratch.json");
+        a.open_bench_ctx((0, 0));
+        assert!(!labels(&a).contains(&"Promote to home".to_string()));
+        a.ctx = None;
+        press(&mut a, "U");
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("promote from the personal workbench")), "{:?}", a.status);
+        assert!(home.join("scratch.json").is_file());
+    }
+
+    #[test]
+    fn the_app_is_faded_under_its_own_menu_and_not_under_a_shape_s() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = app();
+        // The second of the two: the first lies under where the app's own menu drops.
+        let (_, x) = two(&mut a);
+        let look = |a: &mut App| {
+            let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            term.backend().buffer().clone()
+        };
+        let plain = look(&mut a);
+        let brand = a.brand_at.get();
+        // A cell of the shape's outline, and one of empty canvas far from any menu.
+        let e = a.doc.element(x).unwrap().clone();
+        let shape = cell(&a, (e.x, e.y + 1.0));
+        let empty = (120, 20);
+        click(&mut a, brand.x + 1, brand.y);
+        let under = look(&mut a);
+        assert_ne!(under[shape].fg, plain[shape].fg, "the diagram's ink is faded");
+        assert_eq!(under[empty].bg, plain[empty].bg, "toward the ground, which stays the ground");
+        assert_eq!(under[shape].symbol(), plain[shape].symbol(), "and nothing is taken away");
+        // The bar is in front, at full strength, the width of the screen: the open word
+        // dark with the bar's colour for ink, every other cell the bar's colour.
+        let bar = a.ctx.as_ref().unwrap().drawn.get();
+        assert_eq!((under[(bar.x + 1, bar.y)].bg, under[(bar.x + 1, bar.y)].fg), (theme::t().inverse, theme::t().aqua));
+        assert!((9..140).all(|x| under[(x, bar.y)].bg == theme::t().aqua && under[(x, bar.y)].fg == theme::t().inverse), "the other words are not faded with what is behind");
+        assert_eq!(plain[(139, 0)].bg, theme::t().aqua, "and closed, it is the same strip");
+        let own = a.ctx.as_ref().unwrap().sub.as_ref().unwrap().drawn.get();
+        assert_eq!(under[(own.x + 2, own.y + 1)].fg, theme::t().ink);
+        // Closed, everything is as it was; and a shape's own menu fades nothing.
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(look(&mut a)[shape].fg, plain[shape].fg);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), shape.0 + 2, shape.1);
+        assert!(a.ctx.as_ref().is_some_and(|m| !m.across));
+        assert_eq!(look(&mut a)[empty], plain[empty]);
+    }
+
+    #[test]
+    fn a_click_on_the_app_s_name_offers_another_workbench_saving_everything_and_quitting() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "appmenu");
+        for name in ["one", "two"] {
+            crate::workbench::new_diagram(&wb.root, name, View::default()).unwrap();
+        }
+        a.rescan_workbench();
+        a.workbench_open_diagram(wb.root.join("one.json"));
+        two(&mut a);
+        a.workbench_open_diagram(wb.root.join("two.json"));
+        two(&mut a);
+        drawn(&mut a);
+        let at = a.brand_at.get();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 2, at.y);
+        let bar = a.ctx.as_ref().expect("the app's menu");
+        let labels: Vec<String> = bar.sub.as_ref().expect("its own menu, open under its name").entries.iter().map(|e| format!("{} [{}]", e.label, e.keys())).collect();
+        assert_eq!(labels, ["Open workbench… [:wb]", "Save all [:wa]", "Save all and quit [:wqa]", "Quit [:q]"]);
+        let words: Vec<&str> = bar.entries.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(words, ["shapes", "File", "Tabs", "View", "Shapes", "Diagram", "Workbench", "Help"], "and along the bar to the right of it, the menus the commands are filed in");
+        // A dropdown: under the name and in line with it, wherever on the name the click was.
+        drawn(&mut a);
+        let own = |a: &App| a.ctx.as_ref().unwrap().sub.as_ref().unwrap().drawn.get();
+        let menu = own(&a);
+        assert_eq!((menu.x, menu.y), (at.x, at.bottom()));
+        key(&mut a, KeyCode::Esc);
+        assert!(a.ctx.is_none(), "esc closes the bar and what hangs from it");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.right() - 1, at.y);
+        drawn(&mut a);
+        assert_eq!(own(&a), menu, "the same place from the other end of the name");
+        // Another workbench: the command line, open on the command, for the folder.
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.cmdline.as_ref().map(|c| c.buf.as_str()), Some("workbench "));
+        key(&mut a, KeyCode::Esc);
+        // Save all: both files, not only the one on screen.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 2, at.y);
+        press(&mut a, "j");
+        key(&mut a, KeyCode::Enter);
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m == "saved 2 files"), "{:?}", a.status);
+        for name in ["one.json", "two.json"] {
+            let ws = persistence::load(&wb.root.join(name)).unwrap();
+            assert_eq!(ws.tabs[0].current().elements.len(), 2, "{name} has what was drawn in its tab");
+        }
+        assert!(!a.dirty() && !a.should_quit);
+        // Quit asks when there is unsaved work, as :q does; save all and quit does not need to.
+        two(&mut a);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 2, at.y);
+        press(&mut a, "jjj");
+        key(&mut a, KeyCode::Enter);
+        assert!(matches!(a.confirm, Some(Confirm::Discard(Pending::Quit))) && !a.should_quit);
+        press(&mut a, "n");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 2, at.y);
+        press(&mut a, "jj");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.should_quit);
+        assert_eq!(persistence::load(&wb.root.join("two.json")).unwrap().tabs[0].current().elements.len(), 4);
+    }
+
+    #[test]
+    fn the_app_s_menu_has_a_menu_for_each_sort_of_command_read_off_the_command_table() {
+        let mut a = app();
+        two(&mut a);
+        drawn(&mut a);
+        let at = a.brand_at.get();
+        let said = |m: &ctxmenu::State| m.entries.iter().map(|e| format!("{} [{}]", e.label, e.keys())).collect::<Vec<_>>();
+        // The menu, and the menu `name` opened beside its entry: what that one lists.
+        let open = |a: &mut App, name: &str| {
+            a.ctx = None;
+            mouse(a, MouseEventKind::Down(MouseButton::Left), at.x + 2, at.y);
+            let i = a.ctx.as_ref().unwrap().entries.iter().position(|e| e.label == name).unwrap_or_else(|| panic!("no menu {name}"));
+            a.run_ctx(i);
+            let menu = a.ctx.as_ref().expect("the menu stays, with one open within it");
+            assert_eq!((menu.across, menu.sel), (true, i));
+            said(menu.sub.as_ref().expect("opened under its word"))
+        };
+        // A menu lists its commands by a word or a few, each beside the command it is.
+        let tabs = open(&mut a, "Tabs");
+        assert_eq!(tabs, ["New [▸]", "Rename… [:tabrename]", "Close [:tabclose]", "Go to… [:tab]", "List [:tabs]"]);
+        // It hangs under the word it was opened from, in line with it, and is only as wide
+        // as its own words; the bar is a row, on the header's.
+        drawn(&mut a);
+        let (menu, sub) = (a.ctx.as_ref().unwrap().drawn.get(), a.ctx.as_ref().unwrap().sub.as_ref().unwrap().drawn.get());
+        // Where a word of the bar starts: each is its letters and a space either side.
+        let word = |a: &App, name: &str| -> u16 {
+            let bar = a.ctx.as_ref().unwrap();
+            bar.drawn.get().x + bar.entries.iter().take_while(|e| e.label != name).map(|e| e.label.chars().count() as u16 + 2).sum::<u16>()
+        };
+        assert_eq!((menu.y, menu.height), (at.y, 1));
+        assert_eq!((sub.x, sub.y), (word(&a, "Tabs"), menu.bottom()));
+        let widest = |m: &ctxmenu::State| m.entries.iter().map(|e| e.label.chars().count() + e.keys().chars().count()).max().unwrap() as u16;
+        assert_eq!(sub.width, widest(a.ctx.as_ref().unwrap().sub.as_ref().unwrap()) + 6, "as wide as its longest entry needs, and no wider");
+        assert_eq!(menu.width, 140, "the bar is the width of the screen");
+        assert!(word(&a, "Help") + 6 <= 60, "and its words fit a small terminal");
+        // A command that takes a word from a short list is a menu of the words: → opens it.
+        key(&mut a, KeyCode::Right);
+        let words = said(a.ctx.as_ref().unwrap().sub.as_ref().unwrap().sub.as_ref().expect("a menu within the menu within the menu"));
+        assert_eq!(words, ["architecture [:tabnew architecture]", "frame [:tabnew frame]", "freeform [:tabnew freeform]"]);
+        // The keys are the innermost one's: j walks it, ← closes it and then the one before.
+        press(&mut a, "j");
+        assert_eq!(a.ctx.as_ref().unwrap().sub.as_ref().unwrap().sub.as_ref().unwrap().sel, 1);
+        key(&mut a, KeyCode::Left);
+        assert!(a.ctx.as_ref().is_some_and(|m| m.sub.as_ref().is_some_and(|s| s.sub.is_none())), "one menu at a time");
+        // From the menu under a word, ← and → are along the bar: the next menu, open.
+        let open_under = |a: &App| a.ctx.as_ref().map(|m| (m.entries[m.sel].label.clone(), m.depth()));
+        key(&mut a, KeyCode::Left);
+        assert_eq!(open_under(&a), Some(("File".into(), 1)), "the menu before it on the bar");
+        key(&mut a, KeyCode::Right);
+        assert_eq!(open_under(&a), Some(("Tabs".into(), 1)));
+        // → on an entry that is not a menu is along the bar too; on one that is, it opens.
+        press(&mut a, "j");
+        key(&mut a, KeyCode::Right);
+        assert_eq!(open_under(&a), Some(("View".into(), 1)));
+        // The pointer over another word of the bar opens that menu in place of this one.
+        let x = word(&a, "Diagram");
+        mouse(&mut a, MouseEventKind::Moved, x + 1, menu.y);
+        assert_eq!(open_under(&a), Some(("Diagram".into(), 1)), "hovering a word opens its menu");
+        drawn(&mut a);
+        assert_eq!(a.ctx.as_ref().unwrap().sub.as_ref().unwrap().drawn.get().x, x, "under its own word");
+        // A click on the word whose menu is open closes it, and the bar is still there to
+        // click: on another word, that menu. Esc closes everything too.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), x + 1, menu.y);
+        assert!(a.ctx.is_none(), "closed by a click on its own word");
+        assert!(drawn(&mut a).starts_with(" shapes  File  Tabs  View  Shapes  Diagram  Workbench  Help "), "the bar is the header's first row, menu or no menu");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), x + 1, menu.y);
+        assert_eq!(open_under(&a), Some(("Diagram".into(), 1)), "a click on a word of the bar opens its menu");
+        key(&mut a, KeyCode::Esc);
+        assert!(a.ctx.is_none());
+        // A word of a command's is run by a click on it, and every menu goes.
+        open(&mut a, "Tabs");
+        key(&mut a, KeyCode::Right);
+        drawn(&mut a);
+        let words = a.ctx.as_ref().unwrap().sub.as_ref().unwrap().sub.as_ref().unwrap().drawn.get();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), words.x + 3, words.y);
+        assert!(a.ctx.is_none(), "all three menus go");
+        assert_eq!(a.tabs.len(), 2);
+        // One that wants something typed after it is put on the line to be finished.
+        let tabs = open(&mut a, "Tabs");
+        press(&mut a, &"j".repeat(tabs.iter().position(|l| l.starts_with("Rename")).unwrap()));
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.cmdline.as_ref().map(|c| c.buf.as_str()), Some("tabrename "));
+        key(&mut a, KeyCode::Esc);
+        // The layers are a menu too, top of the stack first.
+        open(&mut a, "View");
+        let layer = a.ctx.as_ref().unwrap().sub.as_ref().unwrap().entries.iter().position(|e| e.label == "Layer").unwrap();
+        press(&mut a, &"j".repeat(layer));
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(said(a.ctx.as_ref().unwrap().sub.as_ref().unwrap().sub.as_ref().unwrap())[0], "business [:view business]");
+        // Every command of the command line is in exactly one menu, by a name of at most
+        // four words — and most by one.
+        let mut listed = 0;
+        for menu in excmd::Menu::ALL {
+            assert!(!open(&mut a, menu.name()).is_empty(), "{} has something in it", menu.name());
+            listed += excmd::COMMANDS.iter().filter(|c| c.op.menu().0 == menu).count();
+        }
+        assert_eq!(listed, excmd::COMMANDS.len());
+        let words: Vec<usize> = excmd::COMMANDS.iter().map(|c| c.op.label().split_whitespace().count()).collect();
+        assert!(words.iter().all(|n| (1..=4).contains(n)), "{words:?}");
+        assert!(words.iter().filter(|n| **n == 1).count() * 2 > words.len(), "most are one word: {words:?}");
+    }
+
+    #[test]
+    fn a_click_on_the_plus_after_the_tabs_asks_for_a_name_and_makes_a_diagram_in_the_workbench_s_folder() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "plus");
+        two(&mut a);
+        drawn(&mut a);
+        let at = a.new_at.get().expect("the header drew a +");
+        assert_eq!(at.x, a.tabs_at.borrow().last().unwrap().right(), "straight after the last tab");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 1, at.y);
+        assert_eq!(a.cmdline.as_ref().map(|c| c.buf.as_str()), Some("newdiagram "), "the line is open for the name, and esc is still a way out");
+        press(&mut a, "Orders");
+        key(&mut a, KeyCode::Enter);
+        let file = wb.root.canonicalize().unwrap().join("Orders.json");
+        assert!(file.is_file(), "the file is made in the workbench's folder");
+        assert_eq!(a.tabs.len(), 2, "beside what was open, which is still there");
+        assert_eq!((a.tabs[a.tab].name.as_str(), a.tabs[a.tab].source.as_deref()), ("Orders", Some(file.as_path())));
+        assert!(a.doc.elements.is_empty());
+        a.switch_tab(0);
+        assert_eq!(a.doc.elements.len(), 2, "what was drawn before was not replaced");
+        // The same name again is someone's diagram, and is not written over.
+        a.run_excmd("newdiagram Orders".into());
+        assert_eq!(a.tabs.len(), 2);
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("already there")), "{:?}", a.status);
+        a.run_excmd("newdiagram".into());
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("usage")), "{:?}", a.status);
+    }
+
+    #[test]
+    fn a_click_on_the_header_s_workbench_button_raises_the_panel_and_another_hides_it() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "button");
+        assert!(a.workbench.is_none());
+        let out = drawn(&mut a);
+        assert!(out.contains("≡ workbench"), "{}", out.chars().take(140).collect::<String>());
+        let at = a.bench_at.get().expect("the header drew the button");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 1, at.y);
+        assert_eq!(a.workbench.as_ref().and_then(|st| st.root.clone()), Some(wb.root.canonicalize().unwrap()), "a click is W");
+        drawn(&mut a);
+        let at = a.bench_at.get().unwrap();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 1, at.y);
+        assert!(a.workbench.is_none(), "and W again");
+        // While a name is being typed in the panel, W is a letter and the click is nothing.
+        press(&mut a, "Wn");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 1, at.y);
+        assert!(a.workbench.as_ref().is_some_and(|st| st.editing.is_some()));
+    }
+
+    #[test]
+    fn tabs_that_do_not_fit_wrap_onto_a_row_of_their_own_and_never_run_under_the_right_hand_end() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = app();
+        let (x, _) = two(&mut a);
+        for name in ["customer onboarding", "billing and invoicing", "order fulfilment", "identity and access", "reporting"] {
+            a.run_excmd(format!("tabnew architecture {name}"));
+        }
+        a.switch_tab(0);
+        a.set_cursor(x);
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let row = |y: u16| (0..100).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>();
+        let tabs = a.tabs_at.borrow().clone();
+        assert_eq!(tabs.len(), 6);
+        assert!(tabs.iter().any(|t| t.y == 1) && tabs.iter().any(|t| t.y == 2), "they begin under the menu bar, and some went onto a row of their own: {tabs:?}");
+        // The menu bar has the whole of the first row, to the right-hand edge.
+        assert!(row(0).starts_with(" shapes  File  Tabs ") && row(0).trim_end().ends_with("Help"), "{:?}", row(0));
+        assert!((0..100).all(|x| buf[(x, 0)].bg == theme::t().aqua), "a strip the width of the screen");
+        // The layer of what the cursor is on is whole, at the end of the row under it, and
+        // no tab on that row reaches it.
+        let layer = row(1).rfind("application").expect("the layer, at the right of the tabs' first row") as u16;
+        assert!(tabs.iter().all(|t| t.y >= 1), "{tabs:?}");
+        assert!(tabs.iter().filter(|t| t.y == 1).all(|t| t.right() < layer), "{tabs:?} / {layer}");
+        // Every name is written whole, and is where a click finds it.
+        for (i, t) in a.tabs.iter().enumerate() {
+            let at = tabs[i];
+            let shown: String = (at.x..at.right()).map(|x| buf[(x, at.y)].symbol().to_string()).collect();
+            assert_eq!(shown, format!(" {} {} ", i + 1, t.name));
+        }
+        let plus = a.new_at.get().unwrap();
+        assert_eq!(buf[(plus.x + 1, plus.y)].symbol(), "+", "the + follows the last of them, wherever that is");
+        // The diagram starts under the header, however many rows that is — and a click on
+        // a name on the second row turns to that tab.
+        let rows = tabs.iter().map(|t| t.y).max().unwrap() + 1;
+        assert_eq!(a.view_origin.1, rows);
+        let second = tabs.iter().position(|t| t.y == 2).unwrap();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), tabs[second].x + 2, 2);
+        assert_eq!(a.tab, second);
+        // With room for them all they are on one row, under the bar.
+        let mut wide = Terminal::new(TestBackend::new(220, 30)).unwrap();
+        wide.draw(|f| a.draw(f)).unwrap();
+        assert!(a.tabs_at.borrow().iter().all(|t| t.y == 1) && a.view_origin.1 == 2);
+    }
+
+    #[test]
+    fn a_long_label_on_a_line_is_cut_short_on_screen_and_shown_whole_when_pointed_at_or_stood_on() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        a.doc.element_mut(y).unwrap().x = 70.0;
+        let r = a.doc.connect(RelationKind::Request, x, y).unwrap();
+        let long = "Associates a Check Refund Event with the BRM Reason Code configuration via the event's reason_code_key foreign key";
+        a.doc.relation_mut(r).unwrap().label = Some(long.into());
+        a.cursor = None;
+        let screen = |a: &mut App| {
+            let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..30).map(|y| (0..120).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>()
+        };
+        // Written short: thirty-two cells, the last of them the mark that there is more.
+        let rows = screen(&mut a);
+        let shown = "Associates a Check Refund Event…";
+        assert_eq!(shown.chars().count(), canvas::LINE_LABEL);
+        let row = rows.iter().position(|l| l.contains(shown)).expect("the label, cut short");
+        assert!(!rows.iter().any(|l| l.contains("Reason Code configuration")), "and no more of it than that: {rows:#?}");
+        // The pointer resting on it: the whole of it, wrapped, in a panel under the words.
+        // Its column, in cells: what is drawn before it on the row is not one byte a cell.
+        let col = rows[row].find(shown).map(|bytes| rows[row][..bytes].chars().count()).unwrap() as u16;
+        mouse(&mut a, MouseEventKind::Moved, col + 3, row as u16);
+        let rows = screen(&mut a);
+        for (i, line) in ["Associates a Check Refund Event with the BRM", "Reason Code configuration via the event's", "reason_code_key foreign key"].into_iter().enumerate() {
+            assert!(rows[row + 1 + i].contains(line), "every word, a line under the next, under the label: {:?}", rows[row + 1 + i]);
+        }
+        // A row above the words, or below them, is not on them: nothing comes up.
+        for off in [row as u16 - 1, row as u16 + 1] {
+            mouse(&mut a, MouseEventKind::Moved, col + 3, off);
+            assert!(!screen(&mut a).iter().any(|l| l.contains("Reason Code configuration")), "the look came up from row {off}, and the words are on {row}");
+        }
+        // Nor is the cell before their first, or after their last.
+        mouse(&mut a, MouseEventKind::Moved, col - 1, row as u16);
+        assert!(!screen(&mut a).iter().any(|l| l.contains("Reason Code configuration")));
+        mouse(&mut a, MouseEventKind::Moved, col + canvas::LINE_LABEL as u16, row as u16);
+        assert!(!screen(&mut a).iter().any(|l| l.contains("Reason Code configuration")));
+        mouse(&mut a, MouseEventKind::Moved, col + canvas::LINE_LABEL as u16 - 1, row as u16);
+        assert!(screen(&mut a).iter().any(|l| l.contains("Reason Code configuration")), "the last cell of them, the mark that there is more, is");
+        // Off it, the panel is gone; standing on the line by key brings it back.
+        mouse(&mut a, MouseEventKind::Moved, 5, 25);
+        assert!(!screen(&mut a).iter().any(|l| l.contains("Reason Code configuration")));
+        a.set_cursor(x);
+        key(&mut a, KeyCode::Tab);
+        assert!(screen(&mut a).iter().any(|l| l.contains("Reason Code configuration")), "the cursor on the line shows it too");
+        // A click on the short label still takes hold of the label, where it is written.
+        key(&mut a, KeyCode::Esc);
+        a.last_click = None;
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), col + 3, row as u16);
+        assert!(matches!(a.drag, Some(Drag::Label { .. })), "{:?}", a.drag);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), col + 3, row as u16);
+        // What is saved and exported has every word.
+        assert_eq!(a.doc.relation(r).unwrap().label.as_deref(), Some(long));
+        let picture = crate::clean::picture(&a.doc, &crate::export::Options::preview());
+        assert!(picture.items.iter().any(|i| matches!(i, crate::export::Item::Text { text, .. } if text == long)));
+    }
+
+    #[test]
+    fn an_experimental_type_keeps_its_outline_and_says_so_under_it_and_a_row_wears_a_mark() {
+        use crate::model::{Property, Status};
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = App::new();
+        a.loading = false;
+        a.run_excmd("view ontology".into());
+        a.run_excmd("add object-type".into());
+        key(&mut a, KeyCode::Esc);
+        let id = a.cursor.unwrap();
+        let screen = |a: &mut App| {
+            let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..30).map(|y| (0..120).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>()
+        };
+        let active = screen(&mut a);
+        assert!(!active.iter().any(|l| l.contains("experimental")));
+        let e = a.doc.element_mut(id).unwrap();
+        e.status = Status::Experimental;
+        let mut settled = Property::new("id");
+        settled.status = Status::Active;
+        let mut trying = Property::new("score");
+        trying.status = Status::Experimental;
+        e.properties = vec![settled, trying];
+        assert_eq!(a.doc.element(id).unwrap().drawn_line(), crate::ontology::LineStyle::Solid, "the outline is the shape's own");
+        // Right under the shape, the word — and under that, the schema's marker.
+        let rows = screen(&mut a);
+        let word = rows.iter().position(|l| l.contains("experimental")).expect("the word");
+        assert!(rows[word + 1].contains("▸ schema · 2") && !rows[word].contains("schema"), "{rows:#?}");
+        assert_eq!(rows[word].find("experimental"), rows[word + 1].find("▸ schema"), "set under each other");
+        // The outline itself is drawn as it was: nothing above the row of the word changed.
+        let before = active.iter().position(|l| l.contains("▸ schema")).unwrap();
+        assert_eq!(word, before, "the word has the row the marker had");
+        assert_eq!(rows[..word], active[..before], "the same picture, down to the row under the shape");
+        // The marker is still what a click opens, where it now is.
+        let col = rows[word + 1].find("▸ schema").map(|b| rows[word + 1][..b].chars().count()).unwrap() as u16;
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), col + 2, word as u16 + 1);
+        assert!(a.props.is_some(), "a click on the marker opens the schema");
+        key(&mut a, KeyCode::Esc);
+        // In its schema, the row that is experimental wears the mark, and the legend names it.
+        press(&mut a, "P");
+        let rows = screen(&mut a);
+        assert!(rows.iter().any(|l| l.contains("~ experimental")), "the legend: {rows:#?}");
+        assert!(rows.iter().any(|l| l.contains("~ score")), "the row: {rows:#?}");
+        assert!(rows.iter().any(|l| l.contains("  id")) && !rows.iter().any(|l| l.contains("~ id")));
+    }
+
+    #[test]
+    fn how_much_is_drawn_is_said_at_the_foot_of_the_diagram_and_not_over_the_tabs() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = app();
+        two(&mut a);
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        let row = |y: u16| (0..100).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>();
+        assert!(!row(0).contains("elements"), "not in the header: {}", row(0));
+        assert!(row(28).starts_with(" 2 elements · 0 relations "), "bottom left, the row above the footer: {:?}", row(28));
+    }
+
+    #[test]
+    fn unsaved_work_is_marked_with_a_dot_so_it_is_not_taken_for_the_plus_to_click() {
+        let mut a = app();
+        // The header: the menu bar's row and the row of the file's name and the tabs.
+        let header = |a: &mut App| drawn(a).chars().take(280).collect::<String>();
+        assert!(!header(&mut a).contains('●'));
+        two(&mut a);
+        assert!(header(&mut a).contains('●'), "{}", header(&mut a));
     }
 
     #[test]
@@ -8593,7 +11662,7 @@ mod tests {
         // The wheel moves through it; a click off the panel closes it and is not a click on the diagram.
         drawn(&mut a);
         mouse(&mut a, MouseEventKind::ScrollDown, 70, 15);
-        assert_eq!(a.issues.as_ref().unwrap().sel, 1);
+        assert_eq!(a.issues.as_ref().unwrap().sel, 0, "the wheel moves the list, not what is picked");
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 1, 28);
         assert!(a.issues.is_none());
         assert_eq!(a.cursor, Some(db), "the cursor stayed where it was");
@@ -8756,8 +11825,14 @@ mod tests {
         let mut a = app();
         let (x, _) = two(&mut a);
         a.camera = (10.0, 4.0);
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), 60, 16);
-        assert!(a.palette.is_some(), "a right-click is `a`: the palette");
+        // A right click on the empty canvas raises the menu of what can be done with the
+        // diagram; its first entry is `a`, with the place clicked.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), 60, 17);
+        let labels: Vec<String> = a.ctx.as_ref().expect("the menu").entries.iter().map(|e| format!("{} [{}]", e.label, e.keys())).collect();
+        assert_eq!(labels, ["Add a shape here… [a]", "Render a preview [V]", "Render the planes [gV]", "Export planes… [gx]"]);
+        assert!(a.palette.is_none(), "nothing is added by the click alone");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.palette.is_some(), "add is `a`: the palette");
         assert_eq!(a.cursor, Some(x), "and nothing has moved yet");
         press(&mut a, "topic");
         key(&mut a, KeyCode::Enter);
@@ -8774,12 +11849,386 @@ mod tests {
     }
 
     #[test]
+    fn the_legend_s_button_opens_the_planes_exporter_which_writes_the_layers_ticked_joined_through_the_rest() {
+        let mut a = App::new();
+        a.loading = false;
+        let wb = in_bench(&mut a, "planesdlg");
+        // Home is the bench's own folder here, so what is rendered goes with it when it is
+        // dropped: `<home>/shapes/<the workbench's name>`.
+        a.user_home = Some(wb.root.clone());
+        let renders = wb.root.join("shapes").join(wb.root.file_name().unwrap());
+        a.tabs[0] = TabSlot::of(crate::ontology::idiom::build(crate::ontology::idiom::find("stack").unwrap()));
+        a.unpark();
+        // The button is on the legend, under the layers; a click on it raises the exporter.
+        let rows: Vec<String> = drawn(&mut a).chars().collect::<Vec<_>>().chunks(140).map(|r| r.iter().collect()).collect();
+        let row = rows.iter().position(|l| l.contains(legend::EXPORT)).expect("the legend has the button") as u16;
+        let col = rows[row as usize].find(legend::EXPORT).map(|b| rows[row as usize][..b].chars().count()).unwrap() as u16;
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), col + 2, row);
+        let d = a.planesdlg.as_ref().expect("the exporter");
+        assert_eq!(d.chosen().len(), 5, "every layer of the idiom has something on it");
+        assert!(a.modal(), "and it has the keys");
+        // gx is the same, and a freeform tab has nothing to export this way.
+        key(&mut a, KeyCode::Esc);
+        assert!(a.planesdlg.is_none());
+        press(&mut a, "gx");
+        assert!(a.planesdlg.is_some());
+        // Off with the business, the application and the infrastructure: ontology and data
+        // are left, and the dialog says what is kept between them.
+        press(&mut a, " j jj ");
+        assert_eq!(a.planesdlg.as_ref().unwrap().chosen(), [Layer::Ontology, Layer::Data]);
+        assert_eq!(a.planesdlg.as_ref().unwrap().folder, renders, "it starts out in the renders folder, under the workbench's name");
+        let said = drawn(&mut a);
+        assert!(said.contains("2 planes — ") && said.contains("kept through hidden layers"), "what choosing has come to");
+        // As an svg, into a folder picked by walking to it — and the Export button, pressed
+        // and let go with the mouse, writes it and the dialog goes.
+        std::fs::create_dir_all(renders.join("pictures")).unwrap();
+        press(&mut a, "jjl");
+        press(&mut a, "j ");
+        assert!(a.planesdlg.as_ref().unwrap().picking.is_some(), "the folder row opens the walk");
+        press(&mut a, "j");
+        key(&mut a, KeyCode::Enter);
+        press(&mut a, " ");
+        assert_eq!(a.planesdlg.as_ref().unwrap().folder, renders.join("pictures"));
+        let shown: Vec<String> = drawn(&mut a).chars().collect::<Vec<_>>().chunks(140).map(|r| r.iter().collect()).collect();
+        let y = shown.iter().position(|l| l.contains("Export ")).expect("the button") as u16;
+        let x = shown[y as usize].find("Export ").map(|b| shown[y as usize][..b].chars().count()).unwrap() as u16;
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), x, y);
+        assert!(a.planesdlg.as_ref().is_some_and(|d| d.pressed.is_some()), "held: pushed in, and not done yet");
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), x, y);
+        assert!(a.planesdlg.is_none(), "written: {:?}", a.status);
+        let name = format!("{}-planes.svg", exportdlg_slug(a.tab_name()));
+        let svg = std::fs::read_to_string(renders.join("pictures").join(&name)).expect("in the folder picked");
+        assert!(svg.contains("linked through infrastructure") && !svg.contains(">business<"), "the two planes, joined through the one between");
+        // With nothing ticked there is nothing to write, and it says so and stays.
+        press(&mut a, "gx");
+        press(&mut a, "a");
+        assert!(a.planesdlg.as_ref().unwrap().chosen().is_empty(), "all were ticked, so a is none");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.planesdlg.is_some());
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("no layer is ticked")), "{:?}", a.status);
+    }
+
+    #[test]
+    fn gf_makes_a_frame_of_a_shape_with_what_it_rests_on_and_what_rests_on_it_each_reference_a_line() {
+        let mut a = stacked("infrastructure", "orders-pg");
+        let tabs = a.tabs.len();
+        press(&mut a, "gf");
+        assert_eq!((a.tabs.len(), a.tab), (tabs + 1, tabs), "a tab of its own, in front");
+        assert_eq!((a.doc.metadata.view, a.layers().0), (View::Frame, &[View::Frame][..]));
+        assert_eq!(a.tab_name(), "orders-pg frame");
+        assert_eq!(a.cursor_element().map(|e| e.display()).as_deref(), Some("orders-pg"), "the cursor on the shape it was made of");
+        // Down the stack and up it, through every layer: and not what it only has a line to.
+        let mut names: Vec<String> = a.doc.elements.iter().map(|e| e.display()).collect();
+        names.sort();
+        assert_eq!(names, ["Customer", "Fulfil order", "Order", "Orders API", "Orders service", "customer", "order", "orders-pg"]);
+        assert!(a.doc.elements.iter().all(|e| e.refs.is_empty()), "a reference is a line here, and kept nowhere else");
+        // Each reference is a line, labelled by what its two ends say — asked, not stored.
+        let name = |id| a.doc.element(id).unwrap().display();
+        let said: Vec<(String, String, String)> = a
+            .doc
+            .relations
+            .iter()
+            .filter(|r| r.kind == RelationKind::Refers)
+            .map(|r| (name(r.from), a.doc.caption(r, crate::model::Node::Centre).unwrap(), name(r.to)))
+            .collect();
+        for (from, verb, to) in [("orders-pg", "stores", "customer"), ("Customer", "is embodied by", "orders-pg"), ("Orders API", "applies", "Order"), ("Fulfil order", "realizes", "Orders API")] {
+            assert!(said.contains(&(from.into(), verb.into(), to.into())), "{from} {verb} {to}: {said:?}");
+        }
+        assert!(a.doc.relations.iter().filter(|r| r.kind == RelationKind::Refers).all(|r| r.label.is_none()), "the verb is not written on the line");
+        // The layers' own lines between two things that are both here came too.
+        let own: Vec<RelationKind> = a.doc.relations.iter().filter(|r| r.kind.layer().is_some()).map(|r| r.kind).collect();
+        assert!(own.contains(&RelationKind::NonIdentifying) && own.contains(&RelationKind::LinkType) && own.contains(&RelationKind::Request), "{own:?}");
+        assert!(a.doc.lint().is_empty() && a.problems() == 0, "and the rules refuse none of it: {:?}", a.doc.lint());
+        // A layer to a row, the business at the top; every shape says which layer it is of.
+        let y = |n: &str| a.doc.elements.iter().find(|e| e.label == n).unwrap().y;
+        assert!(y("Fulfil order") < y("Orders API") && y("Orders API") < y("Customer") && y("Customer") < y("orders-pg") && y("orders-pg") < y("customer"));
+        assert!(a.doc.elements.iter().all(|e| a.doc.layer_mark(e) == Some(e.kind.layer())), "each marked with its own layer");
+        let out = drawn(&mut a);
+        for word in [" infra ", " frame "] {
+            assert!(out.contains(word), "{word:?} is not on screen");
+        }
+        // The legend is the key to the colours here: five bars, the count of each, no planes.
+        assert_eq!(a.legend_layers(), [(Layer::Data, 2), (Layer::Infrastructure, 1), (Layer::Ontology, 2), (Layer::Application, 2), (Layer::Business, 1)]);
+        assert!(out.contains(legend::TITLE) && !out.contains(legend::EXPORT));
+        // On paper the layer is written after the kind, and draw.io gets the verb as the
+        // line's text — which comes back as a frame, the verb asked again and not kept.
+        assert_eq!(a.doc.kind_tag(a.cursor_element().unwrap()), "database · infra");
+        let xml = crate::drawio_export::to_xml(&a.doc);
+        assert!(xml.contains("database · infra") && xml.contains("value=\"stores\""), "{xml}");
+        let Ok(crate::drawio_import::Imported { doc: back, .. }) = crate::drawio_import::from_xml(&xml) else { panic!("it reads its own file") };
+        assert_eq!(back.metadata.view, View::Frame, "shapes of several layers on one diagram");
+        assert!(back.relations.iter().filter(|r| r.kind == RelationKind::Refers).all(|r| r.label.is_none()) && back.lint().is_empty());
+        // The five layers were read, and are as they were; and a frame has none to turn to.
+        press(&mut a, "gf");
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("a frame already")), "{:?}", a.status);
+        press(&mut a, "R");
+        assert!(a.refpick.is_none() && matches!(&a.status, Some((m, Tone::Bad)) if m.contains("as a line")), "{:?}", a.status);
+        press(&mut a, "gT");
+        assert_eq!(a.doc.metadata.view, View::Infrastructure);
+        assert_eq!(a.doc.elements.iter().find(|e| e.label == "orders-pg").unwrap().refs.len(), 2, "still referring, on its own layer");
+        // The file holds the frame as a tab of one diagram, and opens again as one.
+        let ws = a.workspace();
+        persistence::validate_workspace(&ws).expect("a frame is a tab a file may hold");
+        let back: Workspace = serde_json::from_str(&serde_json::to_string(&ws).unwrap()).unwrap();
+        assert_eq!(back.tabs.last().map(|t| (t.layers.len(), t.layers[0].metadata.view)), Some((1, View::Frame)));
+    }
+
+    /// `cargo test eyeball_a_frame -- --ignored --nocapture`: `gf` on the stack idiom's
+    /// database — a frame of it, with its layer chips, its lines and the legend, as text.
+    #[test]
+    #[ignore]
+    fn eyeball_a_frame() {
+        use ratatui::{backend::TestBackend, Terminal};
+        wire::set_ink(wire::Ink::Lines);
+        let mut a = stacked("infrastructure", "orders-pg");
+        press(&mut a, "gf");
+        a.camera = (0.0, 0.0);
+        let mut term = Terminal::new(TestBackend::new(110, 62)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let cells: Vec<&str> = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        for row in cells.chunks(110) {
+            eprintln!("{}", row.concat().trim_end());
+        }
+        wire::set_ink(wire::Ink::Braille);
+    }
+
+    #[test]
+    fn on_a_frame_a_line_across_layers_is_a_reference_or_derived_and_one_within_a_layer_is_that_layer_s() {
+        let mut a = App::new();
+        a.loading = false;
+        a.run_excmd("tabnew frame Checkout".into());
+        assert_eq!((a.doc.metadata.view, a.tab_name()), (View::Frame, "Checkout"));
+        let service = a.doc.add(Service, "Orders", 2.0, 2.0);
+        let database = a.doc.add(Database, "orders-pg", 40.0, 2.0);
+        let object = a.doc.add(ObjectType, "Order", 2.0, 14.0);
+        let api = a.doc.add(Api, "Orders API", 40.0, 14.0);
+        let join = |a: &mut App, from: ElementId, to: ElementId| {
+            a.set_cursor(from);
+            a.holding = Some(from);
+            a.set_cursor(to);
+            a.drop_relation();
+            a.relpick.as_ref().expect("the picker asks").rows.clone()
+        };
+        // A service and a database: the object type between them is not drawn, so what the
+        // two have to do with each other is derived — first, and the reference refused.
+        let rows = join(&mut a, service, database);
+        assert_eq!(rows.iter().map(|(k, v)| (*k, v.is_ok())).collect::<Vec<_>>(), [(RelationKind::Derived, true), (RelationKind::Link, true), (RelationKind::Refers, false)]);
+        key(&mut a, KeyCode::Enter);
+        let r = a.doc.relations.last().unwrap();
+        assert_eq!((r.kind, a.doc.caption(r, crate::model::Node::Centre).as_deref()), (RelationKind::Derived, Some("uses")));
+        // A service and an object type: said outright — and drawn from the object type, read
+        // from its end.
+        let rows = join(&mut a, object, service);
+        assert_eq!(rows[0], (RelationKind::Refers, Ok(())));
+        key(&mut a, KeyCode::Enter);
+        let r = a.doc.relations.last().unwrap();
+        assert_eq!((r.kind, a.doc.caption(r, crate::model::Node::Centre).as_deref()), (RelationKind::Refers, Some("is applied by")));
+        // Two things of one layer: that layer's lines, and neither of the two that cross.
+        let rows = join(&mut a, api, service);
+        assert!(rows.iter().all(|(k, _)| k.layer() == Some(Layer::Application) || *k == RelationKind::Link), "{rows:?}");
+        assert_eq!(rows[0].0, RelationKind::Request);
+        key(&mut a, KeyCode::Enter);
+        assert!(a.doc.lint().is_empty(), "{:?}", a.doc.lint());
+        // A label of its own is what the line says instead; and a line the rules have no
+        // verb for is drawn bare, and marked.
+        let derived = a.doc.relations[0].id;
+        a.doc.relation_mut(derived).unwrap().label = Some("reads".into());
+        assert_eq!(a.doc.caption(a.doc.relation(derived).unwrap(), crate::model::Node::Centre).as_deref(), Some("reads"));
+        let task = a.doc.add(Task, "Ship", 80.0, 2.0);
+        let bad = a.doc.connect(RelationKind::Refers, task, database).unwrap();
+        assert_eq!(a.doc.caption(a.doc.relation(bad).unwrap(), crate::model::Node::Centre), None);
+        assert_eq!(a.doc.lint().iter().map(|p| p.relation).collect::<Vec<_>>(), [bad], "still drawn, and marked");
+        // A box around things of one layer is that layer's; around two layers, a plain one.
+        a.doc.remove_relation(bad);
+        a.selection = vec![api, service];
+        a.group_picked();
+        assert!(a.doc.elements.iter().any(|e| e.kind == System) && !a.doc.elements.iter().any(|e| e.kind == Grouping), "{:?}", a.status);
+        a.selection = vec![object, database];
+        a.group_picked();
+        assert!(a.doc.elements.iter().any(|e| e.kind == Grouping), "{:?}", a.status);
+        assert!(a.doc.out_of_view().is_empty(), "and nothing on it is outside a frame's view");
+    }
+
+    #[test]
+    fn a_shape_brought_onto_a_frame_is_joined_to_what_is_there_as_the_workbench_s_layers_have_it() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "frames");
+        key(&mut a, KeyCode::Esc);
+        // The model: the stack, in a file of the workbench. And a frame beside it, in its own.
+        let model = Workspace { tabs: vec![crate::ontology::idiom::build(crate::ontology::idiom::find("stack").unwrap())], ..Workspace::new() };
+        persistence::save(&model, &wb.root.join("model.json")).unwrap();
+        a.rescan_workbench();
+        press(&mut a, "W");
+        press(&mut a, "F");
+        press(&mut a, "overview");
+        key(&mut a, KeyCode::Enter);
+        assert!(wb.root.join("overview.json").is_file(), "F in the panel makes a frame's file");
+        assert_eq!(a.doc.metadata.view, View::Frame, "and opens it: {:?}", a.status);
+        // Each row says what kind of diagram its file is.
+        press(&mut a, "W");
+        let rows: Vec<String> = drawn(&mut a).chars().collect::<Vec<_>>().chunks(140).map(|r| r.iter().collect()).collect();
+        let row = |name: &str| rows.iter().find(|l| l.contains(name)).unwrap_or_else(|| panic!("no row {name}")).clone();
+        assert!(row("model.json").contains(" arch") && row("overview.json").contains(" frame"), "{}\n{}", row("model.json"), row("overview.json"));
+        key(&mut a, KeyCode::Esc);
+        let key_of = |a: &App, name: &str| a.registry.as_ref().unwrap().entries.values().find(|e| e.name == name).unwrap_or_else(|| panic!("no {name}")).key.clone();
+        // The service, then the object type it applies: the reference between them is a line.
+        a.place_registry_resource(&key_of(&a, "Orders service"));
+        a.place_registry_resource(&key_of(&a, "Order"));
+        let name = |a: &App, id| a.doc.element(id).unwrap().display();
+        let lines = |a: &App| a.doc.relations.iter().map(|r| (r.kind, name(a, r.from), name(a, r.to))).collect::<Vec<_>>();
+        assert_eq!(lines(&a), [(RelationKind::Refers, "Orders service".to_string(), "Order".to_string())], "{:?}", a.status);
+        // An entity: nothing here says anything of it outright, and the service reads and
+        // writes it by way of the object type and the database — but the object type is on
+        // the frame, and is backed by it; so that is the line, and the longer one is left
+        // to follow from the two.
+        a.place_registry_resource(&key_of(&a, "order"));
+        assert_eq!(lines(&a)[1..], [(RelationKind::Derived, "Order".to_string(), "order".to_string())]);
+        let backed = a.doc.relations.last().unwrap();
+        assert_eq!(a.doc.caption(backed, crate::model::Node::Centre).as_deref(), Some("is backed by"));
+        assert!(a.doc.lint().is_empty());
+        // e on the object type: what it refers to that is not here, as a line to add.
+        let order = a.doc.elements.iter().find(|e| e.label == "Order").unwrap().id;
+        a.set_cursor(order);
+        let offered: Vec<(Via, &str, String)> = a.expand_rows(order).iter().map(|r| (r.edge.via, r.verb, r.other_label.clone())).collect();
+        assert!(offered.contains(&(Via::Reference, "is embodied by", "orders-pg".to_string())), "{offered:?}");
+        assert!(offered.contains(&(Via::Derived, "concerns", "Fulfil order".to_string())) || offered.iter().any(|(v, verb, _)| *v == Via::Derived && *verb == "is the concern of"), "{offered:?}");
+        press(&mut a, "e");
+        let at = a.expandpick.as_ref().expect("e lists them").rows.iter().position(|r| r.other_label == "orders-pg").unwrap();
+        a.expand_decided(expandpick::Outcome::One(at));
+        assert!(lines(&a).contains(&(RelationKind::Refers, "Order".to_string(), "orders-pg".to_string())), "{:?}", lines(&a));
+        assert!(a.doc.elements.iter().any(|e| e.label == "orders-pg" && e.kind == Database), "on the frame, not on a layer of its own");
+        // :lint — the rules refuse nothing, and the workbench's layers say all of it.
+        a.run_excmd("lint".into());
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.contains("nothing the rules refuse")), "{:?}", a.status);
+        // A line the layers do not bear out is said, and counted as no problem; so is a
+        // shape the workbench does not have.
+        let task = a.doc.add(Task, "Audit", 90.0, 2.0);
+        let service = a.doc.elements.iter().find(|e| e.label == "Orders service").unwrap().id;
+        a.doc.connect(RelationKind::Refers, task, service).unwrap();
+        a.run_excmd("lint".into());
+        assert!(matches!(&a.status, Some((m, Tone::Note)) if m.contains("1 shape here is not in the workbench")), "{:?}", a.status);
+        let entry = a.registry.as_ref().unwrap().entries.get(&key_of(&a, "Fulfil order")).unwrap().clone();
+        let fulfil = crate::registry::Registry::place(&mut a.doc, &entry);
+        a.doc.connect(RelationKind::Refers, fulfil, service).unwrap();
+        a.run_excmd("lint".into());
+        assert!(matches!(&a.status, Some((m, Tone::Note)) if m.contains("no layer in the workbench says Fulfil order → Orders service")), "{:?}", a.status);
+        assert_eq!(a.problems(), 0, "it is not a refusal, and the header counts none");
+        // Saved, the frame adds nothing to the workbench's model: no entry for what only it
+        // draws, no edge for what only it says — and it is listed as a diagram that draws
+        // what the layers have.
+        a.run_excmd("w".into());
+        a.rescan_workbench();
+        let reg = a.registry.as_ref().unwrap();
+        assert!(reg.entries.values().all(|e| e.name != "Audit"), "a shape sketched on a frame is no element of the workbench");
+        let token = |name: &str| reg.entries.values().find(|e| e.name == name).unwrap().key.token();
+        assert!(!reg.edges.iter().any(|e| e.from == token("Fulfil order") && e.to == token("Orders service")), "nor is its line an edge");
+        assert!(reg.entries.values().find(|e| e.name == "Order" && e.key.kind == ObjectType).unwrap().seen_paths.contains(&wb.root.join("overview.json")));
+        assert_eq!(reg.kinds.get(&wb.root.join("overview.json")).map(Vec::as_slice), Some(&["frame"][..]));
+    }
+
+    #[test]
+    fn a_click_on_a_tile_of_the_new_tab_question_makes_that_kind_of_tab_and_a_click_off_it_backs_out() {
+        let mut a = app();
+        a.on_key(Stroke::ctrl('t').event());
+        let out = drawn(&mut a);
+        for view in View::KINDS {
+            assert!(out.contains(view.kind()) && out.contains(view.kind_tagline()), "{}", view.kind());
+        }
+        let tiles = a.tabpick.as_ref().expect("the question").drawn.borrow().clone();
+        assert_eq!(tiles.len(), 3);
+        // Off the panel: gone, and no tab made.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 0, 29);
+        assert!(a.tabpick.is_none() && a.tabs.len() == 1);
+        // On the frame's tile — its picture, as much as its words: a frame, the line open
+        // for its name, as enter on that row leaves it.
+        a.on_key(Stroke::ctrl('t').event());
+        drawn(&mut a);
+        let (frame, _) = tiles[1];
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), frame.x + 3, frame.y + 2);
+        assert!(a.tabpick.is_none(), "{:?}", a.status);
+        assert_eq!((a.tabs.len(), a.doc.metadata.view), (2, View::Frame));
+        assert_eq!(a.cmdline.as_ref().map(|c| c.buf.as_str()), Some("tabrename "));
+    }
+
+    /// `cargo test eyeball_the_new_tab_question -- --ignored --nocapture`: the tiles, as text.
+    #[test]
+    #[ignore]
+    fn eyeball_the_new_tab_question() {
+        let mut a = app();
+        a.on_key(Stroke::ctrl('t').event());
+        press(&mut a, "j");
+        let out: Vec<char> = drawn(&mut a).chars().collect();
+        for row in out.chunks(140) {
+            let row: String = row.iter().collect();
+            if !row.trim().is_empty() {
+                eprintln!("{}", row.trim_end());
+            }
+        }
+    }
+
+    #[test]
+    fn a_render_is_saved_under_shapes_in_the_home_folder_by_the_workbench_s_name_unless_told_otherwise() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "renders");
+        key(&mut a, KeyCode::Esc);
+        a.user_home = Some(wb.root.join("home"));
+        let renders = wb.root.join("home").join("shapes").join(wb.root.file_name().unwrap());
+        assert_eq!(a.renders_folder(), renders);
+        two(&mut a);
+        // The export dialog starts there, and the folder is made when the file is written.
+        a.run_excmd("export".into());
+        let file = a.export.as_ref().expect("the dialog").file.clone();
+        assert_eq!(file.parent(), Some(renders.as_path()), "{file:?}");
+        assert!(!renders.exists(), "nothing is made by asking");
+        key(&mut a, KeyCode::Enter);
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.starts_with("exported")), "{:?}", a.status);
+        assert!(file.is_file(), "written where it said");
+        // A path that is typed is where it goes, and no folder is made for it.
+        a.run_excmd(format!("export {}", wb.root.join("nowhere").join("x.svg").display()));
+        assert!(matches!(&a.status, Some((_, Tone::Bad))) && !wb.root.join("nowhere").exists(), "{:?}", a.status);
+        // With no workbench it is ~/shapes itself; with no home, beside the work as before.
+        assert_eq!(App::renders_under(Some("/home/me".into()), None), Some("/home/me/shapes".into()));
+        assert_eq!(App::renders_under(Some("/home/me".into()), Some(Path::new("/team/architecture"))), Some("/home/me/shapes/architecture".into()));
+        assert_eq!(App::renders_under(None, Some(Path::new("/team/architecture"))), None);
+    }
+
+    #[test]
+    fn the_planes_of_some_layers_are_named_by_layer_and_a_name_that_is_no_layer_is_refused() {
+        let mut a = App::new();
+        a.loading = false;
+        a.tabs[0] = TabSlot::of(crate::ontology::idiom::build(crate::ontology::idiom::find("stack").unwrap()));
+        a.unpark();
+        // Drawn, of two layers with one between them left out: the two planes, and what
+        // joins them through the third.
+        let p = a.planes_picture_of(&[Layer::Ontology, Layer::Data]).expect("an architecture tab has planes");
+        let words: Vec<&str> = p.items.iter().filter_map(|i| match i { crate::export::Item::Text { text, .. } => Some(text.as_str()), _ => None }).collect();
+        assert!(words.contains(&"ontology") && words.contains(&"data") && !words.contains(&"infrastructure"), "{words:?}");
+        assert!(words.iter().any(|w| w.ends_with("linked through infrastructure")), "{words:?}");
+        let whole = a.planes_picture_of(&[]).unwrap();
+        assert!(whole.height > p.height, "all five stand taller than two");
+        // Named with a file, they are written there — an export to keep — in the format its
+        // ending asks for, and not opened.
+        let out = std::env::temp_dir().join(format!("shapes-some-planes-{}.svg", std::process::id()));
+        a.run_excmd(format!("planes onto data {}", out.display()));
+        let svg = std::fs::read_to_string(&out).expect("written where it was asked for");
+        assert!(svg.contains("linked through infrastructure") && svg.contains("<svg"), "the two planes and what joins them, as an svg");
+        std::fs::remove_file(&out).ok();
+        // A word that is no layer is refused, with the layers there are — and nothing is rendered.
+        a.run_excmd("planes ontology clouds".into());
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("\"clouds\" is not a layer") && m.contains("infrastructure")), "{:?}", a.status);
+    }
+
+    #[test]
     fn a_right_click_is_gated_by_the_command_table_as_the_a_key_is() {
         let mut a = app();
         two(&mut a);
         key(&mut a, KeyCode::Enter);
         assert!(a.holding.is_some());
         mouse(&mut a, MouseEventKind::Down(MouseButton::Right), 60, 16);
+        // The menu opens on the first thing that can be done, which is not adding: chosen
+        // all the same, it says why not.
+        assert!(!a.ctx.as_ref().unwrap().entries[0].avail.ok());
+        a.run_ctx(0);
         assert!(a.palette.is_none(), "refused where `a` is refused");
         assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("put the relation down first")), "with the same reason: {:?}", a.status);
         key(&mut a, KeyCode::Esc);
@@ -8797,14 +12246,14 @@ mod tests {
     }
 
     #[test]
-    fn a_left_click_stands_on_the_shape_under_it_and_the_wheel_pans() {
+    fn a_left_click_stands_on_the_shape_under_it_and_the_wheel_leaves_the_view_alone() {
         let mut a = app();
         let (x, y) = two(&mut a);
         // `y` is at (30, 2), sixteen by five; the view starts a row below the header.
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 36, 5);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 36, 6);
         assert_eq!(a.cursor, Some(y));
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 70, 18);
-        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 70, 18);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 70, 19);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 70, 19);
         assert_eq!(a.cursor, None, "a click on the empty canvas takes the cursor off everything");
         press(&mut a, "l");
         assert_eq!(a.cursor, Some(y), "and a key puts it back where it was");
@@ -8816,22 +12265,24 @@ mod tests {
         key(&mut a, KeyCode::Esc);
         let g = a.cursor.unwrap();
         assert!(a.doc.element(g).unwrap().kind.is_composite());
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 6, 5);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 6, 6);
         assert_eq!(a.cursor, Some(x));
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 24, 5);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 24, 6);
         assert_eq!(a.cursor, Some(g), "between them, only the box is under the pointer");
         press(&mut a, "");
         a.on_key(Stroke::ctrl('o').event());
         assert_eq!(a.cursor, Some(x), "a click is a jump, so ^o goes back");
+        // The wheel — two fingers on a trackpad — does not move the view: a drag of the
+        // empty canvas does.
         let before = a.camera;
-        mouse(&mut a, MouseEventKind::ScrollDown, 10, 10);
-        assert_eq!(a.camera, (before.0, before.1 + PAN_Y));
-        mouse(&mut a, MouseEventKind::ScrollUp, 10, 10);
-        assert_eq!(a.camera, before);
+        for kind in [MouseEventKind::ScrollDown, MouseEventKind::ScrollUp, MouseEventKind::ScrollLeft, MouseEventKind::ScrollRight] {
+            mouse(&mut a, kind, 10, 10);
+            assert_eq!(a.camera, before, "{kind:?}");
+        }
         // While something else has the keyboard, the mouse is not the diagram's either.
         a.run_excmd("add".into());
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 36, 5);
-        mouse(&mut a, MouseEventKind::ScrollDown, 10, 10);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 36, 6);
+        mouse(&mut a, MouseEventKind::ScrollDown, 10, 11);
         assert_eq!((a.cursor, a.camera), (Some(x), before));
     }
 
@@ -8855,11 +12306,11 @@ mod tests {
         a.start.as_mut().unwrap().folder.dir = dir.clone();
         shown(&mut a);
         let kinds: Vec<_> = a.start.as_ref().unwrap().drawn.borrow().iter().filter(|(_, h)| matches!(h, start::Hit::Kind(_))).copied().collect();
-        assert_eq!(kinds.len(), 2, "both kinds are on screen");
-        let (freeform, _) = kinds[1];
+        assert_eq!(kinds.len(), 3, "all three kinds are on screen");
+        let (freeform, _) = kinds[2];
         // No name yet: the double click is the submit, and the submit says what is missing.
         click(&mut a, freeform.x + 3, freeform.y + 2);
-        assert_eq!(a.start.as_ref().map(|s| s.kind), Some(1), "one click picks the kind");
+        assert_eq!(a.start.as_ref().map(|s| s.kind), Some(2), "one click picks the kind");
         click(&mut a, freeform.x + 3, freeform.y + 2);
         assert!(a.start.as_ref().is_some_and(|s| s.error.as_deref().is_some_and(|e| e.contains("file name"))), "still up, asking for a name");
         // With a name, it is the form's submit.
@@ -8976,10 +12427,13 @@ mod tests {
         a.run_excmd("add".into());
         shown(&mut a);
         assert_eq!(a.palette.as_ref().unwrap().sel, 0);
+        // The wheel moves the list — which here fits, and has nowhere to go — and picks
+        // nothing: the selection is where it was.
         mouse(&mut a, MouseEventKind::ScrollDown, 60, 20);
         mouse(&mut a, MouseEventKind::ScrollDown, 60, 20);
-        assert_eq!(a.palette.as_ref().unwrap().sel, 2, "the wheel moves through the list");
         mouse(&mut a, MouseEventKind::ScrollUp, 60, 20);
+        assert_eq!(a.palette.as_ref().unwrap().sel, 0, "the wheel does not pick");
+        key(&mut a, KeyCode::Down);
         assert_eq!(a.palette.as_ref().unwrap().sel, 1);
         assert_eq!(a.camera, (0.0, 0.0), "and the diagram behind stays where it is");
         // A click picks the row under it; where the rows are is what the draw last knew.
@@ -9160,6 +12614,48 @@ mod tests {
     }
 
     #[test]
+    fn a_leg_dragged_beside_a_shape_takes_the_line_s_end_along_the_shape_s_edge() {
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        // `x` is at (2, 2), sixteen by five; `y` goes well to the right and down.
+        let e = a.doc.element_mut(y).unwrap();
+        (e.x, e.y) = (70.0, 14.0);
+        let r = a.doc.connect(RelationKind::Link, x, y).unwrap();
+        form::apply(&mut a.doc, Target::Relation(r, LinkNode::Centre), "route", "orthogonal").unwrap();
+        // Held at the middle of each facing side, as a line pulled between two points is.
+        let rel = a.doc.relation_mut(r).unwrap();
+        (rel.from_port, rel.to_port) = (Some(3), Some(7));
+        let (tail, _) = a.doc.end_points(a.doc.relation(r).unwrap()).unwrap();
+        assert_eq!(tail, (18.0, 4.5), "the middle of x's right-hand side");
+        // The first leg, pressed a little out from x and pulled down a row and up one: the
+        // tail lets go of its port and leaves x level with the leg, each time.
+        let (col, row) = (24, tail.1.floor() as u16 + 2);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), col, row);
+        assert!(matches!(a.drag, Some(Drag::Line { .. })), "{:?}", a.drag);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), col, row + 2);
+        let rel = a.doc.relation(r).unwrap();
+        assert_eq!((rel.from_port, rel.to_port), (None, Some(7)), "the end beside the leg in hand is let go; the far one is held");
+        let (tail, head) = a.doc.end_points(rel).unwrap();
+        assert_eq!(tail, (18.0, rel.bends[0].1), "out of the same side, level with the leg");
+        assert_eq!(head, a.doc.element(y).unwrap().handles()[7]);
+        let route = a.doc.route(rel).unwrap();
+        assert_eq!(route[0].1, route[1].1, "straight out of the shape: no jog to reach the leg");
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), col, row - 1);
+        let rel = a.doc.relation(r).unwrap();
+        assert_eq!(a.doc.end_points(rel).unwrap().0, (18.0, rel.bends[0].1), "and it slides along the edge as the leg is dragged");
+        // Pulled past the shape's corner, it leaves from the corner's side as a line does.
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), col, row + 12);
+        let rel = a.doc.relation(r).unwrap();
+        let (tail, _) = a.doc.end_points(rel).unwrap();
+        assert!(tail.1 <= a.doc.element(x).unwrap().bottom() && tail.0 <= 18.0, "still on the shape: {tail:?}");
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), col, row + 12);
+        // The whole of it — the bend made, the end let go — is one undo step.
+        press(&mut a, "u");
+        let rel = a.doc.relation(r).unwrap();
+        assert_eq!((rel.from_port, rel.bends.len()), (Some(3), 0));
+    }
+
+    #[test]
     fn a_bend_is_marked_on_the_line_and_moves_with_it_when_both_ends_move() {
         use ratatui::{backend::TestBackend, Terminal};
         let mut a = app();
@@ -9170,11 +12666,11 @@ mod tests {
         let bend = a.doc.relation(r).unwrap().bends[0];
         let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
         term.draw(|f| a.draw(f)).unwrap();
-        let cell = &term.backend().buffer()[(bend.0 as u16, bend.1 as u16 + 1)];
+        let cell = &term.backend().buffer()[(bend.0 as u16, bend.1 as u16 + 2)];
         assert_eq!((cell.symbol(), cell.fg), ("●", theme::t().yellow), "the bend in hand, solid, where it is");
         key(&mut a, KeyCode::Esc);
         term.draw(|f| a.draw(f)).unwrap();
-        assert_eq!(term.backend().buffer()[(bend.0 as u16, bend.1 as u16 + 1)].symbol(), "○", "let go, a ring — while the cursor is on the line");
+        assert_eq!(term.backend().buffer()[(bend.0 as u16, bend.1 as u16 + 2)].symbol(), "○", "let go, a ring — while the cursor is on the line");
         key(&mut a, KeyCode::Esc);
         // One end moved: the bend is a place on the page, and stays.
         press(&mut a, "J");
@@ -9347,17 +12843,17 @@ mod tests {
             term.draw(|f| a.draw(f)).unwrap();
             term.backend().buffer()[(col, row)].symbol().to_string()
         };
-        assert_ne!(glyph(&mut a, 20, 5), "▶", "nothing, until the pointer is over it");
-        // `x` is at (2, 2), sixteen by five: the pointer over it, a row below the header.
-        mouse(&mut a, MouseEventKind::Moved, 6, 5);
+        assert_ne!(glyph(&mut a, 20, 6), "▶", "nothing, until the pointer is over it");
+        // `x` is at (2, 2), sixteen by five: the pointer over it, two rows below the top — the header's.
+        mouse(&mut a, MouseEventKind::Moved, 6, 6);
         assert_eq!(a.hover, Some(x));
-        assert_eq!((glyph(&mut a, 20, 5), glyph(&mut a, 0, 5), glyph(&mut a, 10, 2), glyph(&mut a, 10, 9)), ("▶".into(), "◀".into(), "▲".into(), "▼".into()), "one off each side");
+        assert_eq!((glyph(&mut a, 20, 6), glyph(&mut a, 0, 6), glyph(&mut a, 10, 3), glyph(&mut a, 10, 10)), ("▶".into(), "◀".into(), "▲".into(), "▼".into()), "one off each side");
         // The arrows are outside the shape, so it stays hovered on the way to one.
-        mouse(&mut a, MouseEventKind::Moved, 20, 5);
+        mouse(&mut a, MouseEventKind::Moved, 20, 6);
         assert_eq!(a.hover, Some(x));
         // A click on the right arrow: a new shape to the right, already related.
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 20, 5);
-        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 20, 5);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 20, 6);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 20, 6);
         let p = a.palette.as_ref().expect("the palette, to pick what kind of shape");
         assert!(matches!(p.purpose, palette::Purpose::Relate(Service)));
         assert_eq!(p.dir, Some(3), "opening to the right");
@@ -9370,13 +12866,13 @@ mod tests {
         assert!(a.doc.lint().is_empty());
         key(&mut a, KeyCode::Esc);
         // A key is the keyboard taking over: the arrows go until the pointer moves again.
-        mouse(&mut a, MouseEventKind::Moved, 6, 5);
+        mouse(&mut a, MouseEventKind::Moved, 6, 6);
         assert!(a.hover.is_some());
         press(&mut a, "j");
         assert_eq!(a.hover, None);
         // Far from any shape, nothing is hovered; and a box around things never is.
-        mouse(&mut a, MouseEventKind::Moved, 6, 5);
-        mouse(&mut a, MouseEventKind::Moved, 90, 25);
+        mouse(&mut a, MouseEventKind::Moved, 6, 6);
+        mouse(&mut a, MouseEventKind::Moved, 90, 26);
         assert_eq!(a.hover, None);
         let g = a.doc.add(System, "", 60.0, 14.0);
         a.last_click = None;
@@ -9391,20 +12887,20 @@ mod tests {
         let mut a = app();
         let (x, y) = two(&mut a);
         a.doc.element_mut(y).unwrap().x = 60.0;
-        mouse(&mut a, MouseEventKind::Moved, 6, 5);
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 20, 5);
+        mouse(&mut a, MouseEventKind::Moved, 6, 6);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 20, 6);
         // Pulled out over nothing: a relation in hand, drawn from the shape to the pointer.
-        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 40, 12);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 40, 13);
         assert_eq!((a.holding, a.cursor), (Some(x), Some(x)));
         let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
         term.draw(|f| a.draw(f)).unwrap();
         let buf = term.backend().buffer();
-        assert_eq!((buf[(40, 12)].symbol(), buf[(40, 12)].fg), ("◆", theme::t().yellow), "the end of the line is under the pointer");
-        assert!((19..40).any(|c| (5..13).any(|r| buf[(c, r)].symbol() == "·" && buf[(c, r)].fg == theme::t().yellow)), "and a dotted line leads back to the shape");
+        assert_eq!((buf[(40, 13)].symbol(), buf[(40, 13)].fg), ("◆", theme::t().yellow), "the end of the line is under the pointer");
+        assert!((19..40).any(|c| (6..14).any(|r| buf[(c, r)].symbol() == "·" && buf[(c, r)].fg == theme::t().yellow)), "and a dotted line leads back to the shape");
         // Over the other shape, and let go: the same drop enter makes — which kind of line?
-        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 66, 5);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 66, 6);
         assert_eq!(a.cursor, Some(y), "the line follows the pointer onto it");
-        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 66, 5);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 66, 6);
         let p = a.relpick.as_ref().expect("dropped: the picker asks which kind");
         assert_eq!((p.from, p.to), (x, y));
         key(&mut a, KeyCode::Enter);
@@ -9413,12 +12909,159 @@ mod tests {
         // Pulled out and let go over nothing: nothing is drawn, and nothing is left in hand.
         a.last_click = None;
         a.set_cursor(x);
-        mouse(&mut a, MouseEventKind::Moved, 6, 5);
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 20, 5);
-        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 40, 20);
-        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 40, 20);
+        mouse(&mut a, MouseEventKind::Moved, 6, 6);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 20, 6);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 40, 21);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 40, 21);
         assert!(a.holding.is_none() && a.relpick.is_none() && a.palette.is_none());
         assert_eq!((a.doc.relations.len(), a.cursor), (1, Some(x)));
+    }
+
+    #[test]
+    fn a_line_pulled_from_a_connection_point_to_another_is_attached_at_both() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        a.doc.element_mut(y).unwrap().x = 60.0;
+        let frame = |a: &mut App| {
+            let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            term.backend().buffer().clone()
+        };
+        // `x` is at (2, 2), sixteen by five, under the header's two rows: the middle of each
+        // of its sides is marked while the pointer is over it, and not before.
+        assert_ne!(frame(&mut a)[(18, 6)].symbol(), "×");
+        mouse(&mut a, MouseEventKind::Moved, 6, 6);
+        let buf = frame(&mut a);
+        for at in [(10, 4), (18, 6), (10, 9), (2, 6)] {
+            assert_eq!((buf[at].symbol(), buf[at].fg), ("×", theme::t().aqua), "{at:?}");
+        }
+        // Pressed and let go on one: a click on the shape, and nothing made.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 18, 6);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 18, 6);
+        assert!(a.palette.is_none() && a.relpick.is_none() && a.holding.is_none() && a.doc.relations.is_empty());
+        assert_eq!(a.cursor, Some(x));
+        // Pulled from the right-hand point: a line in hand, leaving from that point.
+        a.last_click = None;
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 18, 6);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 40, 6);
+        assert_eq!((a.holding, a.cursor), (Some(x), Some(x)));
+        let buf = frame(&mut a);
+        assert_eq!(buf[(40, 6)].symbol(), "◆");
+        assert!((19..40).all(|c| buf[(c, 6)].symbol() == "·"), "straight out of the point it was pulled from");
+        assert_eq!(a.doc.element(x).unwrap().x, 2.0, "and the shape was not moved by it");
+        // Over the other shape its own points show, and the one under the pointer is lit.
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 60, 6);
+        assert_eq!(a.cursor, Some(y));
+        let buf = frame(&mut a);
+        assert_eq!((buf[(60, 6)].symbol(), buf[(60, 6)].bg), ("×", theme::t().hover));
+        assert_eq!(buf[(76, 6)].symbol(), "×");
+        // Dropped on it: the picker asks which kind, and the line is attached at both points.
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 60, 6);
+        assert!(a.relpick.is_some(), "the same drop enter makes");
+        key(&mut a, KeyCode::Enter);
+        let r = &a.doc.relations[0];
+        assert_eq!((r.from, r.to, r.from_port, r.to_port), (x, y, Some(3), Some(7)), "right-hand point to left-hand point");
+        // Dropped on the shape and on none of its points: the point nearest where the line set out.
+        a.last_click = None;
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 10, 9);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 66, 5);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 66, 5);
+        key(&mut a, KeyCode::Enter);
+        let r = &a.doc.relations[1];
+        assert_eq!((r.from_port, r.to_port), (Some(5), Some(7)));
+        // Backed out of at the picker: nothing is made, and nothing is left for the next line.
+        a.last_click = None;
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 10, 4);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 66, 5);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 66, 5);
+        key(&mut a, KeyCode::Esc);
+        assert_eq!((a.doc.relations.len(), a.pending_port, a.pending_far), (2, None, None));
+    }
+
+    #[test]
+    fn the_relation_picker_takes_the_wheel_and_a_click_on_a_kind_draws_it() {
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        // A relation in hand, dropped: the picker.
+        a.set_cursor(x);
+        key(&mut a, KeyCode::Enter);
+        a.set_cursor(y);
+        key(&mut a, KeyCode::Enter);
+        drawn(&mut a);
+        let p = a.relpick.as_ref().expect("dropping asks which kind");
+        let rows = p.drawn.borrow().clone();
+        assert_eq!(rows.iter().map(|(_, i)| *i).collect::<Vec<_>>(), (0..p.rows.len()).collect::<Vec<_>>(), "every kind has a row, and no heading is one");
+        // The wheel moves the list and picks nothing.
+        mouse(&mut a, MouseEventKind::ScrollDown, 50, 10);
+        mouse(&mut a, MouseEventKind::ScrollUp, 50, 10);
+        assert_eq!(a.relpick.as_ref().unwrap().sel, 0);
+        // The row under the pointer is tinted; a click inside the panel but on no row is nothing.
+        let (second, which) = rows[1];
+        mouse(&mut a, MouseEventKind::Moved, second.x + 3, second.y);
+        assert_eq!(a.pointed(), Some(second));
+        let panel = a.relpick.as_ref().unwrap().area.get().unwrap();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), panel.x + 3, panel.y);
+        assert!(a.relpick.is_some());
+        // A click on a kind draws that kind.
+        let kind = a.relpick.as_ref().unwrap().rows[which].0;
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), second.x + 3, second.y);
+        assert!(a.relpick.is_none() && a.holding.is_none());
+        assert_eq!(a.doc.relations.iter().map(|r| (r.kind, r.from, r.to)).collect::<Vec<_>>(), [(kind, x, y)]);
+        // And a click off the panel backs out, as esc does: nothing more is drawn.
+        a.last_click = None;
+        key(&mut a, KeyCode::Esc);
+        a.set_cursor(x);
+        a.focus = 0;
+        key(&mut a, KeyCode::Enter);
+        a.set_cursor(y);
+        key(&mut a, KeyCode::Enter);
+        drawn(&mut a);
+        assert!(a.relpick.is_some());
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 0, 29);
+        assert!(a.relpick.is_none());
+        assert_eq!(a.doc.relations.len(), 1);
+    }
+
+    #[test]
+    fn the_end_of_a_selected_line_is_dragged_to_another_connection_point_of_its_shape() {
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        a.doc.element_mut(y).unwrap().x = 60.0;
+        let r = a.doc.connect(RelationKind::Request, x, y).unwrap();
+        let other = a.doc.connect(RelationKind::Request, x, y).unwrap();
+        a.doc.relation_mut(other).unwrap().from_port = Some(1);
+        // `x` is at (2, 2), sixteen by five; the line leaves its right-hand side. Not
+        // selected, a press on that end is the shape's connection point: a new line to pull.
+        let (tail, _) = a.doc.end_points(a.doc.relation(r).unwrap()).unwrap();
+        let (col, row) = (tail.0.round() as u16, tail.1.floor() as u16 + 2);
+        assert_eq!(a.doc.port_on(a.doc.relation(r).unwrap(), x), Some(3));
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), col, row);
+        assert!(matches!(a.drag, Some(Drag::Arrow { anchored: true, .. })), "{:?}", a.drag);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), col, row);
+        // Selected, the same press takes hold of the end.
+        a.set_cursor(x);
+        a.focus = a.doc.incident(x).iter().position(|id| *id == r).unwrap() + 1;
+        a.last_click = None;
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), col, row);
+        assert_eq!(a.drag, Some(Drag::End { rel: r, from: true, moved: false }));
+        // Its shape's points show while it is in hand; pressed and not moved, nothing changed.
+        let out = drawn(&mut a);
+        assert_eq!(out.chars().filter(|c| *c == '×').count(), 4);
+        assert!(a.undo.is_empty() && a.doc.relation(r).unwrap().from_port.is_none());
+        // Dragged toward the bottom of the shape: attached at the bottom point, one undo step.
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 11, 10);
+        assert_eq!(a.doc.relation(r).unwrap().from_port, Some(5));
+        // Toward the top, which another line has: the nearest point that is open instead.
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 10, 3);
+        assert_ne!(a.doc.relation(r).unwrap().from_port, Some(1), "a point another line is attached at is not taken");
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 1, 6);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 1, 6);
+        assert_eq!((a.doc.relation(r).unwrap().from_port, a.doc.relation(r).unwrap().to_port), (Some(7), None), "the left-hand point, and the other end as it was");
+        assert!(a.drag.is_none());
+        assert_eq!(a.undo.len(), 1, "the whole drag is one step");
+        press(&mut a, "u");
+        assert_eq!(a.doc.relation(r).unwrap().from_port, None);
     }
 
     #[test]
@@ -9453,7 +13096,7 @@ mod tests {
             term.draw(|f| a.draw(f)).unwrap();
             let buf = term.backend().buffer();
             // The top-left corner of `x`'s outline, and every cell inside it.
-            (buf[(2, 3)].fg, (3..18).flat_map(|c| (4..8).map(move |r| (c, r))).map(|at| buf[at].bg).collect::<Vec<_>>())
+            (buf[(2, 4)].fg, (3..18).flat_map(|c| (5..9).map(move |r| (c, r))).map(|at| buf[at].bg).collect::<Vec<_>>())
         };
         let (outline, label) = colours(&mut a);
         assert_eq!(outline, theme::t().yellow, "selected: the cursor's yellow");
@@ -9773,6 +13416,72 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_o_and_ctrl_i_go_back_and_forward_through_clicks_layers_and_tabs() {
+        let (mut a, db, customer, order) = modelled();
+        a.doc.toggle_ref(db, customer);
+        a.doc.toggle_ref(db, order);
+        let k8s = a.doc.elements.iter().find(|e| e.label == "k8s").unwrap().id;
+        a.set_cursor(k8s);
+        a.back.clear();
+        let (back, fwd) = (Stroke::ctrl('o').event(), Stroke::ctrl('i').event());
+        let at = |a: &App| (a.tab, a.doc.metadata.view, a.cursor_element().map(|e| e.label.clone()));
+        let on = |tab: usize, view: View, label: &str| (tab, view, Some(label.to_string()));
+        // A click on a reference under the database: onto the database, and through to the
+        // entity on the data layer. Two steps, and ^o takes them back one at a time.
+        drawn(&mut a);
+        let chips = a.chips();
+        let mine: Vec<&canvas::Chip> = chips.iter().filter(|c| c.on == db).collect();
+        let p = &canvas::place_chips(a.doc.element(db).unwrap(), &mine)[1];
+        let (c, row) = cell(&a, (p.x + 3.0, p.y));
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), c, row);
+        assert_eq!(at(&a), on(0, View::Data, "order"));
+        // On to another layer by its key, and to another tab.
+        press(&mut a, "gl");
+        let further = a.doc.metadata.view;
+        assert_ne!(further, View::Data);
+        a.run_excmd("tabnew freeform".into());
+        assert_eq!(a.tab, 1);
+        // Back: the layer turned to, the entity, the database, where it all began.
+        a.on_key(back);
+        assert_eq!((a.tab, a.doc.metadata.view), (0, further));
+        a.on_key(back);
+        assert_eq!(at(&a), on(0, View::Data, "order"));
+        a.on_key(back);
+        assert_eq!(at(&a), on(0, View::Infrastructure, &a.doc.element(db).unwrap().label.clone()), "the layer the reference was followed from, on the shape it was under");
+        a.on_key(back);
+        assert_eq!(at(&a), on(0, View::Infrastructure, "k8s"));
+        a.on_key(back);
+        assert_eq!(at(&a), on(0, View::Infrastructure, "k8s"), "nowhere further back: it stays");
+        // Forward again, the same way, to the tab it ended on.
+        a.on_key(fwd);
+        a.on_key(fwd);
+        assert_eq!(at(&a), on(0, View::Data, "order"));
+        a.on_key(fwd);
+        a.on_key(fwd);
+        assert_eq!(a.tab, 1);
+        // Going somewhere new from the middle forgets the way forward, as in vim.
+        a.on_key(back);
+        a.on_key(back);
+        assert_eq!(at(&a), on(0, View::Data, "order"));
+        assert!(!a.forward.is_empty());
+        press(&mut a, "gl");
+        assert!(a.forward.is_empty());
+        // The app's own errands to another layer are not somewhere the reader went.
+        let n = a.back.len();
+        let other = a.layers().0.iter().position(|v| *v == View::Business).unwrap();
+        a.visiting(other, |_| ());
+        assert_eq!(a.back.len(), n);
+        // A tab closed is nowhere to go back to, and ^o does not land on the wrong one.
+        a.switch_tab(1);
+        a.switch_tab(0);
+        a.switch_tab(1);
+        a.close_tab();
+        assert!(a.back.iter().chain(&a.forward).all(|p| p.tab == 0), "{:?}", a.back);
+        a.on_key(back);
+        assert_eq!(a.tab, 0);
+    }
+
+    #[test]
     fn a_click_on_a_reference_under_a_shape_follows_it_to_its_layer_and_gr_comes_back() {
         let (mut a, db, customer, order) = modelled();
         a.doc.toggle_ref(db, customer);
@@ -9953,7 +13662,7 @@ mod tests {
         press(&mut a, "c");
         shown(&mut a);
         let (area, e) = (a.sheet_area.unwrap(), a.doc.element(x).unwrap().clone());
-        assert_eq!((area.x, area.y), (e.right() as u16 + 3, e.y as u16 + 1), "to the right of the shape, level with its top");
+        assert_eq!((area.x, area.y), (e.right() as u16 + 3, e.y as u16 + 2), "to the right of the shape, level with its top");
         assert!(area.width <= 40 && area.height <= 12, "lean: {area:?}");
         // A click on a tab turns to it; on a field, stands on it; a double click steps in.
         let hits = a.sheet.as_ref().unwrap().drawn.borrow().clone();
@@ -9992,11 +13701,11 @@ mod tests {
         two(&mut a);
         a.on_key(Stroke::ctrl('t').event());
         assert!(a.tabpick.is_some(), "asked which kind");
-        press(&mut a, "j");
+        press(&mut a, "jj");
         key(&mut a, KeyCode::Enter);
         assert_eq!(a.tabs.len(), 2);
         assert_eq!(a.tab, 1);
-        assert_eq!(a.doc.metadata.view, View::Freeform, "the second row is the whiteboard");
+        assert_eq!(a.doc.metadata.view, View::Freeform, "the third row is the whiteboard");
         assert_eq!(a.layers().0, [View::Freeform], "which has no layers");
         assert!(a.doc.elements.is_empty(), "a fresh diagram");
         assert_eq!(a.cmdline.as_ref().map(|c| c.buf.as_str()), Some("tabrename "));
@@ -10151,7 +13860,7 @@ mod tests {
         press(&mut a, "llj");
         assert_eq!(a.camera, (PAN_X - 40.0 + 2.0 * PAN_X, 2.0 * PAN_Y));
         press(&mut a, "K");
-        assert_eq!(a.camera.1, 2.0 * PAN_Y - 12.0);
+        assert_eq!(a.camera.1, 2.0 * PAN_Y - 11.0);
         assert_eq!(a.cursor, Some(x));
         key(&mut a, KeyCode::Esc);
         assert_eq!(a.whereami().mode, Mode::Normal);
@@ -10397,11 +14106,11 @@ mod tests {
         // In a picture — draw.io's too — a type is its shape: the schema is in the reference
         // and the definition above, not spelled out in the box.
         assert!(!xml.contains("swimlane") && !xml.contains("code: string") && !xml.contains("parent=\"e0\""), "{xml}");
-        assert!(xml.contains("Airport") && xml.contains("Place") && xml.contains("dashed=1;"), "the types are there, an experimental one dashed: {xml}");
+        assert!(xml.contains("Airport") && xml.contains("Place"), "the types are there: {xml}");
         assert!(xml.contains("opacity=50;"), "a deprecated type fades");
         let e = a.doc.element(x).unwrap();
         assert_eq!((e.tag(), e.tag_marked(true)), ("object ✗".into(), "object x".into()));
-        assert_eq!(a.doc.element(y).unwrap().drawn_line(), crate::ontology::LineStyle::Dashed);
+        assert_eq!(a.doc.element(y).unwrap().drawn_line(), crate::ontology::LineStyle::Solid, "an experimental type keeps its own outline");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -10732,9 +14441,9 @@ mod tests {
     fn w_toggling_the_workbench_keeps_the_cursor_open_folders_and_filter_where_they_were() {
         let wb = bench("remember");
         std::fs::create_dir_all(wb.root.join("Billing")).unwrap();
-        crate::workbench::new_diagram(&wb.root.join("Billing"), "Overview").unwrap();
-        crate::workbench::new_diagram(&wb.root.join("Billing"), "Invoices").unwrap();
-        crate::workbench::new_diagram(&wb.root, "Top Level").unwrap();
+        crate::workbench::new_diagram(&wb.root.join("Billing"), "Overview", View::default()).unwrap();
+        crate::workbench::new_diagram(&wb.root.join("Billing"), "Invoices", View::default()).unwrap();
+        crate::workbench::new_diagram(&wb.root, "Top Level", View::default()).unwrap();
 
         let mut a = app();
         a.run_excmd(format!("workbench {}", wb.root.display()));
@@ -10749,7 +14458,7 @@ mod tests {
         press(&mut a, "W");
         assert!(a.workbench.is_none());
         // Something made on disk while the panel was hidden is there when it comes back.
-        crate::workbench::new_diagram(&wb.root.join("Billing"), "Overdue").unwrap();
+        crate::workbench::new_diagram(&wb.root.join("Billing"), "Overdue", View::default()).unwrap();
         press(&mut a, "W");
         let st = a.workbench.as_ref().unwrap();
         assert_eq!(st.filter, "over", "the search is still narrowing it");
@@ -10857,7 +14566,7 @@ mod tests {
 
         rows_on_screen(&mut a, 120, 30);
         let page = a.workbench.as_ref().unwrap().page_size(a.workbench_area.unwrap());
-        assert_eq!(page, 26, "the terminal's thirty rows, less the header and footer and the panel's title and hint");
+        assert_eq!(page, 25, "the terminal's thirty rows, less the header's two and the footer and the panel's title and hint");
 
         a.on_key(Stroke::ctrl('d').event());
         assert_eq!(a.workbench.as_ref().unwrap().sel, page, "one screen down");
@@ -10904,10 +14613,11 @@ mod tests {
         let mut b = app();
         b.run_excmd(format!("workbench {}", wb.root.display()));
         assert_eq!(b.tabs.len(), 2, "the session's blank starting tab gave way to the first one restored");
-        assert!(b.workbench.is_none(), "landing on the diagrams, as picking a row does");
+        assert!(b.workbench.is_some(), "the panel is up: coming into a workbench is coming to its folder");
         assert_eq!(b.tab_name(), "a");
         assert!(matches!(&b.status, Some((m, Tone::Good)) if m.contains("restored 2 diagrams")), "{:?}", b.status);
         assert!(!b.dirty(), "and what came back is what is on disk");
+        press(&mut b, "W");
 
         // Raising the panel on this same workbench again — W, a bare :workbench — must not
         // restore again: it would put a back in front after b had been turned to.
@@ -10996,7 +14706,7 @@ mod tests {
     }
 
     #[test]
-    fn the_workbench_always_docks_left_and_opening_the_same_diagram_twice_switches_instead_of_duplicating() {
+    fn the_workbench_is_down_the_left_docked_only_when_pinned_and_opening_the_same_diagram_twice_switches_instead_of_duplicating() {
         let wb = bench("key");
         let mut a = app();
         a.run_excmd(format!("workbench {}", wb.root.display()));
@@ -11019,13 +14729,20 @@ mod tests {
         assert!(matches!(&a.status, Some((m, Tone::Note)) if m.contains("already open")), "{:?}", a.status);
         assert!(a.workbench.is_none());
 
-        // The panel holds its own column, whatever the terminal's width: it is never a
-        // dialog laid over the diagram.
+        // Not pinned, the panel lies over the diagram, which stays where it was: a panel
+        // that comes and goes does not shove the picture aside and back.
         a.run_excmd("workbench".into());
+        let rows = rows_on_screen(&mut a, 120, 30);
+        assert_eq!((a.view_origin.0, a.view_size.0), (0, 120), "the diagram has the whole width, under the panel");
+        assert!(rows[2].starts_with(" workbench — "), "{}", rows[2]);
+        assert_eq!(a.workbench_area.map(|r| (r.x, r.width)), Some((0, workbench::WIDTH)), "down the left, over it");
+        // Pinned, it holds its own column, whatever the terminal's width, and the diagram
+        // has what is left.
+        press(&mut a, "P");
         let rows = rows_on_screen(&mut a, 120, 30);
         assert_eq!(a.view_origin.0, workbench::WIDTH, "the diagram starts where the workbench's column ends");
         assert_eq!(a.view_size.0, 120 - workbench::WIDTH, "and has what is left");
-        assert!(rows[1].starts_with(" workbench — "), "{}", rows[1]);
+        assert!(rows[2].starts_with(" workbench — "), "{}", rows[2]);
         rows_on_screen(&mut a, 30, 20);
         assert_eq!((a.workbench_area.map(|r| r.width), a.view_size.0), (Some(30), 0), "narrower than the panel, it is the diagram that gives way");
         // And the panel is named among what is up, for a bug report.
@@ -11132,16 +14849,19 @@ mod tests {
         // A click on a folder unfolds it, as enter does; the wheel steps and stops.
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 5, billing);
         let names: Vec<String> = a.workbench.as_ref().unwrap().rows(a.registry.as_ref()).into_iter().map(|r| r.name).collect();
-        assert_eq!(names, ["Billing", "invoice.json", "readme.json", "", "elements"], "unfolded — over the gap and what the files draw, still folded");
+        assert_eq!(names, ["Billing", "invoice.json", "readme.json", "", "shapes"], "unfolded — over the gap and what the files draw, still folded");
+        // The wheel moves the list; the cursor stays on the row it was on.
         mouse(&mut a, MouseEventKind::ScrollUp, 5, billing);
-        assert_eq!(a.workbench.as_ref().unwrap().sel, 0, "the wheel stops at the top rather than coming round");
         mouse(&mut a, MouseEventKind::ScrollDown, 5, billing);
-        assert_eq!(a.workbench.as_ref().unwrap().sel, 1);
+        assert_eq!(a.workbench.as_ref().unwrap().sel, 0);
+        press(&mut a, "j");
 
-        // The diagram beside the panel is not clicked through to while it is up.
+        // The diagram beside the panel is not clicked through to while it is up: the click
+        // hides the panel, which is not pinned, and does nothing else.
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 100, 20);
         assert_eq!(a.cursor, Some(crm), "a click on the empty canvas would have taken the cursor off");
-        assert!(a.workbench.is_some());
+        assert!(a.workbench.is_none());
+        press(&mut a, "W");
 
         // While a name is typed the rows are the keyboard's, and no row is tinted.
         let rows = rows_on_screen(&mut a, 120, 30);
@@ -11156,8 +14876,16 @@ mod tests {
         assert!(a.confirm.is_some() && a.workbench.is_some() && a.tabs.len() == 1);
         press(&mut a, "n");
 
-        // A click on a diagram opens it, and closes the panel.
+        // A click on a diagram stands on it, and nothing more; the second of a double
+        // opens it and closes the panel — when the button comes up where it went down:
+        // until then the row is in hand, to be dragged to a folder.
+        a.last_click = None;
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 5, invoice);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 5, invoice);
+        assert!(a.workbench.is_some() && a.tabs.len() == 1, "one click only selects");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 5, invoice);
+        assert!(a.workbench.is_some() && a.tabs.len() == 1);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 5, invoice);
         assert!(a.workbench.is_none());
         assert_eq!((a.tabs.len(), a.tab_name()), (2, "invoice"));
     }
@@ -11193,6 +14921,308 @@ mod tests {
         a.run_excmd(format!("workbench {}", wb.root.display()));
         a.run_excmd("workbench".into());
         wb
+    }
+
+    #[test]
+    fn a_click_on_a_shape_found_by_a_search_still_being_typed_selects_it_and_ctrl_click_opens_it() {
+        let mut a = app();
+        // Kept to the end: letting go of it deletes the folder.
+        let _wb = in_bench(&mut a, "searchclick");
+        import_export(&mut a, "searchclick", &foundry_fixture_json(""));
+        key(&mut a, KeyCode::Esc);
+        press(&mut a, "W/cust");
+        assert!(a.workbench.as_ref().unwrap().filtering, "the search is still being typed");
+        drawn(&mut a);
+        let st = a.workbench.as_ref().unwrap();
+        let rows = st.rows(a.registry.as_ref());
+        let i = rows.iter().position(|r| r.name == "Customer").expect("the search found it");
+        let at = st.drawn.borrow().iter().find(|(_, row)| *row == i).map(|(r, _)| *r).expect("and drew it");
+        // A click stands on it, and that is all: the search kept, the typing over.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 4, at.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), at.x + 4, at.y);
+        let st = a.workbench.as_ref().expect("a click only selects: the panel is still up");
+        assert_eq!((st.sel, st.filter.as_str(), st.filtering), (i, "cust", false));
+        assert!(a.doc.elements.is_empty() && a.tabs.len() == 1, "nothing was opened or put anywhere");
+        // Ctrl held, it is opened in a tab of its own, and the panel hides.
+        a.last_click = None;
+        a.on_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: at.x + 4, row: at.y, modifiers: KeyModifiers::CONTROL });
+        assert!(a.workbench.is_none(), "enter on a shape opens it and hides the panel");
+        assert_eq!(a.doc.elements.iter().map(|e| e.display()).collect::<Vec<_>>(), ["Customer"], "in a tab of its own");
+        // The search is kept for when the panel comes back.
+        press(&mut a, "W");
+        let st = a.workbench.as_ref().unwrap();
+        assert_eq!((st.filter.as_str(), st.filtering), ("cust", false));
+    }
+
+    #[test]
+    fn a_click_on_the_diagram_hides_the_workbench_unless_it_is_pinned() {
+        let mut a = app();
+        let _wb = in_bench(&mut a, "pin");
+        two(&mut a);
+        let on = a.cursor;
+        assert!(on.is_some());
+        press(&mut a, "W");
+        drawn(&mut a);
+        // On the empty diagram, to the right of the panel: the panel goes, and that is all
+        // the click does — on its own it would have taken the cursor off everything.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 100, 20);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 100, 20);
+        assert!(a.workbench.is_none(), "not pinned: a click beside it hides it");
+        assert_eq!(a.cursor, on, "and the click was spent on that");
+        // Pinned by its own control, at the end of the title strip, it stays.
+        press(&mut a, "W");
+        drawn(&mut a);
+        let pin = a.workbench.as_ref().unwrap().pin_at.get().expect("the title strip has the pin");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), pin.x + 1, pin.y);
+        assert!(a.workbench.as_ref().unwrap().pinned);
+        assert!(drawn(&mut a).chars().skip(280).take(140).any(|c| c == '●'), "the circle is filled while it holds");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 100, 20);
+        assert!(a.workbench.is_some(), "pinned: the click beside it is nothing");
+        // Hidden and raised again it is still pinned; P lets it go.
+        press(&mut a, "WW");
+        assert!(a.workbench.as_ref().unwrap().pinned);
+        press(&mut a, "P");
+        assert!(!a.workbench.as_ref().unwrap().pinned);
+        // A name half typed is not walked away from by a click.
+        press(&mut a, "n");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 100, 20);
+        assert!(a.workbench.as_ref().is_some_and(|st| st.editing.is_some()));
+    }
+
+    #[test]
+    fn a_pinned_workbench_stays_up_while_the_diagram_beside_it_is_used() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "beside");
+        crate::workbench::new_diagram(&wb.root, "Plain", View::default()).unwrap();
+        a.rescan_workbench();
+        let (x, _) = two(&mut a);
+        a.set_cursor(x);
+        press(&mut a, "WP");
+        drawn(&mut a);
+        // Pinned and with the keys: the pointer over the diagram lights nothing yet.
+        mouse(&mut a, MouseEventKind::Moved, 60, 10);
+        assert_eq!(a.hover, None);
+        // A click on the empty diagram is the diagram's: the cursor comes off, as it does
+        // with no panel — and the panel is still there, its keys handed over.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 100, 20);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 100, 20);
+        assert!(a.workbench.as_ref().is_some_and(|st| st.blurred), "up, and left for the diagram");
+        assert_eq!(a.cursor, None, "the click reached the diagram");
+        assert!(!a.modal(), "and the diagram is not held off by it");
+        // The keys are the diagram's too: a is the palette, not a letter lost on the panel.
+        press(&mut a, "a");
+        assert!(a.palette.is_some());
+        key(&mut a, KeyCode::Esc);
+        assert!(drawn(&mut a).contains("click here for its keys"));
+        // A click on the panel takes them back, and is the panel's own: on a diagram's row
+        // it opens the diagram — and, pinned, the panel stays beside what it opened.
+        let st = a.workbench.as_ref().unwrap();
+        let i = st.rows(a.registry.as_ref()).iter().position(|r| r.name == "Plain.json").unwrap();
+        let at = st.drawn.borrow().iter().find(|(_, row)| *row == i).map(|(r, _)| *r).unwrap();
+        a.last_click = None;
+        for _ in 0..2 {
+            mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 4, at.y);
+            mouse(&mut a, MouseEventKind::Up(MouseButton::Left), at.x + 4, at.y);
+        }
+        assert_eq!(a.tab_name(), "Plain");
+        assert!(a.workbench.as_ref().is_some_and(|st| st.blurred), "still up, and the diagram just opened has the keys");
+        // W hides it; raised again it has the keys, and is still pinned.
+        press(&mut a, "W");
+        assert!(a.workbench.is_none());
+        press(&mut a, "W");
+        assert!(a.workbench.as_ref().is_some_and(|st| st.pinned && !st.blurred));
+    }
+
+    #[test]
+    fn space_w_raises_the_workbench_and_goes_back_to_one_left_pinned_beside_the_diagram() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "leader");
+        two(&mut a);
+        assert!(a.workbench.is_none());
+        press(&mut a, " w");
+        assert_eq!(a.workbench.as_ref().and_then(|st| st.root.clone()), Some(wb.root.clone()), "space w raises it");
+        // Pinned and left for the diagram, space w goes back to it instead of hiding it.
+        press(&mut a, "P");
+        drawn(&mut a);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 100, 20);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 100, 20);
+        assert!(a.workbench.as_ref().is_some_and(|st| st.blurred));
+        press(&mut a, " w");
+        assert!(a.workbench.as_ref().is_some_and(|st| !st.blurred), "the keys are the panel's again");
+        // Space alone does nothing, and a key that is not led by it is itself again after.
+        press(&mut a, "W");
+        let before = a.doc.elements.len();
+        press(&mut a, " ");
+        key(&mut a, KeyCode::Esc);
+        assert!(a.workbench.is_none() && a.pending_prefix.is_none() && a.doc.elements.len() == before);
+        // While picking, space is still the pick.
+        press(&mut a, "v ");
+        assert!(a.visual && a.workbench.is_none());
+    }
+
+    /// Where the workbench's panel drew the row of this name.
+    fn bench_row(a: &mut App, name: &str) -> Rect {
+        drawn(a);
+        let st = a.workbench.as_ref().expect("the panel is up");
+        let i = st.rows(a.registry.as_ref()).iter().position(|r| r.name == name).unwrap_or_else(|| panic!("no row {name}"));
+        st.drawn.borrow().iter().find(|(_, row)| *row == i).map(|(r, _)| *r).unwrap_or_else(|| panic!("{name} is not on screen"))
+    }
+
+    #[test]
+    fn a_double_click_on_a_shape_in_the_workbench_puts_it_in_the_diagram_joined_to_what_it_belongs_with() {
+        let mut a = app();
+        let _wb = in_bench(&mut a, "bringin");
+        import_export(&mut a, "bringin", &foundry_fixture_json(""));
+        key(&mut a, KeyCode::Esc);
+        a.run_excmd("view ontology".into());
+        press(&mut a, "W");
+        for row in ["shapes", "ontology", "Object Type", "CRM"] {
+            walk_to(&mut a, row);
+            key(&mut a, KeyCode::Enter);
+        }
+        // One click stands on a shape and brings nothing in.
+        let customer = bench_row(&mut a, "Customer");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), customer.x + 8, customer.y);
+        assert!(a.workbench.is_some() && a.doc.elements.is_empty());
+        // The second puts it in the diagram that is open, and the panel gives way.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), customer.x + 8, customer.y);
+        assert_eq!(a.doc.elements.iter().map(|e| e.display()).collect::<Vec<_>>(), ["Customer"]);
+        assert!(a.workbench.is_none() && a.tabs.len() == 1 && a.doc.relations.is_empty());
+        // The next one brought in is joined to it as the export joins them — the link type,
+        // the way round it means, in the same undo step as the shape.
+        press(&mut a, "W");
+        a.last_click = None;
+        let order = bench_row(&mut a, "Order");
+        for _ in 0..2 {
+            mouse(&mut a, MouseEventKind::Down(MouseButton::Left), order.x + 8, order.y);
+        }
+        let name = |a: &App, id| a.doc.element(id).unwrap().display();
+        let lines: Vec<(RelationKind, String, String)> = a.doc.relations.iter().map(|r| (r.kind, name(&a, r.from), name(&a, r.to))).collect();
+        assert_eq!(lines, [(RelationKind::LinkType, "Customer".to_string(), "Order".to_string())], "{:?}", a.status);
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.contains("joined to 1 shape")), "{:?}", a.status);
+        press(&mut a, "u");
+        assert_eq!((a.doc.elements.len(), a.doc.relations.len()), (1, 0), "one step: the shape and its line together");
+    }
+
+    #[test]
+    fn a_diagram_dragged_onto_a_folder_in_the_workbench_is_moved_into_it() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "dragrow");
+        crate::workbench::new_folder(&wb.root, "Billing").unwrap();
+        crate::workbench::new_diagram(&wb.root, "invoice", View::default()).unwrap();
+        crate::workbench::new_diagram(&wb.root.join("Billing"), "ledger", View::default()).unwrap();
+        a.rescan_workbench();
+        // Open in a tab first: where it is saved to has to follow it.
+        a.workbench_open_diagram(wb.root.join("invoice.json"));
+        press(&mut a, "W");
+        let (from, to) = (bench_row(&mut a, "invoice.json"), bench_row(&mut a, "Billing"));
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), from.x + 4, from.y);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), to.x + 4, to.y);
+        assert!(a.workbench.as_ref().unwrap().grabbed.is_some(), "carried: the row is shown in hand");
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), to.x + 4, to.y);
+        let moved = wb.root.join("Billing").join("invoice.json");
+        assert!(moved.is_file() && !wb.root.join("invoice.json").exists(), "{:?}", a.status);
+        assert!(a.workbench.as_ref().is_some_and(|st| st.grabbed.is_none()), "the panel is still up, and nothing is left in hand");
+        assert_eq!(a.tabs.len(), 1, "a drag is not a click: nothing was opened by it");
+        assert_eq!(a.tabs[0].source.as_deref(), Some(moved.as_path()), "the open tab is saved to where the file now is");
+        // Dragged onto a diagram, it goes into that diagram's folder; below the rows, into
+        // the workbench's own. One of its own name already there is not written over.
+        crate::workbench::new_diagram(&wb.root, "ledger", View::default()).unwrap();
+        a.rescan_workbench();
+        let (from, to) = (bench_row(&mut a, "ledger.json"), bench_row(&mut a, "invoice.json"));
+        let from = if from.y > to.y { from } else { bench_row(&mut a, "ledger.json") };
+        let _ = from;
+        let rows = a.workbench.as_ref().unwrap().rows(a.registry.as_ref());
+        let top_level = rows.iter().position(|r| r.name == "ledger.json" && r.depth == 0).unwrap();
+        let at = a.workbench.as_ref().unwrap().drawn.borrow().iter().find(|(_, row)| *row == top_level).map(|(r, _)| *r).unwrap();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 4, at.y);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), to.x + 4, to.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), to.x + 4, to.y);
+        assert!(wb.root.join("ledger.json").is_file(), "refused: Billing has a ledger already");
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("already has one of that name")), "{:?}", a.status);
+        let inner = bench_row(&mut a, "invoice.json");
+        let area = a.workbench_area.unwrap();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), inner.x + 6, inner.y);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), inner.x + 6, area.bottom() - 3);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), inner.x + 6, area.bottom() - 3);
+        assert!(wb.root.join("invoice.json").is_file(), "below the rows is the workbench's own folder: {:?}", a.status);
+        // Let go off the panel, it is put back.
+        let row = bench_row(&mut a, "invoice.json");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), row.x + 4, row.y);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 100, 20);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 100, 20);
+        assert!(wb.root.join("invoice.json").is_file() && a.workbench.as_ref().is_some_and(|st| st.grabbed.is_none()));
+    }
+
+    #[test]
+    fn a_right_click_in_the_workbench_raises_what_can_be_done_to_the_row_and_a_diagram_can_be_marked_deprecated() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "benchmenu");
+        crate::workbench::new_folder(&wb.root, "Billing").unwrap();
+        crate::workbench::new_diagram(&wb.root, "invoice", View::default()).unwrap();
+        a.rescan_workbench();
+        press(&mut a, "W");
+        let labels = |a: &App| a.ctx.as_ref().expect("the menu").entries.iter().map(|e| format!("{} [{}]", e.label, e.keys())).collect::<Vec<_>>();
+        // On a folder: what goes in it, and what can be done to it.
+        let folder = bench_row(&mut a, "Billing");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), folder.x + 4, folder.y);
+        assert_eq!(labels(&a), ["New diagram here… [n]", "New frame here… [F]", "New folder here… [N]", "Rename… [r]", "Move: then p on a folder [m]", "Delete… [d]"]);
+        // New folder: the panel's own N, so the name is typed where it always is.
+        press(&mut a, "jj");
+        key(&mut a, KeyCode::Enter);
+        assert!(matches!(a.workbench.as_ref().unwrap().editing, Some((workbench::Typing::NewFolder, _))));
+        press(&mut a, "Archive");
+        key(&mut a, KeyCode::Enter);
+        assert!(wb.root.join("Billing").join("Archive").is_dir(), "made in the folder that was clicked");
+        // On a diagram: its whole life, from opening it to deleting it.
+        let row = bench_row(&mut a, "invoice.json");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), row.x + 4, row.y);
+        assert_eq!(labels(&a), ["Open [enter]", "Rename… [r]", "Move: then p on a folder [m]", "Mark deprecated [D]", "Delete… [d]", "New diagram here… [n]", "New frame here… [F]", "New folder here… [N]"]);
+        press(&mut a, "D");
+        assert!(a.ctx.is_none(), "an entry's own key does it");
+        let file = wb.root.join("invoice.json");
+        assert!(persistence::load(&file).unwrap().deprecated);
+        assert!(drawn(&mut a).contains("invoice.json (deprecated)"), "and its row says so");
+        // It still opens, and saving it does not take the mark off.
+        a.workbench_open_diagram(file.clone());
+        two(&mut a);
+        a.run_excmd("w".into());
+        assert!(persistence::load(&file).unwrap().deprecated, "the mark is the file's, and a save keeps it");
+        // The same entry takes it off again; a folder has no such mark.
+        let row = bench_row(&mut a, "invoice.json");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), row.x + 4, row.y);
+        assert!(labels(&a).contains(&"Unmark deprecated [D]".to_string()));
+        key(&mut a, KeyCode::Esc);
+        press(&mut a, "D");
+        assert!(!persistence::load(&file).unwrap().deprecated);
+        let folder = bench_row(&mut a, "Billing");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), folder.x + 4, folder.y);
+        press(&mut a, "D");
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("only a diagram")), "{:?}", a.status);
+        // Delete from the menu is the panel's d: it asks first.
+        let row = bench_row(&mut a, "invoice.json");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), row.x + 4, row.y);
+        press(&mut a, "d");
+        assert!(matches!(a.confirm, Some(Confirm::DeleteWorkbenchEntry(_))));
+        press(&mut a, "n");
+        assert!(file.is_file());
+    }
+
+    #[test]
+    fn a_folder_named_on_the_command_line_is_a_workbench_and_its_panel_is_up() {
+        let wb = bench("given");
+        let mut a = App::new();
+        a.loading = false;
+        a.open_given(wb.root.clone()).unwrap();
+        let root = wb.root.canonicalize().unwrap();
+        assert_eq!(a.workbench.as_ref().and_then(|st| st.root.clone()), Some(root.clone()), "the panel is up, on that folder");
+        assert_eq!(a.workbench_root, Some(root));
+        // And a file is still a diagram, with no panel raised over it.
+        let file = crate::workbench::new_diagram(&wb.root, "Plain", View::default()).unwrap();
+        let mut b = App::new();
+        b.loading = false;
+        b.open_given(file).unwrap();
+        assert!(b.workbench.is_none() && b.path.is_some());
     }
 
     /// A small Foundry export: two object types in one group, the one-to-many link between
@@ -11454,8 +15484,9 @@ mod tests {
         assert_eq!(a.pointed().map(|r| r.y), Some(crm), "the row under the pointer is the one a click would take");
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), col, crm);
         assert_eq!(tree::rows(&a.model_tree, "").len(), 3, "a click on a group unfolds it, as enter does");
+        let on = a.tree.as_ref().unwrap().sel;
         mouse(&mut a, MouseEventKind::ScrollDown, col, crm);
-        assert_eq!(a.tree.as_ref().unwrap().sel, 1, "and the wheel walks the rows");
+        assert_eq!(a.tree.as_ref().unwrap().sel, on, "and the wheel moves the list, not the cursor");
         // Nothing under the tree is clicked through to.
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 1, 2);
         assert!(a.tree.is_some() && a.modal());
@@ -11476,7 +15507,7 @@ mod tests {
     }
 
     #[test]
-    fn a_link_with_a_long_description_is_placed_below_not_beside() {
+    fn a_link_with_a_long_api_name_is_placed_below_not_beside_and_its_description_is_on_its_sheet() {
         let mut a = app();
         let _wb = in_bench(&mut a, "vertical");
         import_export(
@@ -11510,8 +15541,14 @@ mod tests {
         key(&mut a, KeyCode::Enter); // the one connection: its long-described link to Asset Location
 
         let location = a.doc.elements.iter().find(|e| e.display() == "Asset Location").unwrap();
-        assert_eq!(location.x, ax, "straight below, not off to the side, so the description has room");
+        assert_eq!(location.x, ax, "straight below, not off to the side, so the API names have room");
         assert!(location.y > ay, "and under it, not on top of it");
+        // The description came with the link, and is not written on it.
+        let link = a.doc.relations.iter().find(|r| r.kind == RelationKind::LinkType).unwrap();
+        assert_eq!((link.label.as_deref(), link.tail_label.as_deref(), link.head_label.as_deref()), (None, Some("locatedAssets"), Some("currentLocation")));
+        assert!(link.facts["description"].starts_with("Connects an operational location"));
+        let sheet = form::fields(&a.doc, Target::Relation(link.id, crate::model::Node::Centre)).unwrap();
+        assert!(sheet.iter().any(|f| f.name == "description" && f.tab == form::Tab::Text && f.value.starts_with("Connects")), "a field of the line's properties");
     }
 
     #[test]
@@ -11618,15 +15655,16 @@ mod tests {
         // And they are in the workbench's elements, to pick: known, though drawn nowhere.
         key(&mut a, KeyCode::Esc);
         press(&mut a, "W");
-        for row in ["elements", "ontology", "Object Type"] {
+        // Filed as the export files them: under its type group.
+        for row in ["shapes", "ontology", "Object Type", "CRM"] {
             walk_to(&mut a, row);
             key(&mut a, KeyCode::Enter);
         }
         let names: Vec<String> = a.workbench.as_ref().unwrap().rows(a.registry.as_ref()).into_iter().map(|r| r.name).collect();
-        assert_eq!(names, ["elements", "ontology", "Object Type", "Customer", "Order"]);
+        assert_eq!(names, ["shapes", "ontology", "Object Type", "CRM", "Customer", "Order"]);
         // Reading the folder again — a diagram made in it — does not drop what the export
         // defined: the export is still resident, and `:tree` still offers it.
-        crate::workbench::new_diagram(&wb.root, "Scratch").unwrap();
+        crate::workbench::new_diagram(&wb.root, "Scratch", View::default()).unwrap();
         a.rescan_workbench();
         assert!(a.registry.as_ref().unwrap().entries.contains_key(&customer));
     }
@@ -11933,7 +15971,7 @@ mod tests {
 
         let mut a = app();
         a.run_excmd(format!("workbench {}", wb.root.display()));
-        for row in ["elements", "ontology", "Object Type"] {
+        for row in ["shapes", "ontology", "Object Type"] {
             walk_to(&mut a, row);
             key(&mut a, KeyCode::Enter);
         }
@@ -11978,7 +16016,7 @@ mod tests {
         walk_to(&mut a, "orders.json");
         press(&mut a, "i");
         assert!(a.workbench.is_some());
-        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("stand on one under elements")), "{:?}", a.status);
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("stand on one under shapes")), "{:?}", a.status);
     }
 
     #[test]
@@ -11997,7 +16035,7 @@ mod tests {
 
         let mut a = app();
         a.run_excmd(format!("workbench {}", wb.root.display()));
-        for row in ["elements", "infrastructure", "Database", "CRM DB"] {
+        for row in ["shapes", "infrastructure", "Database", "CRM DB"] {
             walk_to(&mut a, row);
             key(&mut a, KeyCode::Enter);
         }
@@ -12032,13 +16070,13 @@ mod tests {
         diagram_of(&wb.root.join("assets.json"), &["Asset"]);
         let mut a = app();
         a.run_excmd(format!("workbench {}", wb.root.display()));
-        walk_to(&mut a, "elements");
-        for (keys, on) in [("n", "elements"), ("N", "elements"), ("r", "elements"), ("m", "elements"), ("d", "elements")] {
+        walk_to(&mut a, "shapes");
+        for (keys, on) in [("n", "shapes"), ("N", "shapes"), ("r", "shapes"), ("m", "shapes"), ("d", "shapes")] {
             a.status = None;
             press(&mut a, keys);
             let st = a.workbench.as_ref().unwrap();
             assert!(st.editing.is_none() && st.grabbed.is_none() && a.confirm.is_none(), "{keys} did something on {on}");
-            assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("not kept as a file") && m.contains("enter opens it")), "{keys}: {:?}", a.status);
+            assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("a shape is not a file") && m.contains("enter opens it")), "{keys}: {:?}", a.status);
         }
         // Folded and unfolded by the arrows, as a folder is.
         key(&mut a, KeyCode::Right);

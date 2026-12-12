@@ -29,7 +29,38 @@ impl fmt::Display for LoadError {
 
 pub fn save(ws: &Workspace, path: &Path) -> std::io::Result<()> {
     let json = serde_json::to_string_pretty(ws).expect("a workspace always serializes");
-    std::fs::write(path, json)
+    write_atomic(path, json.as_bytes())
+}
+
+/// Write a file so that it is either as it was or whole: the bytes go to a file beside it,
+/// are flushed to the disk, and that file is renamed over the old one. `std::fs::write`
+/// empties the file first and fills it after, so a crash, a full disk or a pulled cable
+/// between the two left a diagram of no bytes where the last good save had been — the one
+/// moment the app was asked to keep the work was the one it could lose all of it.
+///
+/// The file beside it is hidden and is not a `.json`, so a workbench reading its folder in
+/// that instant lists no row for it. A symlink is written through, to the file it names,
+/// as `std::fs::write` did: renaming over the link would leave the link's target stale. The
+/// file's permissions are kept, since the rename would otherwise swap them for a new
+/// file's.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = if path.is_symlink() { path.canonicalize()? } else { path.to_path_buf() };
+    let name = path.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file name"))?;
+    let beside = path.with_file_name(format!(".{}.{}.writing", name.to_string_lossy(), std::process::id()));
+    let written = (|| {
+        let mut file = std::fs::File::create(&beside)?;
+        file.write_all(bytes)?;
+        if let Ok(was) = std::fs::metadata(&path) {
+            file.set_permissions(was.permissions())?;
+        }
+        file.sync_all()?;
+        std::fs::rename(&beside, &path)
+    })();
+    if written.is_err() {
+        std::fs::remove_file(&beside).ok();
+    }
+    written
 }
 
 /// Open a file as a workspace. A version-2 file — one bare diagram, before there were tabs —
@@ -43,13 +74,20 @@ pub fn load(path: &Path) -> Result<Workspace, LoadError> {
 /// opened the file can be told its meaning did not come with it.
 pub fn load_noting(path: &Path) -> Result<(Workspace, usize), LoadError> {
     let text = std::fs::read_to_string(path).map_err(LoadError::Io)?;
-    let mut value: serde_json::Value = serde_json::from_str(&text).map_err(LoadError::Parse)?;
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(LoadError::Parse)?;
+    let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "diagram 1".into());
+    from_value(value, name)
+}
+
+/// A workspace out of JSON already read — a file's, or the one a draft carries (see
+/// [`crate::draft`]). The one place the JSON is upgraded, read and checked, so that a draft
+/// is trusted no further than a file is. `name` is what a bare diagram's one tab is called.
+pub fn from_value(mut value: serde_json::Value, name: String) -> Result<(Workspace, usize), LoadError> {
     let converted = crate::legacy::upgrade(&mut value);
     let ws: Workspace = if value.get("tabs").is_some() {
         serde_json::from_value(value).map_err(LoadError::Parse)?
     } else {
         let doc: Document = serde_json::from_value(value).map_err(LoadError::Parse)?;
-        let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "diagram 1".into());
         Workspace::single(name, doc)
     };
     let mut ws = ws;
@@ -67,13 +105,13 @@ pub fn validate_workspace(ws: &Workspace) -> Result<(), String> {
         return Err("a workspace with no tabs".into());
     }
     for t in &ws.tabs {
-        // A tab is a whiteboard or the five layers, each in its place — the app finds a
-        // layer by where it is, so a file that shuffled them would open looking at the wrong
-        // one and say nothing.
+        // A tab is a whiteboard, a frame or the five layers, each in its place — the app
+        // finds a layer by where it is, so a file that shuffled them would open looking at
+        // the wrong one and say nothing.
         let views: Vec<View> = t.layers.iter().map(|d| d.metadata.view).collect();
-        if views != [View::Freeform] && views != View::FIVE {
+        if views != [View::Freeform] && views != [View::Frame] && views != View::FIVE {
             return Err(format!(
-                "tab {:?}: a tab holds one freeform diagram, or the five layers in order — it holds {}",
+                "tab {:?}: a tab holds one freeform diagram, one frame, or the five layers in order — it holds {}",
                 t.name,
                 if views.is_empty() { "nothing".to_string() } else { views.iter().map(|v| v.name()).collect::<Vec<_>>().join(", ") }
             ));
@@ -121,6 +159,30 @@ mod tests {
         let mut p = std::env::temp_dir();
         p.push(format!("shapes-{tag}-{}.json", std::process::id()));
         p
+    }
+
+    #[test]
+    fn a_save_goes_over_the_file_whole_and_leaves_nothing_beside_it() {
+        let dir = std::env::temp_dir().join(format!("shapes-atomic-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("d.json");
+        save(&Workspace::single("first".into(), Document::on(View::Freeform)), &path).unwrap();
+        save(&Workspace::single("second".into(), Document::on(View::Freeform)), &path).unwrap();
+        assert_eq!(load(&path).unwrap().tabs[0].name, "second");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the file written beside it became the file");
+        // A save that cannot be made leaves what was there: here, no folder to write in.
+        assert!(save(&Workspace::new(), &dir.join("not-there").join("d.json")).is_err());
+        // A link is written through, not replaced by a file.
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.json");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            save(&Workspace::single("third".into(), Document::on(View::Freeform)), &link).unwrap();
+            assert!(link.is_symlink());
+            assert_eq!(load(&path).unwrap().tabs[0].name, "third");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

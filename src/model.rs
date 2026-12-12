@@ -24,6 +24,9 @@ pub type RelationId = u32;
 ///    layer its view named, with the other four empty.
 /// 3: tabs. A file is a workspace of diagrams, the way a draw.io file is a set of pages. A
 ///    version-2 file (one bare diagram) still opens, as a workspace of one tab.
+///
+/// 4 (amended): a file may carry `deprecated` — the diagram is kept, and marked as no longer
+///    the one to use. Absent means not, so every earlier file opens as it did. No bump.
 pub const WORKSPACE_VERSION: u32 = 4;
 
 /// What a file holds: the tabs, plus the two things that belong to the whole workspace
@@ -38,6 +41,10 @@ pub struct Workspace {
     #[serde(default)]
     pub current: usize,
     pub tabs: Vec<Tab>,
+    /// Marked in the workbench as no longer the one to use: still there, still opens, and
+    /// listed struck through. A property of the file, not of anything drawn in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deprecated: bool,
 }
 
 fn yes() -> bool {
@@ -46,7 +53,8 @@ fn yes() -> bool {
 
 /// One tab: a name, and what is in it.
 ///
-/// A tab is one of two things. A *freeform* tab is one diagram, a whiteboard. An
+/// A tab is one of three things. A *freeform* tab is one diagram, a whiteboard. A *frame*
+/// is one diagram too: some of a model, things of any layer together. An
 /// *architecture* tab is one model seen five ways: five diagrams, one for each layer, in
 /// [`View::FIVE`]'s order — and each of them knows which layer it is by its own view. They
 /// are separate diagrams, not one diagram filtered, because the layers do not connect: a
@@ -112,7 +120,7 @@ impl Workspace {
     }
 
     pub fn single(name: String, diagram: Document) -> Workspace {
-        Workspace { version: WORKSPACE_VERSION, grid: true, current: 0, tabs: vec![Tab::holding(name, diagram)] }
+        Workspace { version: WORKSPACE_VERSION, grid: true, current: 0, tabs: vec![Tab::holding(name, diagram)], deprecated: false }
     }
 }
 
@@ -124,6 +132,10 @@ impl Default for Workspace {
 
 /// The file format. Bumped when a saved file would no longer open the way it was saved.
 ///
+/// 3 (amended): a shape may carry `description` and `aliases` — what an ontology type is, and
+///    the other names it is found by — and a link type the facts `description`, `foreign key`
+///    and `rid`. Each is absent from the file when empty, and an older file opens with none.
+///    No bump — an older build reads the file and drops what it does not know.
 /// 3 (amended): a shape may carry `rid` — the RID of the Foundry resource it is. Absent from
 ///    the file for a shape that has none, so a file with no imported shape is byte for byte
 ///    what it was; an older file opens with none, and its shapes are simply not matched to
@@ -132,6 +144,10 @@ impl Default for Workspace {
 /// 3 (amended): the page's grid is off unless turned on. A file that omitted `grid` (it was on)
 ///    now opens with it off; one that said `grid: false` is unchanged. No bump — nothing else
 ///    about the file moved.
+/// 3 (amended): a diagram may be a `frame` — its view says so — holding things of any of
+///    the five layers, and a relation may be `refers` or `derived`, a frame's two lines.
+///    Every file written before opens as it did. No bump: a file with no frame in it is
+///    what it was, and an older build refuses one that has, by the name it does not know.
 /// 3: the five-layer vocabulary. A diagram is one layer — data, infrastructure, ontology,
 ///    application or business — or a freeform sketch, and its kinds and relations are that
 ///    layer's. A format-2 file still opens: `legacy` rewrites it on the way in, keeping the
@@ -369,10 +385,12 @@ impl Property {
             (false, _, true, ..) => "✎ ",
             (false, _, _, true, _) => "✱ ",
             (false, .., Status::Deprecated) => "✗ ",
+            (false, .., Status::Experimental) => "~ ",
             (true, true, ..) => "PK ",
             (true, _, true, ..) => "T  ",
             (true, _, _, true, _) => "S  ",
             (true, .., Status::Deprecated) => "x  ",
+            (true, .., Status::Experimental) => "~  ",
             (true, ..) => "   ",
             _ => "  ",
         }
@@ -548,6 +566,17 @@ impl Status {
         Status::ALL.into_iter().find(|v| !want.is_empty() && v.name().starts_with(&want))
     }
 
+    /// What is written under a shape for its status — a word, where there is room for one
+    /// and nothing else is: only for a type still being tried. A deprecated one wears its
+    /// mark on its tag and fades; an active one says nothing.
+    pub fn said(self) -> Option<&'static str> {
+        (self == Status::Experimental).then_some("experimental")
+    }
+
+    /// The mark a row wears for being experimental, on the screen: `~`, for not settled
+    /// yet. Plain ASCII, so that it is drawn by every font a terminal has.
+    pub const TRYING: &'static str = "~";
+
     /// The mark a deprecated type or property wears: ✗ on the screen, x on paper, where a
     /// sans face may have no ✗. Every picture draws it in red — a dagger in the tag's grey
     /// read as a cross, or as a footnote, and was missed. `None` for anything still in use.
@@ -614,9 +643,13 @@ impl Element {
         }
     }
 
-    /// The line the outline is drawn with: an experimental type is dashed, whatever it asked.
+    /// The line the outline is drawn with: the one it asked for. An experimental type was
+    /// once dashed whatever it asked — but Foundry makes every new type experimental, so a
+    /// whole ontology came in as dashed boxes, and a dashed box is already what a grouping
+    /// looks like. That it is experimental is said in a word under the shape instead
+    /// ([`Status::said`]); the outline is the shape's own.
     pub fn drawn_line(&self) -> LineStyle {
-        if self.status == Status::Experimental && self.line == LineStyle::Solid { LineStyle::Dashed } else { self.line }
+        self.line
     }
 
     /// How solid the shape is drawn: a deprecated type fades, whatever it asked.
@@ -897,6 +930,12 @@ pub struct Element {
     /// The name shown for many of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plural: Option<String>,
+    /// What the type is, in a sentence or several: read on the sheet, never drawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Other names an object type is found by.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     /// What this is where it was defined: a Foundry resource's RID. It is the thing's
     /// identity there, and so the only thing an ontology export is ever matched by — `e`
     /// finds its connections by it, an import brings it up to date by it, and `:lint` says
@@ -1431,9 +1470,10 @@ impl Relation {
     }
 
     /// What the line carries, read aloud in its kind's order: `HTTPS GET /orders`. Only the
-    /// facts the kind declares — one left over from a kind it used to be says nothing here.
+    /// facts the kind declares — one left over from a kind it used to be says nothing here —
+    /// and of those only the ones short enough to be written along a line (`Fact::on_line`).
     pub fn facts_said(&self) -> Option<String> {
-        let said: Vec<&str> = self.kind.facts().iter().filter_map(|f| self.facts.get(f.key)).map(String::as_str).collect();
+        let said: Vec<&str> = self.kind.facts().iter().filter(|f| f.on_line).filter_map(|f| self.facts.get(f.key)).map(String::as_str).collect();
         if said.is_empty() { None } else { Some(said.join(" ")) }
     }
 
@@ -1577,6 +1617,8 @@ impl Document {
             properties: Vec::new(),
             api_name: None,
             plural: None,
+            description: None,
+            aliases: Vec::new(),
             rid: None,
             status: Status::Active,
             visibility: Visibility::Normal,
@@ -1606,6 +1648,29 @@ impl Document {
         let leg = (0..pts.len() - 1).min_by(|i, j| off(pts[*i], pts[*i + 1]).partial_cmp(&off(pts[*j], pts[*j + 1])).unwrap_or(std::cmp::Ordering::Equal))?;
         self.relation_mut(rel)?.bends.insert(leg, at);
         Some(leg)
+    }
+
+    /// Let go of the port at the end of a line its bend `at` is next to — the first bend's
+    /// is the tail, the last one's the head; an only bend is next to both, and it is the
+    /// nearer end that is let go, since that is the leg that was taken hold of. An end held
+    /// at a port stays there whatever is done to the line; one let go leaves its shape
+    /// toward the bend ([`Document::end_points`]) and so follows it. Taking hold of a line
+    /// by the bend beside an end is asking for that end to come along.
+    pub fn loosen_ends_at(&mut self, rel: RelationId, at: usize) {
+        let Some((bend, n, ends)) = self.relation(rel).and_then(|r| Some((*r.bends.get(at)?, r.bends.len(), self.end_points(r)?))) else { return };
+        // As the eye has it: a cell is twice as tall as it is wide.
+        let far = |p: (f64, f64)| (p.0 - bend.0).powi(2) + ((p.1 - bend.1) * 2.0).powi(2);
+        let (tail, head) = match n {
+            1 => (far(ends.0) <= far(ends.1), far(ends.1) < far(ends.0)),
+            _ => (at == 0, at + 1 == n),
+        };
+        let Some(r) = self.relation_mut(rel) else { return };
+        if tail {
+            r.from_port = None;
+        }
+        if head {
+            r.to_port = None;
+        }
     }
 
     /// Carry the bends of every relation whose two ends both moved by `(dx, dy)` along with
@@ -1743,6 +1808,37 @@ impl Document {
         Some(if r.from == here { r.to } else { r.from })
     }
 
+    /// What is written at a node of a line: its own caption ([`Relation::caption`]) — and,
+    /// at the centre of a frame's line that has none, the verb its two ends say of each
+    /// other ([`ontology::says`]), read from tail to head. The verb is asked each time and
+    /// kept nowhere, so the line cannot say other than the rules do; a line the rules have
+    /// no verb for is bare, and marked.
+    pub fn caption(&self, r: &Relation, node: Node) -> Option<String> {
+        r.caption(node).or_else(|| {
+            if node != Node::Centre || r.kind.family() != ontology::Family::Crossing {
+                return None;
+            }
+            let (a, b) = (self.element(r.from)?, self.element(r.to)?);
+            ontology::says(a.kind, b.kind).ok().map(|s| s.verb.to_string())
+        })
+    }
+
+    /// The layer a shape is marked with: its own, on a frame — where things of several
+    /// layers stand together and each says which it is of — and none on a layer, where
+    /// every shape is of the one. The one place it is decided, for every picture.
+    pub fn layer_mark(&self, e: &Element) -> Option<Layer> {
+        (self.metadata.view.is_frame() && Layer::FIVE.contains(&e.kind.layer())).then(|| e.kind.layer())
+    }
+
+    /// A shape's kind as paper writes it in its corner: the kind's tag — and on a frame its
+    /// layer after it, since paper may be read with no legend beside it.
+    pub fn kind_tag(&self, e: &Element) -> String {
+        match self.layer_mark(e) {
+            Some(l) => format!("{} · {}", e.kind.short(), l.tag()),
+            None => e.kind.short().to_string(),
+        }
+    }
+
     /// Whether the rules allow a relation as drawn.
     pub fn check(&self, r: &Relation) -> Result<(), &'static str> {
         let (Some(a), Some(b)) = (self.element(r.from), self.element(r.to)) else {
@@ -1764,14 +1860,22 @@ impl Document {
     pub fn end_points(&self, r: &Relation) -> Option<((f64, f64), (f64, f64))> {
         let (a, b) = (self.element(r.from)?, self.element(r.to)?);
         // An end with no port leaves its shape toward wherever the line goes next: the
-        // other shape — or, on a line with bends, the first bend it meets.
+        // other shape — or, on a line with bends, the first bend it meets. A right-angled
+        // line led by a bend leaves level with that bend, sliding along the edge as the
+        // bend is moved, so that it runs straight out to it and makes no corner to get
+        // there; any other leaves on the way from the shape's middle.
+        let square = !r.bends.is_empty() && r.notation().route == ontology::Route::Orthogonal;
+        let leave = |e: &Element, toward: (f64, f64)| match square {
+            true => crate::shapes::facing_point(e.x, e.y, e.w, e.h, toward),
+            false => crate::shapes::edge_point(e.x, e.y, e.w, e.h, toward),
+        };
         let p1 = match r.from_port {
             Some(p) => a.handles()[(p as usize).min(7)],
-            None => crate::shapes::edge_point(a.x, a.y, a.w, a.h, r.bends.first().copied().unwrap_or_else(|| b.center())),
+            None => leave(a, r.bends.first().copied().unwrap_or_else(|| b.center())),
         };
         let p2 = match r.to_port {
             Some(p) => b.handles()[(p as usize).min(7)],
-            None => crate::shapes::edge_point(b.x, b.y, b.w, b.h, r.bends.last().copied().unwrap_or_else(|| a.center())),
+            None => leave(b, r.bends.last().copied().unwrap_or_else(|| a.center())),
         };
         Some((p1, p2))
     }

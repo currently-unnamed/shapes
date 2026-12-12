@@ -108,6 +108,8 @@ pub struct State {
     pub workbenches: Vec<PathBuf>,
     /// Index into `workbenches`.
     pub wb_sel: usize,
+    /// How far the workbenches are scrolled: the wheel's to move, the selection's to bring back.
+    pub wb_scroll: chrome::Scroll,
     /// The folder typed for a workbench: a name, a path, or one from `~`.
     pub bench: String,
     pub bench_focus: BenchFocus,
@@ -134,7 +136,7 @@ pub enum Hit {
 }
 
 /// The two kinds, in the order they are drawn.
-pub const KINDS: [View; 2] = View::KINDS;
+pub const KINDS: [View; 3] = View::KINDS;
 
 impl State {
     pub fn new() -> State {
@@ -147,6 +149,7 @@ impl State {
             folder: browse::Folder::here(|name| name.ends_with(".json")),
             workbenches: Vec::new(),
             wb_sel: 0,
+            wb_scroll: Default::default(),
             bench: String::new(),
             bench_focus: BenchFocus::Folder,
             error: None,
@@ -260,18 +263,13 @@ impl State {
         }
     }
 
-    /// The wheel: through the rows of whichever list is showing — the folder's, or the
-    /// workbenches'.
+    /// The wheel: whichever list is showing — the folder's, or the workbenches' — goes, and
+    /// its selection stays on the row it was on.
     pub fn scroll(&mut self, down: bool) {
         match self.choice {
             Choice::New => {}
             Choice::Open => self.folder.scroll(down),
-            Choice::Workbench => {
-                let n = self.workbenches.len();
-                if n > 0 {
-                    self.wb_sel = if down { (self.wb_sel + 1).min(n - 1) } else { self.wb_sel.saturating_sub(1) };
-                }
-            }
+            Choice::Workbench => self.wb_scroll.wheel(down),
         }
     }
 
@@ -414,7 +412,7 @@ pub struct Dialog<'a> {
 impl Widget for Dialog<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let s = self.state;
-        let inner = chrome::panel(buf, area, "shapes — a new diagram, or an old one", theme::t().aqua);
+        let inner = chrome::panel(buf, area, "shapes — choose new, open or workbench", theme::t().aqua);
         let hint = match (s.side, s.choice) {
             (Side::Left, _) => " j/k choose   tab or enter → the right side   ^enter confirm   esc: an unnamed diagram",
             (Side::Right, Choice::New) => " type the name   tab → the kind   h/l pick   enter or ^enter confirm   esc",
@@ -564,8 +562,7 @@ impl Dialog<'_> {
         if view == 0 {
             return;
         }
-        let max_off = s.workbenches.len().saturating_sub(view);
-        let off = s.wb_sel.saturating_sub(view / 2).min(max_off);
+        let off = s.wb_scroll.offset(s.wb_sel, s.workbenches.len(), view);
         s.drawn.borrow_mut().extend((off..s.workbenches.len().min(off + view)).enumerate().map(|(n, i)| (Rect { y: list.y + n as u16, height: 1, ..list }, Hit::Workbench(i))));
         let lines: Vec<Line> = s
             .workbenches
@@ -589,8 +586,10 @@ impl Dialog<'_> {
 }
 
 /// The kind, as a small braille picture: a box and a circle joined by a line for freeform;
-/// five bars, each in its layer's colour and none of them joined, for architecture.
-fn picture(view: View, chosen: bool) -> impl Widget {
+/// five bars, each in its layer's colour and none of them joined, for architecture; two
+/// boxes of two layers and the line between them for a frame. The new-tab question
+/// (`tabpick`) draws the same ones, smaller, so a kind looks the same wherever it is chosen.
+pub fn picture(view: View, chosen: bool) -> impl Widget {
     let dim = move |c: Color| if chosen { c } else { theme::t().dim };
     Canvas::default()
         .marker(Marker::Braille)
@@ -618,6 +617,12 @@ fn picture(view: View, chosen: bool) -> impl Widget {
                     draw(ctx, Shape::Rectangle, 1.0, 1.0, 9.0, 4.0, dim(theme::t().sand));
                     draw(ctx, Shape::Ellipse, 17.0, 3.0, 10.0, 4.5, dim(theme::t().sand));
                     ctx.draw(&CLine { x1: 10.0, y1: flip(3.0), x2: 17.0, y2: flip(5.2), color: dim(theme::t().sand) });
+                }
+                View::Frame => {
+                    // Two things of two layers on one diagram, and the line between them.
+                    draw(ctx, Shape::Rectangle, 1.0, 0.6, 10.0, 2.6, dim(theme::layer_color(Layer::Application)));
+                    draw(ctx, Shape::Rectangle, 17.0, 4.4, 10.0, 2.6, dim(theme::layer_color(Layer::Infrastructure)));
+                    ctx.draw(&CLine { x1: 11.0, y1: flip(1.9), x2: 17.0, y2: flip(5.7), color: dim(theme::t().sand) });
                 }
                 _ => {
                     // Business on top and data at the bottom, the way a stack is read — and
@@ -778,10 +783,10 @@ mod tests {
         assert_eq!(s.click(col, row, false), Outcome::Nothing, "one click stands on it");
         assert_eq!((s.wb_sel, s.side), (1, Side::Right));
         assert_eq!(s.click(col, row, true), Outcome::Workbench(PathBuf::from("/me/personal")), "two open it");
-        // The wheel walks the same list, and stops at its ends.
+        // The wheel moves the same list, and leaves the selection on its row.
         s.scroll(false);
         s.scroll(false);
-        assert_eq!(s.wb_sel, 0);
+        assert_eq!(s.wb_sel, 1);
     }
 
     #[test]
@@ -800,7 +805,9 @@ mod tests {
         assert_eq!(s.new_focus, NewFocus::Kind);
         assert_eq!(KINDS[s.kind], View::Data, "architecture is the one already picked");
         press(&mut s, KeyCode::Char('l'));
-        assert_eq!(KINDS[s.kind], View::Freeform, "architecture → freeform");
+        assert_eq!(KINDS[s.kind], View::Frame, "architecture → frame");
+        press(&mut s, KeyCode::Char('l'));
+        assert_eq!(KINDS[s.kind], View::Freeform, "frame → freeform");
         let out = press(&mut s, KeyCode::Enter);
         assert_eq!(out, Outcome::New { path: d.join("flow.json"), view: View::Freeform });
         // A name that is already a file is refused, with a way out.

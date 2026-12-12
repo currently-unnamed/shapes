@@ -258,7 +258,7 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
         // Labels: sans-serif, centred as on screen, the kind's tag small in the corner.
         let size = e.text.size.map(|n| n as f64 * s * 0.8).unwrap_or(NAME * s);
         if composite {
-            items.push(Item::Text { x: px(e.x + 2.0), y: py(e.y) + 2.0 * s, text: e.kind.short().into(), color: ink, font: None, size: CORNER * s, bold: false, italic: false, underline: false, band: None });
+            items.push(Item::Text { x: px(e.x + 2.0), y: py(e.y) + 2.0 * s, text: doc.kind_tag(e), color: ink, font: None, size: CORNER * s, bold: false, italic: false, underline: false, band: None });
             if !e.label.is_empty() {
                 items.push(Item::Text { x: px(e.x + 2.0), y: py(e.y + 1.0) + 2.0 * s, text: e.label.clone(), color: ink, font: e.text.font.clone(), size, bold: true, italic: false, underline: false, band: None });
             }
@@ -289,7 +289,8 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
         if !e.kind.is_sketch() && e.h >= 4.0 {
             let size = CORNER * s;
             let pad = CORNER_PAD * s;
-            let tag = e.kind.short();
+            let tag = doc.kind_tag(e);
+            let tag = tag.as_str();
             let mark = e.status.mark(true);
             let tag_w = measure(tag, size) + mark.map_or(0.0, |m| size * 0.4 + measure(m, size));
             // A text set at `y` has its ink from a little under `y` to a little over a size below.
@@ -515,7 +516,7 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
         end(&mut items, b, head_way, n.head, color, width, paper, es);
         end(&mut items, a, tail_way, n.tail, color, width, paper, es);
         for node in Node::ALL {
-            if let (Some(text), Some((cx, cy))) = (r.caption(node), doc.label_point(r, node)) {
+            if let (Some(text), Some((cx, cy))) = (doc.caption(r, node), doc.label_point(r, node)) {
                 let (cx, cy) = (px(cx), py(cy));
                 let t = &r.text;
                 let size = t.size.map_or(CAPTION * s, |n| n as f64 * s * 0.8);

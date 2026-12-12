@@ -94,7 +94,8 @@ impl State {
 
 /// How tall the panel wants to be for `n` rows.
 pub fn height(n: usize, avail: u16) -> u16 {
-    ((n.max(1) + 6) as u16).min(avail)
+    // The title, the legend and a blank, the rows, the selected row's description, the hint.
+    ((n.max(1) + 7) as u16).min(avail)
 }
 
 pub struct Browser<'a> {
@@ -119,6 +120,10 @@ impl Widget for Browser<'_> {
             None => " j/k  n new  r rename  t/T type  p key  l title  s shared  [ array  * req  v value  a api  J/K  d del  esc",
         };
         let body = chrome::hint(buf, inner, hint);
+        // What the selected row is, in words — an import brings one for most rows. On a line
+        // of its own under the list, so the rows stay a mark, a name and a type.
+        let said = e.properties.get(s.sel).and_then(|p| p.description.as_deref()).unwrap_or("");
+        let body = chrome::hint(buf, body, &fit(&format!(" {said}"), body.width as usize));
         let dim = Style::new().fg(theme::t().dim);
         let gone = Status::Deprecated.mark(false).unwrap_or_default();
         let mut lines: Vec<Line> = vec![
@@ -127,7 +132,9 @@ impl Widget for Browser<'_> {
                 _ => Line::from(vec![
                     Span::styled(" ⚿ primary key  ✎ title  ✱ shared  * required  ", dim),
                     Span::styled(gone, Style::new().fg(theme::t().red).bold()),
-                    Span::styled(" deprecated", dim),
+                    Span::styled(" deprecated  ", dim),
+                    Span::styled(Status::TRYING, Style::new().fg(theme::t().yellow).bold()),
+                    Span::styled(" experimental", dim),
                 ]),
             },
             Line::raw(""),
@@ -152,11 +159,13 @@ impl Widget for Browser<'_> {
             };
             let style = if on { Style::new().fg(theme::t().inverse).bg(theme::layer_color(e.kind.layer())).bold() } else { Style::new().fg(theme::t().ink) };
             let text = fit(&text, body.width as usize);
-            // A deprecated row's ✗ in red; the row's own colours for the rest of it.
-            lines.push(match text.strip_prefix(' ').and_then(|t| t.strip_prefix(gone)) {
-                Some(rest) if p.mark(false).starts_with(gone) => Line::from(vec![
+            // A deprecated row's ✗ in red and an experimental one's ~ in yellow; the row's
+            // own colours for the rest of it.
+            let marked = [(gone, theme::t().red), (Status::TRYING, theme::t().yellow)].into_iter().find(|(m, _)| !m.is_empty() && p.mark(false).starts_with(m));
+            lines.push(match marked.and_then(|(m, c)| text.strip_prefix(' ').and_then(|t| t.strip_prefix(m)).map(|rest| (m, c, rest))) {
+                Some((m, colour, rest)) => Line::from(vec![
                     Span::styled(" ", style),
-                    Span::styled(gone, style.fg(theme::t().red).bold()),
+                    Span::styled(m, style.fg(colour).bold()),
                     Span::styled(rest.to_string(), style),
                 ]),
                 _ => Line::styled(text, style),

@@ -46,7 +46,7 @@
 //! rule didn't let us classify more precisely (most often a bare `functionRule`, which
 //! touches an object type through code this export does not show us the inside of).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
@@ -90,6 +90,12 @@ fn s<'a>(v: &'a Value, key: &str) -> &'a str {
 
 fn opt_s(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// What a resource's `displayMetadata` says it is, in words — an object type's, an
+/// interface's, an action's, a property's and a parameter's are all kept there.
+fn described(v: &Value) -> Option<String> {
+    opt_s(v.get("displayMetadata").unwrap_or(&Value::Null), "description").map(|d| d.trim().to_string()).filter(|d| !d.is_empty())
 }
 
 fn path_at(v: &Value, path: &[&str]) -> Value {
@@ -181,6 +187,7 @@ struct RawProperty {
     array: bool,
     shared: bool,
     status: Status,
+    description: Option<String>,
 }
 
 fn parse_property(v: &Value) -> RawProperty {
@@ -193,6 +200,7 @@ fn parse_property(v: &Value) -> RawProperty {
         array,
         shared: v.get("sharedPropertyTypeRid").is_some_and(|r| !r.is_null()),
         status: status(v.get("status").unwrap_or(&Value::Null)),
+        description: described(v),
     }
 }
 
@@ -208,6 +216,8 @@ struct RawObjectType {
     api_name: String,
     display_name: String,
     plural: Option<String>,
+    description: Option<String>,
+    aliases: Vec<String>,
     status: Status,
     visibility: Visibility,
     groups: Vec<String>,
@@ -226,6 +236,8 @@ fn parse_object_type(v: &Value) -> RawObjectType {
         api_name: s(v, "apiName").to_string(),
         display_name: opt_s(&dm, "displayName").unwrap_or_else(|| s(v, "apiName").to_string()),
         plural: opt_s(&dm, "pluralDisplayName"),
+        description: described(v),
+        aliases: arr(v, "aliases").iter().filter_map(Value::as_str).map(str::to_string).collect(),
         status: status(v.get("status").unwrap_or(&Value::Null)),
         visibility: visibility(&dm),
         groups: arr(v, "typeGroups").iter().filter_map(Value::as_str).map(str::to_string).collect(),
@@ -241,6 +253,7 @@ struct RawInterface {
     rid: String,
     api_name: String,
     display_name: String,
+    description: Option<String>,
     status: Status,
     extends: Vec<String>,
     properties: Vec<RawProperty>,
@@ -252,6 +265,7 @@ fn parse_interface(v: &Value) -> RawInterface {
         rid: s(v, "rid").to_string(),
         api_name: s(v, "apiName").to_string(),
         display_name: opt_s(&dm, "displayName").unwrap_or_else(|| s(v, "apiName").to_string()),
+        description: described(v),
         status: status(v.get("status").unwrap_or(&Value::Null)),
         extends: arr(v, "extendsInterfaces").iter().filter_map(Value::as_str).map(str::to_string).collect(),
         properties: arr(v, "properties")
@@ -264,6 +278,7 @@ fn parse_interface(v: &Value) -> RawInterface {
                 array: false,
                 shared: p.get("isSharedProperty").and_then(Value::as_bool).unwrap_or(false),
                 status: Status::Active,
+                description: described(p),
             })
             .collect(),
     }
@@ -290,7 +305,10 @@ struct RawLink {
     to: String,
     from_label: String,
     to_label: String,
-    center: Option<String>,
+    /// What the link means, in the export's own words — often a full sentence. A fact of
+    /// the line, read on its sheet; never a label on it.
+    description: Option<String>,
+    rid: Option<String>,
     many_to_many: bool,
     /// The many side's own property id that carries the one side's key — only a one-to-many
     /// link has one; a many-to-many's pairing lives in a join table this diagram never draws,
@@ -300,7 +318,8 @@ struct RawLink {
 
 fn parse_link(v: &Value) -> Option<RawLink> {
     let def = v.get("definition")?;
-    let center = opt_s(v, "description");
+    let description = opt_s(v, "description").map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
+    let rid = opt_s(v, "rid");
     match s(def, "type") {
         "oneToMany" => {
             let d = def.get("oneToMany")?;
@@ -309,7 +328,8 @@ fn parse_link(v: &Value) -> Option<RawLink> {
                 to: s(d, "objectTypeIdManySide").to_string(),
                 from_label: s(&path_at(d, &["oneToManyLinkMetadata"]), "apiName").to_string(),
                 to_label: s(&path_at(d, &["manyToOneLinkMetadata"]), "apiName").to_string(),
-                center,
+                description: description.clone(),
+                rid: rid.clone(),
                 many_to_many: false,
                 fk_property_id: opt_s(d, "manySideForeignKeyPropertyId"),
             })
@@ -321,7 +341,8 @@ fn parse_link(v: &Value) -> Option<RawLink> {
                 to: s(d, "objectTypeIdB").to_string(),
                 from_label: s(&path_at(d, &["objectTypeAToBLinkMetadata"]), "apiName").to_string(),
                 to_label: s(&path_at(d, &["objectTypeBToALinkMetadata"]), "apiName").to_string(),
-                center,
+                description: description.clone(),
+                rid: rid.clone(),
                 many_to_many: true,
                 fk_property_id: None,
             })
@@ -335,7 +356,8 @@ fn parse_link(v: &Value) -> Option<RawLink> {
                 to: s(d, "objectTypeIdB").to_string(),
                 from_label: s(&path_at(d, &["objectTypeAToBLinkMetadata"]), "apiName").to_string(),
                 to_label: s(&path_at(d, &["objectTypeBToALinkMetadata"]), "apiName").to_string(),
-                center,
+                description: description.clone(),
+                rid: rid.clone(),
                 many_to_many: true,
                 fk_property_id: None,
             })
@@ -351,6 +373,7 @@ struct RawParameter {
     array: bool,
     required: bool,
     object_type_id: Option<String>,
+    description: Option<String>,
 }
 
 fn parse_parameter(v: &Value) -> RawParameter {
@@ -369,6 +392,7 @@ fn parse_parameter(v: &Value) -> RawParameter {
         array,
         required,
         object_type_id,
+        description: described(&p),
     }
 }
 
@@ -387,6 +411,7 @@ struct RawActionType {
     rid: String,
     api_name: String,
     display_name: String,
+    description: Option<String>,
     status: Status,
     parameters: Vec<RawParameter>,
     edges: Vec<RuleEdge>,
@@ -444,6 +469,7 @@ fn parse_action_type(v: &Value) -> RawActionType {
         rid: opt_s(&m, "rid").unwrap_or_else(|| s(&m, "apiName").to_string()),
         api_name: s(&m, "apiName").to_string(),
         display_name: opt_s(&dm, "displayName").unwrap_or_else(|| s(&m, "apiName").to_string()),
+        description: described(&m),
         status: status(m.get("status").unwrap_or(&Value::Null)),
         parameters,
         edges,
@@ -477,6 +503,11 @@ pub enum Via {
     Line(RelationKind),
     /// `from` refers to `to`.
     Reference,
+    /// `from` has to do with `to` by references in a row, through things between them: what
+    /// `ontology::derived` makes of the chain. Never read from an export or a file — it is
+    /// worked out when a frame asks what a shape could be joined to, and is no edge of the
+    /// registry's.
+    Derived,
 }
 
 /// One real connection between two resources in the export — the whole of what `e` (expand)
@@ -490,7 +521,12 @@ pub struct Edge {
     pub to: String,
     pub tail_label: Option<String>,
     pub head_label: Option<String>,
+    /// A label at the middle of the line. An export never gives one — what it says of a
+    /// link in words is a fact (see `facts`); a line drawn by hand may have one.
     pub center_label: Option<String>,
+    /// What the line carries, by the keys its kind declares (`RelationKind::facts`): a link
+    /// type's description, its foreign key, its RID.
+    pub facts: BTreeMap<String, String>,
     pub many_to_many: bool,
     /// Set only on a `LinkType` edge whose one-to-many foreign key names a real property on
     /// `to` (the many side) — its API name, the same name the property browser shows, so a
@@ -498,14 +534,25 @@ pub struct Edge {
     pub fk_property_api_name: Option<String>,
 }
 
-fn plain_edge(via: Via, from: String, to: String) -> Edge {
-    Edge { via, from, to, tail_label: None, head_label: None, center_label: None, many_to_many: false, fk_property_api_name: None }
+/// The group for what is in no type group — in the model tree and in the workbench's
+/// elements alike.
+pub const UNGROUPED: &str = "(ungrouped)";
+
+/// Whether a line of this kind is an action managing an object type: creating, modifying or
+/// deleting it. The one place that is said — the model tree and the workbench's elements
+/// both nest an action under what it manages.
+pub fn manages(via: Via) -> bool {
+    matches!(via, Via::Line(RelationKind::Creates | RelationKind::Modifies | RelationKind::Deletes))
+}
+
+pub(crate) fn plain_edge(via: Via, from: String, to: String) -> Edge {
+    Edge { via, from, to, tail_label: None, head_label: None, center_label: None, facts: BTreeMap::new(), many_to_many: false, fk_property_api_name: None }
 }
 
 impl Edge {
-    /// A real export's `description` routinely runs to a full sentence, and the tail/head
-    /// API names run long too — too long for a line drawn straight across a gutter no wider
-    /// than `layout::GUT_X`. Squeezed into that, the text bleeds into the boxes on either
+    /// The tail/head API names of a real export run long — too long for a line drawn
+    /// straight across a gutter no wider than `layout::GUT_X`. (Its `description` runs to a
+    /// full sentence, and is not a label at all: it is a fact, read on the line's sheet.) Squeezed into that, the text bleeds into the boxes on either
     /// side; worse, once two placed elements are no longer side by side at all, the line
     /// between them goes diagonal and the label smears across it at an angle, unreadable
     /// either way. A long label gets the room a straight vertical line's label has instead —
@@ -530,6 +577,9 @@ pub struct Defined {
     pub display_name: String,
     /// An object type's only; nothing else has one.
     pub plural: Option<String>,
+    pub description: Option<String>,
+    /// An object type's only.
+    pub aliases: Vec<String>,
     pub properties: Vec<Property>,
     pub status: Status,
     /// An object type's only: the export says nothing of anything else's.
@@ -545,10 +595,20 @@ pub struct Difference {
 }
 
 /// Whether two rows are the same as far as an export can say. What it never says — a
-/// description, a value type, a uniqueness or a foreign key somebody marked here — is the
-/// diagram's own and is not a difference; nor is `required` on anything but an action's
-/// parameter, which is the only row the export says it of.
-fn said_alike(kind: ShapeKind, a: &Property, b: &Property) -> bool {
+/// value type, a uniqueness or a foreign key somebody marked here — is the diagram's own
+/// and is not a difference; nor is `required` on anything but an action's parameter, which
+/// is the only row the export says it of.
+fn said_alike(kind: ShapeKind, drawn: &Property, export: &Property) -> bool {
+    marked_alike(kind, drawn, export) && described_alike(&drawn.description, &export.description)
+}
+
+/// Whether what is written here of something is what the export says of it. An export that
+/// says nothing leaves what was written here alone, so that is no difference.
+fn described_alike(drawn: &Option<String>, export: &Option<String>) -> bool {
+    export.is_none() || drawn == export
+}
+
+fn marked_alike(kind: ShapeKind, a: &Property, b: &Property) -> bool {
     a.name == b.name
         && a.base_type == b.base_type
         && a.array == b.array
@@ -584,6 +644,13 @@ impl Defined {
         if let Some(v) = self.visibility {
             changed("visibility", el.visibility.name(), v.name());
         }
+        if self.kind == ShapeKind::ObjectType {
+            changed("aliases", &el.aliases.join(", "), &self.aliases.join(", "));
+        }
+        // Named, not quoted: a description is a paragraph, and two of them are not a row.
+        if !described_alike(&el.description, &self.description) {
+            out.push(Difference { mark: '~', text: "description: changed".into() });
+        }
         let named = |rows: &[Property], api: &Option<String>| api.as_ref().and_then(|a| rows.iter().position(|p| p.api_name.as_ref() == Some(a)));
         for p in &self.properties {
             match named(&el.properties, &p.api_name).map(|i| &el.properties[i]) {
@@ -591,6 +658,7 @@ impl Defined {
                 Some(old) if said_alike(self.kind, old, p) => {}
                 Some(old) if typed(old) != typed(p) => out.push(Difference { mark: '~', text: format!("{}: {} → {}", p.name, typed(old), typed(p)) }),
                 Some(old) if old.name != p.name => out.push(Difference { mark: '~', text: format!("{} → {}: {}", old.name, p.name, typed(p)) }),
+                Some(old) if marked_alike(self.kind, old, p) => out.push(Difference { mark: '~', text: format!("{}: {} — its description changed", p.name, typed(p)) }),
                 Some(_) => out.push(Difference { mark: '~', text: format!("{}: {} — its marks changed", p.name, typed(p)) }),
             }
         }
@@ -604,7 +672,7 @@ impl Defined {
 
     /// Bring `el` up to date: everything [`Defined::differences`] compares, as the export
     /// has it. A row the shape keeps holds on to what the export never says of it (see
-    /// [`said_alike`]); a row the export no longer has goes, one drawn here by hand
+    /// [`said_alike`]) — and its description, where the export gives it none; a row the export no longer has goes, one drawn here by hand
     /// included — the difference listed it, so it was not taken unseen.
     pub fn apply(&self, el: &mut Element) {
         el.label = self.display_name.clone();
@@ -616,12 +684,18 @@ impl Defined {
         if let Some(v) = self.visibility {
             el.visibility = v;
         }
+        if self.kind == ShapeKind::ObjectType {
+            el.aliases = self.aliases.clone();
+        }
+        if self.description.is_some() {
+            el.description = self.description.clone();
+        }
         let rows = self
             .properties
             .iter()
             .map(|p| match el.properties.iter().find(|old| old.api_name.is_some() && old.api_name == p.api_name) {
                 Some(old) => Property {
-                    description: old.description.clone(),
+                    description: p.description.clone().or_else(|| old.description.clone()),
                     value_type: old.value_type.clone(),
                     unique: old.unique,
                     foreign_key: old.foreign_key,
@@ -704,6 +778,25 @@ impl Index {
     /// Link Type, the same hierarchy the export itself has. `(ungrouped)` last, for what
     /// belongs to none.
     pub fn tree(&self) -> Vec<ModelNode> {
+        self.grouped().into_iter().map(|(name, ids)| ModelNode::Folder { name, children: self.object_type_nodes(ids), expanded: false }).collect()
+    }
+
+    /// The same filing by RID alone, for a list that has its own rows to file — the
+    /// workbench's elements. An object type in two groups is in both.
+    pub fn type_groups(&self) -> Vec<(String, Vec<String>)> {
+        self.grouped().into_iter().map(|(name, ids)| (name, ids.into_iter().map(str::to_string).collect())).collect()
+    }
+
+    /// Every action with an object type it manages — creates, modifies or deletes — as
+    /// (action, object type), by RID: what nests an action under an object type.
+    pub fn managed(&self) -> Vec<(String, String)> {
+        self.edges.iter().filter(|e| manages(e.via) && self.actions.contains_key(&e.from) && self.object_types.contains_key(&e.to)).map(|e| (e.from.clone(), e.to.clone())).collect()
+    }
+
+    /// Which object types are in which type group — the one place that is worked out: the
+    /// groups by name, each with what it holds, one that holds nothing left out, and
+    /// [`UNGROUPED`] last for what is in none.
+    fn grouped(&self) -> Vec<(String, Vec<&str>)> {
         let mut sorted_groups: Vec<&RawGroup> = self.groups.iter().collect();
         sorted_groups.sort_by(|a, b| a.display_name.cmp(&b.display_name));
         let group_index: HashMap<&str, usize> = sorted_groups.iter().enumerate().map(|(i, g)| (g.rid.as_str(), i)).collect();
@@ -726,10 +819,10 @@ impl Index {
             if ids.is_empty() {
                 continue;
             }
-            out.push(ModelNode::Folder { name: group.display_name.clone(), children: self.object_type_nodes(ids), expanded: false });
+            out.push((group.display_name.clone(), ids));
         }
         if !ungrouped.is_empty() {
-            out.push(ModelNode::Folder { name: "(ungrouped)".into(), children: self.object_type_nodes(ungrouped), expanded: false });
+            out.push((UNGROUPED.to_string(), ungrouped));
         }
         out
     }
@@ -757,7 +850,7 @@ impl Index {
         let mut children: Vec<(String, ModelNode)> = Vec::new();
         for edge in &self.edges {
             match edge.via {
-                Via::Line(RelationKind::Creates | RelationKind::Modifies | RelationKind::Deletes) if edge.to == ot_id => {
+                via if manages(via) && edge.to == ot_id => {
                     if !seen_actions.insert(edge.from.as_str()) {
                         continue;
                     }
@@ -805,13 +898,14 @@ impl Index {
     /// type — drawn on `doc` with what the export says of it. `None` for an id it does not
     /// define: one it only points at (see [`add_opaque`]), or one it never heard of.
     pub fn place(&self, doc: &mut Document, id: &str) -> Option<ElementId> {
-        if let Some(o) = self.object_type(id) {
-            Some(add_object_type(doc, o))
-        } else if let Some(i) = self.interface(id) {
-            Some(add_interface(doc, i))
-        } else {
-            self.action(id).map(|a| add_action_type(doc, a))
-        }
+        let d = self.definition(id)?;
+        let at = doc.add(d.kind, d.display_name.clone(), 0.0, 0.0);
+        let el = doc.element_mut(at).expect("just added");
+        // The one way a shape is made as the export has it — the same that brings a drawn
+        // one up to date, so the two cannot come to differ.
+        d.apply(el);
+        el.rid = Some(d.rid.clone());
+        Some(at)
     }
 
     /// Every object type, interface and action type this export defines — its RID, names,
@@ -915,6 +1009,17 @@ impl Index {
         opaque_label(id).to_string()
     }
 
+    /// Every edge the export has.
+    pub fn edges(&self) -> &[Edge] {
+        &self.edges
+    }
+
+    /// Every edge touching `id`, whatever is at its far end — what a shape just put down is
+    /// joined by to the shapes already there.
+    pub fn edges_of<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Edge> {
+        self.edges.iter().filter(move |e| e.from != e.to && (e.from == id || e.to == id))
+    }
+
     /// Every edge touching `id` whose far end is not already in `placed` — the whole of what
     /// `e` has left to offer from here.
     pub fn connections<'a>(&'a self, id: &str, placed: &HashSet<&str>) -> Vec<&'a Edge> {
@@ -933,13 +1038,20 @@ fn build_edges(rid_of: &HashMap<String, String>, object_types: &HashMap<String, 
         let fk_property_api_name = link.fk_property_id.as_ref().and_then(|fk_id| {
             object_types.get(to)?.properties.iter().find(|p| &p.id == fk_id).map(|p| p.api_name.clone())
         });
+        // What the export says of the link beside its two API names, under the keys a link
+        // type declares.
+        let facts: BTreeMap<String, String> = [("description", &link.description), ("foreign key", &fk_property_api_name), ("rid", &link.rid)]
+            .into_iter()
+            .filter_map(|(key, said)| Some((key.to_string(), said.clone()?)))
+            .collect();
         edges.push(Edge {
             via: Via::Line(RelationKind::LinkType),
             from: from.clone(),
             to: to.clone(),
             tail_label: Some(link.from_label.clone()).filter(|s| !s.is_empty()),
             head_label: Some(link.to_label.clone()).filter(|s| !s.is_empty()),
-            center_label: link.center.clone(),
+            center_label: None,
+            facts,
             many_to_many: link.many_to_many,
             fk_property_api_name,
         });
@@ -999,6 +1111,8 @@ fn defined_object_type(o: &RawObjectType) -> Defined {
         api_name: o.api_name.clone(),
         display_name: o.display_name.clone(),
         plural: o.plural.clone(),
+        description: o.description.clone(),
+        aliases: o.aliases.clone(),
         properties: properties_from(&o.properties, &o.primary_keys, &o.title),
         status: o.status,
         visibility: Some(o.visibility),
@@ -1006,16 +1120,15 @@ fn defined_object_type(o: &RawObjectType) -> Defined {
 }
 
 fn defined_interface(i: &RawInterface) -> Defined {
-    Defined { kind: ShapeKind::Interface, rid: i.rid.clone(), api_name: i.api_name.clone(), display_name: i.display_name.clone(), plural: None, properties: properties_from(&i.properties, &[], &None), status: i.status, visibility: None }
+    Defined { kind: ShapeKind::Interface, rid: i.rid.clone(), api_name: i.api_name.clone(), display_name: i.display_name.clone(), plural: None, description: i.description.clone(), aliases: Vec::new(), properties: properties_from(&i.properties, &[], &None), status: i.status, visibility: None }
 }
 
 fn defined_action_type(a: &RawActionType) -> Defined {
-    Defined { kind: ShapeKind::ActionType, rid: a.rid.clone(), api_name: a.api_name.clone(), display_name: a.display_name.clone(), plural: None, properties: properties_from_parameters(&a.parameters), status: a.status, visibility: None }
+    Defined { kind: ShapeKind::ActionType, rid: a.rid.clone(), api_name: a.api_name.clone(), display_name: a.display_name.clone(), plural: None, description: a.description.clone(), aliases: Vec::new(), properties: properties_from_parameters(&a.parameters), status: a.status, visibility: None }
 }
 
-/// A property's own conversion, factored out of `add_object_type`/`add_interface` so
-/// a `Defined` holds the same `Property`s — to compare a drawn shape with — without ever placing
-/// anything on a `Document` — the one place Foundry's property shape becomes this app's.
+/// A property's own conversion — the one place Foundry's property shape becomes this
+/// app's. A `Defined` holds these, to compare a drawn shape with and to draw one from.
 fn properties_from(props: &[RawProperty], primary_keys: &[String], title: &Option<String>) -> Vec<Property> {
     props
         .iter()
@@ -1032,7 +1145,7 @@ fn properties_from(props: &[RawProperty], primary_keys: &[String], title: &Optio
             required: false,
             value_type: None,
             status: p.status,
-            description: None,
+            description: p.description.clone(),
         })
         .collect()
 }
@@ -1055,41 +1168,9 @@ fn properties_from_parameters(params: &[RawParameter]) -> Vec<Property> {
             required: p.required,
             value_type: None,
             status: Status::Active,
-            description: None,
+            description: p.description.clone(),
         })
         .collect()
-}
-
-fn add_object_type(doc: &mut Document, o: &RawObjectType) -> ElementId {
-    let id = doc.add(ShapeKind::ObjectType, o.display_name.clone(), 0.0, 0.0);
-    let el = doc.element_mut(id).expect("just added");
-    el.properties = properties_from(&o.properties, &o.primary_keys, &o.title);
-    el.rid = Some(o.rid.clone());
-    el.api_name = Some(o.api_name.clone());
-    el.plural = o.plural.clone();
-    el.status = o.status;
-    el.visibility = o.visibility;
-    id
-}
-
-fn add_interface(doc: &mut Document, i: &RawInterface) -> ElementId {
-    let id = doc.add(ShapeKind::Interface, i.display_name.clone(), 0.0, 0.0);
-    let el = doc.element_mut(id).expect("just added");
-    el.properties = properties_from(&i.properties, &[], &None);
-    el.rid = Some(i.rid.clone());
-    el.api_name = Some(i.api_name.clone());
-    el.status = i.status;
-    id
-}
-
-fn add_action_type(doc: &mut Document, a: &RawActionType) -> ElementId {
-    let id = doc.add(ShapeKind::ActionType, a.display_name.clone(), 0.0, 0.0);
-    let el = doc.element_mut(id).expect("just added");
-    el.properties = properties_from_parameters(&a.parameters);
-    el.rid = Some(a.rid.clone());
-    el.api_name = Some(a.api_name.clone());
-    el.status = a.status;
-    id
 }
 
 /// What an id the export only points at is called: a function's rid, or a datasource's.
@@ -1113,14 +1194,21 @@ pub(crate) fn add_opaque(doc: &mut Document, kind: ShapeKind, rid: &str) -> Elem
     id
 }
 
-/// A `LinkType` edge's tail/head labels, centre label and many-to-many cardinality — the
-/// notation `Index::connections` cannot carry on the relation itself, applied after
-/// `Document::connect` the same way a freshly drawn one would be configured by hand.
+/// A `LinkType` edge's tail/head labels, its facts and its many-to-many cardinality — what
+/// `Index::connections` cannot carry on the relation itself, applied after
+/// `Document::connect` the same way a freshly drawn one would be configured by hand. The
+/// export's description of the link is one of the facts: it is read on the line's sheet,
+/// and the middle of the line is left to the two API names at its ends.
 pub(crate) fn apply_link_notation(doc: &mut Document, rel: RelationId, edge: &Edge) {
     let Some(rel) = doc.relation_mut(rel) else { return };
     rel.tail_label = edge.tail_label.clone();
     rel.head_label = edge.head_label.clone();
     rel.label = edge.center_label.clone();
+    for (key, said) in &edge.facts {
+        if rel.kind.facts().iter().any(|f| f.key == key) {
+            rel.set_fact(key, said);
+        }
+    }
     if edge.many_to_many {
         let mut notation = RelationKind::LinkType.notation();
         notation.tail = End::Crow;
@@ -1328,13 +1416,65 @@ mod tests {
     #[test]
     fn placing_a_resource_carries_its_real_properties() {
         let index = from_json(&fixture()).unwrap();
-        let o = index.object_type("ot.customer").unwrap();
         let mut doc = Document::default();
-        let id = add_object_type(&mut doc, o);
+        let id = index.place(&mut doc, "ot.customer").unwrap();
         let el = doc.element(id).unwrap();
         assert_eq!(el.display(), "Customer");
         assert_eq!(el.properties.len(), 2);
         assert!(el.properties.iter().any(|p| p.name == "Name" && p.title));
+    }
+
+    /// The fixture, with what a real export says in words: a description on an object type,
+    /// on one of its properties and on the link, and the object type's aliases.
+    fn described_fixture() -> String {
+        fixture()
+            .replace(r#""displayMetadata": {"displayName": "Customer", "pluralDisplayName": "Customers"},"#, r#""displayMetadata": {"displayName": "Customer", "pluralDisplayName": "Customers", "description": "Someone who buys."}, "aliases": ["Client", "Account"],"#)
+            .replace(r#"{"displayName": "Name", "visibility": "PROMINENT"}"#, r#"{"displayName": "Name", "visibility": "PROMINENT", "description": "As it is printed on an invoice."}"#)
+            .replace(r#""description": null,"#, r#""rid": "ri.ontology.main.relation.co", "description": "Connects a customer to every order that customer has placed with us.","#)
+    }
+
+    #[test]
+    fn a_link_s_description_is_a_fact_on_its_sheet_and_never_a_label_on_the_line() {
+        let index = from_json(&described_fixture()).unwrap();
+        let edge = index.find_link("ot.customer", "ot.order").unwrap();
+        assert_eq!(edge.center_label, None, "an export gives a line no label in the middle");
+        let mut doc = Document::on(crate::ontology::View::Ontology);
+        let (c, o) = (index.place(&mut doc, "ot.customer").unwrap(), index.place(&mut doc, "ot.order").unwrap());
+        let rel = doc.connect(RelationKind::LinkType, c, o).unwrap();
+        apply_link_notation(&mut doc, rel, &edge);
+        let r = doc.relation(rel).unwrap();
+        assert_eq!((r.tail_label.as_deref(), r.head_label.as_deref()), (Some("orders"), Some("customer")), "the API name at each end is still a label");
+        assert_eq!(r.facts.get("description").map(String::as_str), Some("Connects a customer to every order that customer has placed with us."));
+        assert_eq!(r.facts.get("rid").map(String::as_str), Some("ri.ontology.main.relation.co"));
+        for node in [crate::model::Node::Tail, crate::model::Node::Centre, crate::model::Node::Head] {
+            assert!(!r.caption(node).is_some_and(|c| c.contains("Connects")), "nothing written along the line is the description: {:?}", r.caption(node));
+        }
+        assert_eq!(r.caption(crate::model::Node::Centre), None, "and the middle of the line is bare");
+    }
+
+    #[test]
+    fn a_shape_is_placed_with_its_description_and_aliases_and_a_newer_export_s_are_a_difference() {
+        let index = from_json(&described_fixture()).unwrap();
+        let mut doc = Document::default();
+        let id = index.place(&mut doc, "ot.customer").unwrap();
+        let el = doc.element_mut(id).unwrap();
+        assert_eq!(el.description.as_deref(), Some("Someone who buys."));
+        assert_eq!(el.aliases, ["Client", "Account"]);
+        assert_eq!(el.properties.iter().find(|p| p.name == "Name").unwrap().description.as_deref(), Some("As it is printed on an invoice."));
+        let defined = index.definition("ot.customer").unwrap();
+        assert!(defined.differences(el).is_empty(), "as the export has it");
+
+        // A shape drawn from an export that said none of it: each is listed, by name.
+        let before = from_json(&fixture()).unwrap();
+        let mut old = Document::default();
+        let id = before.place(&mut old, "ot.customer").unwrap();
+        let el = old.element_mut(id).unwrap();
+        el.properties[0].description = Some("written here".into());
+        let said: Vec<String> = defined.differences(el).into_iter().map(|d| format!("{} {}", d.mark, d.text)).collect();
+        assert_eq!(said, ["~ aliases: (none) → Client, Account", "~ description: changed", "~ Name: string — its description changed"]);
+        defined.apply(el);
+        assert!(defined.differences(el).is_empty());
+        assert_eq!(el.properties[0].description.as_deref(), Some("written here"), "what the export does not describe keeps what was written here");
     }
 
     /// The fixture as Foundry would hand it over a release later: the customer has a RID
@@ -1437,17 +1577,17 @@ mod tests {
     }
 
     #[test]
-    fn a_long_description_or_api_name_prefers_a_vertical_line() {
+    fn a_long_api_name_prefers_a_vertical_line_and_a_long_description_does_not() {
         let short = plain_edge(Via::Line(RelationKind::LinkType), "a".into(), "b".into());
         assert!(!short.prefers_vertical(), "short or absent labels fit a horizontal gutter fine");
 
-        let mut long_center = short.clone();
-        long_center.center_label = Some("Connects a purchase order to the individual tagged assets acquired under its expected hardware commitment.".into());
-        assert!(long_center.prefers_vertical());
+        let mut described = short.clone();
+        described.facts.insert("description".into(), "Connects a purchase order to the individual tagged assets acquired under its expected hardware commitment.".into());
+        assert!(!described.prefers_vertical(), "a description is not a label: it takes no room on the diagram");
 
         let mut long_end = short.clone();
         long_end.tail_label = Some("acquiringPurchaseOrderIdentifier".into());
-        assert!(long_end.prefers_vertical(), "a long API name alone is enough, not just the description");
+        assert!(long_end.prefers_vertical(), "a long API name is enough");
     }
 
     #[test]

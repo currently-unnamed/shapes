@@ -23,6 +23,8 @@ pub fn height(avail: u16) -> u16 {
 pub struct State {
     pub query: String,
     pub sel: usize,
+    /// How far the hits are scrolled: the wheel's to move, the selection's to bring back.
+    pub scroll: chrome::Scroll,
     /// Where each hit was drawn, written by the draw and read by a click and by the pointer
     /// resting: the list scrolls under the query line, so only the draw knows.
     pub drawn: std::cell::RefCell<Vec<(Rect, usize)>>,
@@ -30,7 +32,7 @@ pub struct State {
 
 impl State {
     pub fn new() -> State {
-        State { query: String::new(), sel: 0, drawn: Default::default() }
+        State { query: String::new(), sel: 0, scroll: Default::default(), drawn: Default::default() }
     }
 
     /// The hit at a screen cell, and where it is.
@@ -91,7 +93,7 @@ pub struct Browser<'a> {
 impl Widget for Browser<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         self.state.drawn.borrow_mut().clear();
-        let inner = chrome::panel(buf, area, "grep — every diagram, not just this folder's names", theme::t().aqua);
+        let inner = chrome::panel(buf, area, "grep — search inside every diagram", theme::t().aqua);
         let hint = " type to search   ↑/↓ pick   enter opens the file   esc";
         let body = chrome::hint(buf, inner, hint);
         if body.height < 2 {
@@ -106,7 +108,7 @@ impl Widget for Browser<'_> {
         let body = Rect { y: body.y + 1, height: body.height.saturating_sub(1), ..body };
 
         let Some(reg) = self.registry else {
-            Paragraph::new(Line::styled(" no workbench open — grep has nothing to search", Style::new().fg(theme::t().red))).render(body, buf);
+            Paragraph::new(Line::styled(" no workbench open — open one with :workbench", Style::new().fg(theme::t().red))).render(body, buf);
             return;
         };
         let all = results(&self.state.query, reg);
@@ -117,8 +119,7 @@ impl Widget for Browser<'_> {
         }
         let view = body.height as usize;
         let cur = self.state.sel.min(all.len() - 1);
-        let max_off = all.len().saturating_sub(view);
-        let off = cur.saturating_sub(view / 2).min(max_off);
+        let off = self.state.scroll.offset(cur, all.len(), view);
         let mut lines: Vec<Line> = Vec::new();
         for (k, (i, hit)) in all.iter().enumerate().skip(off).take(view).enumerate() {
             let on = i == cur;
@@ -172,7 +173,7 @@ mod tests {
                 seen_paths: vec![PathBuf::from("/root/c.json")],
             },
         );
-        registry::Registry { entries, edges: Vec::new() }
+        registry::Registry { entries, edges: Vec::new(), ..Default::default() }
     }
 
     #[test]

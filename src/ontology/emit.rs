@@ -151,6 +151,8 @@ fn relation(r: RelationKind) -> Value {
                 c.insert("key".into(), json!(f.key));
                 c.insert("what".into(), json!(f.what));
                 c.insert("example".into(), json!(f.example));
+                // Whether an unlabelled line is labelled by it; one that is not is on the sheet only.
+                c.insert("on_line".into(), json!(f.on_line));
                 c.insert("essential".into(), json!(r.essential().is_some_and(|e| e.key == f.key)));
                 Value::Object(c)
             })

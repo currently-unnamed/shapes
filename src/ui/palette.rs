@@ -73,6 +73,8 @@ pub struct State {
     /// draw knows where a row is; keeping what it knew is the alternative to a second copy
     /// of the layout that a click would have to keep in step.
     pub drawn: std::cell::RefCell<Vec<(Rect, usize)>>,
+    /// How far the list is scrolled: the wheel's to move, the selection's to bring back.
+    pub scroll: chrome::Scroll,
 }
 
 /// A direction's key, arrow and name, by handle index.
@@ -104,7 +106,7 @@ pub enum Purpose {
 
 impl State {
     pub fn new(view: View) -> State {
-        State { sel: 0, filter: String::new(), view, purpose: Purpose::Add, dir: None, compass: false, drawn: Default::default() }
+        State { sel: 0, filter: String::new(), view, purpose: Purpose::Add, dir: None, compass: false, scroll: Default::default(), drawn: Default::default() }
     }
 
     /// The pickable row at a screen cell, and where it is.
@@ -212,7 +214,7 @@ fn rows(state: &State) -> Vec<Row> {
     let mut family = None;
     for (i, (r, k)) in suggested.iter().enumerate() {
         if i == 0 {
-            out.push(Row::Section("suggested — the lines that say the most from here"));
+            out.push(Row::Section("suggested — the specific lines from this shape"));
         }
         if family != Some(r.family()) {
             family = Some(r.family());
@@ -277,8 +279,7 @@ impl Widget for Palette<'_> {
             .iter()
             .position(|r| matches!(r, Row::Item(i, _) | Row::Line(i, ..) if *i == self.state.sel))
             .unwrap_or(0);
-        let max_off = all.len().saturating_sub(view);
-        let off = cur.saturating_sub(view / 2).min(max_off);
+        let off = self.state.scroll.offset(cur, all.len(), view);
         let mut lines: Vec<Line> = Vec::new();
         if all.is_empty() {
             lines.push(Line::styled(

@@ -9,8 +9,9 @@
 //! listing `--planes` prints, the drawing that will stand the layers over one another — is
 //! drawn from a [`Stack`], so that they say the same thing.
 //!
-//! A thing refers only to the layer directly beneath its own ([`ontology::refers`]), so the
-//! references are four steps down the stack and no more. Two things are in a stack that are
+//! A thing refers down the stack, in the pairs the rules name ([`ontology::refers`]): most
+//! of them a step to the layer directly beneath, and where software is deployed a riser
+//! from the application straight to the infrastructure. Two things are in a stack that are
 //! in no layer's file. A riser can be read from either end ([`ontology::read_back`]): a
 //! database stores an entity, and the entity is stored in the database. And risers in a row
 //! say something of their two ends ([`ontology::derived`]): an object type is embodied by a
@@ -37,7 +38,15 @@ pub struct Riser {
     pub says: Result<&'static str, &'static str>,
     /// Worked out from two references in a row, and kept nowhere.
     pub derived: bool,
+    /// The layers this passes through that are not among the planes shown — only in a stack
+    /// of some of the layers ([`Stack::only`]), where two things are joined by way of a
+    /// layer that was left out. Empty for everything else.
+    pub through: Vec<Layer>,
 }
+
+/// What a riser says when two things are joined through a layer left out and the rules have
+/// no verb of their own for the two of them: that they are linked, and through what.
+pub const LINKED: &str = "linked";
 
 /// A tab's layers from the ground up, and every riser between them.
 pub struct Stack<'a> {
@@ -55,7 +64,7 @@ pub fn compose<'a>(layers: &[&'a Document]) -> Stack<'a> {
     let mut risers: Vec<Riser> = Vec::new();
     for (layer, doc) in &planes {
         for r in doc.referred(layers) {
-            risers.push(Riser { from: Ref { layer: *layer, id: r.from }, to: r.to, says: r.says, derived: false });
+            risers.push(Riser { from: Ref { layer: *layer, id: r.from }, to: r.to, says: r.says, derived: false, through: Vec::new() });
         }
     }
     // What good risers in a row say of their ends — and what that says with the next, until
@@ -71,7 +80,7 @@ pub fn compose<'a>(layers: &[&'a Document]) -> Stack<'a> {
             for b in all.iter().filter(|b| b.from == a.to) {
                 let (Ok(first), Ok(second)) = (a.says, b.says) else { continue };
                 let Some(verb) = ontology::derived(first, second) else { continue };
-                let made = Riser { from: a.from, to: b.to, says: Ok(verb), derived: true };
+                let made = Riser { from: a.from, to: b.to, says: Ok(verb), derived: true, through: Vec::new() };
                 if !chained.contains(&made) && !found.contains(&made) {
                     found.push(made);
                 }
@@ -86,7 +95,43 @@ pub fn compose<'a>(layers: &[&'a Document]) -> Stack<'a> {
     Stack { planes, risers }
 }
 
-impl Stack<'_> {
+impl<'a> Stack<'a> {
+    /// The stack with only some of its planes — the layers in `keep` — for a picture of
+    /// those together. What was said between two that are kept is kept. And two things
+    /// joined by way of a layer that was left out are still joined: a riser is made for
+    /// them, from the upper to the lower, that says what the rules say of the pair where
+    /// they say anything ("is backed by"), or else that they are [`LINKED`] — and, either
+    /// way, which layers it passes `through`. Only through references that hold: nothing
+    /// is made of a chain with a refused or a broken link in it.
+    pub fn only(&self, keep: &[Layer]) -> Stack<'a> {
+        let kept = |l: Layer| keep.contains(&l);
+        let said: Vec<&Riser> = self.risers.iter().filter(|r| !r.derived).collect();
+        let mut risers: Vec<Riser> = said.iter().filter(|r| kept(r.from.layer) && kept(r.to.layer)).map(|r| (*r).clone()).collect();
+        for start in said.iter().filter(|r| kept(r.from.layer) && !kept(r.to.layer) && r.says.is_ok()) {
+            // Down from where it lands, through whatever was left out, to the first thing
+            // on a plane that was kept.
+            let mut walk: Vec<(End, Vec<Layer>)> = vec![(start.to, vec![start.to.layer])];
+            while let Some((at, through)) = walk.pop() {
+                for next in said.iter().filter(|r| r.from == at && r.says.is_ok()) {
+                    if !kept(next.to.layer) {
+                        let mut through = through.clone();
+                        if !through.contains(&next.to.layer) {
+                            through.push(next.to.layer);
+                        }
+                        walk.push((next.to, through));
+                        continue;
+                    }
+                    let verb = self.risers.iter().find(|d| d.derived && d.from == start.from && d.to == next.to).and_then(|d| d.says.ok());
+                    let made = Riser { from: start.from, to: next.to, says: Ok(verb.unwrap_or(LINKED)), derived: true, through: through.clone() };
+                    if !risers.contains(&made) {
+                        risers.push(made);
+                    }
+                }
+            }
+        }
+        Stack { planes: self.planes.iter().filter(|(l, _)| kept(*l)).cloned().collect(), risers }
+    }
+
     /// What a thing is called, if it is still there.
     pub fn name(&self, end: End) -> Option<String> {
         self.planes.iter().find(|(l, _)| *l == end.layer).and_then(|(_, d)| d.element(end.id)).map(|e| e.display())
@@ -232,7 +277,16 @@ pub fn picture(stack: &Stack, layers: &[&Document], derived: bool, o: &crate::ex
         // Risers fan out from what they share, so their words are apart where the lines are;
         // and those from one thing are each a line lower than the last, so they do not stack.
         let size = 13.0 * s;
-        let text = r.says.map_or("refused", |v| v);
+        // One that passes through a layer not shown says so: the two are joined, and by
+        // way of what.
+        let by_way_of = r.through.iter().map(|l| l.name()).collect::<Vec<_>>().join(" and ");
+        let text = match (r.says, r.through.is_empty()) {
+            (Err(_), _) => "refused".to_string(),
+            (Ok(v), true) => v.to_string(),
+            (Ok(LINKED), false) => format!("linked through {by_way_of}"),
+            (Ok(v), false) => format!("{v} — linked through {by_way_of}"),
+        };
+        let text = text.as_str();
         let nth = stack.risers.iter().take_while(|o| !std::ptr::eq(*o, r)).filter(|o| o.from == r.from).count() as f64;
         let off = gap * 0.25 + nth * size * 1.5;
         let level = if kf < kt { top(kf) - off } else { top(kf) + h + off };
@@ -295,6 +349,9 @@ mod tests {
         assert!(said("is backed by", "Customer", "customer"), "an object type, two layers down");
         assert!(said("uses", "Orders API", "orders-pg"), "software, two layers down");
         assert!(said("concerns", "Fulfil order", "Order"), "work, two layers down");
+        // And a business is supported by its infrastructure, through the software's deployment.
+        let supported = ontology::derived("realizes", "runs on");
+        assert_eq!((supported, supported.and_then(ontology::read_back)), (Some("is supported by"), Some("supports")));
         assert!(said("reads and writes", "Orders service", "order"), "and three: derived from what was derived");
         assert!(tab.layers[0].elements.iter().all(|e| e.refs.is_empty()), "and the data still refers to nothing");
         let words = s.listing();
@@ -323,6 +380,31 @@ mod tests {
         let mut path = std::env::temp_dir();
         path.push("shapes-planes.png");
         println!("{}", crate::export::write_picture(&p, "stack", &path).unwrap());
+    }
+
+    #[test]
+    fn some_of_the_planes_are_still_joined_through_the_ones_left_out_and_say_so() {
+        let tab = stack_idiom();
+        let layers: Vec<&Document> = tab.layers.iter().collect();
+        let whole = compose(&layers);
+        // The ontology and the data, with the infrastructure between them left out.
+        let some = whole.only(&[Layer::Ontology, Layer::Data]);
+        assert_eq!(some.planes.iter().map(|(l, _)| *l).collect::<Vec<_>>(), [Layer::Data, Layer::Ontology]);
+        let joined = some.risers.iter().find(|r| some.name(r.from).as_deref() == Some("Customer") && some.name(r.to).as_deref() == Some("customer")).expect("still joined");
+        assert_eq!((joined.says, joined.through.as_slice(), joined.derived), (Ok("is backed by"), [Layer::Infrastructure].as_slice(), true), "by the rules' own verb, and through what");
+        assert!(some.risers.iter().all(|r| !r.through.is_empty()), "nothing was said between these two directly: {:?}", some.risers);
+        // Neighbours kept together keep what was said, as it was said.
+        let near = whole.only(&[Layer::Ontology, Layer::Infrastructure]);
+        assert!(!near.risers.is_empty() && near.risers.iter().all(|r| r.through.is_empty() && !r.derived));
+        // All of them is the stack as it was, less what is only derived.
+        let all = whole.only(&Layer::FIVE);
+        assert_eq!(all.risers.len(), whole.risers.iter().filter(|r| !r.derived).count());
+        // Drawn, the word is in the picture.
+        let p = picture(&some, &layers, true, &crate::export::Options::preview());
+        assert!(p.items.iter().any(|i| matches!(i, crate::export::Item::Text { text, .. } if text == "is backed by — linked through infrastructure")));
+        // Business and data, three layers apart: joined through all three between.
+        let far = whole.only(&[Layer::Business, Layer::Data]);
+        assert!(far.risers.iter().any(|r| r.through == [Layer::Application, Layer::Ontology, Layer::Infrastructure]), "{:?}", far.risers);
     }
 
     #[test]

@@ -32,6 +32,15 @@ pub struct Config {
     /// the app was started somewhere else.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workbenches: Vec<String>,
+    /// The home workbench: the folder the app opens to when it is started with nothing
+    /// named — its canonical path, as the list above keeps them. One of the two workbenches
+    /// the app works in; both are asked for at startup until they are set (`ui::prefs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_workbench: Option<String>,
+    /// The personal workbench: the reader's own folder, switched to at any time, and where
+    /// a diagram is promoted into home from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_workbench: Option<String>,
     /// Which diagrams, under a workbench, were still open as tabs the last time the app
     /// quit — keyed by that workbench's own canonical path, so opening it again (by
     /// `:workbench <path>`, or picking it off the start dialog — always an explicit choice,
@@ -91,6 +100,23 @@ pub fn touch_workbench(path: &Path) -> Result<Vec<String>, String> {
         now = c.workbenches.clone();
     })?;
     Ok(now)
+}
+
+/// The environment variable that names the home workbench for one shell, one machine or one
+/// container, over whatever the config file says: a team's launcher or a dotfile can point
+/// everyone at the same folder without writing to anybody's config. Set and empty is unset.
+pub const HOME_WORKBENCH: &str = "HOME_WORKBENCH";
+
+/// The same for the personal workbench.
+pub const PERSONAL_WORKBENCH: &str = "PERSONAL_WORKBENCH";
+
+/// Set the two workbenches: home, and personal.
+pub fn set_workbenches(home: &Path, personal: &Path) -> Result<(), String> {
+    let (home, personal) = (home.to_string_lossy().to_string(), personal.to_string_lossy().to_string());
+    save(move |c| {
+        c.home_workbench = Some(home);
+        c.personal_workbench = Some(personal);
+    })
 }
 
 /// Record which diagrams, under `root`, were left open at quit.
@@ -160,7 +186,9 @@ pub fn save_to(p: &std::path::Path, change: impl FnOnce(&mut Config)) -> Result<
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let text = serde_json::to_string_pretty(&c).map_err(|e| e.to_string())?;
-    std::fs::write(p, text + "\n").map_err(|e| format!("{}: {e}", p.display()))
+    // Whole or not at all, as a diagram is saved: a config file cut short reads as no config,
+    // and that is both workbenches forgotten.
+    crate::persistence::write_atomic(p, (text + "\n").as_bytes()).map_err(|e| format!("{}: {e}", p.display()))
 }
 
 #[cfg(test)]
@@ -191,6 +219,21 @@ mod tests {
         assert!(std::fs::read_to_string(&p).unwrap().contains("\"theme\": \"light\""));
         save_to(&p, |c| c.theme = None).unwrap();
         assert_eq!(load_from(&p), Config::default(), "cleared, and the file still parses");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_two_workbenches_round_trip_and_unset_is_no_key_at_all() {
+        let dir = std::env::temp_dir().join(format!("shapes-config-home-{}", std::process::id()));
+        let p = dir.join("shapes").join("config.json");
+        save_to(&p, |c| (c.home_workbench, c.personal_workbench) = (Some("/team".into()), Some("/mine".into()))).unwrap();
+        let c = load_from(&p);
+        assert_eq!((c.home_workbench.as_deref(), c.personal_workbench.as_deref()), (Some("/team"), Some("/mine")));
+        save_to(&p, |c| (c.home_workbench, c.personal_workbench) = (None, None)).unwrap();
+        assert!(!std::fs::read_to_string(&p).unwrap().contains("_workbench"));
+        // A config written before there were any opens as it did: neither is set.
+        std::fs::write(&p, r#"{ "workbenches": ["/team"] }"#).unwrap();
+        assert_eq!((load_from(&p).home_workbench, load_from(&p).personal_workbench), (None, None));
         std::fs::remove_dir_all(&dir).ok();
     }
 

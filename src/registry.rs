@@ -26,6 +26,10 @@
 //! interactive resolution ([`Conflict`], `ui::conflictpick`). What an export defines and
 //! nothing draws is not a conflict at all — [`Registry::absorb`] adds it as a real `Entry`,
 //! `seen_in: 0`, so it appears in the workbench's elements with nothing drawn yet.
+//!
+//! A frame is read differently from a layer: it re-presents the model and adds nothing to
+//! it. Its shapes make no entries and its lines no edges; a shape on it that the layers
+//! have is counted as one more diagram that draws that thing.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -112,9 +116,44 @@ impl Entry {
     }
 }
 
+#[derive(Default)]
 pub struct Registry {
     pub entries: HashMap<Key, Entry>,
     pub edges: Vec<Edge>,
+    /// The type groups of the workbench's export, each with the tokens of the object types
+    /// in it — how the elements section files object types. Empty with no export: nothing
+    /// drawn says which group a type is in, so only the export can.
+    pub groups: Vec<(String, Vec<String>)>,
+    /// (action, object type) by token, for every action the export says manages one. What
+    /// the diagrams draw of the same is in `edges`; [`Registry::actions_of`] reads both.
+    pub managed: Vec<(String, String)>,
+    /// The diagram files marked deprecated, by path — read off each file as it is compiled,
+    /// so the panel can say so on a row without opening the file a second time.
+    pub deprecated: HashSet<PathBuf>,
+    /// What kinds of diagram each file holds — architecture, frame, freeform — one for each
+    /// kind of tab in it, in the file's own order: read off the file as it is compiled, as
+    /// `deprecated` is, so the panel can mark a row without opening the file again. A file
+    /// that would not load is not here, and its row is not marked.
+    pub kinds: HashMap<PathBuf, Vec<&'static str>>,
+    /// How the entries are filed, worked out once and asked many times ([`Filing`]).
+    pub(crate) filing: std::cell::OnceCell<Filing>,
+}
+
+/// The entries filed for the workbench's panel: which actions are under which object type,
+/// and which object types are in which type group — by `Key`, so that asking is a lookup.
+///
+/// Worked out once for a registry, on first asking. The panel asks on every frame it draws,
+/// which with the mouse moving is every few milliseconds; answered by searching the entries
+/// each time, a real ontology — a couple of thousand types — took over a second a frame, and
+/// the pointer's tint trailed the pointer by as long.
+#[derive(Default)]
+pub(crate) struct Filing {
+    /// An object type's actions, in no order.
+    actions: HashMap<Key, Vec<Key>>,
+    /// Every action that is under some object type.
+    nested: HashSet<Key>,
+    /// The export's type groups, in its order, each with what it holds.
+    groups: Vec<(String, HashSet<Key>)>,
 }
 
 impl Registry {
@@ -241,6 +280,53 @@ impl Registry {
                 seen_paths: Vec::new(),
             });
         }
+        // An export-defined entry's token is its RID, so the export's own filing names the
+        // entries as it stands.
+        self.groups = index.type_groups();
+        self.managed = index.managed();
+        // What was filed before this was filed without them.
+        self.filing = Default::default();
+    }
+
+    fn filing(&self) -> &Filing {
+        self.filing.get_or_init(|| {
+            // What each entry is known as, once: the export and the lines both name their
+            // ends by token.
+            let by_token: HashMap<String, &Key> = self.entries.keys().map(|k| (k.token(), k)).collect();
+            let drawn = self.edges.iter().filter(|e| crate::foundry_import::manages(e.via)).map(|e| (e.from.as_str(), e.to.as_str()));
+            let mut actions: HashMap<Key, Vec<Key>> = HashMap::new();
+            let mut nested = HashSet::new();
+            for (action, object) in self.managed.iter().map(|(a, o)| (a.as_str(), o.as_str())).chain(drawn) {
+                let (Some(action), Some(object)) = (by_token.get(action), by_token.get(object)) else { continue };
+                if action.kind != ShapeKind::ActionType || object.kind != ShapeKind::ObjectType {
+                    continue;
+                }
+                let under = actions.entry((*object).clone()).or_default();
+                if !under.contains(action) {
+                    under.push((*action).clone());
+                    nested.insert((*action).clone());
+                }
+            }
+            let groups = self.groups.iter().map(|(name, members)| (name.clone(), members.iter().filter_map(|t| by_token.get(t.as_str()).map(|k| (*k).clone())).collect())).collect();
+            Filing { actions, nested, groups }
+        })
+    }
+
+    /// The actions that manage this object type — create, modify or delete it — whether
+    /// the export says so or a diagram draws it, each once, in no order.
+    pub fn actions_of(&self, object: &Key) -> Vec<&Entry> {
+        self.filing().actions.get(object).into_iter().flatten().filter_map(|k| self.entries.get(k)).collect()
+    }
+
+    /// Whether this action is under some object type, and so is listed there and not under
+    /// its own kind as well.
+    pub fn is_nested(&self, action: &Key) -> bool {
+        self.filing().nested.contains(action)
+    }
+
+    /// The export's type groups, in its order, each with the object types in it.
+    pub fn type_groups(&self) -> &[(String, HashSet<Key>)] {
+        &self.filing().groups
     }
 }
 
@@ -263,7 +349,47 @@ fn diagram_paths(nodes: &[Node]) -> Vec<PathBuf> {
 }
 
 fn plain(via: Via, from: &Key, to: &Key) -> Edge {
-    Edge { via, from: from.token(), to: to.token(), tail_label: None, head_label: None, center_label: None, many_to_many: false, fk_property_api_name: None }
+    Edge { via, from: from.token(), to: to.token(), tail_label: None, head_label: None, center_label: None, facts: Default::default(), many_to_many: false, fk_property_api_name: None }
+}
+
+/// Every file read and parsed, in the order given: `None` for one that would not load.
+///
+/// Reading a workbench is mostly this — opening each file and parsing its JSON — and each
+/// file is independent of the rest, so they are shared out over `threads` threads, each
+/// taking the next file nobody has. It happens when a workbench opens and after every save,
+/// rename and move, with the app waiting on it; a few files are not worth a thread, and are
+/// read where they stand.
+fn load_all(paths: &[PathBuf], threads: usize) -> Vec<Option<crate::model::Workspace>> {
+    /// Fewer than this, and starting threads costs more than the reading.
+    const WORTH_SHARING: usize = 8;
+    let threads = threads.min(paths.len());
+    if threads < 2 || paths.len() < WORTH_SHARING {
+        return paths.iter().map(|p| persistence::load(p).ok()).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut loaded: Vec<Option<crate::model::Workspace>> = paths.iter().map(|_| None).collect();
+    let read: Vec<Vec<(usize, crate::model::Workspace)>> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(path) = paths.get(i) else { break };
+                        if let Ok(ws) = persistence::load(path) {
+                            mine.push((i, ws));
+                        }
+                    }
+                    mine
+                })
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    });
+    for (i, ws) in read.into_iter().flatten() {
+        loaded[i] = Some(ws);
+    }
+    loaded
 }
 
 /// Read every diagram under `root` once and compile the registry — called when a workbench
@@ -273,9 +399,35 @@ fn plain(via: Via, from: &Key, to: &Key) -> Edge {
 pub fn build(root: &Path) -> Registry {
     let mut entries: HashMap<Key, Entry> = HashMap::new();
     let mut edges = Vec::new();
-    for path in diagram_files(root) {
-        let Ok(ws) = persistence::load(&path) else { continue };
+    let mut deprecated = HashSet::new();
+    let mut kinds: HashMap<PathBuf, Vec<&'static str>> = HashMap::new();
+    // What the frames draw, by file: looked up once every layer has been read.
+    let mut framed: Vec<(PathBuf, Key)> = Vec::new();
+    let paths = diagram_files(root);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    // Read and parsed across the cores; folded together here, on one, in the files' own
+    // order — which sighting of an element stands for it depends on that order.
+    for (path, ws) in paths.iter().cloned().zip(load_all(&paths, threads)) {
+        let Some(ws) = ws else { continue };
+        if ws.deprecated {
+            deprecated.insert(path.clone());
+        }
+        let held = kinds.entry(path.clone()).or_default();
+        for kind in ws.tabs.iter().filter_map(|t| t.layers.first()).map(|d| d.metadata.view.kind()) {
+            if !held.contains(&kind) {
+                held.push(kind);
+            }
+        }
         for tab in ws.tabs {
+            // A frame re-presents the model and is no part of it: the model is the layers.
+            // Read as one, a frame that says a service uses a database would make that an
+            // edge of the workbench with nothing on any layer to bear it out, and a shape
+            // sketched on a frame an element of it. What a frame draws of the model is
+            // counted below, as a sighting of something the layers have.
+            if tab.layers.first().is_some_and(|d| d.metadata.view.is_frame()) {
+                framed.extend(tab.layers[0].elements.iter().map(|e| (path.clone(), Key::of(e))));
+                continue;
+            }
             // An id is a layer's own, so what an element is known as is kept a layer at a
             // time: a line is looked up on its own layer, a reference on the one it names.
             let mut known: Vec<HashMap<ElementId, Key>> = Vec::new();
@@ -320,7 +472,7 @@ pub fn build(root: &Path) -> Registry {
             for (doc, local) in tab.layers.iter().zip(&known) {
                 for r in &doc.relations {
                     let (Some(from_key), Some(to_key)) = (local.get(&r.from), local.get(&r.to)) else { continue };
-                    edges.push(Edge { tail_label: r.tail_label.clone(), head_label: r.head_label.clone(), center_label: r.label.clone(), ..plain(Via::Line(r.kind), from_key, to_key) });
+                    edges.push(Edge { tail_label: r.tail_label.clone(), head_label: r.head_label.clone(), center_label: r.label.clone(), facts: r.facts.clone(), ..plain(Via::Line(r.kind), from_key, to_key) });
                 }
                 // A reference whose target has been deleted names nothing, and is no edge.
                 for e in &doc.elements {
@@ -334,7 +486,17 @@ pub fn build(root: &Path) -> Registry {
             }
         }
     }
-    Registry { entries, edges }
+    // A frame's shape is a sighting of the thing it is known as, where the layers have it:
+    // "which diagrams draw this" lists the frame, and no entry is made for what they lack.
+    for (path, key) in framed {
+        if let Some(existing) = entries.get_mut(&key) {
+            existing.seen_in += 1;
+            if !existing.seen_paths.contains(&path) {
+                existing.seen_paths.push(path);
+            }
+        }
+    }
+    Registry { entries, edges, deprecated, kinds, ..Registry::default() }
 }
 
 #[cfg(test)]
@@ -569,6 +731,50 @@ mod tests {
         note_conflicts(&index, &doc, None, &mut conflicts);
         assert!(conflicts.is_empty());
         assert_eq!(bring_up_to_date(&index, &rids, &mut doc), 0);
+    }
+
+    /// A folder of `n` diagrams, each drawing `shapes` object types of its own.
+    fn many(tag: &str, n: usize, shapes: usize) -> PathBuf {
+        let root = tmp(tag);
+        for i in 0..n {
+            write_doc(&root.join(format!("d{i:03}.json")), |doc| {
+                for j in 0..shapes {
+                    doc.add(ShapeKind::ObjectType, format!("T{i}-{j}"), j as f64 * 20.0, 0.0);
+                }
+            });
+        }
+        root
+    }
+
+    #[test]
+    fn files_read_across_threads_come_back_in_the_order_asked_and_a_bad_one_is_a_gap() {
+        let root = many("shared", 24, 3);
+        std::fs::write(root.join("d005.json"), "not a diagram").unwrap();
+        let paths = diagram_files(&root);
+        let (one, many) = (load_all(&paths, 1), load_all(&paths, 6));
+        assert_eq!(one.len(), 24);
+        assert!(one == many, "the same files, in the same places, however many threads read them");
+        assert!(many[5].is_none() && many.iter().filter(|w| w.is_some()).count() == 23, "the one that would not load is skipped where it stood");
+        assert_eq!(build(&root).entries.len(), 23 * 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `cargo test --release timing -- --ignored --nocapture`: what sharing the reading of
+    /// a workbench's files over the cores buys.
+    #[test]
+    #[ignore]
+    fn timing_of_reading_a_large_workbench() {
+        let root = many("timing", 300, 60);
+        let paths = diagram_files(&root);
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        // Once unmeasured, so that neither run is the one that finds the files cold.
+        load_all(&paths, cores);
+        for threads in [1, cores] {
+            let started = std::time::Instant::now();
+            let read = load_all(&paths, threads).iter().filter(|w| w.is_some()).count();
+            println!("{read} files on {threads} thread(s): {:?}", started.elapsed());
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

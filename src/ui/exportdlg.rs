@@ -82,13 +82,13 @@ pub struct State {
 }
 
 impl State {
-    /// Opened for a tab: the file is the tab's name in the working directory, in the format's
-    /// own extension.
-    pub fn new(tab_name: &str, grid: bool) -> State {
+    /// Opened for a tab: the file is the tab's name in `folder` — where renders go
+    /// (`App::renders_folder`) — in the format's own extension.
+    pub fn new(tab_name: &str, grid: bool, folder: &std::path::Path) -> State {
         let appearance = if super::theme::mode() == super::theme::Mode::Light { crate::export::Appearance::Light } else { crate::export::Appearance::Dark };
         let options = Options { grid, appearance, ..Options::default() };
         let mut s = State { options, file: PathBuf::new(), sel: 0, editing: None };
-        s.file = PathBuf::from(format!("{}.{}", slug(tab_name), s.options.format.extension()));
+        s.file = folder.join(format!("{}.{}", slug(tab_name), s.options.format.extension()));
         s
     }
 
@@ -276,7 +276,7 @@ mod tests {
 
     #[test]
     fn the_file_follows_the_tab_and_the_format_until_typed_by_hand() {
-        let mut s = State::new("Claims Flow", true);
+        let mut s = State::new("Claims Flow", true, std::path::Path::new(""));
         assert_eq!(s.file, PathBuf::from("claims-flow.png"));
         s.cycle(1);
         assert_eq!((s.options.format, s.file.clone()), (Format::Svg, PathBuf::from("claims-flow.svg")));
@@ -292,7 +292,7 @@ mod tests {
 
     #[test]
     fn width_and_height_set_the_zoom_that_gives_them() {
-        let mut s = State::new("t", false);
+        let mut s = State::new("t", false, std::path::Path::new(""));
         let d = doc();
         let (w, _) = s.options.size_px(&d);
         s.sel = 4;

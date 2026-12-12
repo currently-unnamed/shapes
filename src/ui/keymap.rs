@@ -171,8 +171,11 @@ pub struct Where {
     /// How many tabs there are — `gt` has nothing to cycle through with one.
     pub tabs: usize,
     /// How many diagrams this tab holds: five layers if it is architecture, one if it is
-    /// freeform — and with one, `gl` has nowhere to go.
+    /// freeform or a frame — and with one, `gl` has nowhere to go.
     pub layers: usize,
+    /// The tab is a frame: one diagram, of shapes of any layer. It has no layers either,
+    /// and is told why in its own words.
+    pub frame: bool,
     /// How many things on other layers the cursor's shape refers to — `gr` follows one.
     pub refs: usize,
     /// A reference has been followed, so there is somewhere for `gR` to go back to.
@@ -194,7 +197,7 @@ pub struct Where {
 }
 
 impl Where {
-    fn normal(&self) -> bool {
+    pub fn normal(&self) -> bool {
         self.mode == Mode::Normal
     }
     fn on_body(&self) -> bool {
@@ -286,6 +289,9 @@ pub enum Prefix {
     Zz,
     /// `f`, waiting for an element's letter. While it is pending every element wears one.
     F,
+    /// `space`, in the diagram: a leader, for what is reached for from anywhere in it —
+    /// `space w` is the workbench. While picking, space is the pick, and leads nothing.
+    Leader,
 }
 
 pub struct Cmd {
@@ -352,8 +358,7 @@ pub static COMMANDS: &[Cmd] = &[
         },
         section: Section::Edit,
         on: &[Stroke::ctrl('h'), Stroke::ctrl('j'), Stroke::ctrl('k'), Stroke::ctrl('l'),
-              Stroke::ctrl('H'), Stroke::ctrl('J'), Stroke::ctrl('K'), Stroke::ctrl('L'),
-              Stroke::code(KeyCode::Backspace)],
+              Stroke::ctrl('H'), Stroke::ctrl('J'), Stroke::ctrl('K'), Stroke::ctrl('L')],
         prefix: None,
         avail: |w| match w.mode {
             Mode::Reshape => need(!w.moving_end, "place the end first — enter, or esc"),
@@ -470,7 +475,7 @@ pub static COMMANDS: &[Cmd] = &[
     Cmd {
         keys: "f",
         short: "",
-        what: |_| "jump to an element by its letter — every element wears one until you pick",
+        what: |_| "jump to an element by its letter — every element shows one until you pick",
         section: Section::Move,
         on: &[Stroke::k('f')],
         prefix: None,
@@ -530,7 +535,7 @@ pub static COMMANDS: &[Cmd] = &[
     Cmd {
         keys: "^o / ^i",
         short: "",
-        what: |_| "back / forward along the jumps gd and / have made",
+        what: |_| "back / forward along where the cursor has been — every jump, click, and turn to another layer or tab",
         section: Section::Move,
         on: &[Stroke::ctrl('o'), Stroke::ctrl('i')],
         prefix: None,
@@ -632,7 +637,7 @@ pub static COMMANDS: &[Cmd] = &[
         // Not on the footer: it is live only on a shape an import or the workbench put
         // here, and the line that puts one here says "e to expand" itself.
         short: "",
-        what: |_| "expand: list what this shape is really connected to — in the Foundry export it came from, or in the workbench's other diagrams — that is not here yet; add one, or all",
+        what: |_| "expand: list this shape's connections — in the Foundry export it came from, or in the workbench's other diagrams — that are not drawn here yet; add one, or all",
         section: Section::Relate,
         on: &[Stroke::k('e')],
         prefix: None,
@@ -747,17 +752,48 @@ pub static COMMANDS: &[Cmd] = &[
         keys: "d",
         short: "",
         what: |w| match w.mode {
-            Mode::Visual => "delete the picked elements, and their relations — dd, or d then y",
+            Mode::Visual => "delete the picked elements, and their relations — dd, or d then y (delete and backspace are d)",
             _ => "delete this element, and every relation on it (asks first)",
         },
         section: Section::Edit,
-        on: &[Stroke::k('d')],
+        on: &[Stroke::k('d'), Stroke::code(KeyCode::Delete), Stroke::code(KeyCode::Backspace)],
         prefix: None,
         avail: |w| match w.mode {
             Mode::Visual => need(w.picked > 0, "nothing picked yet — space"),
             _ => need(w.normal() && w.on_body() && !w.holding, ON_BODY),
         },
         run: &[Stroke::k('d')],
+    },
+    // The delete key on a line, where `d` has nothing to delete: the key means "take this
+    // away" whatever the cursor is on, and a refusal that said to go back to the shape would
+    // be the tool arguing with it. After `d` in the table so that, with the cursor on
+    // nothing, the reason given is the shape's.
+    Cmd {
+        keys: "del",
+        short: "",
+        what: |_| "remove this relation, as x",
+        section: Section::Relate,
+        on: &[Stroke::code(KeyCode::Delete), Stroke::code(KeyCode::Backspace)],
+        prefix: None,
+        avail: |w| need(w.normal() && w.on_relation() && !w.holding, ON_RELATION),
+        run: &[],
+    },
+    // Inside a shape backspace is still the drag it was. It was listed with ^h, from when a
+    // plain terminal was thought to send ^h as backspace; it sends 0x08, which arrives as
+    // ^h, and backspace (0x7f) is only ever the key itself. A command of its own, and after
+    // the two above, so that on the diagram backspace is refused in their words.
+    Cmd {
+        keys: "backspace",
+        short: "",
+        what: |_| "drag the handle four cells left, as H",
+        section: Section::Edit,
+        on: &[Stroke::code(KeyCode::Backspace)],
+        prefix: None,
+        avail: |w| match w.mode {
+            Mode::Reshape => need(!w.moving_end, "place the end first — enter, or esc"),
+            _ => Avail::No("only inside a shape — i"),
+        },
+        run: &[],
     },
     Cmd {
         keys: "H J K L",
@@ -959,7 +995,7 @@ pub static COMMANDS: &[Cmd] = &[
     Cmd {
         keys: "V",
         short: "",
-        what: |_| "preview — render this tab to a PNG and open it, no questions asked",
+        what: |_| "preview — render this tab to a PNG and open it",
         section: Section::Diagram,
         on: &[Stroke::k('V')],
         prefix: None,
@@ -1005,7 +1041,7 @@ pub static COMMANDS: &[Cmd] = &[
     Cmd {
         keys: "^t",
         short: "",
-        what: |_| "a new tab — asks whether it is freeform or architecture, then its name",
+        what: |_| "a new tab — asks whether it is architecture, a frame or freeform, then its name",
         section: Section::Tab,
         on: &[Stroke::ctrl('t')],
         prefix: None,
@@ -1023,13 +1059,53 @@ pub static COMMANDS: &[Cmd] = &[
         run: &[Stroke::k('g'), Stroke::k('t')],
     },
     Cmd {
+        keys: "gn",
+        short: "",
+        what: |_| "rename this tab — the command line opens on :tabrename, ready for the name",
+        section: Section::Tab,
+        on: &[Stroke::k('n')],
+        prefix: Some(Prefix::G),
+        avail: |w| need(w.normal(), ONLY_NORMAL),
+        run: &[Stroke::k('g'), Stroke::k('n')],
+    },
+    Cmd {
+        keys: "gc",
+        short: "",
+        what: |_| "close this tab, as :tabclose — with unsaved work it asks first: save and close, close, or keep it",
+        section: Section::Tab,
+        on: &[Stroke::k('c')],
+        prefix: Some(Prefix::G),
+        avail: |w| need(w.normal() && w.tabs > 1, "the only tab — :new starts over, ^t makes another"),
+        run: &[Stroke::k('g'), Stroke::k('c')],
+    },
+    Cmd {
+        keys: "^w",
+        short: "",
+        what: |_| "close this tab, as gc and :tabclose do",
+        section: Section::Tab,
+        on: &[Stroke::ctrl('w')],
+        prefix: None,
+        avail: |w| need(w.normal() && w.tabs > 1, "the only tab — :new starts over, ^t makes another"),
+        run: &[Stroke::ctrl('w')],
+    },
+    Cmd {
+        keys: "gx",
+        short: "",
+        what: |_| "export the planes — choose which layers stand over one another, preview them, and write the picture; a link through a layer left out is kept, and drawn dashed",
+        section: Section::Tab,
+        on: &[Stroke::k('x')],
+        prefix: Some(Prefix::G),
+        avail: |w| need(w.normal() && w.layers > 1, if w.frame { "a frame has no layers to stand over one another — V previews it as it is" } else { "a freeform tab has no layers to stand over one another — V previews it as it is" }),
+        run: &[Stroke::k('g'), Stroke::k('x')],
+    },
+    Cmd {
         keys: "gk",
         short: "",
         what: |_| "fold the legend of the layers, bottom right, to one chip — or open it again",
         section: Section::Tab,
         on: &[Stroke::k('k')],
         prefix: Some(Prefix::G),
-        avail: |w| need(w.normal() && w.layers > 1, "a freeform tab has no layers, and so no legend of them"),
+        avail: |w| need(w.normal() && (w.layers > 1 || w.frame), "a freeform tab has no layers, and so no legend of them"),
         run: &[Stroke::k('g'), Stroke::k('k')],
     },
     Cmd {
@@ -1041,6 +1117,7 @@ pub static COMMANDS: &[Cmd] = &[
         prefix: None,
         avail: |w| match w.layers > 1 {
             true => need(w.normal() && w.on_body(), "put the cursor on a shape — a shape refers to things, a line does not"),
+            false if w.frame => Avail::No("a frame draws a reference as a line — v on this shape, carry the line to the other, and pick reference"),
             false => Avail::No("a freeform tab has no other layers to refer to — references belong to an architecture tab"),
         },
         run: &[Stroke::k('R')],
@@ -1063,10 +1140,25 @@ pub static COMMANDS: &[Cmd] = &[
         on: &[Stroke::k('s')],
         prefix: Some(Prefix::G),
         avail: |w| match w.layers > 1 {
-            true => need(w.normal() && w.on_body(), "put the cursor on a shape — the trace is of one thing"),
+            true => need(w.normal() && w.on_body(), "put the cursor on a shape — gs traces one shape"),
+            false if w.frame => Avail::No("a frame has no layers to trace through — the lines on it say what a shape rests on"),
             false => Avail::No("a freeform tab has no other layers to trace through — the stack belongs to an architecture tab"),
         },
         run: &[Stroke::k('g'), Stroke::k('s')],
+    },
+    Cmd {
+        keys: "gf",
+        short: "",
+        what: |_| "a frame of this shape — a new tab with the shape, what it rests on and what rests on it on every layer, and each reference between them drawn as a line",
+        section: Section::Move,
+        on: &[Stroke::k('f')],
+        prefix: Some(Prefix::G),
+        avail: |w| match w.layers > 1 {
+            true => need(w.normal() && w.on_body(), "put the cursor on a shape — gf makes a frame of one shape; :tabnew frame makes an empty one"),
+            false if w.frame => Avail::No("this is a frame already — i in the workbench puts a shape on it, e on a shape lists what it connects to"),
+            false => Avail::No("a freeform tab has no layers to make a frame from — :tabnew frame makes an empty one"),
+        },
+        run: &[Stroke::k('g'), Stroke::k('f')],
     },
     Cmd {
         keys: "gV",
@@ -1075,7 +1167,7 @@ pub static COMMANDS: &[Cmd] = &[
         section: Section::Diagram,
         on: &[Stroke::k('V')],
         prefix: Some(Prefix::G),
-        avail: |w| need(w.normal() && w.layers > 1, "a freeform tab has no layers to stand over one another — V previews it as it is"),
+        avail: |w| need(w.normal() && w.layers > 1, if w.frame { "a frame has no layers to stand over one another — V previews it as it is" } else { "a freeform tab has no layers to stand over one another — V previews it as it is" }),
         run: &[Stroke::k('g'), Stroke::k('V')],
     },
     Cmd {
@@ -1105,7 +1197,7 @@ pub static COMMANDS: &[Cmd] = &[
         section: Section::Tab,
         on: &[Stroke::k('l'), Stroke::k('L')],
         prefix: Some(Prefix::G),
-        avail: |w| need(w.normal() && w.layers > 1, "a freeform tab has no layers — :tabnew architecture starts a model"),
+        avail: |w| need(w.normal() && w.layers > 1, if w.frame { "a frame has no layers — its shapes are on one diagram" } else { "a freeform tab has no layers — :tabnew architecture starts a model" }),
         run: &[Stroke::k('g'), Stroke::k('l')],
     },
     // ── files ───────────────────────────────────────────────────────────────
@@ -1128,6 +1220,16 @@ pub static COMMANDS: &[Cmd] = &[
         prefix: Some(Prefix::Z),
         avail: |w| need(w.normal(), ONLY_NORMAL),
         run: &[Stroke::k('Z'), Stroke::k('Q')],
+    },
+    Cmd {
+        keys: "space w",
+        short: "",
+        what: |_| "the workbench: raise it, or — up and pinned, with the keys on the diagram — go to it; hides it if it already has the keys",
+        section: Section::File,
+        on: &[Stroke::k('w')],
+        prefix: Some(Prefix::Leader),
+        avail: |w| need(w.normal(), ONLY_NORMAL),
+        run: &[Stroke::k(' '), Stroke::k('w')],
     },
     Cmd {
         keys: "W",
@@ -1251,6 +1353,7 @@ pub(crate) fn sample_wheres() -> Vec<Where> {
         dirty: false,
         tabs: 2,
         layers: 5,
+        frame: false,
         refs: 0,
         trail: false,
         problems: 0,

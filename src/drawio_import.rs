@@ -202,8 +202,15 @@ fn build(cells: Vec<Cell>) -> Result<Imported, ImportError> {
             loose += 1;
             continue;
         };
+        // A frame's line was written with the verb its two ends say, where it had no
+        // label: that is not a label of its own, and kept as one it could come to disagree
+        // with the rules it was read from.
+        let verb = match hint.map(|k| k.family()) {
+            Some(crate::ontology::Family::Crossing) => doc.relation(rid).and_then(|r| Some(crate::ontology::says(doc.element(r.from)?.kind, doc.element(r.to)?.kind).ok()?.verb)),
+            _ => None,
+        };
         let r = doc.relation_mut(rid).expect("just connected");
-        if let Some(label) = c.value.as_deref().map(strip_tags).filter(|s| !s.is_empty()) {
+        if let Some(label) = c.value.as_deref().map(strip_tags).filter(|s| !s.is_empty() && Some(s.as_str()) != verb) {
             r.label = Some(label);
         }
         // A line this app did not write keeps the look it was drawn with, as a plain link's
@@ -228,9 +235,14 @@ fn hinted<K: serde::de::DeserializeOwned>(hint: &Option<String>) -> Option<K> {
     serde_json::from_value(serde_json::Value::String(hint.clone()?)).ok()
 }
 
-/// Which diagram this is: freeform if nothing on it has a layer, and otherwise the layer
-/// most of its shapes are on.
+/// Which diagram this is: freeform if nothing on it has a layer; a frame if its shapes are
+/// of more than one — things of two layers on one diagram is what a frame is; and otherwise
+/// the layer they are on.
 fn view_of(doc: &Document) -> View {
+    let layers = View::FIVE.into_iter().filter(|v| doc.elements.iter().any(|e| Some(e.kind.layer()) == v.layer())).count();
+    if layers > 1 {
+        return View::Frame;
+    }
     View::FIVE
         .into_iter()
         .map(|v| (doc.elements.iter().filter(|e| Some(e.kind.layer()) == v.layer()).count(), v))

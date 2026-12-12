@@ -43,6 +43,8 @@ pub struct Row {
 pub struct State {
     pub rows: Vec<Row>,
     pub sel: usize,
+    /// How far the list is scrolled: the wheel's to move, the selection's to bring back.
+    pub scroll: chrome::Scroll,
     /// Where each row was drawn, written by the draw and read by a click — the list has a
     /// heading wherever the layer changes, so only the draw knows where a row is.
     pub drawn: std::cell::RefCell<Vec<(Rect, usize)>>,
@@ -52,7 +54,7 @@ pub struct State {
 
 impl State {
     pub fn new(rows: Vec<Row>) -> State {
-        State { rows, sel: 0, drawn: Default::default(), area: Default::default() }
+        State { rows, sel: 0, scroll: Default::default(), drawn: Default::default(), area: Default::default() }
     }
 
     pub fn picked(&self) -> Option<&Row> {
@@ -118,7 +120,7 @@ impl Widget for Panel<'_> {
         }
         // Keep the picked row in sight.
         let cur = lines.iter().position(|(_, i)| *i == Some(s.sel)).unwrap_or(0);
-        let off = (cur + 1).saturating_sub(list_h).min(lines.len().saturating_sub(list_h));
+        let off = s.scroll.offset(cur, lines.len(), list_h);
         let mut drawn = Vec::new();
         let mut out: Vec<Line> = Vec::new();
         for (k, (line, i)) in lines.into_iter().skip(off).take(list_h).enumerate() {

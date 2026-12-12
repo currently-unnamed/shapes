@@ -51,6 +51,8 @@ pub enum Outcome {
 pub struct State {
     pub rows: Vec<Row>,
     pub sel: usize,
+    /// How far the list is scrolled: the wheel's to move, the selection's to bring back.
+    pub scroll: chrome::Scroll,
     /// Where each row was drawn, written by the draw and read by a click and by the pointer
     /// resting: a long list scrolls, so only the draw knows where a row is.
     pub drawn: std::cell::RefCell<Vec<(Rect, usize)>>,
@@ -58,7 +60,7 @@ pub struct State {
 
 impl State {
     pub fn new(rows: Vec<Row>) -> State {
-        State { rows, sel: 0, drawn: Default::default() }
+        State { rows, sel: 0, scroll: Default::default(), drawn: Default::default() }
     }
 
     /// The row at a screen cell, and where it is.
@@ -120,7 +122,7 @@ impl Widget for Dialog<'_> {
             return;
         }
         let view = body.height as usize;
-        let off = s.sel.saturating_sub(view / 2).min(s.rows.len().saturating_sub(view));
+        let off = s.scroll.offset(s.sel, s.rows.len(), view);
         let lines: Vec<Line> = s
             .rows
             .iter()
@@ -149,7 +151,7 @@ mod tests {
 
     fn row(kind: RelationKind, to: &str) -> Row {
         Row {
-            edge: Edge { via: Via::Line(kind), from: "src".into(), to: to.into(), tail_label: None, head_label: None, center_label: None, many_to_many: false, fk_property_api_name: None },
+            edge: Edge { via: Via::Line(kind), from: "src".into(), to: to.into(), tail_label: None, head_label: None, center_label: None, facts: Default::default(), many_to_many: false, fk_property_api_name: None },
             verb: kind.verb(),
             other_kind: ShapeKind::ObjectType,
             other_label: to.into(),

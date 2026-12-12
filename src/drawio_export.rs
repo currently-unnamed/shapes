@@ -53,7 +53,7 @@ pub fn to_xml(doc: &Document) -> String {
         if page.shadow { "shadow=1;" } else { "" }
     );
     for e in &doc.elements {
-        s.push_str(&element_cell(e, &looks));
+        s.push_str(&element_cell(e, &looks, &doc.kind_tag(e)));
     }
     for r in &doc.relations {
         s.push_str(&relation_cell(doc, r, page.sketch));
@@ -62,7 +62,9 @@ pub fn to_xml(doc: &Document) -> String {
     s
 }
 
-fn element_cell(e: &Element, looks: &str) -> String {
+/// `tag` is the kind as paper writes it ([`Document::kind_tag`]): on a frame, with the
+/// shape's layer after it.
+fn element_cell(e: &Element, looks: &str, tag: &str) -> String {
     // The file is paper, so every fill takes its value on a light ground.
     let fill = match e.fill_on(true) {
         Some(c) => format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]),
@@ -142,8 +144,8 @@ fn element_cell(e: &Element, looks: &str) -> String {
         // The ontology's stereotypes, the way UML writes them.
         _ if e.kind == ShapeKind::Interface => format!("«interface» {}", escape(&e.label)),
         _ if e.kind == ShapeKind::ActionType => format!("«action» {}", escape(&e.label)),
-        (true, false) => format!("<i>{}</i>", escape(e.kind.short())),
-        (false, false) => format!("{}<br><font style=\"font-size:9px\"><i>{}</i></font>", escape(&e.label), escape(e.kind.short())),
+        (true, false) => format!("<i>{}</i>", escape(tag)),
+        (false, false) => format!("{}<br><font style=\"font-size:9px\"><i>{}</i></font>", escape(&e.label), escape(tag)),
     };
     format!(
         "        <mxCell id=\"e{}\" vsKind=\"{}\" vsLabel=\"{}\" value=\"{}\" style=\"{}\" vertex=\"1\" parent=\"1\">\n          <mxGeometry x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" as=\"geometry\"/>\n        </mxCell>\n",
@@ -248,7 +250,12 @@ fn relation_cell(doc: &Document, r: &Relation, sketch: bool) -> String {
         "        <mxCell id=\"r{}\" vsKind=\"{}\" value=\"{}\" style=\"{}\" edge=\"1\" parent=\"1\" source=\"e{}\" target=\"e{}\">\n          <mxGeometry relative=\"1\" as=\"geometry\">{}</mxGeometry>\n        </mxCell>\n",
         r.id,
         hint(r.kind),
-        escape(r.label.as_deref().unwrap_or("")),
+        // A frame's line with no label of its own is written with the verb its ends say:
+        // draw.io has no rules to ask. The import knows it for what it is and drops it.
+        escape(&match (&r.label, r.kind.family()) {
+            (None, crate::ontology::Family::Crossing) => doc.caption(r, crate::model::Node::Centre).unwrap_or_default(),
+            (label, _) => label.clone().unwrap_or_default(),
+        }),
         style,
         r.from,
         r.to,

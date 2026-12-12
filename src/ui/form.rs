@@ -501,6 +501,11 @@ fn element_fields(e: &Element) -> Vec<Field> {
         // drawn by hand — or before shapes kept theirs — is said to be that resource.
         ontology.push(f(Text, "rid", Unit::Text, e.rid.clone().unwrap_or_default()));
         ontology.push(f(Text, "plural", Unit::Text, e.plural.clone().unwrap_or_default()));
+        // What an export says of the type in words. Read here: a description is never drawn.
+        ontology.push(f(Text, "description", Unit::Text, e.description.clone().unwrap_or_default()));
+        if e.kind == ShapeKind::ObjectType {
+            ontology.push(f(Text, "aliases", Unit::Text, e.aliases.join(", ")));
+        }
         ontology.push(f(Style, "status", Unit::Status, e.status.name().to_string()));
         ontology.push(f(Style, "visibility", Unit::Visibility, e.visibility.name().to_string()));
         if e.takes_rows() {
@@ -553,8 +558,8 @@ fn element_fields(e: &Element) -> Vec<Field> {
 fn grammar_s(doc: &Document, r: &Relation, field: &str) -> Option<&'static str> {
     let free = r.kind == RelationKind::Link && doc.metadata.view.layer().is_none();
     match field {
-        "look" | "line" | "colour" | "color" if !free => Some("a line's look is its kind's — how it is drawn is what says which kind it is; change the kind to change the line"),
-        "tail" | "head" if !free && !r.kind.ends_are_cardinality() => Some("this kind of line has the ends it has — they are what says which kind it is; change the kind to change them"),
+        "look" | "line" | "colour" | "color" if !free => Some("a line's look is set by its kind — change the kind to change the line"),
+        "tail" | "head" if !free && !r.kind.ends_are_cardinality() => Some("the ends of this line are set by its kind — change the kind to change them"),
         _ => None,
     }
 }
@@ -676,9 +681,11 @@ pub fn apply(doc: &mut Document, target: Target, name: &str, value: &str) -> Res
                 "api name" => e.api_name = if value.is_empty() { None } else { Some(value.to_string()) },
                 "rid" => e.rid = if value.trim().is_empty() { None } else { Some(value.trim().to_string()) },
                 "plural" => e.plural = if value.is_empty() { None } else { Some(value.to_string()) },
+                "description" => e.description = if value.is_empty() { None } else { Some(value.to_string()) },
+                "aliases" => e.aliases = value.split(',').map(str::trim).filter(|a| !a.is_empty()).map(str::to_string).collect(),
                 "status" => e.status = Status::parse(value).ok_or_else(|| format!("status is active, experimental or deprecated, not {value:?}"))?,
                 "visibility" => e.visibility = Visibility::parse(value).ok_or_else(|| format!("visibility is prominent, normal or hidden, not {value:?}"))?,
-                "properties" | "parameters" => return Err("the rows have a browser of their own — P on the shape, or :props".into()),
+                "properties" | "parameters" => return Err("edit rows in the property browser — P on the shape, or :props".into()),
                 "kind" => {
                     e.kind = ShapeKind::parse(value)
                         .ok_or_else(|| format!("no kind of shape called {value:?} — :help layers lists them"))?
@@ -895,6 +902,25 @@ mod tests {
     }
 
     #[test]
+    fn an_ontology_type_has_a_description_and_an_object_type_its_aliases() {
+        let mut doc = Document::on(crate::ontology::View::Ontology);
+        let (o, i) = (doc.add(ShapeKind::ObjectType, "Customer", 0.0, 0.0), doc.add(ShapeKind::Interface, "Party", 30.0, 0.0));
+        let names = |doc: &Document, id| fields(doc, Target::Element(id)).unwrap().into_iter().filter(|f| f.tab == Tab::Text).map(|f| f.name).collect::<Vec<_>>();
+        assert!(names(&doc, o).ends_with(&["api name", "rid", "plural", "description", "aliases"]), "{:?}", names(&doc, o));
+        assert!(names(&doc, i).ends_with(&["plural", "description"]), "an interface has no aliases: {:?}", names(&doc, i));
+        apply(&mut doc, Target::Element(o), "description", "Someone who buys.").unwrap();
+        apply(&mut doc, Target::Element(o), "aliases", "Client,  Account, ").unwrap();
+        let e = doc.element(o).unwrap();
+        assert_eq!((e.description.as_deref(), e.aliases.as_slice()), (Some("Someone who buys."), ["Client".to_string(), "Account".to_string()].as_slice()));
+        assert_eq!(fields(&doc, Target::Element(o)).unwrap().iter().find(|f| f.name == "aliases").unwrap().value, "Client, Account");
+        let json = serde_json::to_string(&doc).unwrap();
+        assert_eq!(serde_json::from_str::<Document>(&json).unwrap(), doc);
+        apply(&mut doc, Target::Element(o), "description", "").unwrap();
+        apply(&mut doc, Target::Element(o), "aliases", "").unwrap();
+        assert!(!serde_json::to_string(&doc).unwrap().contains("description") && !serde_json::to_string(&doc).unwrap().contains("aliases"), "blank takes each out of the file");
+    }
+
+    #[test]
     fn apply_parses_by_unit_and_refuses_what_does_not_fit() {
         let mut doc = Document::default();
         let id = doc.add(ShapeKind::Node, "db", 3.0, 4.0);
@@ -953,7 +979,7 @@ mod tests {
         assert!(doc.relation(r).unwrap().style.is_none(), "a typed relation's look is its kind's");
         assert_eq!(&names(&doc)[..5], ["kind", "route", "width", "end size", "opacity"], "what is left is how it is laid, not what it is");
         for field in ["look", "line", "colour", "tail", "head"] {
-            assert!(apply(&mut doc, t, field, "red").unwrap_err().contains("which kind it is"), "{field} is the grammar's");
+            assert!(apply(&mut doc, t, field, "red").unwrap_err().contains("change the kind"), "{field} is the grammar's");
         }
         let kind = RelationKind::Trigger.notation();
         assert!(apply(&mut doc, t, "width", "3").is_ok());

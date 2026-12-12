@@ -14,7 +14,7 @@
 //! keeps a tree reachable however deep a team's workbench has grown.
 //!
 //! One list is walked, and [`State::rows`] is where it is made: the folders and files, and
-//! under them the "elements" section — every distinct thing drawn in any diagram under the
+//! under them the "shapes" section — every distinct thing drawn in any diagram under the
 //! root, once, grouped by layer and then by kind. That section is read from the registry
 //! (`crate::registry`), which is the app's and not the panel's: `e` on the diagram needs it
 //! with the panel hidden. So the list is asked for with the registry in hand, and the panel
@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 
 use super::{chrome, theme};
 use crate::ontology::{Layer, ShapeKind};
+use crate::foundry_import::UNGROUPED;
 use crate::registry::{self, Registry};
 use crate::workbench as wb;
 use ratatui::prelude::*;
@@ -44,23 +45,36 @@ pub const WIDTH: u16 = 40;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Typing {
     NewDiagram,
+    /// A new diagram file whose one tab is a frame.
+    NewFrame,
     NewFolder,
     Rename,
 }
 
-/// A group of the elements section: the whole of it, one layer, or one kind on a layer —
-/// what a group row's fold is kept by.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+/// A group of the elements section: the whole of it, one layer, one kind on a layer, or —
+/// under the object types — one of the export's type groups, by name. What a group row's
+/// fold is kept by.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum GroupId {
     Root,
     Layer(Layer),
     Kind(ShapeKind),
+    TypeGroup(String),
+    /// An object type's own actions, by the object type's token — and the one fold kept the
+    /// other way round: in the set it is *shut*. An action is looked for under the object
+    /// type it manages, so it is there until it is folded away, where a group is opened to
+    /// be looked into.
+    Actions(String),
 }
 
 pub struct State {
     /// `None` while no folder has been chosen this run: the panel then lists `recents` to
     /// pick one from.
     pub root: Option<PathBuf>,
+    /// Which of the app's two workbenches this folder is — `home` or `personal` — said in
+    /// the title strip. `None` for a folder that is neither. The app's to set: it is the
+    /// one that knows where the two are.
+    pub which: Option<&'static str>,
     pub nodes: Vec<wb::Node>,
     /// Every workbench opened before, most recent first — the rows, while `root` is `None`.
     pub recents: Vec<PathBuf>,
@@ -89,11 +103,23 @@ pub struct State {
     /// and read by a click and by the pointer resting: the list scrolls and may sit under a
     /// search line, so only the draw knows where a row is.
     pub drawn: std::cell::RefCell<Vec<(Rect, usize)>>,
+    /// Pinned, the panel stays up when the diagram beside it is clicked; not pinned, that
+    /// click hides it — it was raised to fetch something, and the click says it is fetched.
+    /// Kept with the panel through hiding and raising, as its cursor and folds are.
+    /// How far the list is scrolled: the wheel's to move, and the cursor's to bring back.
+    pub scroll: chrome::Scroll,
+    pub pinned: bool,
+    /// Up, but the diagram beside it has the keys and the mouse: a pinned panel after the
+    /// diagram was clicked, or after something was opened from it. A click on the panel
+    /// takes them back. Never set on a panel that is not pinned — that one hides instead.
+    pub blurred: bool,
+    /// Where the pin was drawn at the end of the title strip, for a click to find.
+    pub pin_at: std::cell::Cell<Option<Rect>>,
 }
 
 impl State {
     pub fn recents(recents: Vec<PathBuf>) -> State {
-        State { root: None, nodes: Vec::new(), recents, expanded: HashSet::new(), groups: HashSet::new(), sel: 0, editing: None, grabbed: None, filter: String::new(), filtering: false, pending_g: false, drawn: Default::default() }
+        State { root: None, which: None, nodes: Vec::new(), recents, expanded: HashSet::new(), groups: HashSet::new(), sel: 0, editing: None, grabbed: None, filter: String::new(), filtering: false, pending_g: false, drawn: Default::default(), scroll: Default::default(), pinned: false, blurred: false, pin_at: Default::default() }
     }
 
     pub fn opened(root: PathBuf) -> State {
@@ -225,13 +251,10 @@ impl State {
         Rect { x: area.x + 1, y: area.y + above, width: area.width.saturating_sub(2), height: area.height.saturating_sub(above + 1) }
     }
 
-    /// The first row shown, given how many there are and how many fit: the cursor is kept
-    /// about the middle of a long tree rather than pinned to the edge it walked off.
+    /// The first row shown, given how many there are and how many fit ([`chrome::Scroll`]):
+    /// the wheel moves the list, and the cursor moving brings it back into view.
     fn scroll(&self, n: usize, view: usize) -> usize {
-        if view == 0 {
-            return 0;
-        }
-        self.sel.saturating_sub(view / 2).min(n.saturating_sub(view))
+        self.scroll.offset(self.sel, n, view)
     }
 
     /// The row at a screen cell, and where it is — not the title strip, the hint line, the
@@ -276,10 +299,11 @@ pub enum RowKind {
     /// The empty line between the files and the elements. Spacing carries the structure
     /// here, as everywhere in the app's chrome: no rule is drawn.
     Gap,
-    /// "elements", a layer under it, or a kind under that.
+    /// "shapes", a layer under it, or a kind under that.
     Group { id: GroupId, expanded: bool },
-    /// One distinct element, and how many diagrams draw it.
-    Element { key: registry::Key, seen_in: usize },
+    /// One distinct element, and how many diagrams draw it. `actions` is an object type's:
+    /// `None` when no action manages it, else whether they are showing under it.
+    Element { key: registry::Key, seen_in: usize, actions: Option<bool> },
 }
 
 /// The tree's rows, folded as `expanded` has them — or, while `filter` (already lowercased
@@ -321,30 +345,72 @@ fn any_match(nodes: &[wb::Node], filter: &str) -> bool {
     })
 }
 
-/// The elements section's rows: "elements", then the layers that have anything, then the
+/// By what it is known as after its name: two of one name (an API name apart) would
+/// otherwise come out in whichever order the map held them this run.
+fn by_name(mut entries: Vec<&registry::Entry>) -> Vec<&registry::Entry> {
+    entries.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.key.token().cmp(&b.key.token())));
+    entries
+}
+
+/// The elements section's rows: "shapes", then the layers that have anything, then the
 /// kinds of each that have anything, then the elements of each kind by name — folded as
 /// `open` has them, or, while `filter` (already lowercased and trimmed) is not empty, every
 /// path down to an element whose name matches. Nothing at all when nothing would be listed.
 ///
 /// The layers and their kinds are read off the ontology's own lists, in its order, so a
 /// layer here is the layer the legend names and a kind is filed under the layer it is on.
+///
+/// Two kinds are filed further, as the export itself has them. Object types are under the
+/// export's type groups — one in two groups is under both, one in none (or hand-drawn) is
+/// under `(ungrouped)`, and with no export there are no groups and the list is flat. An
+/// action is under each object type it manages, and not under "Action Type" as well: only
+/// one that manages nothing listed is left there. A search finds an action where it is, so
+/// an object type one of whose actions matches is shown for it.
 fn element_rows(reg: &Registry, open: &HashSet<GroupId>, filter: &str) -> Vec<Row> {
     let matches = |e: &registry::Entry| filter.is_empty() || e.name.to_ascii_lowercase().contains(filter);
+    // An object type's actions that would be listed under it, by name.
+    let actions_of = |object: &registry::Entry| by_name(reg.actions_of(&object.key).into_iter().filter(|a| matches(a)).collect());
+    // What each kind lists directly under itself (or, for object types, under its groups) —
+    // worked out in one pass over the entries, and asked of from here on. This runs on
+    // every frame the panel is drawn, so nothing below goes back over the entries.
+    let mut listed: std::collections::HashMap<ShapeKind, Vec<&registry::Entry>> = std::collections::HashMap::new();
+    for e in reg.entries.values() {
+        let lists = match e.key.kind {
+            // With no search every object type is listed; with one, one of whose actions
+            // matches is listed for it.
+            ShapeKind::ObjectType => matches(e) || reg.actions_of(&e.key).into_iter().any(matches),
+            ShapeKind::ActionType => matches(e) && !reg.is_nested(&e.key),
+            _ => matches(e),
+        };
+        if lists {
+            listed.entry(e.key.kind).or_default().push(e);
+        }
+    }
     let mut out = Vec::new();
-    if !reg.entries.values().any(matches) {
+    if listed.is_empty() {
         return out;
     }
     let group = |id: GroupId, name: &str, depth: usize| {
         let expanded = open.contains(&id) || !filter.is_empty();
         (expanded, Row { path: PathBuf::new(), depth, name: name.to_string(), kind: RowKind::Group { id, expanded } })
     };
-    let (root_open, root) = group(GroupId::Root, "elements", 0);
+    // An element, and under an object type its actions unless they are folded away.
+    let element = |e: &registry::Entry, depth: usize, out: &mut Vec<Row>| {
+        let under = if e.key.kind == ShapeKind::ObjectType { actions_of(e) } else { Vec::new() };
+        let showing = under.is_empty() || !filter.is_empty() || !open.contains(&GroupId::Actions(e.key.token()));
+        let actions = (!under.is_empty()).then_some(showing);
+        out.push(Row { path: PathBuf::new(), depth, name: e.name.clone(), kind: RowKind::Element { key: e.key.clone(), seen_in: e.seen_in, actions } });
+        if showing {
+            out.extend(under.into_iter().map(|a| Row { path: PathBuf::new(), depth: depth + 1, name: a.name.clone(), kind: RowKind::Element { key: a.key.clone(), seen_in: a.seen_in, actions: None } }));
+        }
+    };
+    let (root_open, root) = group(GroupId::Root, "shapes", 0);
     out.push(root);
     if !root_open {
         return out;
     }
     for layer in Layer::ALL {
-        let kinds: Vec<ShapeKind> = ShapeKind::ALL.into_iter().filter(|k| k.layer() == layer && reg.entries.values().any(|e| e.key.kind == *k && matches(e))).collect();
+        let kinds: Vec<ShapeKind> = ShapeKind::ALL.into_iter().filter(|k| k.layer() == layer && listed.contains_key(k)).collect();
         if kinds.is_empty() {
             continue;
         }
@@ -359,11 +425,47 @@ fn element_rows(reg: &Registry, open: &HashSet<GroupId>, filter: &str) -> Vec<Ro
             if !kind_open {
                 continue;
             }
-            let mut entries: Vec<&registry::Entry> = reg.entries.values().filter(|e| e.key.kind == kind && matches(e)).collect();
-            // By what it is known as after its name: two of one name (an API name apart)
-            // would otherwise come out in whichever order the map held them this run.
-            entries.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.key.token().cmp(&b.key.token())));
-            out.extend(entries.into_iter().map(|e| Row { path: PathBuf::new(), depth: 3, name: e.name.clone(), kind: RowKind::Element { key: e.key.clone(), seen_in: e.seen_in } }));
+            let entries = by_name(listed.remove(&kind).unwrap_or_default());
+            let groups = reg.type_groups();
+            if kind != ShapeKind::ObjectType || groups.is_empty() {
+                for e in entries {
+                    element(e, 3, &mut out);
+                }
+                continue;
+            }
+            // The export's groups in its own order, then whatever it files nowhere — a
+            // type drawn by hand, most often — with the export's own ungrouped, last. The
+            // entries are in name order already, so each shelf is too.
+            let mut shelves: Vec<(&str, Vec<&registry::Entry>)> = groups.iter().map(|(name, _)| (name.as_str(), Vec::new())).collect();
+            let mut loose: Vec<&registry::Entry> = Vec::new();
+            for e in entries {
+                let mut filed = false;
+                for (shelf, (_, members)) in shelves.iter_mut().zip(groups) {
+                    if members.contains(&e.key) {
+                        shelf.1.push(e);
+                        filed = true;
+                    }
+                }
+                if !filed {
+                    loose.push(e);
+                }
+            }
+            match shelves.iter_mut().find(|(name, _)| *name == UNGROUPED) {
+                Some((_, held)) => *held = by_name(held.iter().copied().chain(loose).collect()),
+                None => shelves.push((UNGROUPED, loose)),
+            }
+            for (name, held) in shelves {
+                if held.is_empty() {
+                    continue;
+                }
+                let (shelf_open, row) = group(GroupId::TypeGroup(name.to_string()), name, 3);
+                out.push(row);
+                if shelf_open {
+                    for e in held {
+                        element(e, 4, &mut out);
+                    }
+                }
+            }
         }
     }
     out
@@ -384,18 +486,34 @@ impl Widget for Browser<'_> {
         s.drawn.borrow_mut().clear();
         // The folder's path kept at its end: in forty columns the start of an absolute path
         // is the same for every workbench there is, and the end is which one this is.
+        // The pin sits at the end of the title strip, and the path gives it the room.
+        // A circle, filled while it holds — the dot `:tree` and the unsaved mark already
+        // use, so it is drawn wherever they are.
+        let pin = if s.pinned { " ● " } else { " ○ " };
+        let pin_w = Span::raw(pin).width();
+        // Which of the two it is comes before the folder: the path is cut to fit, and the
+        // word is what says where you are.
+        let which = s.which.map(|w| format!("{w}: ")).unwrap_or_default();
         let title = match &s.root {
-            Some(root) => format!("{TITLE}{}", fit_end(&root.display().to_string(), (area.width as usize).saturating_sub(TITLE.chars().count() + 1))),
+            Some(root) => format!("{TITLE}{which}{}", fit_end(&root.display().to_string(), (area.width as usize).saturating_sub(TITLE.chars().count() + which.chars().count() + 1 + pin_w))),
             None => format!("{TITLE}pick one"),
         };
         let inner = chrome::panel(buf, area, &title, theme::t().aqua);
+        s.pin_at.set(None);
+        if area.width as usize > pin_w && area.height > 0 {
+            let at = Rect { x: area.right() - pin_w as u16, y: area.y, width: pin_w as u16, height: 1 };
+            let style = Style::new().fg(theme::t().inverse).bg(theme::t().aqua).bold();
+            buf.set_string(at.x, at.y, pin, style);
+            s.pin_at.set(Some(at));
+        }
         // The panel is one column of forty: the hint names what there is room for, and the
         // manual (:help workbench) has every key.
         let hint = match (s.filtering, &s.editing, &s.grabbed, &s.root) {
+            _ if s.blurred => " click here for its keys — W hides it",
             (true, _, _, _) => " type — enter keeps it, esc clears",
             (false, Some(_), _, _) => " type a name — enter, or esc",
             (false, None, Some(_), _) => " to a folder, then p — esc cancels",
-            (false, None, None, Some(_)) => " enter i  n N new  r m p d  / g/  esc",
+            (false, None, None, Some(_)) => " enter i  n F N new  r m p d  / g/ esc",
             (false, None, None, None) => " j/k move  enter opens it  esc closes",
         };
         let body = chrome::hint(buf, inner, hint);
@@ -403,7 +521,9 @@ impl Widget for Browser<'_> {
             return;
         }
         let list = s.list(area);
-        let selected = Style::new().fg(theme::t().inverse).bg(theme::t().aqua).bold();
+        // The cursor's row is solid while the panel has the keys, and only tinted while the
+        // diagram has them: the solid row is where the next key lands.
+        let selected = if s.blurred { Style::new().fg(theme::t().ink).bg(theme::t().hover) } else { Style::new().fg(theme::t().inverse).bg(theme::t().aqua).bold() };
 
         if s.root.is_none() {
             if s.recents.is_empty() {
@@ -436,10 +556,10 @@ impl Widget for Browser<'_> {
         if all.is_empty() && s.editing.is_none() && !s.filter.is_empty() {
             lines.push(Line::styled(format!(" nothing matches {:?}", s.filter), Style::new().fg(theme::t().red)));
         } else if all.is_empty() && s.editing.is_none() {
-            lines.push(Line::styled(" empty — n adds a diagram, N a folder", Style::new().fg(theme::t().dim)));
+            lines.push(Line::styled(" empty — n adds a diagram, F a frame, N a folder", Style::new().fg(theme::t().dim)));
         }
         // A new name is typed on a line of its own under the rows, which costs the list one.
-        let naming = matches!(s.editing, Some((Typing::NewDiagram | Typing::NewFolder, _)));
+        let naming = matches!(s.editing, Some((Typing::NewDiagram | Typing::NewFrame | Typing::NewFolder, _)));
         let view = (list.height as usize).saturating_sub(naming as usize);
         let off = s.scroll(all.len(), view);
         for (k, (i, row)) in all.iter().enumerate().skip(off).take(view).enumerate() {
@@ -456,11 +576,17 @@ impl Widget for Browser<'_> {
                 RowKind::Folder { expanded: true } | RowKind::Group { expanded: true, .. } => "▾",
                 RowKind::Folder { expanded: false } | RowKind::Group { expanded: false, .. } => "▸",
                 RowKind::Diagram => "▪",
+                // An object type with actions under it says so, and which way it is folded.
+                RowKind::Element { actions: Some(true), .. } => "◆▾",
+                RowKind::Element { actions: Some(false), .. } => "◆▸",
                 RowKind::Element { .. } => "◆",
                 RowKind::Gap => "",
             };
+            // Marked as no longer the one to use: said, and struck through below.
+            let deprecated = row.kind == RowKind::Diagram && self.registry.is_some_and(|r| r.deprecated.contains(&row.path));
             let text = match (&s.editing, on, &row.kind) {
                 (Some((Typing::Rename, t)), true, _) => format!(" {indent}{glyph} {t}█"),
+                _ if deprecated => format!(" {indent}{glyph} {} (deprecated)", row.name),
                 // How many diagrams draw it, when it is more than one: worth a look for drift.
                 (_, _, RowKind::Element { seen_in, .. }) if *seen_in > 1 => format!(" {indent}{glyph} {} ({seen_in})", row.name),
                 _ => format!(" {indent}{glyph} {}", row.name),
@@ -472,15 +598,53 @@ impl Widget for Browser<'_> {
             let style = match (on, grabbed) {
                 (true, _) => selected,
                 (false, true) => Style::new().fg(theme::t().green).italic(),
+                (false, false) if deprecated => Style::new().fg(theme::t().dim).add_modifier(Modifier::CROSSED_OUT),
                 (false, false) => Style::new().fg(base),
             };
-            lines.push(Line::styled(fit(&text, list.width as usize), style));
+            // What kind of diagram the file is, at the end of its row: a word for each kind
+            // of tab it holds, each in its own colour. Not while its name is being typed.
+            let marks = match (row.kind == RowKind::Diagram, &s.editing, on) {
+                (false, ..) | (true, Some((Typing::Rename, _)), true) => Vec::new(),
+                _ => kind_marks(self.registry.and_then(|r| r.kinds.get(&row.path)).map_or(&[][..], Vec::as_slice)),
+            };
+            let marked: usize = marks.iter().map(|(word, _)| word.chars().count() + 1).sum();
+            let room = list.width as usize;
+            if marks.is_empty() || room < marked + 8 {
+                lines.push(Line::styled(fit(&text, room), style));
+                continue;
+            }
+            let name = fit(&text, room - marked);
+            let pad = " ".repeat(room - marked - name.chars().count());
+            let mut spans = vec![Span::styled(name, style), Span::styled(pad, if on { selected } else { Style::new() })];
+            for (word, colour) in marks {
+                spans.push(Span::styled(format!(" {word}"), if on { selected } else { Style::new().fg(colour) }));
+            }
+            lines.push(Line::from(spans));
         }
-        if let Some((Typing::NewDiagram | Typing::NewFolder, t)) = &s.editing {
-            lines.push(Line::styled(fit_end(&format!(" new: {t}█"), list.width as usize), Style::new().fg(theme::t().green).bold()));
+        if let Some((what @ (Typing::NewDiagram | Typing::NewFrame | Typing::NewFolder), t)) = &s.editing {
+            let word = match what {
+                Typing::NewFrame => "new frame",
+                Typing::NewFolder => "new folder",
+                _ => "new diagram",
+            };
+            lines.push(Line::styled(fit_end(&format!(" {word}: {t}█"), list.width as usize), Style::new().fg(theme::t().green).bold()));
         }
         Paragraph::new(lines).render(list, buf);
     }
+}
+
+/// The words a diagram's row ends in, and the colour of each: one for each kind of tab the
+/// file holds (`Registry::kinds`). Short, since the panel is narrow and the name is what
+/// the row is for — `arch`, `frame`, `free`; the manual says what each is.
+fn kind_marks(kinds: &[&'static str]) -> Vec<(&'static str, Color)> {
+    kinds
+        .iter()
+        .map(|kind| match *kind {
+            "frame" => ("frame", theme::t().aqua),
+            "freeform" => ("free", theme::t().sand),
+            _ => ("arch", theme::t().structure),
+        })
+        .collect()
 }
 
 /// A row cut to the room there is, the cut marked: a name is told apart by how it starts.
@@ -620,7 +784,7 @@ mod tests {
         assert!(out.contains("renamed") && !out.contains("Billing"), "typing a rename shows what is typed in the row's place: {out}");
         st.editing = Some((Typing::NewFolder, "fresh".into()));
         let out = draw(&st, 50, 8);
-        assert!(out.contains("new:") && out.contains("fresh"), "{out}");
+        assert!(out.contains("new folder:") && out.contains("fresh"), "{out}");
         st.editing = None;
 
         // A row grabbed for a move asks for `p` instead of the usual keys.
@@ -631,7 +795,7 @@ mod tests {
 
         // The strip names the folder by the end of its path, which is what tells one from another.
         st.root = Some(PathBuf::from("/a/long/way/down/to/the/team/architecture"));
-        assert!(draw(&st, 40, 8).contains(" workbench — …n/to/the/team/architecture"), "{}", draw(&st, 40, 8));
+        assert!(draw(&st, 40, 8).contains(" workbench — …o/the/team/architecture ○ "), "{}", draw(&st, 40, 8));
         // An empty folder says how to fill it; a search with no match says so.
         st.nodes = Vec::new();
         assert!(draw(&st, 50, 8).contains("n adds a diagram"));
@@ -668,12 +832,41 @@ mod tests {
         let area = Rect::new(0, 0, 50, 10);
         draw(&st, 50, 10);
         // The title strip and the hint line are the only two rows not the list's, so eight
-        // rows show — and the cursor is kept about the middle rather than at an edge.
+        // rows show — scrolled just far enough to have the cursor's row among them.
         assert_eq!(st.page_size(area), 8);
         let off = st.scroll(20, 8);
         assert_eq!(st.row_at(5, 1), Some(off), "the first row showing is wherever the scroll put it");
         assert_eq!(st.row_at(5, 1 + (15 - off) as u16), Some(15), "the cursor's row is in view, and found where it is");
         assert_eq!(st.drawn.borrow().len(), 8, "a row is drawn for every line of the page, and no more");
+    }
+
+    #[test]
+    fn standing_on_a_row_already_in_view_does_not_move_the_list_under_the_pointer() {
+        let mut st = State::recents((0..20).map(|i| PathBuf::from(format!("/w{i}"))).collect());
+        st.sel = 15;
+        draw(&st, 50, 10);
+        let first = st.row_at(5, 1).unwrap();
+        assert_eq!(first, 8, "scrolled until the cursor's row is the last showing");
+        // A click — left or right — puts the cursor on the row under it. Every row stays
+        // where it was: the one clicked is still under the pointer on the next frame.
+        for clicked in [10, 8, 15, 12] {
+            st.sel = clicked;
+            draw(&st, 50, 10);
+            assert_eq!(st.row_at(5, 1), Some(first), "standing on row {clicked} moved the list");
+            assert_eq!(st.row_at(5, 1 + (clicked - first) as u16), Some(clicked));
+        }
+        // Walking off an edge moves it, by as much as that takes and no more.
+        st.sel = 7;
+        draw(&st, 50, 10);
+        assert_eq!(st.row_at(5, 1), Some(7));
+        st.sel = 16;
+        draw(&st, 50, 10);
+        assert_eq!(st.row_at(5, 1), Some(9));
+        // And a list that got shorter is not left scrolled past its end.
+        st.recents.truncate(5);
+        st.sel = 4;
+        draw(&st, 50, 10);
+        assert_eq!(st.row_at(5, 1), Some(0));
     }
 
     #[test]
@@ -696,7 +889,7 @@ mod tests {
 
     fn known() -> Registry {
         let entries = [entry(ShapeKind::ObjectType, "Order", 1), entry(ShapeKind::ObjectType, "Customer", 3), entry(ShapeKind::Storage, "Lake", 1)];
-        Registry { entries: entries.into_iter().map(|e| (e.key.clone(), e)).collect(), edges: Vec::new() }
+        Registry { entries: entries.into_iter().map(|e| (e.key.clone(), e)).collect(), edges: Vec::new(), ..Default::default() }
     }
 
     fn names(rows: &[Row]) -> Vec<&str> {
@@ -708,23 +901,139 @@ mod tests {
         let mut st = on_sample();
         let reg = known();
         assert_eq!(names(&st.rows(None)), ["Billing", "aaa.json"], "with no registry there is no section");
-        assert_eq!(names(&st.rows(Some(&reg))), ["Billing", "aaa.json", "", "elements"], "folded to its one row, a gap above it");
+        assert_eq!(names(&st.rows(Some(&reg))), ["Billing", "aaa.json", "", "shapes"], "folded to its one row, a gap above it");
 
         st.expand_group(GroupId::Root);
-        assert_eq!(names(&st.rows(Some(&reg))), ["Billing", "aaa.json", "", "elements", "infrastructure", "ontology"], "only the layers something is on, lowest first");
+        assert_eq!(names(&st.rows(Some(&reg))), ["Billing", "aaa.json", "", "shapes", "infrastructure", "ontology"], "only the layers something is on, lowest first");
         st.expand_group(GroupId::Layer(Layer::Ontology));
         st.expand_group(GroupId::Kind(ShapeKind::ObjectType));
         let rows = st.rows(Some(&reg));
-        assert_eq!(names(&rows), ["Billing", "aaa.json", "", "elements", "infrastructure", "ontology", "Object Type", "Customer", "Order"], "a kind's elements by name");
+        assert_eq!(names(&rows), ["Billing", "aaa.json", "", "shapes", "infrastructure", "ontology", "Object Type", "Customer", "Order"], "a kind's elements by name");
         assert_eq!(rows.iter().map(|r| r.depth).collect::<Vec<_>>(), [0, 0, 0, 0, 1, 1, 2, 3, 3]);
-        assert!(matches!(&rows[7].kind, RowKind::Element { key, seen_in: 3 } if key.kind == ShapeKind::ObjectType));
+        assert!(matches!(&rows[7].kind, RowKind::Element { key, seen_in: 3, .. } if key.kind == ShapeKind::ObjectType));
         st.toggle_group(GroupId::Layer(Layer::Ontology));
         assert_eq!(st.rows(Some(&reg)).len(), 6, "and a group folds again");
 
         // An empty registry, or an empty folder, has no gap to draw.
-        assert_eq!(st.rows(Some(&Registry { entries: Default::default(), edges: Vec::new() })).len(), 2);
+        assert_eq!(st.rows(Some(&Registry { entries: Default::default(), edges: Vec::new(), ..Default::default() })).len(), 2);
         st.nodes = Vec::new();
-        assert_eq!(names(&st.rows(Some(&reg)))[0], "elements", "nothing above it, so nothing to set it apart from");
+        assert_eq!(names(&st.rows(Some(&reg)))[0], "shapes", "nothing above it, so nothing to set it apart from");
+    }
+
+    /// What an export leaves in the registry: Customer in CRM, Order in Billing, and two
+    /// actions — one managing both, one managing nothing. `Lake` and a hand-drawn `Sketch`
+    /// are in no group.
+    fn filed() -> Registry {
+        let rid = |kind, name: &str, rid: &str| {
+            let key = Key { kind, ident: Ident::Rid(rid.into()) };
+            Entry { key, rid: Some(rid.into()), ..entry(kind, name, 0) }
+        };
+        let entries = [
+            rid(ShapeKind::ObjectType, "Customer", "ot.customer"),
+            rid(ShapeKind::ObjectType, "Order", "ot.order"),
+            entry(ShapeKind::ObjectType, "Sketch", 1),
+            rid(ShapeKind::ActionType, "Close Account", "at.close"),
+            rid(ShapeKind::ActionType, "Nightly Sweep", "at.sweep"),
+            entry(ShapeKind::Storage, "Lake", 1),
+        ];
+        Registry {
+            entries: entries.into_iter().map(|e| (e.key.clone(), e)).collect(),
+            groups: vec![("Billing".into(), vec!["ot.order".into()]), ("CRM".into(), vec!["ot.customer".into()])],
+            managed: vec![("at.close".into(), "ot.customer".into()), ("at.close".into(), "ot.order".into())],
+            ..Default::default()
+        }
+    }
+
+    fn opened_to(st: &mut State, ids: &[GroupId]) {
+        for id in ids {
+            st.expand_group(id.clone());
+        }
+    }
+
+    #[test]
+    fn object_types_are_under_the_export_s_type_groups_and_an_action_under_each_object_type_it_manages() {
+        let mut st = on_sample();
+        st.nodes = Vec::new();
+        let reg = filed();
+        let group = |name: &str| GroupId::TypeGroup(name.into());
+        opened_to(&mut st, &[GroupId::Root, GroupId::Layer(Layer::Ontology), GroupId::Kind(ShapeKind::ObjectType)]);
+        assert_eq!(names(&st.rows(Some(&reg))), ["shapes", "infrastructure", "ontology", "Object Type", "Billing", "CRM", "(ungrouped)", "Action Type"], "the groups as the export orders them, and what it files nowhere last");
+
+        opened_to(&mut st, &[group("Billing"), group("CRM"), group("(ungrouped)"), GroupId::Kind(ShapeKind::ActionType)]);
+        let rows = st.rows(Some(&reg));
+        assert_eq!(
+            names(&rows),
+            ["shapes", "infrastructure", "ontology", "Object Type", "Billing", "Order", "Close Account", "CRM", "Customer", "Close Account", "(ungrouped)", "Sketch", "Action Type", "Nightly Sweep"],
+            "an action is under every object type it manages, and only one that manages none is left under its own kind"
+        );
+        assert_eq!(rows.iter().map(|r| r.depth).collect::<Vec<_>>(), [0, 1, 1, 2, 3, 4, 5, 3, 4, 5, 3, 4, 2, 3]);
+        assert!(matches!(&rows[5].kind, RowKind::Element { actions: Some(true), .. }), "an object type with actions says they are showing");
+        assert!(matches!(&rows[11].kind, RowKind::Element { actions: None, .. }), "and one with none has nothing to fold");
+
+        // An object type's actions fold away, one object type at a time.
+        st.toggle_group(GroupId::Actions("ot.order".into()));
+        let rows = st.rows(Some(&reg));
+        assert_eq!(names(&rows)[4..9], ["Billing", "Order", "CRM", "Customer", "Close Account"]);
+        assert!(matches!(&rows[5].kind, RowKind::Element { actions: Some(false), .. }));
+
+        // A search finds an action where it is: under its object types, folds ignored.
+        st.filter = "close".into();
+        assert_eq!(names(&st.rows(Some(&reg))), ["shapes", "ontology", "Object Type", "Billing", "Order", "Close Account", "CRM", "Customer", "Close Account"]);
+    }
+
+    /// A registry the size of a real ontology: `objects` object types in thirty type
+    /// groups, three actions managing each.
+    fn large(objects: usize) -> Registry {
+        let rid = |kind, name: String, rid: String| {
+            let key = Key { kind, ident: Ident::Rid(rid.clone()) };
+            Entry { key, rid: Some(rid), ..entry(kind, &name, 0) }
+        };
+        let mut entries = Vec::new();
+        let mut groups: Vec<(String, Vec<String>)> = (0..30).map(|g| (format!("Group {g:02}"), Vec::new())).collect();
+        let mut managed = Vec::new();
+        for o in 0..objects {
+            entries.push(rid(ShapeKind::ObjectType, format!("Object {o:05}"), format!("ot.{o}")));
+            groups[o % 30].1.push(format!("ot.{o}"));
+            for v in 0..3 {
+                entries.push(rid(ShapeKind::ActionType, format!("Action {o:05}.{v}"), format!("at.{o}.{v}")));
+                managed.push((format!("at.{o}.{v}"), format!("ot.{o}")));
+            }
+        }
+        Registry { entries: entries.into_iter().map(|e| (e.key.clone(), e)).collect(), groups, managed, ..Default::default() }
+    }
+
+    /// `cargo test --release timing -- --ignored --nocapture`: how long the panel takes to
+    /// work out its rows, which it does on every frame it is drawn — every pointer move.
+    #[test]
+    #[ignore]
+    fn timing_of_the_rows_of_a_large_workbench() {
+        for objects in [500, 2000] {
+            let reg = large(objects);
+            let mut st = on_sample();
+            let mut ids = vec![GroupId::Root, GroupId::Layer(Layer::Ontology), GroupId::Kind(ShapeKind::ObjectType)];
+            ids.extend((0..30).map(|g| GroupId::TypeGroup(format!("Group {g:02}"))));
+            opened_to(&mut st, &ids);
+            let started = std::time::Instant::now();
+            let rows = st.rows(Some(&reg)).len();
+            let unfolded = started.elapsed();
+            st.filter = "object 0001".into();
+            let started = std::time::Instant::now();
+            let found = st.rows(Some(&reg)).len();
+            println!("{objects} object types: {rows} rows in {unfolded:?}; a search, {found} rows in {:?}", started.elapsed());
+        }
+    }
+
+    #[test]
+    fn with_no_export_there_are_no_groups_and_a_drawn_action_is_still_under_what_it_is_drawn_managing() {
+        use crate::foundry_import::{Edge, Via};
+        use crate::ontology::RelationKind;
+        let mut st = on_sample();
+        st.nodes = Vec::new();
+        let (order, ship) = (entry(ShapeKind::ObjectType, "Order", 1), entry(ShapeKind::ActionType, "Ship", 1));
+        let edge = Edge { via: Via::Line(RelationKind::Modifies), from: ship.key.token(), to: order.key.token(), tail_label: None, head_label: None, center_label: None, facts: Default::default(), many_to_many: false, fk_property_api_name: None };
+        let reg = Registry { entries: [order, ship].into_iter().map(|e| (e.key.clone(), e)).collect(), edges: vec![edge], ..Default::default() };
+        opened_to(&mut st, &[GroupId::Root, GroupId::Layer(Layer::Ontology), GroupId::Kind(ShapeKind::ObjectType)]);
+        assert_eq!(names(&st.rows(Some(&reg))), ["shapes", "ontology", "Object Type", "Order", "Ship"], "flat, and no Action Type row: its one action is under Order");
     }
 
     #[test]
@@ -732,7 +1041,7 @@ mod tests {
         let mut st = on_sample();
         let reg = known();
         st.filter = "cust".into();
-        assert_eq!(names(&st.rows(Some(&reg))), ["elements", "ontology", "Object Type", "Customer"], "no file matches, one element does, and nothing was unfolded by hand");
+        assert_eq!(names(&st.rows(Some(&reg))), ["shapes", "ontology", "Object Type", "Customer"], "no file matches, one element does, and nothing was unfolded by hand");
         st.filter = "zzz".into();
         assert!(st.rows(Some(&reg)).is_empty(), "a search that matches nothing shows nothing, not an empty section");
     }
@@ -743,7 +1052,7 @@ mod tests {
         let reg = known();
         st.sel = 1;
         st.move_by(1, Some(&reg));
-        assert_eq!(st.selected(Some(&reg)).map(|r| r.name), Some("elements".into()), "down from the last file lands on the section, not on the line between");
+        assert_eq!(st.selected(Some(&reg)).map(|r| r.name), Some("shapes".into()), "down from the last file lands on the section, not on the line between");
         assert_eq!(st.current_dir(Some(&reg)), Some(PathBuf::from("/root")), "which is in no folder: a new diagram made from here goes in the root");
         assert_eq!(st.selected(Some(&reg)).and_then(|r| r.entry()), None, "and is nothing on disk to rename, move or delete");
         st.move_by(-1, Some(&reg));
@@ -766,7 +1075,7 @@ mod tests {
         let mut buf = Buffer::empty(area);
         Browser { state: &st, registry: Some(&reg) }.render(area, &mut buf);
         let lines: Vec<String> = (0..14).map(|y| (0..50).map(|x| buf[(x, y)].symbol().to_string()).collect()).collect();
-        assert!(lines[4].contains("▾ elements"), "{lines:#?}");
+        assert!(lines[4].contains("▾ shapes"), "{lines:#?}");
         assert!(lines[8].contains("◆ Customer (3)"), "three diagrams draw it: {lines:#?}");
         assert!(lines[9].contains("◆ Order") && !lines[9].contains('('), "one does, which is not worth saying: {lines:#?}");
         assert!(lines[3].trim().is_empty(), "the gap is an empty line — no rule is drawn: {lines:#?}");

@@ -101,9 +101,17 @@ pub fn schema_chip(e: &Element, open: bool) -> Option<String> {
     })
 }
 
-/// The row a shape's schema marker is written on: the first under it.
+/// How many rows under a shape are taken before its schema's marker: one for the word its
+/// status is said in (`Status::said`), when it says one — written first, right under the
+/// shape, since it is about the shape and the schema is about what is in it.
+fn status_rows(e: &Element) -> f64 {
+    if e.status.said().is_some() { 1.0 } else { 0.0 }
+}
+
+/// The row a shape's schema marker is written on: the first under it, or the second when
+/// the shape's status has the first.
 pub fn schema_row(e: &Element) -> f64 {
-    e.bottom() + 1.0
+    e.bottom() + 1.0 + status_rows(e)
 }
 
 /// Where a shape's chips are written: under it, one after another, kept to the shape's own
@@ -118,7 +126,7 @@ pub fn schema_row(e: &Element) -> f64 {
 pub fn place_chips(e: &Element, chips: &[&Chip]) -> Vec<Placed> {
     let (left, right, indent) = (e.x + 1.0, e.right(), 2.0);
     // Under the schema's marker, where the shape has one: that row is its own.
-    let top = e.bottom() + 1.0 + if e.takes_rows() { 1.0 } else { 0.0 };
+    let top = e.bottom() + 1.0 + status_rows(e) + if e.takes_rows() { 1.0 } else { 0.0 };
     let (mut x, mut y) = (left, top);
     let mut first_on_row = true;
     let mut out = Vec::new();
@@ -139,7 +147,7 @@ pub fn place_chips(e: &Element, chips: &[&Chip]) -> Vec<Placed> {
 
 /// How many rows are written under a shape: its schema's marker, and its chips.
 pub fn chip_rows(e: &Element, chips: &[&Chip]) -> usize {
-    place_chips(e, chips).last().map_or(if e.takes_rows() { 1 } else { 0 }, |p| (p.y - e.bottom()) as usize)
+    place_chips(e, chips).last().map_or(status_rows(e) as usize + if e.takes_rows() { 1 } else { 0 }, |p| (p.y - e.bottom()) as usize)
 }
 
 /// How far a sketched outline wanders on screen, in cells: under half a cell, so a shape
@@ -446,6 +454,17 @@ impl Scene<'_> {
                     }
                 }
             }
+            // On a frame, the layer the shape is of: a chip in the layer's colour on its top
+            // edge — in the middle, where every outline has its top, and after a boundary's
+            // tag. The colour says it too, and the chip says what the colour means.
+            if let Some(layer) = self.doc.layer_mark(e) {
+                let chip = format!(" {} ", layer.tag());
+                let x = match composite {
+                    true => e.x + 5.0 + e.kind.short().chars().count() as f64,
+                    false => e.x + ((e.w - chip.chars().count() as f64) / 2.0).floor(),
+                };
+                put(buf, x, e.y, &chip, Style::new().fg(theme::t().inverse).bg(theme::fade(theme::layer_color(layer), e.drawn_opacity(), self.ground())).bold());
+            }
             if let Some(letters) = self.letters
                 && let Some((_, c)) = letters.iter().find(|(id, _)| *id == e.id)
             {
@@ -462,8 +481,15 @@ impl Scene<'_> {
             }
             // Its schema first, on a row of its own, in the shape's own layer's colour: it is
             // the shape's, where a reference is to somewhere else.
-            if let Some(text) = schema_chip(e, self.open_schema == Some(e.id)) {
-                put(buf, e.x + 1.0, schema_row(e), &text, Style::new().fg(theme::layer_color(e.kind.layer())));
+            let chip = schema_chip(e, self.open_schema == Some(e.id));
+            if let Some(text) = &chip {
+                put(buf, e.x + 1.0, schema_row(e), text, Style::new().fg(theme::layer_color(e.kind.layer())));
+            }
+            // That the type is still being tried: a word on a row of its own, right under
+            // the shape and over the schema's marker — about the shape, not what is in it,
+            // and not said by the outline, which is the shape's.
+            if let Some(word) = e.status.said() {
+                put(buf, e.x + 1.0, e.bottom() + 1.0, word, Style::new().fg(theme::t().yellow));
             }
             let chips: Vec<&Chip> = self.refs.iter().filter(|c| c.on == e.id).collect();
             for (chip, at) in chips.iter().zip(place_chips(e, &chips)) {
@@ -482,9 +508,13 @@ impl Scene<'_> {
             let refused = self.refused.contains(&r.id);
             for node in Node::ALL {
                 let Some((px, py)) = self.doc.label_point(r, node) else { continue };
+                // Whole while it is being typed; cut short otherwise, on the screen — a
+                // sentence written across the diagram hides what it is written over. The
+                // picture a render or an export makes has every word.
                 let text = match self.insert {
                     Some((Target::Relation(id, n), s)) if id == r.id && n == node => Some(format!("{s}█")),
-                    _ => r.caption(node),
+                    _ if self.labels => self.doc.caption(r, node).map(|t| abbreviated(&t).into_owned()),
+                    _ => self.doc.caption(r, node),
                 };
                 let mut badge = String::new();
                 if refused && node == Node::Centre {
@@ -517,6 +547,22 @@ impl Scene<'_> {
             }
         }
     }
+}
+
+/// The most cells of a line's label the screen writes. Past this it is cut and ends in `…`,
+/// and the whole of it is shown beside it while the pointer rests on it or the cursor is on
+/// that node ([`abbreviated`]). Wide enough for a name, a role or a cardinality — what a
+/// label on a line is for — and not for the paragraph an import brings as a description.
+pub const LINE_LABEL: usize = 32;
+
+/// A line's label as the screen writes it: whole if it fits [`LINE_LABEL`] cells, else cut
+/// to that many, the last of them `…`. The one place it is cut, for the draw and for the
+/// mouse, which has to know how wide the words it came down on are.
+pub fn abbreviated(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.chars().count() <= LINE_LABEL {
+        return text.into();
+    }
+    text.chars().take(LINE_LABEL - 1).chain(['…']).collect::<String>().into()
 }
 
 /// Where the words of a line's label start, given the node's `label_point` and how wide

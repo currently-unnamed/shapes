@@ -333,18 +333,22 @@ pub fn check(doc: &Document) -> Vec<String> {
             }
             ShapeKind::Interface => {
                 if !doc.relations.iter().any(|r| r.kind == RelationKind::Implements && r.to == e.id) {
-                    out.push(format!("nothing implements {who} — an interface is the shape object types share"));
+                    out.push(format!("nothing implements {who} — draw implements from an object type to it"));
                 }
             }
             ShapeKind::ActionType if !doc.relations.iter().any(|r| r.from == e.id && matches!(r.kind, RelationKind::Creates | RelationKind::Modifies | RelationKind::Deletes | RelationKind::Links | RelationKind::Unlinks | RelationKind::Calls)) => {
-                out.push(format!("{who} has no rule — an action creates, modifies, deletes, links or calls something"));
+                out.push(format!("{who} has no rule — draw creates, modifies, deletes, links, unlinks or calls from it"));
             }
             _ => {}
         }
     }
     for r in &doc.relations {
-        if r.kind == RelationKind::LinkType && r.label.as_deref().unwrap_or("").is_empty() {
-            out.push(format!("the link type between {} and {} has no name — t on its centre node", name(doc, r.from), name(doc, r.to)));
+        // Named at the centre, or — as Foundry names one, and as an import draws it — by the
+        // API name at an end. An import gives a link no centre label: what the export says
+        // of it in words is its description, on its sheet.
+        let named = [&r.label, &r.tail_label, &r.head_label].into_iter().any(|l| l.as_deref().is_some_and(|l| !l.is_empty()));
+        if r.kind == RelationKind::LinkType && !named {
+            out.push(format!("the link type between {} and {} has no name — t on its centre node, or on an end for the API name there", name(doc, r.from), name(doc, r.to)));
         }
         // A relationship runs from the parent to the child, and the child is where it is
         // stored: as a foreign key — and, if the relationship is identifying, as part of

@@ -13,9 +13,13 @@ use crate::ontology::{idiom, ShapeKind, View};
 pub enum Op {
     Write,
     Wq,
+    WriteAll,
+    WqAll,
     Open,
     Import,
     New,
+    Recover,
+    NewDiagram,
     Quit,
     Add,
     Idiom,
@@ -24,6 +28,7 @@ pub enum Op {
     Layer,
     Refer,
     Trace,
+    Frame,
     Problems,
     Planes,
     Legend,
@@ -47,6 +52,126 @@ pub enum Op {
     Diagram,
     Workbench,
     Tree,
+    Preferences,
+    Home,
+    Personal,
+}
+
+/// The menus the app's own menu — a click on its name, top left — files the commands under.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Menu {
+    File,
+    Tabs,
+    View,
+    Shapes,
+    Diagram,
+    Workbench,
+    Help,
+}
+
+impl Menu {
+    pub const ALL: [Menu; 7] = [Menu::File, Menu::Tabs, Menu::View, Menu::Shapes, Menu::Diagram, Menu::Workbench, Menu::Help];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Menu::File => "File",
+            Menu::Tabs => "Tabs",
+            Menu::View => "View",
+            Menu::Shapes => "Shapes",
+            Menu::Diagram => "Diagram",
+            Menu::Workbench => "Workbench",
+            Menu::Help => "Help",
+        }
+    }
+}
+
+impl Op {
+    /// Which menu a command is filed under, and whether it does something useful typed
+    /// with nothing after it — if not, choosing it puts it on the command line to be
+    /// finished. Every command has an answer: a new one will not compile without.
+    pub fn menu(self) -> (Menu, bool) {
+        match self {
+            Op::Write | Op::Wq | Op::WriteAll | Op::WqAll | Op::New | Op::Quit | Op::Import | Op::Export | Op::Preferences | Op::Recover => (Menu::File, true),
+            Op::Open | Op::NewDiagram | Op::Render => (Menu::File, false),
+            Op::TabNew | Op::TabClose | Op::Tabs => (Menu::Tabs, true),
+            Op::TabRename | Op::Tab => (Menu::Tabs, false),
+            Op::Legend | Op::Grid | Op::Stack | Op::Debug | Op::Planes => (Menu::View, true),
+            Op::Layer | Op::Theme | Op::Ink | Op::Glyphs => (Menu::View, false),
+            Op::Add | Op::Idiom | Op::Sheet | Op::Props | Op::Refer | Op::Trace | Op::Frame => (Menu::Shapes, true),
+            Op::Layout | Op::Lint | Op::Problems | Op::Diagram => (Menu::Diagram, true),
+            Op::Title => (Menu::Diagram, false),
+            Op::Workbench | Op::Tree | Op::Home | Op::Personal => (Menu::Workbench, true),
+            Op::Help => (Menu::Help, true),
+        }
+    }
+}
+
+impl Op {
+    /// What a command is called on a menu: a word, where a word will do, and never more
+    /// than four — a menu is read at a glance, and in a small terminal there is no room
+    /// for the sentence the command list has. Every command has one: a new one will not
+    /// compile without. A command that takes a word from a short list is a menu of those
+    /// words, so its name here is only what the words are of ("Grid" — on, off).
+    pub fn label(self) -> &'static str {
+        match self {
+            Op::Write => "Save",
+            Op::Wq => "Save and quit",
+            Op::WriteAll => "Save all",
+            Op::WqAll => "Save all and quit",
+            Op::Open => "Open",
+            Op::Import => "Import",
+            Op::New => "New",
+            Op::Recover => "Recover draft",
+            Op::NewDiagram => "New diagram",
+            Op::Quit => "Quit",
+            Op::Export => "Export",
+            Op::Render => "Render PNG",
+            Op::TabNew => "New",
+            Op::TabRename => "Rename",
+            Op::TabClose => "Close",
+            Op::Tab => "Go to",
+            Op::Tabs => "List",
+            Op::Layer => "Layer",
+            Op::Legend => "Legend",
+            Op::Grid => "Grid",
+            Op::Ink => "Ink",
+            Op::Glyphs => "Glyphs",
+            Op::Theme => "Theme",
+            Op::Planes => "Planes",
+            Op::Stack => "Drawing layers",
+            Op::Debug => "Debug",
+            Op::Add => "Add",
+            Op::Idiom => "Idioms",
+            Op::Sheet => "Properties",
+            Op::Props => "Schema",
+            Op::Refer => "References",
+            Op::Trace => "Trace",
+            Op::Frame => "Frame",
+            Op::Layout => "Layout",
+            Op::Lint => "Lint",
+            Op::Problems => "Problems",
+            Op::Diagram => "Page",
+            Op::Title => "Title",
+            Op::Workbench => "Show or hide",
+            Op::Tree => "Model tree",
+            Op::Help => "Manual",
+            Op::Preferences => "Preferences",
+            Op::Home => "Home",
+            Op::Personal => "Personal",
+        }
+    }
+}
+
+impl ExCmd {
+    /// The words a command's argument is one of, when it is one of a few: its verbs, or
+    /// the five layers. Each is an entry of the menu the command opens.
+    pub fn words(&self) -> Vec<&'static str> {
+        match self.arg {
+            Arg::Verb(words) => words.to_vec(),
+            Arg::View => crate::ontology::Layer::FIVE.iter().rev().map(|l| l.name()).collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// What shape a command's argument takes — enough for Tab to complete helpfully.
@@ -79,9 +204,13 @@ pub struct ExCmd {
 pub static COMMANDS: &[ExCmd] = &[
     ExCmd { name: "write", aliases: &["w"], op: Op::Write, arg: Arg::Path, what: "save — to the file opened, or to the path given" },
     ExCmd { name: "wq", aliases: &["x"], op: Op::Wq, arg: Arg::Path, what: "save and quit" },
+    ExCmd { name: "wall", aliases: &["wa"], op: Op::WriteAll, arg: Arg::None, what: "save every open diagram, each to its own file — all of a workbench's that are open, not only the one on screen" },
+    ExCmd { name: "wqall", aliases: &["wqa", "qwa", "xa", "xall"], op: Op::WqAll, arg: Arg::None, what: "save every open diagram, then quit — stays open if a save fails" },
     ExCmd { name: "import", aliases: &[], op: Op::Import, arg: Arg::Path, what: "import a draw.io file as a new workspace — best-effort: a shape it does not know is a box, a line with a loose end is left out and counted — or a Foundry ontology export, which draws nothing, is kept in the workbench (it needs one open) and opens :tree to pick from; a newer export says what changed and asks about each type drawn differently, by RID; bare, opens a folder to find the file in" },
     ExCmd { name: "open", aliases: &["o", "e", "edit"], op: Op::Open, arg: Arg::Path, what: "open a diagram file" },
     ExCmd { name: "new", aliases: &["n"], op: Op::New, arg: Arg::None, what: "start an empty diagram" },
+    ExCmd { name: "recover", aliases: &[], op: Op::Recover, arg: Arg::None, what: "restore a draft — the unsaved work of a session that ended without a quit: r restores it as unsaved work, d deletes it; asked at startup when there is one" },
+    ExCmd { name: "newdiagram", aliases: &["nd"], op: Op::NewDiagram, arg: Arg::Text, what: "a new diagram file, named, opened as a tab beside what is open — in the workbench's folder, or with no workbench the folder the app was started in (the + after the tabs)" },
     ExCmd { name: "quit", aliases: &["q"], op: Op::Quit, arg: Arg::None, what: "quit — asks if there is unsaved work; :q! does not" },
     ExCmd { name: "add", aliases: &["a"], op: Op::Add, arg: Arg::Kind, what: "add an element — bare opens the palette, :add <kind> skips it" },
     ExCmd { name: "idiom", aliases: &["i"], op: Op::Idiom, arg: Arg::Idiom, what: "stamp a worked shape into the diagram — bare lists them" },
@@ -92,12 +221,13 @@ pub static COMMANDS: &[ExCmd] = &[
     ExCmd { name: "refer", aliases: &["ref"], op: Op::Refer, arg: Arg::None, what: "what the cursor's shape refers to on the other layers — pick, enter makes or takes away (R); gr follows one" },
     ExCmd { name: "problems", aliases: &[], op: Op::Problems, arg: Arg::None, what: "every line and reference the rules refuse on this tab, listed with its reason — enter goes to one (g!, or a click on the header's ⚠)" },
     ExCmd { name: "trace", aliases: &[], op: Op::Trace, arg: Arg::None, what: "what the cursor's shape rests on, and what rests on it, through every layer — enter goes there (gs)" },
-    ExCmd { name: "planes", aliases: &[], op: Op::Planes, arg: Arg::None, what: "the tab's layers stood one over another as planes, with what crosses between them — rendered to a PNG and opened (gV)" },
+    ExCmd { name: "frame", aliases: &["fr"], op: Op::Frame, arg: Arg::Text, what: "a frame of the cursor's shape: a new tab with the shape, what it rests on and what rests on it on every layer, and each reference between them as a line (gf); with no shape under the cursor, an empty frame; :frame <name> names the tab" },
+    ExCmd { name: "planes", aliases: &[], op: Op::Planes, arg: Arg::Text, what: "the tab's layers stood one over another as planes, with what crosses between them — rendered to a PNG and opened (gV). :planes data ontology business draws only the layers named, and what is joined by way of one left out says linked through it; a file name after them (out.svg, .png, .pdf, .html) writes it there" },
     ExCmd { name: "legend", aliases: &[], op: Op::Legend, arg: Arg::None, what: "fold the legend of the architecture's layers, bottom right, to one chip — or open it again (gk)" },
     ExCmd { name: "title", aliases: &["t"], op: Op::Title, arg: Arg::Text, what: "name the diagram" },
     ExCmd { name: "export", aliases: &["E"], op: Op::Export, arg: Arg::Path, what: "export — bare opens the dialog (png, svg, pdf, xml, html); :export <file.ext> writes it outright" },
     ExCmd { name: "help", aliases: &["h"], op: Op::Help, arg: Arg::Topic, what: "the manual — :help <topic> jumps to a page" },
-    ExCmd { name: "tabnew", aliases: &["tn"], op: Op::TabNew, arg: Arg::Verb(&["freeform", "architecture"]), what: "a new tab — freeform or architecture, then a name (^t asks)" },
+    ExCmd { name: "tabnew", aliases: &["tn"], op: Op::TabNew, arg: Arg::Verb(&["architecture", "frame", "freeform"]), what: "a new tab — architecture, frame or freeform, then a name (^t asks)" },
     ExCmd { name: "tabrename", aliases: &["tr"], op: Op::TabRename, arg: Arg::Text, what: "rename this tab" },
     ExCmd { name: "tabclose", aliases: &["tc"], op: Op::TabClose, arg: Arg::None, what: "close this tab (asks if it is the only copy of work; :tabclose! does not)" },
     ExCmd { name: "tab", aliases: &[], op: Op::Tab, arg: Arg::Text, what: "go to tab N" },
@@ -113,6 +243,9 @@ pub static COMMANDS: &[ExCmd] = &[
     ExCmd { name: "props", aliases: &["properties", "params"], op: Op::Props, arg: Arg::None, what: "the property browser on the cursor's object type, interface or action type (P): its rows, typed" },
     ExCmd { name: "workbench", aliases: &["wb"], op: Op::Workbench, arg: Arg::Path, what: "the architecture workbench, docked on the left: a live folder of diagrams — open, new, rename, move, delete; bare, shows or hides it, or offers the folders opened before (W)" },
     ExCmd { name: "tree", aliases: &[], op: Op::Tree, arg: Arg::None, what: "the model tree: what the workbench's Foundry ontology export holds, by type group — fold, search, enter starts a tab from an object type or an action, or from a link with both its ends" },
+    ExCmd { name: "preferences", aliases: &["prefs"], op: Op::Preferences, arg: Arg::None, what: "the settings kept in the config file: the folders of the two workbenches — home, which opens at startup, and personal; the dialog opens at startup until both are set" },
+    ExCmd { name: "home", aliases: &[], op: Op::Home, arg: Arg::None, what: "switch to the home workbench — it opens at startup, and diagrams are promoted into it" },
+    ExCmd { name: "personal", aliases: &[], op: Op::Personal, arg: Arg::None, what: "switch to the personal workbench — U on a row there promotes it into home" },
     ExCmd { name: "stack", aliases: &[], op: Op::Stack, arg: Arg::None, what: "the drawing-layer browser: show, hide, lock, reorder and rename the drawing layers of this diagram, and move things between them" },
 ];
 
@@ -223,7 +356,7 @@ mod tests {
         assert_eq!(resolve("layer").map(|c| c.op), Some(Op::Layer), "and :layer is the same command");
         assert!(candidates("idiom v").contains(&"idiom value-chain".to_string()));
         assert!(candidates("new ").is_empty());
-        assert_eq!(candidates("tabnew "), vec!["tabnew architecture", "tabnew freeform"]);
+        assert_eq!(candidates("tabnew "), vec!["tabnew architecture", "tabnew frame", "tabnew freeform"]);
         assert_eq!(resolve("tr").map(|c| c.op), Some(Op::TabRename));
     }
 

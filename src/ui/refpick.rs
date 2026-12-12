@@ -287,7 +287,7 @@ mod tests {
         // Seen from an entity: nothing it refers to — said once, not row by row — and the
         // database that stores it.
         let st = State::new(t.layers[0].element(1).unwrap(), &t.layers[0], &docs(&t));
-        assert!(st.rows.is_empty() && st.nothing.is_some_and(|why| why.contains("ground")), "the data refers to nothing");
+        assert!(st.rows.is_empty() && st.nothing.is_some_and(|why| why.contains("lowest")), "the data refers to nothing");
         let by: Vec<(&str, &str)> = st.by.iter().map(|(l, n, _)| (l.name(), n.as_str())).collect();
         assert_eq!(by, [("infrastructure", "orders-pg")]);
         assert_eq!(st.by[0].2, Ok("stores"));

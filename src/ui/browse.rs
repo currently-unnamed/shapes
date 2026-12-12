@@ -21,6 +21,8 @@ pub struct Folder {
     pub dir: PathBuf,
     pub entries: Vec<Entry>,
     pub sel: usize,
+    /// How far the list is scrolled: the wheel's to move, the selection's to bring back.
+    pub scroll: super::chrome::Scroll,
     /// Which file names are the ones this dialog is looking for: listed before the rest,
     /// and drawn brighter.
     likely: fn(&str) -> bool,
@@ -30,7 +32,15 @@ impl Folder {
     /// The working directory, listed.
     pub fn here(likely: fn(&str) -> bool) -> Folder {
         let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let mut f = Folder { dir, entries: Vec::new(), sel: 0, likely };
+        let mut f = Folder { dir, entries: Vec::new(), sel: 0, scroll: Default::default(), likely };
+        f.read();
+        f
+    }
+
+    /// A folder named, listed — for a dialog that is asking where, and starts from
+    /// somewhere it already has in mind.
+    pub fn at(dir: PathBuf, likely: fn(&str) -> bool) -> Folder {
+        let mut f = Folder { dir, entries: Vec::new(), sel: 0, scroll: Default::default(), likely };
         f.read();
         f
     }
@@ -130,12 +140,9 @@ impl Folder {
         None
     }
 
-    /// The wheel: a row at a time, stopping at either end.
+    /// The wheel: the list goes, and the selection stays on the row it was on.
     pub fn scroll(&mut self, down: bool) {
-        let n = self.entries.len();
-        if n > 0 {
-            self.sel = if down { (self.sel + 1).min(n - 1) } else { self.sel.saturating_sub(1) };
-        }
+        self.scroll.wheel(down);
     }
 
     /// The folder drawn into `area`: a blank row, the path, a blank row, then the listing —
@@ -154,8 +161,7 @@ impl Folder {
         if view == 0 {
             return Vec::new();
         }
-        let max_off = self.entries.len().saturating_sub(view);
-        let off = self.sel.saturating_sub(view / 2).min(max_off);
+        let off = self.scroll.offset(self.sel, self.entries.len(), view);
         let lines: Vec<Line> = self
             .entries
             .iter()
@@ -245,9 +251,10 @@ mod tests {
         assert_eq!(f.selected().map(|e| e.name.as_str()), Some("notes.txt"));
         press(&mut f, KeyCode::Char('k'));
         assert_eq!(press(&mut f, KeyCode::Enter), Some(d.join("a.json")), "and on a file, the file");
+        let on = f.sel;
         f.scroll(true);
         f.scroll(true);
-        assert_eq!(f.sel, f.entries.len() - 1, "the wheel stops at the end rather than coming round");
+        assert_eq!(f.sel, on, "the wheel moves the list, and leaves the selection on its row");
         std::fs::remove_dir_all(&d).ok();
     }
 

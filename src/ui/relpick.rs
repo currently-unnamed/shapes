@@ -9,7 +9,9 @@
 //! Only the layer's own lines, and the plain link: the other layers' lines mean nothing here,
 //! and a menu of twenty with sixteen of them refused for the same reason teaches nothing. A
 //! relation that already *is* another layer's line keeps its row, so `r` on it shows what it
-//! is and why it is marked.
+//! is and why it is marked. A frame has things of every layer on it, and there the list is
+//! made for the two ends (`View::offers_between`): their layer's lines when they share
+//! one, and the two lines that cross when they do not.
 //!
 //! Both halves are grouped by [`Family`], so the lit half reads as the sorts of thing you
 //! could be saying here.
@@ -28,6 +30,14 @@ pub struct State {
     pub sel: usize,
     /// The layer's kinds, allowed first, each with the rules' verdict.
     pub rows: Vec<(RelationKind, Result<(), &'static str>)>,
+    /// Where each kind's row was drawn, with which of `rows` it is — written by the draw
+    /// and read by a click and by the pointer resting: the list scrolls and has headings
+    /// between its rows, so only the draw knows where a row is.
+    pub drawn: std::cell::RefCell<Vec<(Rect, usize)>>,
+    /// How far the list is scrolled: the wheel's to move, the selection's to bring back.
+    pub scroll: chrome::Scroll,
+    /// Where the whole panel was drawn: a click off it backs out, as esc does.
+    pub area: std::cell::Cell<Option<Rect>>,
 }
 
 impl State {
@@ -37,7 +47,10 @@ impl State {
         let is = existing.and_then(|id| doc.relation(id)).map(|r| r.kind);
         let mut rows: Vec<(RelationKind, Result<(), &'static str>)> = RelationKind::ALL
             .into_iter()
-            .filter(|r| view.offers(*r) || Some(*r) == is)
+            .filter(|r| Some(*r) == is || match (a, b) {
+                (Some(a), Some(b)) => view.offers_between(*r, a, b),
+                _ => view.offers(*r),
+            })
             .map(|r| {
                 let verdict = match (a, b) {
                     (Some(a), Some(b)) => ontology::allowed(r, a, b),
@@ -50,11 +63,20 @@ impl State {
         rows.sort_by_key(|(_, v)| v.is_err());
         // Re-kinding starts on the kind it already is; a new one starts on the best allowed.
         let sel = is.and_then(|kind| rows.iter().position(|(k, _)| *k == kind)).unwrap_or(0);
-        State { from, to, existing, sel, rows }
+        State { from, to, existing, sel, rows, drawn: Default::default(), scroll: Default::default(), area: Default::default() }
     }
 
     pub fn picked(&self) -> Option<(RelationKind, Result<(), &'static str>)> {
         self.rows.get(self.sel).copied()
+    }
+
+    /// The row at a screen cell, and where it is.
+    pub fn hovered(&self, col: u16, row: u16) -> Option<(Rect, usize)> {
+        chrome::hit(&self.drawn.borrow(), col, row)
+    }
+
+    pub fn contains(&self, col: u16, row: u16) -> bool {
+        self.area.get().is_some_and(|a| col >= a.x && col < a.right() && row >= a.y && row < a.bottom())
     }
 
     pub fn move_by(&mut self, delta: isize) {
@@ -105,18 +127,25 @@ impl Widget for Picker<'_> {
         let name = |id| self.doc.element(id).map(|e| e.display()).unwrap_or_else(|| "?".into());
         let title = format!("relation — {} → {}", name(self.state.from), name(self.state.to));
         let inner = chrome::panel(buf, area, &title, theme::t().yellow);
-        let body = chrome::hint(buf, inner, " j/k pick   enter draw   esc   dimmed: the rules refuse it — drawn anyway, and marked");
+        let body = chrome::hint(buf, inner, " j/k pick   enter or click draw   esc   dimmed: the rules refuse it — drawn anyway, and marked");
         let cols = body.width as usize;
         let all = lines(self.state);
         // Keep the selection in view: the refused half runs past the bottom of most screens.
         let view = body.height as usize;
         let cur = all.iter().position(|r| matches!(r, Row::Item(i) if *i == self.state.sel)).unwrap_or(0);
-        let off = cur.saturating_sub(view.saturating_sub(2)).min(all.len().saturating_sub(view));
+        let off = self.state.scroll.offset(cur, all.len(), view);
+        self.state.area.set(Some(area));
+        let mut drawn = self.state.drawn.borrow_mut();
+        drawn.clear();
         let lines: Vec<Line> = all
             .iter()
             .skip(off)
             .take(view)
-            .map(|row| {
+            .enumerate()
+            .map(|(k, row)| {
+                if let Row::Item(i) = row {
+                    drawn.push((Rect { y: body.y + k as u16, height: 1, ..body }, *i));
+                }
                 let i = match row {
                     Row::Refused => {
                         return Line::styled(" refused here — drawn anyway, and marked", Style::new().fg(theme::t().dim).bold());

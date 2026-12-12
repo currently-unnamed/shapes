@@ -14,6 +14,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::model::{Document, Workspace};
+use crate::ontology::View;
 use crate::persistence;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -125,10 +126,12 @@ pub fn new_folder(parent: &Path, name: &str) -> io::Result<PathBuf> {
 /// A fresh, empty workspace — the same one `:new` starts — written as `{name}.json`, its one
 /// tab named after the file rather than `Workspace::new()`'s own generic "diagram 1": opening
 /// it from the workbench later finds it again by that name instead of piling up a duplicate.
-pub fn new_diagram(parent: &Path, name: &str) -> io::Result<PathBuf> {
+/// `view` is the kind of tab it holds: a layer's makes an architecture tab, on that layer;
+/// a frame's, a frame.
+pub fn new_diagram(parent: &Path, name: &str, view: View) -> io::Result<PathBuf> {
     let stem = sanitize(name);
     let path = parent.join(format!("{stem}.json"));
-    persistence::save(&Workspace::single(stem, Document::default()), &path)?;
+    persistence::save(&Workspace::single(stem, Document::on(view)), &path)?;
     Ok(path)
 }
 
@@ -149,8 +152,25 @@ pub fn rename(entry: &Entry, new_name: &str) -> io::Result<PathBuf> {
 /// inside a moved folder moves with it for free.
 pub fn move_to(entry: &Entry, new_parent: &Path) -> io::Result<PathBuf> {
     let to = new_parent.join(&entry.name);
+    // A rename lands on top of whatever is there, without a word: refuse, so a diagram
+    // dragged into a folder that has one of its name does not replace it.
+    if to.exists() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already has one of that name", new_parent.display())));
+    }
     fs::rename(&entry.path, &to)?;
     Ok(to)
+}
+
+/// Mark a diagram deprecated, or take the mark off: the one field of its file, written back
+/// with everything else as it was read. A file drawn before the five layers is refused —
+/// reading it converts it, and a mark is no reason to rewrite someone's picture unasked.
+pub fn set_deprecated(path: &Path, deprecated: bool) -> io::Result<()> {
+    let (mut ws, converted) = persistence::load_noting(path).map_err(|e| io::Error::other(e.to_string()))?;
+    if converted > 0 {
+        return Err(io::Error::other("this file is in an older format — open it and :w it first, then mark it"));
+    }
+    ws.deprecated = deprecated;
+    persistence::save(&ws, path)
 }
 
 /// A diagram `remove_file`s; a folder `remove_dir_all`s — the caller (the panel's confirm
@@ -244,7 +264,7 @@ mod tests {
         let root = tmp("new");
         new_folder(&root, "Payments").unwrap();
         assert!(root.join("Payments").is_dir());
-        let path = new_diagram(&root, "Checkout Flow").unwrap();
+        let path = new_diagram(&root, "Checkout Flow", View::default()).unwrap();
         assert_eq!(path, root.join("Checkout Flow.json"));
         let ws = persistence::load(&path).unwrap();
         assert_eq!(ws.tabs.len(), 1, "the same fresh workspace :new starts");
@@ -255,7 +275,7 @@ mod tests {
     #[test]
     fn renaming_a_diagram_keeps_the_json_extension_and_a_folder_keeps_none() {
         let root = tmp("rename");
-        let diagram_path = new_diagram(&root, "old-name").unwrap();
+        let diagram_path = new_diagram(&root, "old-name", View::default()).unwrap();
         let renamed = rename(&Entry { path: diagram_path.clone(), name: "old-name.json".into(), kind: NodeKind::Diagram }, "new-name").unwrap();
         assert_eq!(renamed, root.join("new-name.json"));
         assert!(!diagram_path.exists() && renamed.exists());
@@ -284,7 +304,7 @@ mod tests {
     #[test]
     fn deleting_removes_a_file_outright_and_a_folder_recursively() {
         let root = tmp("delete");
-        let file = new_diagram(&root, "gone").unwrap();
+        let file = new_diagram(&root, "gone", View::default()).unwrap();
         delete(&Entry { path: file.clone(), name: "gone.json".into(), kind: NodeKind::Diagram }).unwrap();
         assert!(!file.exists());
 

@@ -32,11 +32,13 @@ pub struct State {
     /// Where each row was drawn, written by the draw and read by a click and by the pointer
     /// resting: the list scrolls under a search line, so only the draw knows where a row is.
     pub drawn: std::cell::RefCell<Vec<(Rect, usize)>>,
+    /// How far the list is scrolled: the wheel's to move, the selection's to bring back.
+    pub scroll: chrome::Scroll,
 }
 
 impl State {
     pub fn new() -> State {
-        State { sel: 0, filter: String::new(), drawn: Default::default() }
+        State { sel: 0, filter: String::new(), scroll: Default::default(), drawn: Default::default() }
     }
 
     /// The row at a screen cell, and where it is.
@@ -224,8 +226,7 @@ impl Widget for Browser<'_> {
         }
         let view = body.height as usize;
         let cur = self.state.sel.min(all.len() - 1);
-        let max_off = all.len().saturating_sub(view);
-        let off = cur.saturating_sub(view / 2).min(max_off);
+        let off = self.state.scroll.offset(cur, all.len(), view);
         let mut lines: Vec<Line> = Vec::new();
         for (k, (i, row)) in all.iter().enumerate().skip(off).take(view).enumerate() {
             let on = i == cur;

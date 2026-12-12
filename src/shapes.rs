@@ -256,9 +256,37 @@ pub fn edge_point(x: f64, y: f64, w: f64, h: f64, toward: Point) -> Point {
     (cx + dx * t, cy + dy * t)
 }
 
+/// Where a right-angled line leaves a box to reach `toward` — the bend it goes to next —
+/// with no corner it does not need: level with the bend on the side that faces it, when the
+/// bend is beside the box, and in line with it on the top or bottom, when it is above or
+/// below. The end slides along the edge as the bend is moved, so a leg dragged level with
+/// the box runs straight out of it. A bend off a corner of the box — beside it on neither
+/// axis — is reached as [`edge_point`] reaches it; so is one inside the box.
+pub fn facing_point(x: f64, y: f64, w: f64, h: f64, toward: Point) -> Point {
+    let (right, bottom) = (x + w, y + h);
+    let (beside, in_line) = (toward.1 >= y && toward.1 <= bottom, toward.0 >= x && toward.0 <= right);
+    match (beside, in_line) {
+        (true, false) => (if toward.0 > right { right } else { x }, toward.1),
+        (false, true) => (toward.0, if toward.1 > bottom { bottom } else { y }),
+        _ => edge_point(x, y, w, h, toward),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_right_angled_line_leaves_a_box_level_with_the_bend_it_goes_to() {
+        // A box at (10, 10), twenty by six.
+        let at = |toward| facing_point(10.0, 10.0, 20.0, 6.0, toward);
+        assert_eq!(at((50.0, 12.0)), (30.0, 12.0), "beside it, to the right: out of the right side, level with the bend");
+        assert_eq!(at((50.0, 15.0)), (30.0, 15.0), "and it slides down the side as the bend does");
+        assert_eq!(at((0.0, 11.0)), (10.0, 11.0), "to the left, out of the left side");
+        assert_eq!(at((14.0, 40.0)), (14.0, 16.0), "below it: out of the bottom, in line with the bend");
+        assert_eq!(at((27.0, 0.0)), (27.0, 10.0), "above, out of the top");
+        assert_eq!(at((50.0, 40.0)), edge_point(10.0, 10.0, 20.0, 6.0, (50.0, 40.0)), "off a corner, as a straight line would leave it");
+    }
 
     const ALL: [Shape; 30] = [
         Shape::Rectangle,

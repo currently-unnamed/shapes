@@ -52,7 +52,7 @@ pub static IDIOMS: &[Idiom] = &[
         name: "erd",
         view: View::Data,
         tagline: "customer, order, order line, product — both kinds of relationship",
-        story: "The entity-relationship diagram everyone has drawn. A customer has orders, and an \
+        story: "An entity-relationship diagram. A customer has orders, and an \
                 order is still itself without its customer: non-identifying, dashed. An order \
                 line is line 3 *of* an order and nothing without it: identifying, solid. Each \
                 line runs from the parent to the child, a bar at the one and a crow's foot at \
@@ -111,7 +111,7 @@ pub static IDIOMS: &[Idiom] = &[
         tagline: "an interface and two object types that implement it",
         story: "Polymorphism: a Vehicle interface, implemented by Truck and Van. What is drawn \
                 against the interface — a link constraint, an action — holds for every \
-                implementer, which is the whole reason to draw the abstract shape.",
+                implementer.",
         elements: &[("vehicle", Interface, "Vehicle"), ("truck", ObjectType, "Truck"), ("van", ObjectType, "Van")],
         refs: &[],
         relations: &[(Implements, "truck", "vehicle"), (Implements, "van", "vehicle")],
@@ -132,8 +132,7 @@ pub static IDIOMS: &[Idiom] = &[
         view: View::Application,
         tagline: "a caller, the API it calls, the service behind it, and a third party",
         story: "Calls that wait for an answer. The web shop requests the Orders API; the API's \
-                own request says which service stands behind it, so the service can be replaced \
-                without the caller noticing; and the service requests a payment provider it does \
+                own request says which service stands behind it; and the service requests a payment provider it does \
                 not run. Give each request its protocol, and its method and path.",
         elements: &[
             ("shop", Service, "Web shop"),
@@ -149,10 +148,9 @@ pub static IDIOMS: &[Idiom] = &[
         view: View::Application,
         tagline: "one service publishes to a topic, two others subscribe",
         story: "Eventing. The orders service publishes 'order placed' to a topic and carries on; \
-                shipping and billing each subscribe. Nothing joins the publisher to its \
-                consumers — that is the point of the topic, and the reason an arrow from orders \
-                straight to shipping labelled with an event name would be a diagram with the \
-                topic missing.",
+                shipping and billing each subscribe. No line joins the publisher to its \
+                consumers: where orders would have an arrow straight to shipping labelled with \
+                the event's name, draw the topic between them.",
         elements: &[
             ("orders", Service, "Orders service"),
             ("topic", Topic, "order-placed"),
@@ -173,7 +171,7 @@ pub static IDIOMS: &[Idiom] = &[
         story: "A process, left to right. An event triggers the first task; the tasks follow in \
                 sequence to a decision, which has one way out for each answer; and the last \
                 task triggers the event that says the work is done. Events are dashed in and \
-                dashed out — they are how you get onto the path and off it, not steps along it.",
+                dashed out — they start the path and end it, and are not steps along it.",
         elements: &[
             ("start", Event, "Order received"),
             ("validate", Task, "Validate order"),
@@ -211,7 +209,7 @@ pub static IDIOMS: &[Idiom] = &[
         name: "stack",
         view: View::Business,
         tagline: "one order, seen on all five layers, each referring to what it rests on",
-        story: "The model in miniature. On the business layer an event triggers a task; on the                 application layer an API stands in front of a service; on the ontology layer a                 Customer is linked to its Orders; on the data layer two entities are related; on                 the infrastructure a cluster is routed to a database. No line crosses a layer.                 What joins them is that each thing refers to what it rests on, one layer down: the task to the API that realizes it, the API and the service to the object type they apply, each object type to the database that embodies it, and the database to the two entities it stores. The rest — that an object type is backed by its entity, that the service reads and writes it — follows from those. Turn through the layers with gl, and follow a reference with gr.",
+        story: "All five layers, a few shapes on each. On the business layer an event triggers a task; on the                 application layer an API stands in front of a service; on the ontology layer a                 Customer is linked to its Orders; on the data layer two entities are related; on                 the infrastructure a cluster is routed to a database. No line crosses a layer.                 What joins them is that each thing refers to what it rests on, one layer down: the task to the API that realizes it, the API and the service to the object type they apply, each object type to the database that embodies it, and the database to the two entities it stores. The rest — that an object type is backed by its entity, that the service reads and writes it — follows from those. Turn through the layers with gl, and follow a reference with gr.",
         elements: &[
             ("customer", Entity, "customer"),
             ("order", Entity, "order"),
