@@ -546,6 +546,14 @@ fn build_pages() -> Vec<Page> {
              >  drag a shape   by its inside: move it, and whatever is drawn inside it\n\
              >  drag a corner  resize it: the corner follows the pointer, and the\n\
              >                 opposite corner stays where it is\n\
+             >  ctrl+click     on a shape: pick it, or put it back — as v and space do\n\
+             >                 (see |editing|). The first one starts picking, and the\n\
+             >                 shape the cursor is on is picked with it\n\
+             >  ctrl+drag      on the empty canvas: a box. Let go, and every shape\n\
+             >                 wholly inside it is picked, added to what is picked\n\
+             >  while picking  click a shape to stand on it; drag a picked shape to\n\
+             >                 move the picked set; drag the empty canvas to move the\n\
+             >                 view; click the empty canvas to stop picking\n\
              >  rest on a label  a line's label longer than 32 cells is cut short and\n\
              >                 ends in …: the pointer resting on it, or the cursor on\n\
              >                 that node of the line, shows all of it in a panel under it\n\
@@ -910,7 +918,12 @@ fn build_pages() -> Vec<Page> {
              ends with the set's own actions: ALIGN left / centre / right / top /\n\
              middle / bottom and MATCH width / height, to the first picked shape, and\n\
              DISTRIBUTE across / down, which keep the ends and space the rest. Esc\n\
-             stops picking.\n"
+             stops picking.\n\
+             \n\
+             With the mouse: ctrl+click a shape to pick it or put it back, and hold\n\
+             ctrl and drag over the empty canvas to draw a box — every shape wholly\n\
+             inside it is picked. Drag a picked shape to move the set. Click the\n\
+             empty canvas to stop picking.\n"
                 .to_string(),
         ),
         page(

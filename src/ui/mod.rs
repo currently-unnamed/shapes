@@ -236,6 +236,12 @@ enum Drag {
     /// view, the diagram staying under the pointer as if the page itself were held. Let go
     /// without having moved, it was a click, and a click on the canvas deselects.
     Canvas { last: (u16, u16), moved: bool },
+    /// A box pulled out over the empty canvas with ctrl held, from the place on the diagram
+    /// it was pressed to the place the pointer is: let go, every shape wholly inside it is
+    /// picked, as `v` and `space` pick them one at a time. Wholly inside, and not merely
+    /// touched: a box drawn among the shapes of a grouping would otherwise pick the
+    /// grouping around them every time.
+    Band { from: (f64, f64), to: (f64, f64), moved: bool },
 }
 
 /// The most rows the header takes, however many tabs there are: past this the last row is
@@ -5034,12 +5040,18 @@ impl App {
             // cursor comes off everything, and every shape is its own colour again; where
             // it was is kept for the keyboard to come back to.
             Some(Drag::Canvas { moved: false, .. }) => {
+                // While picking, a click on nothing also stops the picking — `esc`, by that
+                // key's path — so that nothing is left picked with no cursor to say so.
+                if self.visual {
+                    self.tap(KeyCode::Esc);
+                }
                 if let Some(was) = self.cursor.take() {
                     self.rested = Some(was);
                     self.focus = 0;
                 }
                 return;
             }
+            Some(Drag::Band { from, to, moved: true }) => return self.pick_within(from, to),
             _ => return,
         };
         // Pressed and let go on the outline: a click on the shape, which the press already
@@ -5546,6 +5558,9 @@ impl App {
             }
             // The canvas is moved by `on_mouse` itself, in screen cells.
             Some(Drag::Canvas { .. }) => {}
+            // The box's far corner is where the pointer is. Nothing is picked until it is
+            // let go, so a box pulled out and thought better of changes nothing.
+            Some(Drag::Band { from, moved, .. }) => self.drag = Some(Drag::Band { from, to, moved: moved || to != from }),
             Some(Drag::Line { rel, grip, moved }) => {
                 if self.doc.relation_locked(rel) {
                     self.say(form::LOCKED, Tone::Bad);
@@ -5602,6 +5617,116 @@ impl App {
         }
     }
 
+    /// Press a key for the mouse: by the key's own path, so the command table gates it and
+    /// the dispatcher says the table's reason when it is refused. Whether it was allowed.
+    /// A chord or a count half typed is dropped first: the mouse did not finish it.
+    fn tap(&mut self, code: KeyCode) -> bool {
+        let k = KeyEvent::new(code, KeyModifiers::NONE);
+        self.pending_prefix = None;
+        self.count = None;
+        let allowed = keymap::resolve(&k, None, &self.whereami()) == Resolved::Allow;
+        self.on_key(k);
+        allowed
+    }
+
+    /// Ctrl+click on a shape: pick it, or put it back. It is `space` on that shape; with
+    /// nothing being picked yet it is `v` first — on the shape the cursor was on, when it
+    /// was on one, so that a shape clicked and then another ctrl+clicked are both picked,
+    /// as a hand on a mouse expects.
+    fn pick_by_click(&mut self, id: ElementId) {
+        self.hover = None;
+        if self.visual {
+            self.set_cursor(id);
+            self.tap(KeyCode::Char(' '));
+            return;
+        }
+        let first = self.cursor.filter(|c| *c != id && self.focus == 0);
+        if first.is_none() {
+            self.push_jump();
+            self.set_cursor(id);
+        }
+        if self.tap(KeyCode::Char('v')) && first.is_some() {
+            self.set_cursor(id);
+            self.tap(KeyCode::Char(' '));
+        }
+    }
+
+    /// A box let go: every shape wholly inside it is picked, added to what is picked
+    /// already. Each is picked as the keys pick it — the cursor on it, then `v` for the
+    /// first of a set and `space` for the rest — so the table gates the box as it gates them.
+    fn pick_within(&mut self, a: (f64, f64), b: (f64, f64)) {
+        let (x0, x1, y0, y1) = (a.0.min(b.0), a.0.max(b.0), a.1.min(b.1), a.1.max(b.1));
+        let inside: Vec<ElementId> = self
+            .doc
+            .elements_in_order()
+            .into_iter()
+            .filter(|e| self.doc.element_visible(e.id) && e.x >= x0 && e.right() <= x1 && e.y >= y0 && e.bottom() <= y1)
+            .map(|e| e.id)
+            .filter(|id| !self.selection.contains(id))
+            .collect();
+        if inside.is_empty() {
+            if !self.visual {
+                self.say("no shape is inside the box — pull it right round a shape", Tone::Note);
+            }
+            return;
+        }
+        // The box was drawn on what is in view, and the view stays where it was: the
+        // cursor going from shape to shape would otherwise pull it after a shape at the edge.
+        let camera = self.camera;
+        for id in inside {
+            self.set_cursor(id);
+            if !self.tap(KeyCode::Char(if self.visual { ' ' } else { 'v' })) {
+                break;
+            }
+        }
+        self.camera = camera;
+    }
+
+    /// The pointer moved with the left button down, on the diagram: the canvas in hand
+    /// moves the view, and anything else in hand goes where the pointer is.
+    fn pulled_to(&mut self, m: &MouseEvent) {
+        // The canvas is dragged in screen cells: the place under the pointer is
+        // the one thing that does not change while the view moves.
+        if let Some(Drag::Canvas { last, .. }) = self.drag {
+            let (dx, dy) = (m.column as f64 - last.0 as f64, m.row as f64 - last.1 as f64);
+            if dx != 0.0 || dy != 0.0 {
+                self.pan(-dx, -dy);
+                self.drag = Some(Drag::Canvas { last: (m.column, m.row), moved: true });
+            }
+        } else if let Some(to) = self.world_at(m.column, m.row) {
+            self.dragged(to);
+        }
+    }
+
+    /// The mouse on the diagram while shapes are being picked. A click stands on a shape,
+    /// as hjkl does; ctrl+click picks it or puts it back; a picked shape dragged takes the
+    /// picked set with it — one that is not picked moves nothing, since the set is what a
+    /// move applies to here ([`App::movable`]) and it is not under the pointer. The empty
+    /// canvas is dragged as ever, boxed with ctrl, and clicked to stop picking.
+    fn picking_mouse(&mut self, m: &MouseEvent) {
+        self.hover = None;
+        let ctrl = m.modifiers.contains(KeyModifiers::CONTROL);
+        match m.kind {
+            MouseEventKind::Drag(MouseButton::Left) => self.pulled_to(m),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.drag = None;
+                let Some(at) = self.world_at(m.column, m.row) else { return };
+                match self.element_at(at) {
+                    Some(id) if ctrl => self.pick_by_click(id),
+                    Some(id) => {
+                        self.set_cursor(id);
+                        if self.selection.contains(&id) {
+                            self.drag = Some(Drag::Shape { last: at, moved: false });
+                        }
+                    }
+                    None if ctrl => self.drag = Some(Drag::Band { from: at, to: at, moved: false }),
+                    None => self.drag = Some(Drag::Canvas { last: (m.column, m.row), moved: false }),
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Whether this press of the left button is the second of a double click: the same
     /// cell, or the one beside it, within [`DOUBLE_CLICK`] of the last. The terminal reports
     /// presses and nothing more, so a double click is something the app has to notice.
@@ -5617,7 +5742,8 @@ impl App {
     /// it does what a hand on a mouse expects and nothing a key does not already do.
     ///
     /// On the diagram a left click stands on the shape under it and a double click types
-    /// its label (`t`); a right click adds a shape there — it is `a`, with the place chosen —
+    /// its label (`t`); ctrl+click picks it and ctrl+drag on the empty canvas boxes some
+    /// (`v` and `space`); a right click adds a shape there — it is `a`, with the place chosen —
     /// and the wheel does nothing: dragging the empty canvas moves the view. While a label is being typed, a click anywhere off that shape
     /// finishes the typing, as `esc` does — so a shape just added can be left unnamed by
     /// clicking away. In the palette the wheel moves through the list, a click picks a row
@@ -6031,9 +6157,14 @@ impl App {
             }
             self.commit_insert();
         }
-        if self.modal() || self.mode() != Mode::Normal {
+        if self.modal() || !matches!(self.mode(), Mode::Normal | Mode::Visual) {
             self.hover = None;
             return;
+        }
+        // While shapes are being picked the mouse picks, moves what is picked and moves
+        // the view, and nothing else: the header and the legend are for when it is done.
+        if self.visual {
+            return self.picking_mouse(&m);
         }
         // A click on the header's ⚠ is `g!`: by that key's path, gated by the table.
         if left && self.problems_at.get().is_some_and(|r| m.column >= r.x && m.column < r.right() && m.row == r.y) {
@@ -6098,19 +6229,7 @@ impl App {
             // fingers resting or brushing past, and the view slid about under the hand. The
             // view is moved by dragging the empty canvas, or by the keys; in a list or a
             // dialog the wheel still walks the rows.
-            MouseEventKind::Drag(MouseButton::Left) => {
-                // The canvas is dragged in screen cells: the place under the pointer is
-                // the one thing that does not change while the view moves.
-                if let Some(Drag::Canvas { last, .. }) = self.drag {
-                    let (dx, dy) = (m.column as f64 - last.0 as f64, m.row as f64 - last.1 as f64);
-                    if dx != 0.0 || dy != 0.0 {
-                        self.pan(-dx, -dy);
-                        self.drag = Some(Drag::Canvas { last: (m.column, m.row), moved: true });
-                    }
-                } else if let Some(to) = self.world_at(m.column, m.row) {
-                    self.dragged(to);
-                }
-            }
+            MouseEventKind::Drag(MouseButton::Left) => self.pulled_to(&m),
             MouseEventKind::Down(MouseButton::Left) => {
                 self.drag = None;
                 // The legend first: it sits over the diagram, so a click on it is for it.
@@ -6123,6 +6242,12 @@ impl App {
                     None => {}
                 }
                 let Some(at) = self.world_at(m.column, m.row) else { return };
+                // Ctrl held, on a shape — its outline as much as its inside: pick it, and
+                // start picking. Asked before anything else a press on a shape could mean.
+                let ctrl = m.modifiers.contains(KeyModifiers::CONTROL);
+                if ctrl && let Some(id) = self.element_at(at) {
+                    return self.pick_by_click(id);
+                }
                 // An end of the line the cursor is on, where it meets its shape: held, to be
                 // dragged to another of that shape's connection points. Asked first — the
                 // spot is also the shape's, and the line was selected to say which is meant.
@@ -6227,8 +6352,9 @@ impl App {
                         }
                     } else {
                         // The empty canvas: held, to be dragged about — or, let go where
-                        // it was pressed, clicked.
-                        self.drag = Some(Drag::Canvas { last: (m.column, m.row), moved: false });
+                        // it was pressed, clicked. With ctrl it is a box pulled out, to pick
+                        // what is inside it.
+                        self.drag = Some(if ctrl { Drag::Band { from: at, to: at, moved: false } } else { Drag::Canvas { last: (m.column, m.row), moved: false } });
                     }
                     return;
                 };
@@ -8671,6 +8797,19 @@ impl App {
                 let (col, row) = (at.0 - self.camera.0 + body.x as f64, at.1 - self.camera.1 + body.y as f64);
                 if col >= body.x as f64 && row >= body.y as f64 && col < body.right() as f64 && row < body.bottom() as f64 {
                     f.buffer_mut().set_string(col as u16, row as u16, glyph, Style::new().fg(theme::t().aqua).bold());
+                }
+            }
+        }
+        // A box being pulled out to pick with: its cells tinted, as whatever a click would
+        // take is tinted, and what is drawn under it left to be read.
+        if let Some(Drag::Band { from, to, moved: true }) = self.drag {
+            let (x0, x1, y0, y1) = (from.0.min(to.0), from.0.max(to.0), from.1.min(to.1), from.1.max(to.1));
+            for row in body.y..body.bottom() {
+                for col in body.x..body.right() {
+                    let (x, y) = (self.camera.0 + (col - body.x) as f64, self.camera.1 + (row - body.y) as f64);
+                    if x >= x0 && x <= x1 && y >= y0 && y <= y1 {
+                        f.buffer_mut()[(col, row)].set_bg(theme::t().hover);
+                    }
                 }
             }
         }
@@ -13573,6 +13712,114 @@ mod tests {
         a.doc.remove_element(y);
         press(&mut a, "j");
         assert_eq!(a.cursor, Some(x));
+    }
+
+    /// A mouse event at a place on the diagram, with ctrl held.
+    fn ctrl_mouse(a: &mut App, kind: MouseEventKind, at: (f64, f64)) {
+        let (column, row) = cell(a, at);
+        a.on_mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::CONTROL });
+        a.last_click = None;
+    }
+
+    /// The middle of a shape, on the diagram.
+    fn middle(a: &App, id: ElementId) -> (f64, f64) {
+        let e = a.doc.element(id).unwrap();
+        (e.x + (e.w / 2.0).floor(), e.y + (e.h / 2.0).floor())
+    }
+
+    #[test]
+    fn ctrl_click_picks_a_shape_with_the_one_the_cursor_was_on_and_a_second_puts_it_back() {
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        let z = a.doc.add(Topic, "invoice", 2.0, 12.0);
+        // The cursor is on x: ctrl+click on y starts picking, with both.
+        let at = middle(&a, y);
+        ctrl_mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at);
+        ctrl_mouse(&mut a, MouseEventKind::Up(MouseButton::Left), at);
+        assert_eq!(a.whereami().mode, Mode::Visual);
+        assert_eq!((a.selection.clone(), a.cursor), (vec![x, y], Some(y)));
+        // Another is added, and a second ctrl+click on one puts it back.
+        let at = middle(&a, z);
+        ctrl_mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at);
+        assert_eq!(a.selection, vec![x, y, z]);
+        let at = middle(&a, x);
+        ctrl_mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at);
+        assert_eq!(a.selection, vec![y, z]);
+        assert!(a.undo.is_empty(), "picking is not an edit");
+        // With the cursor off everything, only the shape clicked is picked.
+        press(&mut a, "v");
+        a.last_click = None;
+        click(&mut a, 50, 15);
+        assert_eq!(a.cursor, None);
+        let at = middle(&a, y);
+        ctrl_mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at);
+        assert_eq!(a.selection, vec![y]);
+    }
+
+    #[test]
+    fn a_box_pulled_with_ctrl_picks_what_is_wholly_inside_it_and_the_view_stays_put() {
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        let z = a.doc.add(Topic, "invoice", 2.0, 12.0);
+        let camera = a.camera;
+        let (ex, ey) = (a.doc.element(x).unwrap().clone(), a.doc.element(y).unwrap().clone());
+        // Right round x, and through the middle of y: x is picked and y is not.
+        let (from, to) = ((ex.x - 1.0, ex.y - 1.0), (middle(&a, y).0, ex.bottom() + 1.0));
+        ctrl_mouse(&mut a, MouseEventKind::Down(MouseButton::Left), from);
+        ctrl_mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), to);
+        assert_eq!(a.drag, Some(Drag::Band { from, to, moved: true }));
+        assert!(!a.visual, "nothing is picked until the box is let go");
+        ctrl_mouse(&mut a, MouseEventKind::Up(MouseButton::Left), to);
+        assert_eq!((a.whereami().mode, a.selection.clone()), (Mode::Visual, vec![x]));
+        // A second box, pulled backwards round y, adds to the set.
+        let (from, to) = ((ey.right() + 1.0, ey.bottom() + 1.0), (ey.x - 1.0, ey.y - 1.0));
+        ctrl_mouse(&mut a, MouseEventKind::Down(MouseButton::Left), from);
+        ctrl_mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), to);
+        ctrl_mouse(&mut a, MouseEventKind::Up(MouseButton::Left), to);
+        assert_eq!(a.selection, vec![x, y]);
+        assert!(!a.selection.contains(&z));
+        assert_eq!(a.camera, camera, "the view does not follow the cursor from shape to shape");
+        assert!(a.undo.is_empty(), "picking is not an edit");
+        // A box round nothing picks nothing, and says so.
+        press(&mut a, "v");
+        ctrl_mouse(&mut a, MouseEventKind::Down(MouseButton::Left), (60.0, 10.0));
+        ctrl_mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), (70.0, 14.0));
+        ctrl_mouse(&mut a, MouseEventKind::Up(MouseButton::Left), (70.0, 14.0));
+        assert!(!a.visual && a.selection.is_empty());
+        assert!(a.status.as_ref().is_some_and(|(said, _)| said.contains("no shape is inside the box")), "{:?}", a.status);
+    }
+
+    #[test]
+    fn while_picking_a_picked_shape_dragged_takes_the_set_and_a_click_on_nothing_stops_the_picking() {
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        let z = a.doc.add(Topic, "invoice", 2.0, 12.0);
+        press(&mut a, "vl ");
+        assert_eq!(a.selection, vec![x, y]);
+        let place = |a: &App, id| a.doc.element(id).map(|e| (e.x, e.y)).unwrap();
+        let (px, py, pz) = (place(&a, x), place(&a, y), place(&a, z));
+        // A shape that is not picked: stood on, and a drag of it moves nothing.
+        let from = middle(&a, z);
+        drag(&mut a, from, (from.0 + 5.0, from.1));
+        assert_eq!((a.cursor, place(&a, z), place(&a, x)), (Some(z), pz, px));
+        assert!(a.undo.is_empty());
+        // A picked one: the set goes with it, in one undo step.
+        let from = middle(&a, x);
+        drag(&mut a, from, (from.0 + 5.0, from.1 + 3.0));
+        assert_eq!((place(&a, x), place(&a, y), place(&a, z)), ((px.0 + 5.0, px.1 + 3.0), (py.0 + 5.0, py.1 + 3.0), pz));
+        assert_eq!(a.selection, vec![x, y], "still picked");
+        press(&mut a, "u");
+        assert_eq!((place(&a, x), place(&a, y)), (px, py), "one undo step — last key: {}", a.last_resolved);
+        // The empty canvas dragged still moves the view, and the picking goes on.
+        let before = a.camera;
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 70, 20);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 66, 20);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 66, 20);
+        assert_eq!((a.camera, a.visual), ((before.0 + 4.0, before.1), true));
+        // Clicked, it stops the picking and takes the cursor off everything.
+        a.last_click = None;
+        click(&mut a, 70, 20);
+        assert_eq!((a.visual, a.selection.len(), a.cursor), (false, 0, None));
     }
 
     #[test]

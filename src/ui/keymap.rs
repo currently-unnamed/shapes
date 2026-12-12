@@ -973,7 +973,7 @@ pub static COMMANDS: &[Cmd] = &[
         short: "",
         what: |w| match w.mode {
             Mode::Visual => "stop picking",
-            _ => "start picking elements out, to move, copy or delete them together",
+            _ => "start picking elements out, to move, copy or delete them together (ctrl+click a shape, or ctrl+drag a box round some, too)",
         },
         section: Section::Edit,
         on: &[Stroke::k('v')],
@@ -984,7 +984,7 @@ pub static COMMANDS: &[Cmd] = &[
     Cmd {
         keys: "space",
         short: "pick",
-        what: |_| "pick this element — or put it back",
+        what: |_| "pick this element — or put it back (ctrl+click on it too)",
         section: Section::Edit,
         on: &[Stroke::k(' ')],
         prefix: None,
