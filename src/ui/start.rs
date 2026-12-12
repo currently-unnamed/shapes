@@ -175,6 +175,19 @@ impl State {
         crate::workbench::typed_folder(&self.bench, &self.folder.dir, crate::workbench::home())
     }
 
+    /// Whether a letter pressed now goes into a field: the new diagram's name, or the
+    /// workbench's folder. The app asks before it takes `:` for the command line — a
+    /// Windows path has one after its drive letter, and taking it there closed the dialog
+    /// in the middle of `C:\…`.
+    pub fn typing(&self) -> bool {
+        self.side == Side::Right
+            && match self.choice {
+                Choice::New => self.new_focus == NewFocus::Name,
+                Choice::Workbench => self.bench_focus == BenchFocus::Folder,
+                Choice::Open => false,
+            }
+    }
+
     /// The part of the workbench half the keyboard comes into: the ones opened before when
     /// there are any — going back to one is what is done most — and the folder to type
     /// when there are none, since typing one is then all there is to do.

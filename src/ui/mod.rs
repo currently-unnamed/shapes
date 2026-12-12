@@ -6081,8 +6081,7 @@ impl App {
         }
         self.status = None;
         if let Some(st) = &mut self.start {
-            let typing = st.side == start::Side::Right && st.choice == start::Choice::New && st.new_focus == start::NewFocus::Name;
-            if k.code == KeyCode::Char(':') && !typing {
+            if k.code == KeyCode::Char(':') && !st.typing() {
                 self.start = None;
                 self.cmdline = Some(cmdline::State::new(':'));
                 return;
@@ -14397,6 +14396,23 @@ mod tests {
         key(&mut a, KeyCode::Enter); // the one remembered workbench
         assert!(a.start.is_none(), "picking a workbench closes the dialog, as any other choice does");
         assert_eq!(a.workbench.as_ref().unwrap().root, Some(wb.root.clone()), "and opens it");
+    }
+
+    #[test]
+    fn a_colon_typed_into_the_start_dialog_s_folder_is_the_folder_s_and_not_the_command_line() {
+        let _wb = bench("startcolon");
+        let mut a = App::new();
+        press(&mut a, ":");
+        press(&mut a, "w");
+        key(&mut a, KeyCode::Enter);
+        // A Windows path, on whatever machine the test runs.
+        press(&mut a, "C:\\team");
+        assert!(a.cmdline.is_none(), "the command line is not raised");
+        assert_eq!(a.start.as_ref().expect("the dialog stays").bench, "C:\\team");
+        // Off the field, `:` is the command line as before.
+        key(&mut a, KeyCode::Tab);
+        press(&mut a, ":");
+        assert!(a.start.is_none() && a.cmdline.is_some());
     }
 
     #[test]

@@ -26,9 +26,14 @@ pub const FONT_PATHS: &[&str] = &[
     "/System/Library/Fonts/Menlo.ttc",
     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
     "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    // Windows: `find_font` takes the first that is there, so the monospace faces come
+    // before any symbol font. Consolas is on every install; Cascadia only on newer ones.
+    "C:\\Windows\\Fonts\\consola.ttf",
+    "C:\\Windows\\Fonts\\CascadiaMono.ttf",
     "/System/Library/Fonts/Apple Symbols.ttf",
     "/System/Library/Fonts/Supplemental/Apple Symbols.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "C:\\Windows\\Fonts\\seguisym.ttf",
 ];
 
 /// The most cells a rendering may span either way. A diagram wider than this is a diagram
