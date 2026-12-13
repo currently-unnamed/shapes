@@ -201,7 +201,7 @@ pub fn picture(stack: &Stack, layers: &[&Document], derived: bool, o: &crate::ex
     use crate::export::{Appearance, Item, Picture, CELL_H, CELL_W};
     use crate::ui::theme;
     let s = o.scale();
-    let light = o.appearance != Appearance::Dark;
+    let light = o.appearance == Appearance::Light;
     let (ground, ink) = if light { ([255, 255, 255], [0, 0, 0]) } else { ([29, 32, 33], [235, 219, 178]) };
     let red = ontology::Colour::from(ontology::Paint::Red).on(light);
     let flat: Vec<Picture> = stack
@@ -244,6 +244,7 @@ pub fn picture(stack: &Stack, layers: &[&Document], derived: bool, o: &crate::ex
                     let at = on((x, y));
                     Item::Text { x: at.0, y: at.1, text, color, font, size, bold, italic, underline, band }
                 }
+                Item::Mark { text, centre, size, angle, color, opacity } => Item::Mark { text, centre: on(centre), size, angle, color, opacity },
             });
         }
     }
@@ -297,7 +298,7 @@ pub fn picture(stack: &Stack, layers: &[&Document], derived: bool, o: &crate::ex
     items.extend(captions);
     let width = (2.0 * margin + w + 2.0 * lean).ceil() as u32;
     let height = (2.0 * margin + n as f64 * h + n.saturating_sub(1) as f64 * gap).ceil() as u32;
-    Picture { width, height, ground: if o.transparent { None } else { Some(ground) }, items }
+    Picture { width, height, ground: if o.transparent { None } else { Some(ground) }, items, mono: false }
 }
 
 #[cfg(test)]

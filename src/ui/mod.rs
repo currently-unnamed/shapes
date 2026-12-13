@@ -17,6 +17,7 @@ pub mod ctxmenu;
 pub mod debug;
 pub mod excmd;
 pub mod expandpick;
+pub mod blockdlg;
 pub mod exportdlg;
 pub mod planesdlg;
 pub mod form;
@@ -342,13 +343,15 @@ struct TabSlot {
     /// Its one diagram is a frame. Kept here, as the number of layers is, because the
     /// diagram on screen is not in its slot to be asked.
     frame: bool,
+    /// What its title block says. `App::set_block` is the one writer.
+    block: crate::model::TitleBlock,
 }
 
 impl TabSlot {
     fn of(tab: Tab) -> TabSlot {
         let layer = tab.layer.min(tab.layers.len().saturating_sub(1));
         let frame = tab.layers.len() == 1 && tab.layers[0].metadata.view.is_frame();
-        TabSlot { name: tab.name, layers: tab.layers.into_iter().map(|doc| Parked { doc, ..Default::default() }).collect(), layer, source: None, frame }
+        TabSlot { name: tab.name, layers: tab.layers.into_iter().map(|doc| Parked { doc, ..Default::default() }).collect(), layer, source: None, frame, block: tab.block }
     }
 
     /// A workspace's tabs, as the app keeps them — whether they are about to be all the
@@ -525,6 +528,7 @@ pub struct App {
     /// Colours picked this session, newest first — the picker's recent row.
     recent_colours: Vec<Colour>,
     export: Option<exportdlg::State>,
+    titleblock: Option<blockdlg::State>,
     /// The planes exporter, while it is up (`gx`, or the legend's button).
     planesdlg: Option<planesdlg::State>,
     confirm: Option<Confirm>,
@@ -727,6 +731,7 @@ impl App {
             panned: false,
             planesdlg: None,
             export: None,
+            titleblock: None,
             confirm: None,
             status: None,
             camera: (0.0, 0.0),
@@ -785,6 +790,7 @@ impl App {
                     .map(|(j, p)| if i == self.tab && j == t.layer { self.doc.clone() } else { p.doc.clone() })
                     .collect(),
                 layer: t.layer,
+                block: t.block.clone(),
             })
             .collect();
         Workspace { version: crate::model::WORKSPACE_VERSION, grid: true, current: self.tab, tabs, deprecated: false }
@@ -1196,6 +1202,12 @@ impl App {
             self.say("a freeform tab has no layers to stand over one another — V previews it as it is", Tone::Bad);
             return false;
         };
+        // On its sheet: a draft to look at, final when it is written where it was asked
+        // to be. The block's layer is the layers stood here.
+        let named: Vec<&str> = Layer::FIVE.into_iter().filter(|l| keep.contains(l)).map(|l| l.name()).collect();
+        let layer = if named.is_empty() { "all five".to_string() } else { named.join(", ") };
+        let stamp = crate::blueprint::Stamp { layer, sheet: "1 of 1".into(), ..self.stamp(out.is_none()) };
+        let p = crate::blueprint::sheet(p, &stamp, crate::export::Options::preview().scale(), false);
         if let Some(path) = out {
             return match self.ready_for_render(&path).and_then(|()| crate::export::write_picture(&p, self.tab_name(), &path)) {
                 Ok(said) => {
@@ -1856,7 +1868,7 @@ impl App {
         let called = self.cursor_element().map(|e| e.display()).unwrap_or_default();
         let (shapes, layers) = (frame.elements.len(), Layer::FIVE.iter().filter(|l| made.iter().any(|(r, _)| r.layer == **l)).count());
         let title = if name.is_empty() { format!("{called} frame") } else { name.to_string() };
-        self.tabs.push(TabSlot::of(Tab { name: title, layers: vec![frame], layer: 0 }));
+        self.tabs.push(TabSlot::of(Tab { name: title, layers: vec![frame], layer: 0, block: Default::default() }));
         self.switch_tab(self.tabs.len() - 1);
         if let Some((_, id)) = made.iter().find(|(r, _)| *r == start) {
             self.set_cursor(*id);
@@ -4978,6 +4990,7 @@ impl App {
             || self.props.is_some()
             || self.colour.is_some()
             || self.export.is_some()
+            || self.titleblock.is_some()
             || self.planesdlg.is_some()
             || self.bench_focused()
             || self.tree.is_some()
@@ -5000,6 +5013,7 @@ impl App {
             || self.layers.is_some()
             || self.help.is_some()
             || self.export.is_some()
+            || self.titleblock.is_some()
             || self.importdlg.is_some()
             || self.conflictpick.is_some()
             || self.expandpick.is_some()
@@ -5026,7 +5040,7 @@ impl App {
         let up = |a: &App| {
             [
                 a.start.is_some(), a.palette.is_some(), a.refpick.is_some(), a.trace.is_some(), a.layers.is_some(), a.help.is_some(),
-                a.export.is_some(), a.importdlg.is_some(), a.conflictpick.is_some(), a.expandpick.is_some(), a.tree.is_some(), a.grep.is_some(),
+                a.export.is_some(), a.importdlg.is_some(), a.conflictpick.is_some(), a.expandpick.is_some(), a.tree.is_some(), a.grep.is_some(), a.titleblock.is_some(),
             ]
         };
         let before = up(self);
@@ -5353,6 +5367,13 @@ impl App {
         }
         if let Some(p) = &self.tabpick {
             return p.hovered(col, row).map(|(r, _)| r);
+        }
+        // A row being typed is the keyboard's; any other row, and a button, is a click's.
+        if let Some(d) = &self.export {
+            return d.hovered(col, row).filter(|_| d.editing.is_none()).map(|(r, _)| r);
+        }
+        if let Some(d) = &self.titleblock {
+            return d.hovered(col, row).filter(|_| d.editing.is_none()).map(|(r, _)| r);
         }
         if let Some(d) = &self.planesdlg {
             // Its rows are tinted as any dialog's are; its buttons answer for themselves.
@@ -6262,6 +6283,17 @@ impl App {
             }
             return;
         }
+        // The export dialog and the title block's: a click on a row is the row's own key,
+        // the wheel over a row its h and l, a button enter or esc.
+        if self.export.is_some() || self.titleblock.is_some() {
+            match m.kind {
+                MouseEventKind::Down(MouseButton::Left) => self.form_click(m.column, m.row),
+                MouseEventKind::ScrollUp => self.form_wheel(m.column, m.row, true),
+                MouseEventKind::ScrollDown => self.form_wheel(m.column, m.row, false),
+                _ => {}
+            }
+            return;
+        }
         // The new-tab question has the mouse while it is up: a click on a tile selects that
         // kind — the tab is made by enter, which is where the name is asked for — and a
         // click off the panel backs out, as esc does.
@@ -7024,6 +7056,10 @@ impl App {
         }
         if self.export.is_some() {
             self.export_key(k);
+            return;
+        }
+        if self.titleblock.is_some() {
+            self.titleblock_key(k);
             return;
         }
         if let Some(d) = &mut self.planesdlg {
@@ -8836,9 +8872,10 @@ impl App {
                     self.say("which format? name the file .png, .svg, .pdf, .drawio or .html — or :export alone for the dialog", Tone::Bad);
                     return;
                 };
-                let o = crate::export::Options { format, grid: self.doc.metadata.page.grid, ..crate::export::Options::default() };
+                let o = crate::export::Options { format, grid: self.doc.metadata.page.grid, ..crate::export::Options::blueprint() };
                 self.export_now(&o, &path);
             }
+            excmd::Op::TitleBlock => self.titleblock = Some(blockdlg::State::new(self.tabs[self.tab].block.clone())),
             excmd::Op::TabNew => {
                 let (kind, name) = match arg.split_once(char::is_whitespace) {
                     Some((k, n)) => (k.trim(), n.trim()),
@@ -8912,7 +8949,7 @@ impl App {
                 };
                 let px: f32 = words.next().and_then(|p| p.parse().ok()).unwrap_or(20.0);
                 let font = words.next();
-                let o = crate::export::Options { grid: self.doc.metadata.page.grid, font: font.map(str::to_string), ..crate::export::Options::default() };
+                let o = crate::export::Options { grid: self.doc.metadata.page.grid, font: font.map(str::to_string), block: Some(self.stamp(false)), ..crate::export::Options::default() };
                 match crate::render::to_png(&self.doc, &o, px, std::path::Path::new(out)) {
                     Ok((cw, ch, w, h)) => self.say(format!("rendered {cw}x{ch} cells → {w}x{h} px → {out}"), Tone::Good),
                     Err(e) => self.say(e, Tone::Bad),
@@ -9032,12 +9069,47 @@ impl App {
     }
 
     fn export_now(&mut self, o: &crate::export::Options, path: &std::path::Path) {
-        let title = self.doc.metadata.title.clone().unwrap_or_else(|| self.tab_name().to_string());
-        // An export is of one layer; what it refers to is on the others, so it is told.
-        let o = &crate::export::Options { referred: self.referred(), ..o.clone() };
-        match self.ready_for_render(path).and_then(|()| crate::export::write(&self.doc, &title, o, path)) {
-            Ok(said) => self.say(format!("exported {said}"), Tone::Good),
-            Err(e) => self.say(e, Tone::Bad),
+        use crate::export::Format;
+        // A blueprint is a set of sheets, one a layer: every layer of the tab with
+        // anything drawn is written, each to a file named after it. The formats that are
+        // not pictures — a draw.io file, the ontology's pages — are of the layer on
+        // screen, as they were, and so is a tab that has only the one diagram.
+        let picture = matches!(o.format, Format::Png | Format::Svg | Format::Pdf | Format::Html);
+        let on = self.tabs[self.tab].layer;
+        let sheets = self.sheets();
+        let which: Vec<usize> = if picture && sheets.contains(&on) && self.tabs[self.tab].layers.len() > 1 { sheets } else { vec![on] };
+        let by_layer = picture && self.tabs[self.tab].layers.len() > 1;
+        let mut written: Vec<Result<(PathBuf, String), String>> = Vec::new();
+        {
+            let docs = self.layer_docs();
+            for &i in &which {
+                let doc = docs[i];
+                let stamp = self.stamp_for(doc, i, o.draft);
+                let to = match by_layer {
+                    true => {
+                        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                        let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+                        path.with_file_name(format!("{stem}-{}{ext}", doc.metadata.view.name()))
+                    }
+                    false => path.to_path_buf(),
+                };
+                let title = stamp.title.clone();
+                // An export is of one layer; what it refers to is on the others, so it is told.
+                let o = crate::export::Options { referred: doc.referred(&docs), block: Some(stamp), ..o.clone() };
+                written.push(self.ready_for_render(&to).and_then(|()| crate::export::write(doc, &title, &o, &to)).map(|said| (to, said)));
+            }
+        }
+        if let Some(Err(e)) = written.iter().find(|w| w.is_err()) {
+            return self.say(e.clone(), Tone::Bad);
+        }
+        let done: Vec<(PathBuf, String)> = written.into_iter().flatten().collect();
+        match done.as_slice() {
+            [(_, said)] => self.say(format!("exported {said}"), Tone::Good),
+            many => {
+                let names: Vec<String> = many.iter().filter_map(|(p, _)| p.file_name().map(|n| n.to_string_lossy().to_string())).collect();
+                let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| format!(" → {}", p.display())).unwrap_or_default();
+                self.say(format!("exported {} sheets: {}{folder}", many.len(), names.join(", ")), Tone::Good)
+            }
         }
     }
 
@@ -9046,7 +9118,7 @@ impl App {
     fn preview(&mut self) {
         let mut path = std::env::temp_dir();
         path.push(format!("shapes-preview-{}.png", exportdlg_slug(self.tab_name())));
-        let o = crate::export::Options { referred: self.referred(), ..crate::export::Options::preview() };
+        let o = crate::export::Options { referred: self.referred(), block: Some(self.stamp(true)), ..crate::export::Options::preview() };
         match crate::export::write(&self.doc, self.tab_name(), &o, &path) {
             Ok(said) => match crate::export::open_with_system(&path) {
                 Ok(()) => self.say(format!("preview {said}"), Tone::Good),
@@ -9054,6 +9126,161 @@ impl App {
             },
             Err(e) => self.say(e, Tone::Bad),
         }
+    }
+
+    /// The tab's sheets: its layers that have anything drawn, by their place in the tab.
+    /// A blueprint is one sheet a layer, and a layer with nothing on it is not a sheet.
+    fn sheets(&self) -> Vec<usize> {
+        self.layer_docs().iter().enumerate().filter(|(_, d)| !d.elements.is_empty()).map(|(i, _)| i).collect()
+    }
+
+    /// What a sheet's LAYER cell says of a diagram: the layer it is — or, of a frame,
+    /// which is of no one layer, the layers its shapes are of, the business first as the
+    /// legend has them.
+    fn layers_on(doc: &Document) -> String {
+        if !doc.metadata.view.is_frame() {
+            return doc.metadata.view.name().to_string();
+        }
+        let on: Vec<&str> = Layer::FIVE.into_iter().rev().filter(|l| doc.elements.iter().any(|e| e.kind.layer() == *l)).map(|l| l.name()).collect();
+        if on.is_empty() { "frame".to_string() } else { format!("frame: {}", on.join(", ")) }
+    }
+
+    /// What a picture's title block says, for a rendering made now of the layer on
+    /// screen. The preview, `:render` and the planes ask here.
+    fn stamp(&self, draft: bool) -> crate::blueprint::Stamp {
+        self.stamp_for(&self.doc, self.tabs[self.tab].layer, draft)
+    }
+
+    /// The same for any of the tab's layers — `doc`, the `at`th of them: what the tab's
+    /// block was given, and what is true of this tab and that layer at this moment. The
+    /// one place a stamp is put together.
+    fn stamp_for(&self, doc: &Document, at: usize, draft: bool) -> crate::blueprint::Stamp {
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let tab = &self.tabs[self.tab];
+        let title = doc.metadata.title.clone().unwrap_or_else(|| tab.name.clone());
+        // Its number among the sheets; a layer with nothing drawn is the only sheet there is.
+        let sheets = self.sheets();
+        let sheet = match sheets.iter().position(|&i| i == at) {
+            Some(n) => format!("{} of {}", n + 1, sheets.len()),
+            None => "1 of 1".to_string(),
+        };
+        crate::blueprint::Stamp {
+            workbench: self.workbench_root.as_deref().map(name).unwrap_or_default(),
+            file: tab.source.as_deref().or(self.path.as_deref()).map(name).unwrap_or_default(),
+            layer: Self::layers_on(doc),
+            sheet,
+            ..crate::blueprint::Stamp::of(&tab.block, &title, draft)
+        }
+    }
+
+    /// The one writer of a tab's title block. Not an undo step: undo is a layer's, and
+    /// the block is the tab's, as its name is.
+    fn set_block(&mut self, block: crate::model::TitleBlock) {
+        self.tabs[self.tab].block = block;
+    }
+
+    fn titleblock_key(&mut self, k: KeyEvent) {
+        let Some(d) = &mut self.titleblock else { return };
+        if let Some(buf) = &mut d.editing {
+            match k.code {
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => buf.push(c),
+                KeyCode::Enter | KeyCode::Esc => {
+                    let text = buf.clone();
+                    d.commit(&text);
+                }
+                _ => {}
+            }
+        } else {
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.titleblock = None;
+                    return;
+                }
+                KeyCode::Char(':') => {
+                    self.titleblock = None;
+                    self.cmdline = Some(cmdline::State::new(':'));
+                    return;
+                }
+                KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => d.move_by(1),
+                KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => d.move_by(-1),
+                KeyCode::Char('i') | KeyCode::Enter => d.step_in(),
+                KeyCode::Char('h') | KeyCode::Left | KeyCode::Char('l') | KeyCode::Right => d.cycle(),
+                _ => {}
+            }
+        }
+        let block = d.block.clone();
+        self.set_block(block);
+    }
+
+    /// What the pointer is on in the export dialog or the title block's — a row or a
+    /// button — and whether that row is one that is typed into.
+    fn form_hit(&self, col: u16, row: u16) -> Option<(usize, bool, bool)> {
+        // (row, typed, cancel) — a button is a row past the last, typed or not is no matter.
+        if let Some(d) = &self.export {
+            return d.hovered(col, row).map(|(_, hit)| match hit {
+                exportdlg::Hit::Row(i) => (i, exportdlg::Field::ALL[i].typed(), false),
+                exportdlg::Hit::Go => (usize::MAX, false, false),
+                exportdlg::Hit::Cancel => (usize::MAX, false, true),
+            });
+        }
+        let d = self.titleblock.as_ref()?;
+        d.hovered(col, row).map(|(_, hit)| match hit {
+            blockdlg::Hit::Row(i) => (i, blockdlg::Field::ALL[i].typed(), false),
+            // Its one button closes it: there is nothing to go ahead with but what is typed.
+            blockdlg::Hit::Go => (usize::MAX, false, true),
+        })
+    }
+
+    /// Stand on a row of whichever of the two dialogs is up.
+    fn form_select(&mut self, i: usize) {
+        if let Some(d) = &mut self.export {
+            d.sel = i;
+        } else if let Some(d) = &mut self.titleblock {
+            d.sel = i;
+        }
+    }
+
+    fn form_editing(&self) -> bool {
+        self.export.as_ref().is_some_and(|d| d.editing.is_some()) || self.titleblock.as_ref().is_some_and(|d| d.editing.is_some())
+    }
+
+    /// A click in the export dialog or the title block's. Everything it does is a key's,
+    /// by the key's path: what is being typed is kept (enter), then a row that is typed is
+    /// typed into (i), a row that is chosen turns to its next choice (l), and a button is
+    /// enter or esc.
+    fn form_click(&mut self, col: u16, row: u16) {
+        let Some((i, typed, cancel)) = self.form_hit(col, row) else { return };
+        let press = |a: &mut App, code: KeyCode| a.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        if self.form_editing() {
+            press(self, KeyCode::Enter);
+            // What was typed was refused, and says why: the field stays open.
+            if self.form_editing() {
+                return;
+            }
+        }
+        match (i, cancel) {
+            (usize::MAX, true) => press(self, KeyCode::Esc),
+            (usize::MAX, false) => press(self, KeyCode::Enter),
+            _ => {
+                self.form_select(i);
+                press(self, if typed { KeyCode::Char('i') } else { KeyCode::Char('l') });
+            }
+        }
+    }
+
+    /// The wheel over a row of either dialog: the row's `l` away from you and `h` toward
+    /// you — a choice turns, a number steps. Nothing while a row is being typed, and
+    /// nothing over a row that is only typed.
+    fn form_wheel(&mut self, col: u16, row: u16, up: bool) {
+        if self.form_editing() {
+            return;
+        }
+        let Some((i, _, _)) = self.form_hit(col, row).filter(|(i, ..)| *i != usize::MAX) else { return };
+        self.form_select(i);
+        self.on_key(KeyEvent::new(KeyCode::Char(if up { 'l' } else { 'h' }), KeyModifiers::NONE));
     }
 
     fn export_key(&mut self, k: KeyEvent) {
@@ -9464,6 +9691,11 @@ impl App {
             f.render_widget(exportdlg::Dialog { state: d, doc: &self.doc }, area);
             self.dialog_area = Some(area);
         }
+        if let Some(d) = &self.titleblock {
+            let area = chrome::centered(body, blockdlg::WIDTH, blockdlg::HEIGHT);
+            f.render_widget(blockdlg::Dialog { state: d }, area);
+            self.dialog_area = Some(area);
+        }
         if let Some(d) = &self.planesdlg {
             let area = chrome::centered(body, planesdlg::WIDTH, planesdlg::height(d));
             // What the choice has come to is worked out from the stack itself, each frame:
@@ -9634,6 +9866,7 @@ impl App {
             (self.help.is_some(), "help"),
             (self.manual.is_some(), "manual"),
             (self.export.is_some(), "export"),
+            (self.titleblock.is_some(), "title block"),
             (self.planesdlg.is_some(), "planes"),
             (self.tabpick.is_some(), "tabpick"),
             (self.prefs.is_some(), "preferences"),
@@ -9959,6 +10192,12 @@ mod tests {
         a.on_key(Stroke::code(code).event());
     }
 
+    /// Where a tab of layers writes the sheet of the layer on screen: the file named, with
+    /// the layer in its name.
+    fn sheet_file(a: &App, named: &Path) -> PathBuf {
+        named.with_file_name(format!("{}-{}.{}", named.file_stem().unwrap().to_string_lossy(), a.doc.metadata.view.name(), named.extension().unwrap().to_string_lossy()))
+    }
+
     fn two(a: &mut App) -> (ElementId, ElementId) {
         let x = a.doc.add(Service, "CRM", 2.0, 2.0);
         let y = a.doc.add(Api, "Contacts API", 30.0, 2.0);
@@ -10103,7 +10342,7 @@ mod tests {
         assert_eq!(a.export.as_ref().unwrap().options.format, crate::export::Format::Svg);
         let mut path = std::env::temp_dir();
         path.push(format!("shapes-dlg-{}.svg", std::process::id()));
-        press(&mut a, "jji");
+        press(&mut a, "ji");
         // The field starts with the renders folder and the tab's name: all of it goes.
         for _ in 0..a.export.as_ref().unwrap().file.display().to_string().chars().count() {
             key(&mut a, KeyCode::Backspace);
@@ -10113,16 +10352,118 @@ mod tests {
         key(&mut a, KeyCode::Enter);
         assert!(a.export.is_none());
         assert!(matches!(a.status, Some((ref m, Tone::Good)) if m.starts_with("exported")), "{:?}", a.status);
+        // A tab of layers writes a sheet a layer, each named for its layer.
+        let path = sheet_file(&a, &path);
         assert!(std::fs::read_to_string(&path).unwrap().starts_with("<svg"));
         std::fs::remove_file(&path).ok();
         // A path names its format outright.
         let mut p2 = std::env::temp_dir();
         p2.push(format!("shapes-dlg-{}.html", std::process::id()));
         a.run_excmd(format!("export {}", p2.display()));
+        let p2 = sheet_file(&a, &p2);
         assert!(std::fs::read_to_string(&p2).unwrap().starts_with("<!doctype html>"));
         std::fs::remove_file(&p2).ok();
         a.run_excmd("export nothing.txt".into());
         assert!(matches!(a.status, Some((ref m, Tone::Bad)) if m.contains("which format")));
+    }
+
+    #[test]
+    fn the_title_block_is_typed_in_its_dialog_kept_on_the_tab_and_saved_with_the_file() {
+        let mut a = app();
+        two(&mut a);
+        assert!(!serde_json::to_string(&a.workspace()).unwrap().contains("block"), "a tab with nothing said of it is written as it always was");
+        a.run_excmd("titleblock".into());
+        assert!(a.titleblock.is_some());
+        press(&mut a, "iLanding zone");
+        key(&mut a, KeyCode::Enter);
+        press(&mut a, "jiThe core network and what attaches to it.");
+        key(&mut a, KeyCode::Enter);
+        press(&mut a, "jiCloud");
+        key(&mut a, KeyCode::Enter);
+        // Up from the first row is the last: where the block is put, chosen with h and l.
+        press(&mut a, "kkkl");
+        key(&mut a, KeyCode::Esc);
+        assert!(a.titleblock.is_none());
+        let block = &a.tabs[a.tab].block;
+        assert_eq!((block.title.as_str(), block.project.as_str(), block.place), ("Landing zone", "Cloud", crate::model::Place::Side));
+        assert_eq!(block.description, "The core network and what attaches to it.");
+        // It is the tab's: in the file, and back out of it.
+        let text = serde_json::to_string(&a.workspace()).unwrap();
+        let back: Workspace = serde_json::from_str(&text).unwrap();
+        assert_eq!(&back.tabs[a.tab].block, block);
+        assert!(a.dirty(), "and saying it is a change to save");
+        // The dialog opens on what the tab says now.
+        a.run_excmd("tb".into());
+        assert_eq!(a.titleblock.as_ref().unwrap().block.title, "Landing zone");
+    }
+
+    #[test]
+    fn an_export_is_set_on_a_final_sheet_and_the_dialog_can_ask_for_a_draft() {
+        let mut a = app();
+        two(&mut a);
+        a.tabs[a.tab].block.project = "Cloud".into();
+        let mut named = std::env::temp_dir();
+        named.push(format!("shapes-sheet-{}.svg", std::process::id()));
+        a.run_excmd(format!("export {}", named.display()));
+        let path = sheet_file(&a, &named);
+        let svg = std::fs::read_to_string(&path).unwrap();
+        assert!(svg.contains(">FINAL<") && svg.contains(">distributable<") && svg.contains(">Cloud<"), "the block is on the picture");
+        assert!(svg.contains(&format!(">{}<", crate::blueprint::today())), "with the day it was rendered");
+        assert!(svg.contains(&format!(">{}<", a.tab_name())), "titled by the tab when nothing else names it");
+        assert!(svg.contains(">1 of 1<") && !svg.contains("DRAFT"));
+        assert!(svg.contains("<polygon") && svg.contains("sans-serif"), "the clean picture, not the terminal's cells");
+        // The dialog's last row is the status; from the top, k goes round to it.
+        a.run_excmd("export".into());
+        press(&mut a, "l");
+        press(&mut a, "kl");
+        assert!(a.export.as_ref().unwrap().options.draft);
+        press(&mut a, "jji");
+        for _ in 0..a.export.as_ref().unwrap().file.display().to_string().chars().count() {
+            key(&mut a, KeyCode::Backspace);
+        }
+        press(&mut a, &named.display().to_string());
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Enter);
+        let svg = std::fs::read_to_string(&path).unwrap();
+        assert!(svg.contains(">DRAFT<") && svg.contains("rotate(") && svg.contains("fill-opacity"), "a draft says so in the block and across the drawing");
+        std::fs::remove_file(&path).ok();
+        // What V shows is a draft; the layer and the block's place are this tab's.
+        let s = a.stamp(true);
+        assert_eq!((s.draft, s.layer.as_str(), s.project.as_str()), (true, a.doc.metadata.view.name(), "Cloud"));
+    }
+
+    #[test]
+    fn a_blueprint_is_a_sheet_for_every_layer_with_anything_drawn_each_in_a_file_of_its_own() {
+        let mut a = app();
+        two(&mut a);
+        let first = a.doc.metadata.view;
+        let other = View::FIVE.into_iter().find(|v| *v != first).unwrap();
+        a.look_at(other);
+        a.doc.add(ShapeKind::Box, "over here", 2.0, 2.0);
+        let mut named = std::env::temp_dir();
+        named.push(format!("shapes-set-{}.svg", std::process::id()));
+        a.run_excmd(format!("export {}", named.display()));
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.starts_with("exported 2 sheets")), "{:?}", a.status);
+        let file = |v: View| named.with_file_name(format!("shapes-set-{}-{}.svg", std::process::id(), v.name()));
+        let (one, two) = (std::fs::read_to_string(file(first)).unwrap(), std::fs::read_to_string(file(other)).unwrap());
+        assert!(!named.exists(), "nothing is written under the bare name");
+        // Each is its own layer's drawing, says which layer, and is numbered in the tab's order.
+        assert!(one.contains(">CRM<") && !one.contains(">over here<") && two.contains(">over here<") && !two.contains(">CRM<"));
+        assert!(one.contains(&format!(">{}<", first.name())) && two.contains(&format!(">{}<", other.name())));
+        let order = |v: View| View::FIVE.iter().position(|x| *x == v).unwrap();
+        let (lower, upper) = if order(first) < order(other) { (&one, &two) } else { (&two, &one) };
+        assert!(lower.contains(">1 of 2<") && upper.contains(">2 of 2<"));
+        // The three layers with nothing on them are not sheets.
+        for v in View::FIVE.into_iter().filter(|v| *v != first && *v != other) {
+            assert!(!file(v).exists(), "{} has nothing drawn", v.name());
+        }
+        // A draw.io file is of the layer on screen, under the name given.
+        let drawio = named.with_extension("drawio");
+        a.run_excmd(format!("export {}", drawio.display()));
+        assert!(drawio.is_file());
+        for p in [file(first), file(other), drawio] {
+            std::fs::remove_file(p).ok();
+        }
     }
 
     #[test]
@@ -12495,7 +12836,7 @@ mod tests {
         };
         // A menu lists its commands by a word or a few, each beside the command it is.
         let tabs = open(&mut a, "Tabs");
-        assert_eq!(tabs, ["New [▸]", "Rename… [:tabrename]", "Close [:tabclose]", "Go to… [:tab]", "List [:tabs]"]);
+        assert_eq!(tabs, ["New [▸]", "Rename… [:tabrename]", "Title block [:titleblock]", "Close [:tabclose]", "Go to… [:tab]", "List [:tabs]"]);
         // It hangs under the word it was opened from, in line with it, and is only as wide
         // as its own words; the bar is a row, on the header's.
         drawn(&mut a);
@@ -13077,6 +13418,114 @@ mod tests {
     }
 
     #[test]
+    fn the_export_dialog_is_worked_with_the_mouse_alone() {
+        let mut a = app();
+        two(&mut a);
+        a.run_excmd("export".into());
+        drawn(&mut a);
+        let at = |a: &App, want: exportdlg::Hit| a.export.as_ref().unwrap().drawn.borrow().iter().find(|(_, h)| *h == want).map(|(r, _)| *r).unwrap();
+        let row = |f: exportdlg::Field| exportdlg::Hit::Row(exportdlg::Field::ALL.iter().position(|x| *x == f).unwrap());
+        let click = |a: &mut App, r: Rect| mouse(a, MouseEventKind::Down(MouseButton::Left), r.x + 2, r.y);
+        // A row that is chosen turns to its next choice on a click.
+        let r = at(&a, row(exportdlg::Field::Format));
+        click(&mut a, r);
+        assert_eq!(a.export.as_ref().unwrap().options.format, crate::export::Format::Svg);
+        let r = at(&a, row(exportdlg::Field::Appearance));
+        click(&mut a, r);
+        click(&mut a, r);
+        assert_eq!(a.export.as_ref().unwrap().options.appearance, crate::export::Appearance::Blue);
+        // The pointer resting on a row is what a click would take.
+        a.pointer = Some((r.x + 2, r.y));
+        assert_eq!(a.pointed(), Some(r));
+        // The wheel over a number steps it, away from you for more.
+        let r = at(&a, row(exportdlg::Field::Zoom));
+        let zoom = a.export.as_ref().unwrap().options.zoom;
+        mouse(&mut a, MouseEventKind::ScrollUp, r.x + 2, r.y);
+        assert_eq!(a.export.as_ref().unwrap().options.zoom, zoom + 25);
+        mouse(&mut a, MouseEventKind::ScrollDown, r.x + 2, r.y);
+        // A row that is typed is typed into on a click, and a click on another row keeps it.
+        let r = at(&a, row(exportdlg::Field::File));
+        click(&mut a, r);
+        assert!(a.export.as_ref().unwrap().editing.is_some());
+        for _ in 0..a.export.as_ref().unwrap().file.display().to_string().chars().count() {
+            key(&mut a, KeyCode::Backspace);
+        }
+        let mut named = std::env::temp_dir();
+        named.push(format!("shapes-mouse-{}.svg", std::process::id()));
+        press(&mut a, &named.display().to_string());
+        let r = at(&a, row(exportdlg::Field::Status));
+        click(&mut a, r);
+        let d = a.export.as_ref().unwrap();
+        assert_eq!((d.editing.is_none(), d.file.clone(), d.options.draft), (true, named.clone(), true), "kept, and the row clicked took the click");
+        // The button is enter: the sheet is written and the dialog goes.
+        let r = at(&a, exportdlg::Hit::Go);
+        click(&mut a, r);
+        assert!(a.export.is_none());
+        let written = sheet_file(&a, &named);
+        assert!(std::fs::read_to_string(&written).unwrap().contains(">DRAFT<"), "{:?}", a.status);
+        std::fs::remove_file(&written).ok();
+        // Cancel is esc, and so is a click off the dialog.
+        a.run_excmd("export".into());
+        drawn(&mut a);
+        let r = at(&a, exportdlg::Hit::Cancel);
+        click(&mut a, r);
+        assert!(a.export.is_none());
+        a.run_excmd("export".into());
+        drawn(&mut a);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 0, 12);
+        assert!(a.export.is_none());
+    }
+
+    /// `cargo test eyeball_the_blueprint_dialogs -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn eyeball_the_blueprint_dialogs() {
+        let mut a = app();
+        two(&mut a);
+        a.run_excmd("export".into());
+        println!("{}", screen(&mut a));
+        key(&mut a, KeyCode::Esc);
+        a.run_excmd("titleblock".into());
+        println!("{}", screen(&mut a));
+    }
+
+    #[test]
+    fn the_title_block_s_dialog_is_worked_with_the_mouse_alone() {
+        let mut a = app();
+        a.run_excmd("titleblock".into());
+        drawn(&mut a);
+        let at = |a: &App, want: blockdlg::Hit| a.titleblock.as_ref().unwrap().drawn.borrow().iter().find(|(_, h)| *h == want).map(|(r, _)| *r).unwrap();
+        let click = |a: &mut App, r: Rect| mouse(a, MouseEventKind::Down(MouseButton::Left), r.x + 2, r.y);
+        // A click on a row types into it; a click on the next keeps what was typed.
+        let r = at(&a, blockdlg::Hit::Row(1));
+        click(&mut a, r);
+        press(&mut a, "What it is.");
+        let r = at(&a, blockdlg::Hit::Row(2));
+        click(&mut a, r);
+        press(&mut a, "Cloud");
+        // The block's place is chosen: a click turns it, and so does the wheel.
+        let r = at(&a, blockdlg::Hit::Row(5));
+        click(&mut a, r);
+        assert_eq!(a.tabs[a.tab].block.place, crate::model::Place::Side);
+        mouse(&mut a, MouseEventKind::ScrollDown, r.x + 2, r.y);
+        assert_eq!(a.tabs[a.tab].block.place, crate::model::Place::Bottom);
+        // The button keeps what is in hand and closes.
+        let r = at(&a, blockdlg::Hit::Row(3));
+        click(&mut a, r);
+        press(&mut a, "B");
+        let r = at(&a, blockdlg::Hit::Go);
+        click(&mut a, r);
+        assert!(a.titleblock.is_none());
+        let b = &a.tabs[a.tab].block;
+        assert_eq!((b.description.as_str(), b.project.as_str(), b.revision.as_str()), ("What it is.", "Cloud", "B"));
+        // A click off it closes it too.
+        a.run_excmd("titleblock".into());
+        drawn(&mut a);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 0, 12);
+        assert!(a.titleblock.is_none());
+    }
+
+    #[test]
     fn a_right_click_adds_a_shape_where_it_was_clicked() {
         let mut a = app();
         let (x, _) = two(&mut a);
@@ -13246,6 +13695,41 @@ mod tests {
             eprintln!("{}", row.concat().trim_end());
         }
         wire::set_ink(wire::Ink::Braille);
+    }
+
+    #[test]
+    fn a_frame_is_one_sheet_that_says_which_layers_are_on_it() {
+        let mut a = stacked("infrastructure", "orders-pg");
+        press(&mut a, "gf");
+        assert_eq!(a.stamp(false).layer, "frame: business, application, ontology, infrastructure, data");
+        assert_eq!(a.stamp(false).sheet, "1 of 1");
+        let mut named = std::env::temp_dir();
+        named.push(format!("shapes-frame-{}.svg", std::process::id()));
+        a.run_excmd(format!("export {}", named.display()));
+        // One file, under the name given: a frame has no layers to be a file each.
+        let svg = std::fs::read_to_string(&named).unwrap_or_else(|_| panic!("{:?}", a.status));
+        std::fs::remove_file(&named).ok();
+        assert!(svg.contains(">orders-pg frame<") && svg.contains(">FINAL<") && svg.contains(">1 of 1<"));
+        // Each shape says its kind and its layer, and each reference its verb.
+        for said in ["database · infra", "task · business", "stores", "is embodied by", "realizes"] {
+            assert!(svg.contains(&format!(">{said}<")), "{said:?} is not on the frame's sheet");
+        }
+        // The layers back on their own tab are sheets as they were.
+        press(&mut a, "gT");
+        assert_ne!(a.stamp(false).sheet, "1 of 1");
+        assert_eq!(a.stamp(false).layer, "infrastructure");
+    }
+
+    /// `SHAPES_OUT=<dir> cargo test eyeball_a_frame_s_sheet -- --ignored`: the stack idiom's
+    /// frame exported as it would be from the app, to look at.
+    #[test]
+    #[ignore]
+    fn eyeball_a_frame_s_sheet() {
+        let Ok(out) = std::env::var("SHAPES_OUT") else { return };
+        let mut a = stacked("infrastructure", "orders-pg");
+        press(&mut a, "gf");
+        a.run_excmd(format!("export {out}/frame.png"));
+        eprintln!("{:?}", a.status);
     }
 
     #[test]
@@ -13442,7 +13926,7 @@ mod tests {
         assert!(!renders.exists(), "nothing is made by asking");
         key(&mut a, KeyCode::Enter);
         assert!(matches!(&a.status, Some((m, Tone::Good)) if m.starts_with("exported")), "{:?}", a.status);
-        assert!(file.is_file(), "written where it said");
+        assert!(sheet_file(&a, &file).is_file(), "written where it said, the layer in its name");
         // A path that is typed is where it goes, and no folder is made for it.
         a.run_excmd(format!("export {}", wb.root.join("nowhere").join("x.svg").display()));
         assert!(matches!(&a.status, Some((_, Tone::Bad))) && !wb.root.join("nowhere").exists(), "{:?}", a.status);

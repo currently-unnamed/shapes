@@ -25,6 +25,10 @@ pub type RelationId = u32;
 /// 3: tabs. A file is a workspace of diagrams, the way a draw.io file is a set of pages. A
 ///    version-2 file (one bare diagram) still opens, as a workspace of one tab.
 ///
+/// 4 (amended): a tab may carry `block` — what its title block says: title, description,
+///    project, revision, who drew it, and where the block is put. Absent when nothing is
+///    set, so every earlier file opens as it did and is written as it was. No bump — an
+///    older build reads the file and drops the field.
 /// 4 (amended): a file may carry `deprecated` — the diagram is kept, and marked as no longer
 ///    the one to use. Absent means not, so every earlier file opens as it did. No bump.
 pub const WORKSPACE_VERSION: u32 = 4;
@@ -69,6 +73,60 @@ pub struct Tab {
     /// Which of them is showing.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub layer: usize,
+    /// What the tab's title block says. On the tab and not on a diagram: an architecture
+    /// tab's five layers are one model, and are described once.
+    #[serde(default, skip_serializing_if = "TitleBlock::is_default")]
+    pub block: TitleBlock,
+}
+
+/// Where a picture's title block is put: along the bottom, or down the right-hand side.
+/// A wide diagram wants it under; a tall one beside.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Place {
+    #[default]
+    Bottom,
+    Side,
+}
+
+impl Place {
+    pub fn name(self) -> &'static str {
+        match self {
+            Place::Bottom => "bottom",
+            Place::Side => "side",
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Place::Bottom
+    }
+}
+
+/// What somebody says of a tab for its title block — the part of the block that is typed.
+/// The rest of what a block shows (the date, draft or final, the workbench, the file, the
+/// layer) is true of one rendering and is found when the picture is made; storing any of
+/// it would give the file something to be wrong about.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct TitleBlock {
+    /// Blank is the diagram's own title, or the tab's name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub revision: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub drawn_by: String,
+    #[serde(default, skip_serializing_if = "Place::is_default")]
+    pub place: Place,
+}
+
+impl TitleBlock {
+    fn is_default(&self) -> bool {
+        *self == TitleBlock::default()
+    }
 }
 
 fn is_zero_usize(n: &usize) -> bool {
@@ -88,11 +146,11 @@ impl Tab {
     pub fn holding(name: impl Into<String>, diagram: Document) -> Tab {
         let view = diagram.metadata.view;
         match View::FIVE.iter().position(|v| *v == view) {
-            None => Tab { name: name.into(), layers: vec![diagram], layer: 0 },
+            None => Tab { name: name.into(), layers: vec![diagram], layer: 0, block: TitleBlock::default() },
             Some(at) => {
                 let mut layers: Vec<Document> = View::FIVE.into_iter().map(Document::on).collect();
                 layers[at] = diagram;
-                Tab { name: name.into(), layers, layer: at }
+                Tab { name: name.into(), layers, layer: at, block: TitleBlock::default() }
             }
         }
     }
@@ -102,7 +160,7 @@ impl Tab {
     pub fn settled(mut self) -> Tab {
         if self.layers.len() == 1 && self.layers[0].metadata.view.is_architecture() {
             let only = self.layers.remove(0);
-            return Tab::holding(self.name, only);
+            return Tab { block: self.block, ..Tab::holding(self.name, only) };
         }
         self
     }

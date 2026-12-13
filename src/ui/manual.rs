@@ -1253,7 +1253,7 @@ fn build_pages() -> Vec<Page> {
              >  :render out.png            20 px per em, the first monospace font found\n\
              >  :render out.png 32         bigger type, a bigger picture\n\
              >  :render out.png 20 <font>  a font file of your own\n\
-             >  shapes --render <file> <out.png> [--tab N] [--px 20] [--font <path>]\n\
+             >  shapes --render <file> <out.png> [--tab N] [--px 20] [--font <path>] [--draft]\n\
              \n\
              Most monospace fonts have no braille, so a small stack of fonts is tried per\n\
              glyph — the terminal's own fallback rule — and the symbol fonts on the machine\n\
@@ -1274,16 +1274,63 @@ fn build_pages() -> Vec<Page> {
              Set a grouping's FILL to none to leave it open. Nothing is asked: the diagram sets the size,\n\
              each shape its own font and size.\n\
              \n\
+             # the sheet — border, title, title block\n\
+             \n\
+             Every picture is set on a sheet: a border, the tab's title above the\n\
+             diagram, and a title block. The block shows the TITLE, DESCRIPTION,\n\
+             PROJECT, REVISION and DRAWN BY of the tab, the DATE RENDERED, the\n\
+             WORKBENCH, the FILE, the LAYER, the version of shapes, and the STATUS.\n\
+             \n\
+             >  :titleblock (:tb)   set the title, description, project, revision and\n\
+             >                      drawn by, and put the block along the BOTTOM or\n\
+             >                      down the SIDE. j/k to a row, i to type, h/l on the\n\
+             >                      last row, esc closes. With the mouse: click a\n\
+             >                      row to type into it or to turn the last one,\n\
+             >                      and click Done.\n\
+             \n\
+             The fields are the tab's and are saved with the file: an architecture\n\
+             tab's five layers share them. A blank title is the diagram's title\n\
+             (:title), or the tab's name. The date, the workbench, the file and the\n\
+             layer are read when the picture is made.\n\
+             \n\
+             >  DRAFT   a preview: V, gV, and a planes preview. DRAFT is written across\n\
+             >          the diagram.\n\
+             >  FINAL   a file to hand on: :export, :render, and planes written to a\n\
+             >          file. The status cell is filled.\n\
+             \n\
+             To export a draft, set STATUS to draft in the export dialog, or pass\n\
+             --draft to shapes --render.\n\
+             \n\
              # :export — the dialog\n\
              \n\
-             :export alone opens the export dialog. Its\n\
-             fields: the FORMAT — png, svg, pdf, html, or xml (a draw.io file,\n\
-             to edit on); the STYLE — terminal (the braille picture, the terminal's own)\n\
-             or clean (the drawn one V previews); the FILE, named after the tab; the ZOOM,\n\
-             with the width and height it gives shown and typeable; a TRANSPARENT ground;\n\
-             a light or dark APPEARANCE; the BORDER in cells; the GRID. j/k, i to type,\n\
-             h/l to cycle, enter exports. :export <file.svg> skips the dialog and writes\n\
-             the format the extension names at the defaults.\n\
+             :export writes the tab as blueprints: the picture V previews, on its\n\
+             sheet. An architecture tab is written as one file for each layer that\n\
+             has anything drawn, named <file>-<layer> — claims-data.png,\n\
+             claims-application.png — and each sheet says which it is: 2 of 3. A\n\
+             frame or a freeform tab is one file. A frame's sheet names the layers\n\
+             its shapes are of, each shape says its kind and its layer, and each\n\
+             reference its verb.\n\
+             \n\
+             :export alone opens the export dialog. Its fields: the FORMAT — png,\n\
+             svg, pdf, html; the FILE, named after the tab; the ZOOM, with the width\n\
+             and height it gives shown and typeable; a TRANSPARENT ground; the\n\
+             APPEARANCE; the BORDER in cells; the GRID; the STATUS on the title\n\
+             block, final or draft. j/k, i to type, h/l to cycle, enter exports.\n\
+             With the mouse: click a row to change it — a row that is typed opens\n\
+             for typing, a row that is chosen turns to its next choice — turn the\n\
+             wheel over a row to step it, and click Export or Cancel.\n\
+             :export <file.svg> skips the dialog and writes the format the extension\n\
+             names: on paper, final.\n\
+             \n\
+             >  light       black line on white paper\n\
+             >  dark        light line on a dark ground\n\
+             >  blueprint   white line on blue\n\
+             \n\
+             The formats xml (a draw.io file, to edit on), md and json write the\n\
+             layer on screen, in one file, with no sheet.\n\
+             \n\
+             :render <out.png> writes the terminal's own picture of the layer on\n\
+             screen — its cells, dark — on the same sheet.\n\
              \n\
              # where a picture is saved\n\
              \n\

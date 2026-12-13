@@ -308,6 +308,16 @@ pub fn to_png(doc: &Document, o: &crate::export::Options, px: f32, path: &std::p
     let font = find_font(o.font.as_deref()).ok_or("no monospace font found — :render <out.png> <font path>, or install DejaVu Sans Mono")?;
     let buf = cells(doc, o.grid, false, o.border as f64);
     let img = rasterize_with(&buf, px, &font, Some(doc), o)?;
+    // On its sheet, when there is one: the cells are pixels by now, so the sheet is drawn
+    // round them. The ground is the one the rasteriser laid.
+    let img = match &o.block {
+        Some(stamp) => {
+            let dark = o.appearance != crate::export::Appearance::Light;
+            let ground = (!o.transparent).then(|| img.get_pixel(0, 0).0).map(|p| [p[0], p[1], p[2]]);
+            crate::blueprint::around(&img, stamp, px as f64 / 20.0, dark, ground)
+        }
+        None => img,
+    };
     img.save(path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok((buf.area.width, buf.area.height, img.width(), img.height()))
 }

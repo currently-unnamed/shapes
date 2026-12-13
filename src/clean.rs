@@ -174,7 +174,7 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
     let px = |x: f64| (x - ox) * CELL_W * s;
     let py = |y: f64| (y - oy) * CELL_H * s;
     let (width, height) = o.size_px(doc);
-    let dark = o.appearance == Appearance::Dark;
+    let dark = o.appearance != Appearance::Light;
     let ink = if dark { [235, 219, 178] } else { INK };
     let paper = if dark { [29, 32, 33] } else { PAPER };
     let page = &doc.metadata.page;
@@ -722,7 +722,7 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
     items.extend(captions);
 
     items.extend(titles);
-    Picture { width, height, ground: if o.transparent { None } else { Some(ground) }, items }
+    Picture { width, height, ground: if o.transparent { None } else { Some(ground) }, items, mono: false }
 }
 
 /// An arrowhead at `tip`, pointing along `u`, drawn the way a diagram tool draws it: filled
@@ -1036,6 +1036,50 @@ fn polygon(img: &mut RgbaImage, pts: &[Point], fill: [u8; 3]) {
     }
 }
 
+/// A word set level, then turned about its middle and laid over the picture, seen through.
+/// It is set into a grid of its own first and the picture's pixels are each asked where in
+/// that grid they fall: turning the glyphs' pixels the other way round leaves holes.
+#[allow(clippy::too_many_arguments)]
+fn mark(img: &mut RgbaImage, f: &fontdue::Font, text: &str, centre: Point, size: f64, angle: f64, color: [u8; 3], opacity: f64) {
+    let px = size as f32;
+    let Some(m) = f.horizontal_line_metrics(px) else { return };
+    let across: f32 = text.chars().map(|ch| f.metrics(ch, px).advance_width).sum();
+    let (w, h) = (across.ceil() as usize + 2, (m.ascent - m.descent).ceil() as usize + 2);
+    let mut set = vec![0u8; w * h];
+    let mut cx = 1.0f32;
+    for ch in text.chars() {
+        let (met, bitmap) = f.rasterize(ch, px);
+        let gy = 1 + m.ascent.round() as i32 - met.height as i32 - met.ymin;
+        for yy in 0..met.height {
+            for xx in 0..met.width {
+                let (x, y) = (cx.round() as i32 + met.xmin + xx as i32, gy + yy as i32);
+                if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
+                    let at = y as usize * w + x as usize;
+                    set[at] = set[at].max(bitmap[yy * met.width + xx]);
+                }
+            }
+        }
+        cx += met.advance_width;
+    }
+    // The capitals' middle is the word's: half the cap height above the baseline.
+    let (mid_x, mid_y) = (w as f64 / 2.0, 1.0 + m.ascent as f64 - size * 0.36);
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let reach = ((w * w + h * h) as f64).sqrt() / 2.0 + size * 0.4;
+    let at = |x: i64, y: i64| if x < 0 || y < 0 || x as usize >= w || y as usize >= h { 0.0 } else { set[y as usize * w + x as usize] as f64 / 255.0 };
+    for py in (centre.1 - reach).floor() as i32..(centre.1 + reach).ceil() as i32 {
+        for px in (centre.0 - reach).floor() as i32..(centre.0 + reach).ceil() as i32 {
+            // Back from the picture to the word as it was set: the turn, undone.
+            let (dx, dy) = (px as f64 + 0.5 - centre.0, py as f64 + 0.5 - centre.1);
+            let (sx, sy) = (mid_x + dx * cos - dy * sin, mid_y + dx * sin + dy * cos);
+            let (x0, y0) = (sx.floor(), sy.floor());
+            let (fx, fy) = (sx - x0, sy - y0);
+            let (x0, y0) = (x0 as i64, y0 as i64);
+            let a = at(x0, y0) * (1.0 - fx) * (1.0 - fy) + at(x0 + 1, y0) * fx * (1.0 - fy) + at(x0, y0 + 1) * (1.0 - fx) * fy + at(x0 + 1, y0 + 1) * fx * fy;
+            blend(img, px, py, color, a * opacity);
+        }
+    }
+}
+
 /// Fonts a desktop tool would set its labels in.
 const SANS: &[&str] = &[
     "/System/Library/Fonts/Helvetica.ttc",
@@ -1046,6 +1090,21 @@ const SANS: &[&str] = &[
     "C:\\Windows\\Fonts\\segoeui.ttf",
     "C:\\Windows\\Fonts\\arial.ttf",
 ];
+
+/// The sans' bold faces, for a mark: a file, and which face of it — a `.ttc` holds several.
+const SANS_BOLD: &[(&str, u32)] = &[
+    ("/System/Library/Fonts/Helvetica.ttc", 1),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0),
+    ("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", 0),
+    ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", 0),
+    ("C:\\Windows\\Fonts\\segoeuib.ttf", 0),
+    ("C:\\Windows\\Fonts\\arialbd.ttf", 0),
+];
+
+fn load_at(path: &str, face: u32) -> Option<fontdue::Font> {
+    let bytes = std::fs::read(path).ok()?;
+    fontdue::Font::from_bytes(bytes, fontdue::FontSettings { collection_index: face, ..fontdue::FontSettings::default() }).ok()
+}
 
 fn load(path: &str) -> Option<fontdue::Font> {
     let bytes = std::fs::read(path).ok()?;
@@ -1059,6 +1118,12 @@ pub fn raster(p: &Picture) -> RgbaImage {
         None => RgbaImage::from_pixel(p.width.max(1), p.height.max(1), Rgba([0, 0, 0, 0])),
     };
     let sans = SANS.iter().find_map(|f| load(f));
+    // The sans for U+0080 to U+00FF, when the first one has them wrong. macOS's Helvetica
+    // carries a Mac Roman table that answers for those codes, so its middle dot is the
+    // glyph for ∑ and its é a different letter; the next sans that tells the two apart
+    // draws that range. (A frame's "database · infra" came out "database ∑ infra".)
+    let muddled = |f: &fontdue::Font| f.lookup_glyph_index('\u{b7}') == f.lookup_glyph_index('\u{2211}');
+    let latin = sans.as_ref().filter(|f| muddled(f)).and_then(|_| SANS.iter().filter_map(|f| load(f)).find(|f| !muddled(f)));
     let mut cache: Vec<((String, bool, bool), Option<fontdue::Font>)> = Vec::new();
     for it in &p.items {
         match it {
@@ -1088,10 +1153,16 @@ pub fn raster(p: &Picture) -> RgbaImage {
                 });
                 let real = own.is_some();
                 let Some(f) = own.or(sans.as_ref()) else { continue };
+                // The face a character is drawn in: the family's own, or the sans — and
+                // for the range the sans has wrong, the one that has it right.
+                let face = |ch: char| match &latin {
+                    Some(l) if !real && ('\u{80}'..='\u{ff}').contains(&ch) => l,
+                    _ => f,
+                };
                 let px = *size as f32;
                 let m = f.horizontal_line_metrics(px);
                 let baseline = *y + m.map(|m| m.ascent as f64).unwrap_or(*size * 0.8) + (CELL_H * (size / 16.0) - size) / 2.0;
-                let width: f64 = text.chars().map(|ch| f.metrics(ch, px).advance_width as f64).sum();
+                let width: f64 = text.chars().map(|ch| face(ch).metrics(ch, px).advance_width as f64).sum();
                 if let Some(b) = band {
                     let (x0, y0) = (*x - 2.0, baseline - size * 0.9);
                     polygon(&mut img, &[(x0, y0), (x0 + width + 4.0, y0), (x0 + width + 4.0, y0 + size * 1.2), (x0, y0 + size * 1.2)], *b);
@@ -1101,7 +1172,7 @@ pub fn raster(p: &Picture) -> RgbaImage {
                 let (fake_bold, fake_italic) = (*bold && !real, *italic && !real);
                 let mut cx = *x;
                 for ch in text.chars() {
-                    let (met, bitmap) = f.rasterize(ch, px);
+                    let (met, bitmap) = face(ch).rasterize(ch, px);
                     let gy = baseline as i32 - met.height as i32 - met.ymin;
                     for yy in 0..met.height {
                         let shear = if fake_italic { ((gy + yy as i32 - baseline as i32) as f64 * -0.2).round() as i32 } else { 0 };
@@ -1121,6 +1192,12 @@ pub fn raster(p: &Picture) -> RgbaImage {
                     stroke(&mut img, (*x, uy), (*x + width, uy), (size / 14.0).max(1.0), *color);
                 }
             }
+            Item::Mark { text, centre, size, angle, color, opacity } => {
+                // The bold face of a family this machine has, or the sans as it is.
+                let bold = SANS_BOLD.iter().find_map(|(path, at)| load_at(path, *at));
+                let Some(f) = bold.as_ref().or(sans.as_ref()) else { continue };
+                mark(&mut img, f, text, *centre, *size, *angle, *color, *opacity);
+            }
         }
     }
     img
@@ -1129,6 +1206,23 @@ pub fn raster(p: &Picture) -> RgbaImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// When a sans is on this machine. macOS's Helvetica answers U+00B7 with the glyph for
+    /// ∑; a frame's kind tags are written with that dot.
+    #[test]
+    fn a_middle_dot_is_drawn_as_a_dot_and_not_as_another_letter() {
+        if SANS.iter().find_map(|f| load(f)).is_none() {
+            eprintln!("no sans on this machine — glyph test skipped");
+            return;
+        }
+        let ink = |text: &str| {
+            let item = Item::Text { x: 4.0, y: 4.0, text: text.into(), color: [0, 0, 0], font: None, size: 40.0, bold: false, italic: false, underline: false, band: None };
+            let img = raster(&Picture { width: 80, height: 80, ground: Some([255, 255, 255]), items: vec![item], mono: false });
+            img.pixels().filter(|p| p.0[0] < 128).count()
+        };
+        let (dot, sigma) = (ink("\u{b7}"), ink("\u{2211}"));
+        assert!(dot > 0 && dot * 4 < sigma, "a dot is a little ink and a ∑ a lot: {dot} against {sigma}");
+    }
     use crate::ontology::{RelationKind, ShapeKind};
 
     fn doc() -> Document {

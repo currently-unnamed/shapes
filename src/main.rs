@@ -1,3 +1,4 @@
+mod blueprint;
 mod clean;
 mod config;
 mod draft;
@@ -96,7 +97,7 @@ fn main() -> io::Result<()> {
         }
         Some("--render") => {
             let (Some(file), Some(out)) = (args.get(1), args.get(2)) else {
-                eprintln!("usage: shapes --render <file> <out.png> [--tab N] [--layer <name>] [--clean] [--px 20] [--font <path>]");
+                eprintln!("usage: shapes --render <file> <out.png> [--tab N] [--layer <name>] [--clean] [--draft] [--px 20] [--font <path>]");
                 std::process::exit(2);
             };
             let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
@@ -125,7 +126,20 @@ fn main() -> io::Result<()> {
                 },
             };
             let px: f32 = flag("--px").and_then(|p| p.parse().ok()).unwrap_or(20.0);
-            let o = export::Options { grid: ws.grid, font: flag("--font"), ..export::Options::default() };
+            // The sheet the picture is set on: the tab's title block, final unless --draft.
+            let stamp = |layer: &str| blueprint::Stamp {
+                file: std::path::Path::new(file).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                layer: layer.to_string(),
+                sheet: {
+                    let drawn: Vec<&model::Document> = t.layers.iter().filter(|d| !d.elements.is_empty()).collect();
+                    match drawn.iter().position(|d| std::ptr::eq(*d, diagram)) {
+                        Some(n) if layer != "all five" => format!("{} of {}", n + 1, drawn.len()),
+                        _ => "1 of 1".to_string(),
+                    }
+                },
+                ..blueprint::Stamp::of(&t.block, diagram.metadata.title.as_deref().unwrap_or(&t.name), args.iter().any(|a| a == "--draft"))
+            };
+            let o = export::Options { grid: ws.grid, font: flag("--font"), block: Some(stamp(diagram.metadata.view.name())), ..export::Options::default() };
             // --clean is the desktop picture `V` shows, with what the layer refers to on the others.
             // --planes is the whole tab: its layers stood one over another, and what crosses.
             if args.iter().any(|a| a == "--planes") {
@@ -154,6 +168,7 @@ fn main() -> io::Result<()> {
                     // What was said, a layer down each; --derived adds what follows from it, dashed.
                     None => planes::picture(&stack, &docs, args.iter().any(|a| a == "--derived"), &export::Options::preview()),
                 };
+                let p = blueprint::sheet(p, &stamp("all five"), export::Options::preview().scale(), false);
                 return match export::write_picture(&p, &t.name, std::path::Path::new(out)) {
                     Ok(said) => {
                         println!("{}: {said}", t.name);
@@ -167,7 +182,7 @@ fn main() -> io::Result<()> {
             }
             if args.iter().any(|a| a == "--clean") {
                 let docs: Vec<&model::Document> = t.layers.iter().collect();
-                let o = export::Options { referred: diagram.referred(&docs), font: o.font, ..export::Options::preview() };
+                let o = export::Options { referred: diagram.referred(&docs), font: o.font, block: o.block, ..export::Options::preview() };
                 return match export::write(diagram, &t.name, &o, std::path::Path::new(out)) {
                     Ok(said) => {
                         println!("{}: {said} → {out}", t.name);

@@ -1,21 +1,37 @@
 //! The export dialog — `:export` with nothing after it.
 //!
+//! What is exported is the blueprint: the clean picture on its sheet, on paper or on a
+//! dark ground. The terminal's own picture — its cells through a font — is `:render`'s,
+//! and is not offered here: it was once a `style` row, and on a light ground it wrote
+//! labels the ground hid.
+//!
+//! A click on a row is that row's key — `i` on one that is typed, `l` on one that is
+//! chosen — the wheel over a row is `h` and `l`, and the two buttons are `enter` and `esc`.
+//!
 //! The questions any diagram tool's image dialog asks, in the panel grammar everything else
 //! here uses: `j`/`k` to a field, `i` to type into it, `h`/`l` to cycle a choice, `Enter` to
 //! export. The size is shown rather than asked: the diagram sets it, the zoom scales it, and
 //! typing a width or a height sets the zoom that gives it.
 
 use super::{chrome, theme};
-use crate::export::{Appearance, Format, Options, Style as PicStyle};
+use crate::export::{Appearance, Format, Options};
 use crate::model::Document;
 use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
 use std::path::PathBuf;
 
+/// What a click in the dialog lands on: a row, or one of its buttons.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hit {
+    Row(usize),
+    /// The button that does what the dialog is for, and closes it.
+    Go,
+    Cancel,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Field {
     Format,
-    Style,
     File,
     Zoom,
     Width,
@@ -24,12 +40,12 @@ pub enum Field {
     Appearance,
     Border,
     Grid,
+    Status,
 }
 
 impl Field {
     pub const ALL: [Field; 10] = [
         Field::Format,
-        Field::Style,
         Field::File,
         Field::Zoom,
         Field::Width,
@@ -38,12 +54,12 @@ impl Field {
         Field::Appearance,
         Field::Border,
         Field::Grid,
+        Field::Status,
     ];
 
     fn name(self) -> &'static str {
         match self {
             Field::Format => "format",
-            Field::Style => "style",
             Field::File => "file",
             Field::Zoom => "zoom",
             Field::Width => "width",
@@ -52,24 +68,25 @@ impl Field {
             Field::Appearance => "appearance",
             Field::Border => "border",
             Field::Grid => "grid",
+            Field::Status => "status",
         }
     }
 
     fn unit(self) -> &'static str {
         match self {
-            Field::Format => "png / svg / pdf / xml / html",
-            Field::Style => "terminal (braille) / clean (drawn)",
-            Field::File => "path",
+            Field::Format => "png svg pdf html xml",
+            Field::File => "path — one file a layer",
             Field::Zoom => "percent",
             Field::Width | Field::Height => "px — sets the zoom",
             Field::Transparent => "yes / no (png, svg, html)",
-            Field::Appearance => "dark / light",
+            Field::Appearance => "light / dark / blueprint",
             Field::Border => "cells",
             Field::Grid => "yes / no",
+            Field::Status => "final / draft",
         }
     }
 
-    fn typed(self) -> bool {
+    pub fn typed(self) -> bool {
         matches!(self, Field::File | Field::Zoom | Field::Width | Field::Height | Field::Border)
     }
 }
@@ -79,17 +96,24 @@ pub struct State {
     pub file: PathBuf,
     pub sel: usize,
     pub editing: Option<String>,
+    /// Where each row and button was drawn, written by the draw and read by a click.
+    pub drawn: std::cell::RefCell<Vec<(Rect, Hit)>>,
 }
 
 impl State {
     /// Opened for a tab: the file is the tab's name in `folder` — where renders go
     /// (`App::renders_folder`) — in the format's own extension.
     pub fn new(tab_name: &str, grid: bool, folder: &std::path::Path) -> State {
-        let appearance = if super::theme::mode() == super::theme::Mode::Light { crate::export::Appearance::Light } else { crate::export::Appearance::Dark };
-        let options = Options { grid, appearance, ..Options::default() };
-        let mut s = State { options, file: PathBuf::new(), sel: 0, editing: None };
+        // The blueprint, as `V` shows it, final: on paper until dark is asked for.
+        let options = Options { grid, ..Options::blueprint() };
+        let mut s = State { options, file: PathBuf::new(), sel: 0, editing: None, drawn: Default::default() };
         s.file = folder.join(format!("{}.{}", slug(tab_name), s.options.format.extension()));
         s
+    }
+
+    /// What is under the pointer that a click would take, and where it is.
+    pub fn hovered(&self, col: u16, row: u16) -> Option<(Rect, Hit)> {
+        chrome::hit(&self.drawn.borrow(), col, row)
     }
 
     pub fn field(&self) -> Field {
@@ -106,7 +130,6 @@ impl State {
         let (w, h) = self.options.size_px(doc);
         match f {
             Field::Format => self.options.format.name().into(),
-            Field::Style => self.options.style.name().into(),
             Field::File => self.file.display().to_string(),
             Field::Zoom => format!("{}", self.options.zoom),
             Field::Width => w.to_string(),
@@ -115,9 +138,11 @@ impl State {
             Field::Appearance => match self.options.appearance {
                 Appearance::Dark => "dark".into(),
                 Appearance::Light => "light".into(),
+                Appearance::Blue => "blueprint".into(),
             },
             Field::Border => self.options.border.to_string(),
             Field::Grid => yes(self.options.grid),
+            Field::Status => if self.options.draft { "draft".into() } else { "final".into() },
         }
     }
 
@@ -129,25 +154,16 @@ impl State {
                 let n = Format::ALL.len() as isize;
                 self.set_format(Format::ALL[(i + delta).rem_euclid(n) as usize]);
             }
-            Field::Style => {
-                self.options.style = match self.options.style {
-                    PicStyle::Terminal => PicStyle::Clean,
-                    PicStyle::Clean => PicStyle::Terminal,
-                };
-                // The clean picture is paper by default, the terminal's is dark.
-                self.options.appearance = match self.options.style {
-                    PicStyle::Clean => Appearance::Light,
-                    PicStyle::Terminal => Appearance::Dark,
-                };
-            }
             Field::Transparent => self.options.transparent = !self.options.transparent,
             Field::Appearance => {
                 self.options.appearance = match self.options.appearance {
-                    Appearance::Dark => Appearance::Light,
                     Appearance::Light => Appearance::Dark,
+                    Appearance::Dark => Appearance::Blue,
+                    Appearance::Blue => Appearance::Light,
                 }
             }
             Field::Grid => self.options.grid = !self.options.grid,
+            Field::Status => self.options.draft = !self.options.draft,
             Field::Zoom => self.options.zoom = (self.options.zoom as i64 + delta as i64 * 25).clamp(10, 800) as u32,
             Field::Border => self.options.border = (self.options.border as i64 + delta as i64).clamp(0, 20) as u32,
             _ => {}
@@ -221,8 +237,11 @@ fn slug(name: &str) -> String {
     if s.is_empty() { "diagram".into() } else { s }
 }
 
-pub const WIDTH: u16 = 70;
-pub const HEIGHT: u16 = Field::ALL.len() as u16 + 4;
+pub const WIDTH: u16 = 84;
+pub const HEIGHT: u16 = Field::ALL.len() as u16 + 6;
+
+/// The buttons: what each says, what it is, and whether it is the one that goes ahead.
+const BUTTONS: [(&str, Hit, bool); 2] = [(" Export ", Hit::Go, true), (" Cancel ", Hit::Cancel, false)];
 
 pub struct Dialog<'a> {
     pub state: &'a State,
@@ -235,11 +254,15 @@ impl Widget for Dialog<'_> {
         let inner = chrome::panel(buf, area, &format!("export — {}", s.options.format.tagline()), theme::t().green);
         let hint = match s.editing.is_some() {
             true => " type, then esc or enter to leave the field",
-            false => " j/k field   i type   h/l cycle   enter export   esc",
+            false => " click a row to change it   j/k field   i type   h/l cycle   enter export   esc",
         };
         let body = chrome::hint(buf, inner, hint);
         let mut lines: Vec<Line> = vec![Line::raw("")];
+        let mut drawn = Vec::new();
         for (i, f) in Field::ALL.iter().enumerate() {
+            if body.y + 1 + (i as u16) < body.bottom() {
+                drawn.push((Rect { x: body.x, y: body.y + 1 + i as u16, width: body.width, height: 1 }, Hit::Row(i)));
+            }
             let on = i == s.sel;
             let name = format!("{}{:<12}", chrome::marker(on), f.name());
             let (value, vs) = match (&s.editing, on) {
@@ -258,6 +281,21 @@ impl Widget for Dialog<'_> {
                 Span::styled(format!("  {}", f.unit()), Style::new().fg(theme::t().dim)),
             ]));
         }
+        // The buttons, under the rows: what `enter` and `esc` do, for a hand on the mouse.
+        let y = body.y + lines.len() as u16 + 1;
+        lines.push(Line::raw(""));
+        let mut spans = vec![Span::raw(" ")];
+        let mut x = body.x + 1;
+        for (label, hit, colour) in BUTTONS {
+            if y < body.bottom() {
+                drawn.push((Rect { x, y, width: label.chars().count() as u16, height: 1 }, hit));
+            }
+            spans.push(Span::styled(label, Style::new().fg(theme::t().inverse).bg(if colour { theme::t().green } else { theme::t().muted }).bold()));
+            spans.push(Span::raw("  "));
+            x += label.chars().count() as u16 + 2;
+        }
+        lines.push(Line::from(spans));
+        *s.drawn.borrow_mut() = drawn;
         Paragraph::new(lines).render(body, buf);
     }
 }
@@ -280,7 +318,7 @@ mod tests {
         assert_eq!(s.file, PathBuf::from("claims-flow.png"));
         s.cycle(1);
         assert_eq!((s.options.format, s.file.clone()), (Format::Svg, PathBuf::from("claims-flow.svg")));
-        s.sel = 2;
+        s.sel = 1;
         s.step_in(&doc());
         s.commit("out/picture.pdf", &doc()).unwrap();
         assert_eq!(s.options.format, Format::Pdf, "a typed extension picks the format");
@@ -295,12 +333,12 @@ mod tests {
         let mut s = State::new("t", false, std::path::Path::new(""));
         let d = doc();
         let (w, _) = s.options.size_px(&d);
-        s.sel = 4;
+        s.sel = 3;
         s.commit(&(w * 2).to_string(), &d).unwrap();
-        assert_eq!(s.options.zoom, 200);
+        assert_eq!(s.options.zoom, 400);
         assert_eq!(s.value(Field::Width, &d), (w * 2).to_string());
         assert!(s.commit("abc", &d).unwrap_err().contains("whole number"));
-        s.sel = 3;
+        s.sel = 2;
         assert!(s.commit("5", &d).unwrap_err().contains("10 to 800"));
     }
 }

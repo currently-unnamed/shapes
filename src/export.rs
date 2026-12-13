@@ -51,7 +51,7 @@ impl Format {
 
     pub fn tagline(self) -> &'static str {
         match self {
-            Format::Png => "a picture — the terminal's cells drawn through a font",
+            Format::Png => "a picture, in pixels",
             Format::Svg => "vector: lines, dots and text that scale",
             Format::Pdf => "vector, one page",
             Format::Xml => "a draw.io file, to edit on",
@@ -83,6 +83,10 @@ impl Format {
 pub enum Appearance {
     Dark,
     Light,
+    /// A blueprint as the word once meant: white line on blue. It is the dark picture,
+    /// recoloured once it is whole (`blueprint::cyanotype`), so everything that asks
+    /// "is the ground dark" says yes to it.
+    Blue,
 }
 
 /// Which picture: the terminal's own, in braille and cells, or the clean one a desktop tool
@@ -92,15 +96,6 @@ pub enum Style {
     #[default]
     Terminal,
     Clean,
-}
-
-impl Style {
-    pub fn name(self) -> &'static str {
-        match self {
-            Style::Terminal => "terminal",
-            Style::Clean => "clean",
-        }
-    }
 }
 
 /// Everything the export dialog asks.
@@ -121,20 +116,32 @@ pub struct Options {
     /// holds the tab — an export is given one layer, and cannot ask. Only the ontology's
     /// reference page uses it, for what backs each object type.
     pub referred: Vec<crate::model::Referred>,
+    /// A draft, not a sheet to hand on: what `V` shows. Said on the sheet, and across it.
+    pub draft: bool,
+    /// The sheet the picture is set on — its title block, for this rendering. Whoever
+    /// holds the tab gives it (`App::stamp`); with none the picture is written bare, which
+    /// is what the tests of the picture itself ask for.
+    pub block: Option<crate::blueprint::Stamp>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { format: Format::Png, zoom: 100, transparent: false, appearance: Appearance::Dark, border: 2, grid: false, font: None, referred: Vec::new(), style: Style::Terminal }
+        Options { format: Format::Png, zoom: 100, transparent: false, appearance: Appearance::Dark, border: 2, grid: false, font: None, referred: Vec::new(), style: Style::Terminal, draft: false, block: None }
     }
 }
 
 impl Options {
+    /// The blueprint, to hand on: the clean picture on paper, final. What `:export` writes
+    /// unless its dialog is told otherwise.
+    pub fn blueprint() -> Options {
+        Options { draft: false, ..Options::preview() }
+    }
+
     /// What `V` previews: the clean picture, on paper — the look of a desktop diagram tool, no
     /// questions asked. The grid is the diagram's own setting, off unless it was turned on.
     pub fn preview() -> Options {
         // Twice the pixels: a screen shows two to the point, and small text set at one is a smear.
-        Options { style: Style::Clean, appearance: Appearance::Light, grid: false, zoom: 200, ..Options::default() }
+        Options { style: Style::Clean, appearance: Appearance::Light, grid: false, zoom: 200, draft: true, ..Options::default() }
     }
 }
 
@@ -199,6 +206,9 @@ pub enum Item {
         /// A filled band under the text, in this colour.
         band: Option<[u8; 3]>,
     },
+    /// A word across the picture, leant and seen through — a draft's mark. `centre` is its
+    /// middle, `angle` degrees anticlockwise, `opacity` how much of it shows.
+    Mark { text: String, centre: (f64, f64), size: f64, angle: f64, color: [u8; 3], opacity: f64 },
 }
 
 /// The diagram as pixels-to-be: a size, a ground, and items in pixel coordinates.
@@ -209,6 +219,11 @@ pub struct Picture {
     /// `None` is transparent.
     pub ground: Option<[u8; 3]>,
     pub items: Vec<Item>,
+    /// The terminal's picture: its type is one width a character and is placed by the
+    /// cell, so the writers set it in a monospace face. Said here and not guessed from
+    /// what the picture holds — a sheet round it adds rules and a filled cell, and a guess
+    /// by "has it a polygon" then set a terminal picture's PDF in Helvetica.
+    pub mono: bool,
 }
 
 fn rgb(c: Color, light: bool) -> [u8; 3] {
@@ -369,7 +384,7 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
 
     let (width, height) = o.size_px(doc);
     let ground = if o.transparent { None } else { Some(ground_rgb) };
-    Picture { width, height, ground, items }
+    Picture { width, height, ground, items, mono: true }
 }
 
 // ─── writers ────────────────────────────────────────────────────────────
@@ -415,7 +430,7 @@ pub fn svg(p: &Picture) -> String {
                 let _ = writeln!(s, r#"  <polygon points="{}" fill="{}"{st}/>"#, d.join(" "), hex(*fill));
             }
             Item::Text { x, y, text, color, font, size, bold, italic, underline, band } => {
-                let mono = p.items.iter().any(|i| matches!(i, Item::Dot { .. } | Item::Line { .. }));
+                let mono = p.mono;
                 // The band: a box the text's rough width, a little taller than the type.
                 if let Some(b) = band {
                     let w = text.chars().count() as f64 * size * if mono { 0.6 } else { 0.55 };
@@ -441,6 +456,16 @@ pub fn svg(p: &Picture) -> String {
                     xml_escape(text)
                 );
             }
+            Item::Mark { text, centre: (cx, cy), size, angle, color, opacity } => {
+                let family = if p.mono { "Menlo, 'DejaVu Sans Mono', monospace" } else { "Helvetica, Arial, sans-serif" };
+                let _ = writeln!(
+                    s,
+                    r#"  <text x="{cx:.1}" y="{cy:.1}" transform="rotate({:.1} {cx:.1} {cy:.1})" text-anchor="middle" dominant-baseline="central" fill="{}" fill-opacity="{opacity:.2}" font-family="{family}" font-size="{size:.1}" font-weight="bold">{}</text>"#,
+                    -angle,
+                    hex(*color),
+                    xml_escape(text)
+                );
+            }
         }
     }
     s.push_str("</svg>\n");
@@ -459,7 +484,7 @@ pub fn html(p: &Picture, title: &str) -> String {
 /// A one-page PDF, written by hand: lines, dots and text in Courier. No compression, no
 /// embedded fonts — a file any reader opens, from a writer small enough to read.
 pub fn pdf(p: &Picture) -> Vec<u8> {
-    let clean = p.items.iter().any(|i| matches!(i, Item::Polygon { .. } | Item::Polyline { .. }));
+    let clean = !p.mono;
     let (w, h) = (p.width as f64, p.height as f64);
     let flip = |y: f64| h - y;
     let mut c = String::new();
@@ -527,15 +552,29 @@ pub fn pdf(p: &Picture) -> Vec<u8> {
                     let _ = writeln!(c, "{} RG 0.8 w {:.1} {:.1} m {:.1} {:.1} l S", col(*color), x, base - size * 0.15, x + w, base - size * 0.15);
                 }
             }
+            Item::Mark { text, centre, size, angle, color, .. } => {
+                // Set from its left end, so that is found from the middle: half the word
+                // back along the lean, and a third of an em down from the type's middle
+                // to its baseline. Bold capitals run about 0.68 em each in Helvetica.
+                let latin: String = text.chars().map(|ch| if (ch as u32) < 256 { ch } else { '?' }).collect();
+                let esc = latin.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)");
+                let (sin, cos) = angle.to_radians().sin_cos();
+                let half = latin.chars().count() as f64 * size * if clean { 0.68 } else { 0.6 } / 2.0;
+                let (x, y) = (centre.0 - half * cos + size * 0.35 * sin, flip(centre.1) - half * sin - size * 0.35 * cos);
+                let _ = writeln!(c, "q /GS1 gs BT {} rg /F2 {:.1} Tf {cos:.4} {sin:.4} {:.4} {cos:.4} {x:.1} {y:.1} Tm ({esc}) Tj ET Q", col(*color), size, -sin);
+            }
         }
     }
     let mut out: Vec<u8> = Vec::new();
     let mut offsets = Vec::new();
     out.extend_from_slice(b"%PDF-1.4\n");
+    // How much of a mark shows is the page's one graphics state: a sheet has one mark.
+    let faint = p.items.iter().find_map(|i| match i { Item::Mark { opacity, .. } => Some(*opacity), _ => None });
+    let states = faint.map(|a| format!(" /ExtGState << /GS1 << /Type /ExtGState /ca {a:.2} >> >>")).unwrap_or_default();
     let objects: Vec<String> = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
-        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w:.1} {h:.1}] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R >> >> >>"),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w:.1} {h:.1}] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R >>{states} >> >>"),
         format!("<< /Length {} >>\nstream\n{c}endstream", c.len()),
         // Courier for the terminal picture, Helvetica for the clean one: every reader has both,
         // in all four faces.
@@ -559,7 +598,16 @@ pub fn pdf(p: &Picture) -> Vec<u8> {
 
 /// Write the diagram in `o.format` to `path`. Returns a line saying what was written.
 pub fn write(doc: &Document, title: &str, o: &Options, path: &Path) -> Result<String, String> {
-    let build = |o: &Options| if o.style == Style::Clean { crate::clean::picture(doc, o) } else { picture(doc, o) };
+    // The picture, on its sheet when there is one to set it on: every format that is a
+    // picture comes through here, so they are framed alike.
+    let build = |o: &Options| {
+        let p = if o.style == Style::Clean { crate::clean::picture(doc, o) } else { picture(doc, o) };
+        let p = match &o.block {
+            Some(stamp) => crate::blueprint::sheet(p, stamp, o.scale(), o.appearance != Appearance::Light),
+            None => p,
+        };
+        if o.appearance == Appearance::Blue { crate::blueprint::cyanotype(p) } else { p }
+    };
     match o.format {
         Format::Png if o.style == Style::Clean => {
             let p = build(o);
