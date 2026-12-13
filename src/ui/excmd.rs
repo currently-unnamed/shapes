@@ -211,7 +211,7 @@ pub static COMMANDS: &[ExCmd] = &[
     ExCmd { name: "new", aliases: &["n"], op: Op::New, arg: Arg::None, what: "start an empty diagram" },
     ExCmd { name: "recover", aliases: &[], op: Op::Recover, arg: Arg::None, what: "restore a draft — the unsaved work of a session that ended without a quit: r restores it as unsaved work, d deletes it; asked at startup when there is one" },
     ExCmd { name: "newdiagram", aliases: &["nd"], op: Op::NewDiagram, arg: Arg::Text, what: "a new diagram file, named, opened as a tab beside what is open — in the workbench's folder, or with no workbench the folder the app was started in (the + after the tabs)" },
-    ExCmd { name: "quit", aliases: &["q"], op: Op::Quit, arg: Arg::None, what: "quit — asks if there is unsaved work; :q! does not" },
+    ExCmd { name: "quit", aliases: &["q"], op: Op::Quit, arg: Arg::None, what: "quit — with unsaved work a dialog asks: save all and quit, quit without saving, or keep working; :q! does not ask" },
     ExCmd { name: "add", aliases: &["a"], op: Op::Add, arg: Arg::Kind, what: "add an element — bare opens the palette, :add <kind> skips it" },
     ExCmd { name: "idiom", aliases: &["i"], op: Op::Idiom, arg: Arg::Idiom, what: "stamp a worked shape into the diagram — bare lists them" },
     ExCmd { name: "layout", aliases: &["l"], op: Op::Layout, arg: Arg::Verb(&["flow", "kinds"]), what: "arrange everything: by flow (default) — what leads to what — or in rows by kind" },

@@ -71,8 +71,9 @@ impl Section {
                 "all. :tabnew, :tabrename <name>, :tabclose, :tab N, :tabs.",
             ],
             Section::File => &[
-                ":w [path] saves, :o <path> opens, :n starts fresh, :q quits (asks if",
-                "there is unsaved work; :q! does not), :export <path.drawio> writes a",
+                ":w [path] saves, :o <path> opens, :n starts fresh, :q quits (with",
+                "unsaved work a dialog asks: save all and quit, quit without saving, or",
+                "keep working; :q! does not ask), :export <path.drawio> writes a",
                 "draw.io file. ZZ and ZQ are the vim chords for :wq and :q!.",
                 ":workbench <dir> docks a folder of diagram files down the left, to",
                 "open, make, rename and move them; W shows and hides it. :import reads",
@@ -774,8 +775,8 @@ pub static COMMANDS: &[Cmd] = &[
         keys: "d",
         short: "",
         what: |w| match w.mode {
-            Mode::Visual => "delete the picked elements, and their relations — dd, or d then y (delete and backspace are d)",
-            _ => "delete this element, and every relation on it (asks first)",
+            Mode::Visual => "delete the picked elements, and their relations — a dialog asks first: d again, y or enter deletes (delete and backspace are d)",
+            _ => "delete this element, and every relation on it — a dialog asks first: y or enter deletes, n or esc keeps it",
         },
         section: Section::Edit,
         on: &[Stroke::k('d'), Stroke::code(KeyCode::Delete), Stroke::code(KeyCode::Backspace)],

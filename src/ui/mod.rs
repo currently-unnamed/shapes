@@ -9,7 +9,7 @@
 pub mod browse;
 pub mod canvas;
 pub mod chrome;
-pub mod closedlg;
+pub mod ask;
 pub mod cmdline;
 pub mod colour;
 pub mod conflictpick;
@@ -112,24 +112,25 @@ const DRAFT_LONGEST: Duration = Duration::from_secs(30);
 /// How many undo steps are kept.
 const UNDO_DEPTH: usize = 200;
 
-/// What a footer question is asking, and what happens on `y`.
+/// What is being asked before something is done that carrying on would not put back. Every
+/// one is asked by the question dialog (`ask`, its state in `App::asking`), never on the
+/// footer: `App::question` is what each says and `App::answered` what each answer does.
 #[derive(Clone, Debug, PartialEq)]
 enum Confirm {
     DeleteElement(ElementId),
     DeletePicked,
-    /// Close a tab whose diagram is not on disk. Asked by a dialog of its own
-    /// (`closedlg`, its state in `App::closing`) and not on the footer.
+    /// Close a tab whose diagram is not on disk.
     CloseTab,
     /// Throw away unsaved work, and then…
     Discard(Pending),
     /// `d` in the workbench panel — a real `rm`, of a file or of a folder and all in it.
     DeleteWorkbenchEntry(crate::workbench::Entry),
     /// A draft no running session is writing: restore it, delete it, or leave it. `said`
-    /// is the question, made once when it is asked — how old the draft is and what has
-    /// changed on disk since are read off the disk, and the footer is drawn every frame.
+    /// is the question's title, made once when it is asked — how old the draft is and what
+    /// has changed on disk since are read off the disk, and the dialog is drawn every frame.
     Recover { file: PathBuf, said: String },
     /// `d` on that question. A draft is the only copy of the work in it, so it does not
-    /// go on the one key.
+    /// go on the one answer.
     DeleteDraft(PathBuf),
 }
 
@@ -544,9 +545,9 @@ pub struct App {
     /// Where the dialog on top was put, written by the draw each frame: the ones that keep
     /// no area of their own (`App::plain_dialog`) are backed out of by a click off this.
     dialog_area: Option<Rect>,
-    /// The close dialog's own state — which answer is picked, where it was drawn — while
-    /// `Confirm::CloseTab` is the question. Made afresh each time it is asked.
-    closing: closedlg::State,
+    /// The question dialog's own state: which answer it stands on and where it was drawn.
+    /// Made afresh each time a question is asked (`App::ask`).
+    asking: ask::State,
     /// The architecture workbench — a live folder of diagrams, docked on the left — while
     /// its panel is up.
     workbench: Option<workbench::State>,
@@ -736,7 +737,7 @@ impl App {
             ctx: None,
             sheet_area: None,
             dialog_area: None,
-            closing: Default::default(),
+            asking: Default::default(),
             workbench: None,
             workbench_root: None,
             user_home: crate::workbench::home(),
@@ -2280,7 +2281,7 @@ impl App {
             importdlg::Outcome::Import(path) => {
                 self.importdlg = None;
                 if self.dirty() && !is_ontology_export(&path) {
-                    self.confirm = Some(Confirm::Discard(Pending::Import(path)));
+                    self.ask(Confirm::Discard(Pending::Import(path)));
                 } else if let Err(e) = self.import_path(path) {
                     self.say(e, Tone::Bad);
                 }
@@ -4822,7 +4823,7 @@ impl App {
                 self.say(if pinned { "workbench pinned — it stays up when the diagram is clicked; P or the pin lets it go" } else { "workbench not pinned — a click on the diagram hides it" }, Tone::Note);
             }
             KeyCode::Char('d') => match on_disk {
-                Some(entry) => self.confirm = Some(Confirm::DeleteWorkbenchEntry(entry)),
+                Some(entry) => self.ask(Confirm::DeleteWorkbenchEntry(entry)),
                 None => self.say("nothing here to delete", Tone::Bad),
             },
             _ => {}
@@ -4861,8 +4862,8 @@ impl App {
 
     /// The workbench's mouse: the wheel moves through the rows, and a click on one is
     /// `enter` on it, by `enter`'s own path. Nothing while a name or a search is being typed
-    /// — those are the keyboard's — or while the footer is asking whether to delete: a click
-    /// that opened a diagram then would leave the question standing over something else.
+    /// — those are the keyboard's — or while a question is asked: a click that opened a
+    /// diagram then would leave the question standing over something else.
     fn workbench_mouse(&mut self, m: &MouseEvent, double: bool) {
         let Some(st) = &mut self.workbench else { return };
         // A search being typed does not hold the mouse off: the rows it has narrowed to are
@@ -5313,8 +5314,8 @@ impl App {
         if self.loading {
             return None;
         }
-        if self.confirm == Some(Confirm::CloseTab) {
-            return self.closing.hovered(col, row).map(|(r, _)| r);
+        if self.confirm.is_some() {
+            return self.asking.hovered(col, row).map(|(r, _)| r);
         }
         if let Some(st) = &self.start {
             return st.hovered(col, row).map(|(r, _)| r);
@@ -6195,12 +6196,12 @@ impl App {
             }
             return;
         }
-        // The close dialog is over everything and has the mouse to itself: a click on an
-        // answer is that answer, a click off it keeps the tab, and nothing under it is
-        // reached.
-        if self.confirm == Some(Confirm::CloseTab) {
-            if left && let Some(answer) = self.closing.click(m.column, m.row) {
-                self.close_answered(answer);
+        // A question is over everything and has the mouse to itself: a click on an answer
+        // is that answer, a click off it is no, and nothing under it is reached.
+        if let Some(c) = self.confirm.clone() {
+            if left && let Some(key) = self.asking.click(&self.question(&c), m.column, m.row) {
+                self.confirm = None;
+                self.answered(c, key);
             }
             return;
         }
@@ -6394,7 +6395,7 @@ impl App {
                 return;
             }
             // A press on the edge takes it in hand — not while a name or a search is being
-            // typed, or a question is on the footer, which are not walked away from.
+            // typed, or a question is being asked, which are not walked away from.
             if left && !typing && self.confirm.is_none() && self.bench_grip().is_some_and(|g| g.contains((m.column, m.row).into())) {
                 self.bench_sizing = true;
                 self.hover = None;
@@ -6447,7 +6448,7 @@ impl App {
                 self.workbench_mouse(&m, double);
                 return;
             }
-            // A name half typed or a question on the footer is not walked away from.
+            // A name half typed or a question being asked is not walked away from.
             if !blurred && (naming || self.confirm.is_some()) {
                 return;
             }
@@ -7003,7 +7004,7 @@ impl App {
             return;
         }
         if self.bench_focused() {
-            // `d` on a row raises the footer's question while the panel stays up: answer it
+            // `d` on a row raises its question while the panel stays up: answer it
             // here, since this branch is reached before the one that would.
             if self.confirm.is_some() {
                 self.confirm_key(k);
@@ -7340,12 +7341,12 @@ impl App {
             },
             (_, KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace) => {
                 if self.visual {
-                    self.confirm = Some(Confirm::DeletePicked);
+                    self.ask(Confirm::DeletePicked);
                 } else if let Some(id) = self.cursor {
                     if self.doc.element_locked(id) {
                         self.say(form::LOCKED, Tone::Bad);
                     } else {
-                        self.confirm = Some(Confirm::DeleteElement(id));
+                        self.ask(Confirm::DeleteElement(id));
                     }
                 }
             }
@@ -7918,63 +7919,96 @@ impl App {
         }
     }
 
+    /// Ask: raise the question dialog, standing on the answer the question opens on.
+    fn ask(&mut self, c: Confirm) {
+        self.asking = ask::State::open(&self.question(&c));
+        self.confirm = Some(c);
+    }
+
+    /// What a question says: its title, its answers and their letters, and the one the
+    /// dialog opens on. The one place it is said — the draw, a key and a click all read it.
+    ///
+    /// The dialog opens on the answer that loses nothing wherever there is one: saving,
+    /// over unsaved work, and keeping, for what is deleted from disk. A delete on the
+    /// diagram opens on deleting — `u` puts it back, and `d` then enter is two keys.
+    fn question(&self, c: &Confirm) -> ask::Question {
+        let rows = |rows: &[(char, &str)]| rows.iter().map(|(key, what)| (*key, what.to_string())).collect::<Vec<_>>();
+        let (title, detail, rows, open) = match c {
+            Confirm::DeleteElement(id) => {
+                let name = self.doc.element(*id).map(|e| e.display()).unwrap_or_default();
+                let n = self.doc.incident(*id).len();
+                (format!("delete {name:?} and {n} relation{}", if n == 1 { "" } else { "s" }), None, rows(&[('y', "delete"), (ask::NO, "keep it")]), 0)
+            }
+            Confirm::DeletePicked => (format!("delete {} picked elements and their relations", self.selection.len()), None, rows(&[('y', "delete"), (ask::NO, "keep them")]), 0),
+            Confirm::CloseTab => (format!("close {:?} — unsaved changes", self.tab_name()), None, rows(&[('s', "save and close"), ('y', "close without saving"), (ask::NO, "keep it open")]), 0),
+            Confirm::Discard(p) => {
+                let verb = p.verb();
+                (format!("{verb} — unsaved changes"), None, vec![('s', format!("save all, then {verb}")), ('y', format!("{verb} without saving")), (ask::NO, "keep working".to_string())], 0)
+            }
+            Confirm::DeleteWorkbenchEntry(entry) => {
+                let title = match entry.kind {
+                    crate::workbench::NodeKind::Folder => format!("delete the folder {:?} and everything in it, from disk", entry.name),
+                    crate::workbench::NodeKind::Diagram => format!("delete {:?} from disk", entry.name),
+                };
+                (title, None, rows(&[('y', "delete from disk"), (ask::NO, "keep it")]), 1)
+            }
+            Confirm::DeleteDraft(_) => ("delete the draft".to_string(), Some("It is the only copy of that work.".to_string()), rows(&[('y', "delete"), (ask::NO, "keep it")]), 1),
+            Confirm::Recover { said, .. } => (said.clone(), None, rows(&[('r', "restore it"), ('d', "delete it"), (ask::NO, "keep it for later")]), 0),
+        };
+        ask::Question { title, detail, rows, open }
+    }
+
     fn confirm_key(&mut self, k: KeyEvent) {
         let Some(c) = self.confirm.take() else { return };
-        if let Confirm::Recover { file, .. } = &c {
-            match k.code {
-                KeyCode::Char('r') | KeyCode::Char('R') if self.dirty() => self.confirm = Some(Confirm::Discard(Pending::Restore(file.clone()))),
-                KeyCode::Char('r') | KeyCode::Char('R') => self.restore_draft(file),
-                KeyCode::Char('d') | KeyCode::Char('D') => self.confirm = Some(Confirm::DeleteDraft(file.clone())),
-                _ => self.say("draft kept — :recover", Tone::Note),
-            }
-            return;
-        }
-        // Closing a tab over unsaved work is asked by a dialog, and the dialog reads the key:
-        // one that is no answer leaves the question standing.
-        if c == Confirm::CloseTab {
-            match self.closing.key(k) {
-                Some(answer) => self.close_answered(answer),
-                None => self.confirm = Some(c),
-            }
-            return;
-        }
         // `dd` deletes the picked set: the second d is the yes.
         let again = c == Confirm::DeletePicked && matches!(k.code, KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace);
-        if !again && !matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
-            self.say("cancelled", Tone::Note);
+        let key = if again { Some('y') } else { self.asking.key(&self.question(&c), k) };
+        match key {
+            Some(key) => self.answered(c, key),
+            // A key that is no answer leaves the question standing.
+            None => self.confirm = Some(c),
+        }
+    }
+
+    /// What a question was answered, carried out — whether a key answered it or a click.
+    /// Where saving is the answer it comes first, and what was asked about happens only if
+    /// the save went through, so nothing is closed or quit on a write that failed.
+    fn answered(&mut self, c: Confirm, key: char) {
+        if key == ask::NO {
+            let kept = match c {
+                Confirm::CloseTab => "kept open",
+                Confirm::Recover { .. } => "draft kept — :recover",
+                _ => "cancelled",
+            };
+            self.say(kept, Tone::Note);
             return;
         }
-        match c {
-            Confirm::DeleteElement(id) => self.delete_element(id),
-            Confirm::DeletePicked => self.delete_picked(),
-            // Answered above, by its dialog.
-            Confirm::CloseTab => {}
-            Confirm::Discard(p) => self.discard_then(p),
-            Confirm::DeleteWorkbenchEntry(entry) => self.workbench_delete(entry),
-            Confirm::DeleteDraft(file) => {
+        match (c, key) {
+            (Confirm::DeleteElement(id), 'y') => self.delete_element(id),
+            (Confirm::DeletePicked, 'y') => self.delete_picked(),
+            (Confirm::CloseTab, 's') => {
+                if self.write("") {
+                    self.close_tab();
+                }
+            }
+            (Confirm::CloseTab, 'y') => self.close_tab(),
+            (Confirm::Discard(p), 's') => {
+                if self.write_all() {
+                    self.discard_then(p);
+                }
+            }
+            (Confirm::Discard(p), 'y') => self.discard_then(p),
+            (Confirm::DeleteWorkbenchEntry(entry), 'y') => self.workbench_delete(entry),
+            (Confirm::DeleteDraft(file), 'y') => {
                 crate::draft::delete(&file);
                 // The next one, if there is one; the status line is this one's either way.
                 self.offer_drafts();
                 self.say("draft deleted", Tone::Note);
             }
-            // Answered above, by its own keys.
-            Confirm::Recover { .. } => {}
-        }
-    }
-
-    /// What the close dialog was answered, carried out — whether a key answered it or a
-    /// click. Saving comes first and the tab closes only if the save went through, so
-    /// nothing is closed on a write that failed.
-    fn close_answered(&mut self, answer: closedlg::Answer) {
-        self.confirm = None;
-        match answer {
-            closedlg::Answer::Save => {
-                if self.write("") {
-                    self.close_tab();
-                }
-            }
-            closedlg::Answer::Close => self.close_tab(),
-            closedlg::Answer::Keep => self.say("kept open", Tone::Note),
+            (Confirm::Recover { file, .. }, 'r') if self.dirty() => self.ask(Confirm::Discard(Pending::Restore(file))),
+            (Confirm::Recover { file, .. }, 'r') => self.restore_draft(&file),
+            (Confirm::Recover { file, .. }, 'd') => self.ask(Confirm::DeleteDraft(file)),
+            _ => {}
         }
     }
 
@@ -8542,8 +8576,8 @@ impl App {
         let tabs = draft.tabs();
         let stale = draft.stale();
         let changed = if stale.is_empty() { String::new() } else { format!(", {} changed on disk since", stale.join(", ")) };
-        let said = format!(" draft from {}: {tabs} tab{}{changed} — r restore   d delete   esc keep for later ", draft.age(), if tabs == 1 { "" } else { "s" });
-        self.confirm = Some(Confirm::Recover { file, said });
+        let said = format!("draft from {}: {tabs} tab{}{changed}", draft.age(), if tabs == 1 { "" } else { "s" });
+        self.ask(Confirm::Recover { file, said });
         true
     }
 
@@ -8613,7 +8647,7 @@ impl App {
             }
             excmd::Op::Quit => {
                 if self.dirty() && !bang {
-                    self.confirm = Some(Confirm::Discard(Pending::Quit));
+                    self.ask(Confirm::Discard(Pending::Quit));
                 } else {
                     self.should_quit = true;
                 }
@@ -8625,7 +8659,7 @@ impl App {
             }
             excmd::Op::New => {
                 if self.dirty() && !bang {
-                    self.confirm = Some(Confirm::Discard(Pending::New));
+                    self.ask(Confirm::Discard(Pending::New));
                 } else {
                     self.new_document();
                 }
@@ -8642,7 +8676,7 @@ impl App {
                 }
                 let path = PathBuf::from(arg);
                 if self.dirty() && !bang {
-                    self.confirm = Some(Confirm::Discard(Pending::Open(path)));
+                    self.ask(Confirm::Discard(Pending::Open(path)));
                 } else if let Err(e) = self.open_path(path) {
                     self.say(e, Tone::Bad);
                 }
@@ -8657,7 +8691,7 @@ impl App {
                 // An ontology export replaces nothing that is open, so there is nothing
                 // unsaved for it to ask about.
                 if self.dirty() && !bang && !is_ontology_export(&path) {
-                    self.confirm = Some(Confirm::Discard(Pending::Import(path)));
+                    self.ask(Confirm::Discard(Pending::Import(path)));
                 } else if let Err(e) = self.import_path(path) {
                     self.say(e, Tone::Bad);
                 }
@@ -8842,8 +8876,7 @@ impl App {
                 // architecture tab turned to an empty layer used to close without a word.
                 let drawn = self.layer_docs().iter().any(|d| !d.elements.is_empty());
                 if self.tabs.len() > 1 && drawn && self.dirty() && !bang {
-                    self.closing = Default::default();
-                    self.confirm = Some(Confirm::CloseTab);
+                    self.ask(Confirm::CloseTab);
                 } else {
                     self.close_tab();
                 }
@@ -9522,9 +9555,11 @@ impl App {
             let area = chrome::centered(whole, prefs::WIDTH, prefs::height(p, whole.height));
             f.render_widget(prefs::Dialog { state: p }, area);
         }
-        if self.confirm == Some(Confirm::CloseTab) {
-            let area = chrome::centered(whole, closedlg::WIDTH, closedlg::HEIGHT);
-            f.render_widget(closedlg::Dialog { state: &self.closing, name: self.tab_name() }, area);
+        if let Some(c) = &self.confirm {
+            let question = self.question(c);
+            let width = question.width(whole.width);
+            let area = chrome::centered(whole, width, question.height(width));
+            f.render_widget(ask::Dialog { state: &self.asking, question: &question }, area);
         }
         // A menu is over everything: drawn after every panel and dialog, whichever is up,
         // and placed on the whole screen above the footer, not on the diagram's part of it.
@@ -9814,26 +9849,8 @@ impl App {
 
     fn draw_footer(&self, f: &mut Frame, foot: Rect) {
         let strip = |text: String, bg: Color| Line::styled(text, Style::new().fg(theme::t().inverse).bg(bg).bold());
-        // The close dialog asks its own question, over the diagram: the footer is left as it is.
-        let line = if let Some(c) = self.confirm.as_ref().filter(|c| **c != Confirm::CloseTab) {
-            let q = match c {
-                Confirm::DeleteElement(id) => {
-                    let name = self.doc.element(*id).map(|e| e.display()).unwrap_or_default();
-                    let n = self.doc.incident(*id).len();
-                    format!(" delete {name:?} and {n} relation{}? y/n ", if n == 1 { "" } else { "s" })
-                }
-                Confirm::DeletePicked => format!(" delete {} picked elements and their relations? d again, or y/n ", self.selection.len()),
-                Confirm::CloseTab => String::new(),
-                Confirm::Discard(p) => format!(" unsaved changes — {} anyway? y/n ", p.verb()),
-                Confirm::Recover { said, .. } => said.clone(),
-                Confirm::DeleteDraft(_) => " delete the draft? it is the only copy of that work — y/n ".to_string(),
-                Confirm::DeleteWorkbenchEntry(entry) => match entry.kind {
-                    crate::workbench::NodeKind::Folder => format!(" delete the folder {:?} and everything in it, from disk? y/n ", entry.name),
-                    crate::workbench::NodeKind::Diagram => format!(" delete {:?} from disk? y/n ", entry.name),
-                },
-            };
-            strip(q, theme::t().yellow)
-        } else if let Some(cl) = &self.cmdline {
+        // A question is asked by its dialog, over the diagram: the footer is left as it is.
+        let line = if let Some(cl) = &self.cmdline {
             Line::from(vec![
                 Span::styled(format!("{}{}", cl.prompt, cl.buf), Style::new().fg(theme::t().ink)),
                 Span::styled("█", Style::new().fg(theme::t().aqua)),
@@ -9947,6 +9964,81 @@ mod tests {
         let y = a.doc.add(Api, "Contacts API", 30.0, 2.0);
         a.set_cursor(x);
         (x, y)
+    }
+
+    /// Every question is the dialog's: the footer is where a hand that knows vim looks, and
+    /// the mouse cannot answer a line of it.
+    #[test]
+    fn quitting_over_unsaved_work_raises_a_dialog_to_save_and_quit_quit_without_saving_or_keep_working() {
+        let mut a = app();
+        two(&mut a);
+        a.run_excmd("quit".into());
+        assert_eq!(a.confirm, Some(Confirm::Discard(Pending::Quit)));
+        let out = drawn(&mut a);
+        for said in ["quit — unsaved changes", "▸s  save all, then quit", "y  quit without saving", "n  keep working"] {
+            assert!(out.contains(said), "{said}");
+        }
+        assert!(!out.contains("y/n"), "and nothing of it on the footer");
+        // A key that is no answer leaves it standing; esc keeps working.
+        press(&mut a, "x");
+        assert!(a.confirm.is_some() && !a.should_quit);
+        key(&mut a, KeyCode::Esc);
+        assert!(a.confirm.is_none() && !a.should_quit && a.dirty());
+        // A click on the second answer quits without saving; one off the dialog does not.
+        a.run_excmd("quit".into());
+        drawn(&mut a);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 0, 0);
+        assert!(a.confirm.is_none() && !a.should_quit, "off it, as esc");
+        a.run_excmd("quit".into());
+        drawn(&mut a);
+        let (row, _) = a.asking.drawn.borrow()[1];
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), row.x + 2, row.y);
+        assert!(a.should_quit && a.dirty(), "quit, and nothing written");
+
+        // Saving first: with no file to save to it says so and does not quit…
+        let mut a = app();
+        two(&mut a);
+        a.run_excmd("quit".into());
+        key(&mut a, KeyCode::Enter);
+        assert!(!a.should_quit && matches!(&a.status, Some((_, Tone::Bad))), "{:?}", a.status);
+        // …and with one, enter — the answer it opens on — writes the file and quits.
+        let file = std::env::temp_dir().join(format!("shapes-quit-save-{}.json", std::process::id()));
+        a.path = Some(file.clone());
+        a.run_excmd("quit".into());
+        key(&mut a, KeyCode::Enter);
+        assert!(a.should_quit && !a.dirty() && file.is_file());
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn a_delete_is_asked_by_a_dialog_that_a_key_or_a_click_answers() {
+        let mut a = app();
+        let (crm, api) = two(&mut a);
+        press(&mut a, "d");
+        let out = drawn(&mut a);
+        for said in ["delete \"CRM\" and 0 relations", "▸y  delete", "n  keep it"] {
+            assert!(out.contains(said), "{said}");
+        }
+        // A click on keeping it keeps it; a click on deleting deletes, as one undo step.
+        let (keep, _) = a.asking.drawn.borrow()[1];
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), keep.x + 2, keep.y);
+        assert!(a.confirm.is_none() && a.doc.element(crm).is_some());
+        press(&mut a, "d");
+        drawn(&mut a);
+        let (delete, _) = a.asking.drawn.borrow()[0];
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), delete.x + 2, delete.y);
+        assert!(a.confirm.is_none() && a.doc.element(crm).is_none());
+        press(&mut a, "u");
+        assert!(a.doc.element(crm).is_some());
+        // The picked set the same, and the second d is still its yes.
+        a.set_cursor(crm);
+        press(&mut a, "vl ");
+        assert_eq!(a.selection.len(), 2);
+        press(&mut a, "d");
+        assert_eq!(a.confirm, Some(Confirm::DeletePicked));
+        assert!(drawn(&mut a).contains("picked elements and their relations"));
+        press(&mut a, "d");
+        assert!(a.confirm.is_none() && a.doc.element(api).is_none());
     }
 
     /// The screen lays the fills — `canvas::Scene.fills` is the app's to say, and a scene
@@ -10345,7 +10437,7 @@ mod tests {
         drop(a);
         assert!(b.offer_drafts());
         let Some(Confirm::Recover { said, .. }) = &b.confirm else { panic!("{:?}", b.confirm) };
-        assert_eq!(said, " draft from less than a minute ago: 2 tabs — r restore   d delete   esc keep for later ");
+        assert_eq!(said, "draft from less than a minute ago: 2 tabs");
         press(&mut b, "r");
         assert_eq!(serde_json::to_value(b.workspace()).unwrap(), serde_json::to_value(&held).unwrap(), "every tab, as it was");
         assert_eq!(b.path.as_deref(), Some(file.as_path()), "and the file it belongs to");
@@ -10389,7 +10481,7 @@ mod tests {
         key(&mut b, KeyCode::Esc);
         assert!(b.confirm.is_none() && matches!(&b.status, Some((m, _)) if m == "draft kept — :recover"), "{:?}", b.status);
         b.run_excmd("recover".into());
-        assert!(matches!(&b.confirm, Some(Confirm::Recover { said, .. }) if said.contains("1 tab, orders.json changed on disk since — r restore")), "{:?}", b.confirm);
+        assert!(matches!(&b.confirm, Some(Confirm::Recover { said, .. }) if said.ends_with("1 tab, orders.json changed on disk since")), "{:?}", b.confirm);
         // d asks again; anything but y keeps it.
         press(&mut b, "d");
         assert!(matches!(b.confirm, Some(Confirm::DeleteDraft(_))));
@@ -10440,7 +10532,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_asks_on_the_footer_and_y_answers() {
+    fn delete_asks_in_a_dialog_and_y_answers() {
         let mut a = app();
         let (x, y) = two(&mut a);
         a.doc.connect(RelationKind::Request, x, y).unwrap();
@@ -16615,11 +16707,17 @@ mod tests {
         key(&mut a, KeyCode::Esc);
         assert!(a.workbench.as_ref().is_some_and(|st| st.grabbed.is_none()), "esc lets go of it, and the panel stays");
 
-        // d: asked first, on the footer, saying it is the disk's — and n leaves it be.
+        // d: asked first, by a dialog saying it is the disk's and standing on keeping it —
+        // and n leaves it be.
         walk_to(&mut a, "Billing");
         press(&mut a, "d");
         let rows = rows_on_screen(&mut a, 120, 30);
-        assert!(rows[29].contains("delete the folder \"Billing\" and everything in it, from disk? y/n"), "{}", rows[29]);
+        for said in ["delete the folder \"Billing\" and everything in it, from disk", "y  delete from disk", "▸n  keep it"] {
+            assert!(rows.iter().any(|r| r.contains(said)), "{said}: {rows:#?}");
+        }
+        key(&mut a, KeyCode::Enter);
+        assert!(wb.root.join("Billing").is_dir() && a.confirm.is_none(), "enter, unread, deletes nothing");
+        press(&mut a, "d");
         press(&mut a, "n");
         assert!(wb.root.join("Billing").is_dir() && a.workbench.as_ref().unwrap().editing.is_none(), "n answered the question; it did not start a new diagram");
         press(&mut a, "dy");
@@ -16668,11 +16766,13 @@ mod tests {
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 5, invoice);
         assert!(a.workbench.as_ref().is_some_and(|st| st.editing.is_some()) && a.pointed().is_none());
         key(&mut a, KeyCode::Esc);
-        // Nor while the footer asks whether to delete: the question would be left standing.
+        // While a delete is asked about, the mouse is the question's: a click off the
+        // dialog answers no, and the row under it is neither deleted nor opened.
         press(&mut a, "d");
+        assert!(a.confirm.is_some());
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 5, invoice);
-        assert!(a.confirm.is_some() && a.workbench.is_some() && a.tabs.len() == 1);
-        press(&mut a, "n");
+        assert!(a.confirm.is_none() && a.workbench.is_some() && a.tabs.len() == 1);
+        assert!(matches!(&a.status, Some((m, _)) if m == "cancelled") && wb.root.join("Billing").join("invoice.json").is_file(), "{:?}", a.status);
 
         // A click on a diagram stands on it, and nothing more; the second of a double
         // opens it and closes the panel — when the button comes up where it went down:
@@ -17903,7 +18003,7 @@ mod tests {
         two(&mut a);
         press(&mut a, "gc");
         drawn(&mut a);
-        let (row, _) = a.closing.drawn.borrow()[1];
+        let (row, _) = a.asking.drawn.borrow()[1];
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), row.x + 2, row.y);
         assert!(a.confirm.is_none());
         assert_eq!(a.tabs.len(), 1, "closed by the click");

@@ -847,8 +847,9 @@ fn build_pages() -> Vec<Page> {
              >  - = _ +      narrower / wider / shorter / taller\n\
              >  < > { }      lean the shape a cell left / right, up / down — inside it too\n\
              >  i            step into the shape: drag the sides and corners of its box\n\
-             >  d            delete the element and its relations (asks first) —\n\
-             >               delete and backspace are d, on a shape or a picked set\n\
+             >  d            delete the element and its relations. A dialog asks\n\
+             >               first — |questions|. delete and backspace are d, on a\n\
+             >               shape or a picked set; on a picked set d again is yes\n\
              >  y  p         copy the element; paste it beside the cursor\n\
              >  u  ^r        undo, redo — every edit is one step\n\
              \n\
@@ -1302,7 +1303,9 @@ fn build_pages() -> Vec<Page> {
              >                    tab the |workbench| opened, straight back to its file)\n\
              >  :o <path>         open\n\
              >  :n                start an empty diagram\n\
-             >  :q                quit; asks if there is unsaved work. :q! does not\n\
+             >  :q                quit. With unsaved work a dialog asks — |questions|:\n\
+             >                    s saves every open diagram and quits, y quits\n\
+             >                    without saving, n keeps working. :q! does not ask\n\
              >  :recover          restore a draft of unsaved work — |drafts|\n\
              >  :wa               save every open diagram, each to its own file\n\
              >  :wqa              the same, and then quit (:qwa and :xa too)\n\
@@ -1323,6 +1326,36 @@ fn build_pages() -> Vec<Page> {
              Unsaved work is a COMPARISON against what was last saved: undo\n\
              back to the saved state and the diagram is clean again.\n\
              \n\
+             # questions\n\
+             \n\
+             *questions*  the dialog before a quit, a close or a delete\n\
+             \n\
+             Before a quit, a close or a delete, a dialog asks. Each answer is a row\n\
+             with its letter in front.\n\
+             \n\
+             >  the letter        that answer\n\
+             >  j k  tab          walk the answers; the arrows too\n\
+             >  enter             the answer the marker is on\n\
+             >  click             on an answer: that answer\n\
+             >  n  esc  q         do nothing — a click off the dialog too\n\
+             \n\
+             Any other key leaves the question up. The answers:\n\
+             \n\
+             >  :q :n :o :import, restoring a draft, over unsaved work\n\
+             >                    s  save every open diagram, then go on\n\
+             >                    y  go on without saving\n\
+             >  closing a tab over unsaved work\n\
+             >                    s  save and close     y  close without saving\n\
+             >  d on a shape or a picked set\n\
+             >                    y  delete — u puts it back\n\
+             >  d on a |workbench| row\n\
+             >                    y  delete from disk\n\
+             >  a draft found at the start\n\
+             >                    r  restore     d  delete, asked once more\n\
+             \n\
+             The dialog opens on s where saving is an answer, on n where the delete is\n\
+             from disk, and on y for a shape.\n\
+             \n\
              # drafts *drafts*\n\
              \n\
              A draft is a copy of everything open — every tab, saved or not — written\n\
@@ -1334,12 +1367,13 @@ fn build_pages() -> Vec<Page> {
              >  :w                keeps it until every open diagram is saved\n\
              \n\
              When shapes ends without a quit — a crash, a closed terminal, a lost\n\
-             connection — the draft stays. The next start asks about it on the footer:\n\
+             connection — the draft stays. The next start asks about it in a dialog\n\
+             (|questions|):\n\
              \n\
              >  r                 restore: the tabs come back as unsaved work, each\n\
              >                    belonging to the file it was opened from. :w saves\n\
              >  d                 delete the draft; asks once more, y deletes\n\
-             >  esc               keep it for later — :recover asks again\n\
+             >  n  esc            keep it for later — :recover asks again\n\
              \n\
              The question names any file that changed on disk after the draft was\n\
              written. :w on a restored tab replaces what is in that file.\n\
@@ -1504,8 +1538,8 @@ fn build_pages() -> Vec<Page> {
              >  m              take hold of the row under the cursor, to move it\n\
              >  p              put what m took into the folder under the cursor now\n\
              >                 (esc, with something in hand, lets go of it instead)\n\
-             >  d              delete — from disk, a folder with all that is in it, so\n\
-             >                 the footer asks first: y, or anything else to keep it\n\
+             >  d              delete — from disk, a folder with all that is in it. A\n\
+             >                 dialog asks first and opens on keeping it: y deletes\n\
              >  /              search: narrow the tree by name (below)\n\
              >  g/             grep: search what is drawn inside every diagram (below)\n\
              >  :              the command line, the panel hidden\n\
