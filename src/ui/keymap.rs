@@ -659,7 +659,7 @@ pub static COMMANDS: &[Cmd] = &[
         // Not on the footer: it is live only on a shape an import or the workbench put
         // here, and the line that puts one here says "e to expand" itself.
         short: "",
-        what: |_| "expand: list this shape's connections — in the Foundry export it came from, or in the workbench's other diagrams — that are not drawn here yet; add one, or all",
+        what: |_| "expand: list this shape's connections — in the Foundry export it came from, or in the workbench's other diagrams — that are not drawn here yet, and the boxes it is drawn in there; add one, or all",
         section: Section::Relate,
         on: &[Stroke::k('e')],
         prefix: None,
@@ -1139,7 +1139,7 @@ pub static COMMANDS: &[Cmd] = &[
     Cmd {
         keys: "gc",
         short: "",
-        what: |_| "close this tab, as :tabclose — with unsaved work it asks first: save and close, close, or keep it",
+        what: |_| "close this tab, as :tabclose — with unsaved work a dialog asks first: save and close, close without saving, or keep it open",
         section: Section::Tab,
         on: &[Stroke::k('c')],
         prefix: Some(Prefix::G),

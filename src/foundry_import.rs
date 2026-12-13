@@ -508,6 +508,12 @@ pub enum Via {
     /// worked out when a frame asks what a shape could be joined to, and is no edge of the
     /// registry's.
     Derived,
+    /// `from` is drawn inside `to`, a box: a network in a datacenter, a datacenter in a
+    /// location. Said by position and by nothing else (`ontology::holds` has the verb), so
+    /// an export never gives one — the registry reads it off where the workbench's diagrams
+    /// draw their shapes (`Document::nested`), and `e` draws it again by putting the one
+    /// inside the other. Never a line.
+    Within,
 }
 
 /// One real connection between two resources in the export — the whole of what `e` (expand)

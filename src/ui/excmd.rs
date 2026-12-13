@@ -229,7 +229,7 @@ pub static COMMANDS: &[ExCmd] = &[
     ExCmd { name: "help", aliases: &["h"], op: Op::Help, arg: Arg::Topic, what: "the manual — :help <topic> jumps to a page" },
     ExCmd { name: "tabnew", aliases: &["tn"], op: Op::TabNew, arg: Arg::Verb(&["architecture", "frame", "freeform"]), what: "a new tab — architecture, frame or freeform, then a name (^t asks)" },
     ExCmd { name: "tabrename", aliases: &["tr"], op: Op::TabRename, arg: Arg::Text, what: "rename this tab" },
-    ExCmd { name: "tabclose", aliases: &["tc"], op: Op::TabClose, arg: Arg::None, what: "close this tab (asks if it is the only copy of work; :tabclose! does not)" },
+    ExCmd { name: "tabclose", aliases: &["tc"], op: Op::TabClose, arg: Arg::None, what: "close this tab (a dialog asks if it is the only copy of work; :tabclose! does not)" },
     ExCmd { name: "tab", aliases: &[], op: Op::Tab, arg: Arg::Text, what: "go to tab N" },
     ExCmd { name: "tabs", aliases: &[], op: Op::Tabs, arg: Arg::None, what: "list the tabs" },
     ExCmd { name: "grid", aliases: &["g"], op: Op::Grid, arg: Arg::Verb(&["on", "off"]), what: "the dots that mark the canvas — toggle, or on / off" },

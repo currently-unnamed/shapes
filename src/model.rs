@@ -1343,6 +1343,14 @@ impl Element {
         px >= self.x && px <= self.right() && py >= self.y && py <= self.bottom()
     }
 
+    /// Whether all of this element is inside `boundary` — and is the smaller of the two, so
+    /// that two boxes drawn one exactly on the other are not each inside the other. What
+    /// "drawn in a box" means, for [`Document::held`] and for whatever asks whether a
+    /// nesting is already drawn.
+    pub fn inside(&self, boundary: &Element) -> bool {
+        self.x >= boundary.x && self.y >= boundary.y && self.right() <= boundary.right() && self.bottom() <= boundary.bottom() && self.w * self.h < boundary.w * boundary.h
+    }
+
     /// The eight handles of the element's box, clockwise from the top-left corner: TL, top,
     /// TR, right, BR, bottom, BL, left. A handle is a PORT: where a relation may attach.
     pub fn handles(&self) -> [(f64, f64); 8] {
@@ -2292,7 +2300,7 @@ impl Document {
     /// and is not said a second time. So of the boxes of one kind that a shape is inside,
     /// only the innermost is reported.
     pub fn held(&self) -> Vec<Held> {
-        let within = |e: &Element, b: &Element| e.x >= b.x && e.y >= b.y && e.right() <= b.right() && e.bottom() <= b.bottom() && e.w * e.h < b.w * b.h;
+        let within = |e: &Element, b: &Element| e.inside(b);
         let overlap = |e: &Element, b: &Element| e.x < b.right() && b.x < e.right() && e.y < b.bottom() && b.y < e.bottom();
         let speaks = |e: &Element| !e.kind.is_sketch();
         let mut boxes: Vec<&Element> = self.elements.iter().filter(|b| b.kind.is_composite() && speaks(b)).collect();
@@ -2316,6 +2324,28 @@ impl Document {
             }
         }
         out
+    }
+
+    /// The box each shape is drawn directly in: of the boxes [`Document::held`] says it is
+    /// in, and may be, the smallest — a network in a datacenter in a location is directly in
+    /// the datacenter. `(thing, box)`, a shape in no box left out.
+    ///
+    /// This is `held` read for another purpose, not a second judgement: the workbench's
+    /// registry keeps a nesting as an edge so that `e` can draw it again somewhere else, and
+    /// one step at a time is what can be drawn again — the datacenter is put around the
+    /// network, and the location around the datacenter when that is asked for in its turn.
+    /// A box lying across another is not here: nothing is inside anything.
+    pub fn nested(&self) -> Vec<(ElementId, ElementId)> {
+        let area = |id: ElementId| self.element(id).map_or(f64::MAX, |e| e.w * e.h);
+        let mut nearest: Vec<(ElementId, ElementId)> = Vec::new();
+        for h in self.held().into_iter().filter(|h| !h.spans && h.says.is_ok()) {
+            match nearest.iter_mut().find(|(thing, _)| *thing == h.thing) {
+                Some((_, boundary)) if area(h.boundary) < area(*boundary) => *boundary = h.boundary,
+                Some(_) => {}
+                None => nearest.push((h.thing, h.boundary)),
+            }
+        }
+        nearest
     }
 
     // ─── layers and drawing order ──────────────────────────────────────────

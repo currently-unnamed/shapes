@@ -8,8 +8,9 @@
 //! itself already says the verb, the cardinality, the labels. One purpose, so its own small
 //! dialog, the same call `importdlg` made over folding a third mode into `start`.
 //!
-//! A connection is a line to something on this layer, or a reference to something on the
-//! layer beneath (`foundry_import::Via`) — and this dialog knows neither from the other. The
+//! A connection is a line to something on this layer, a reference to something on the
+//! layer beneath, or a box the thing is drawn in (`foundry_import::Via`) — and this dialog
+//! knows none of them from the others. The
 //! verb it reads a row aloud with is handed to it (`App::expand_rows` asks the ontology), so
 //! what a line or a reference *says* is not written down a second time here.
 

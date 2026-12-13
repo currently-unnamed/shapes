@@ -705,6 +705,16 @@ fn build_pages() -> Vec<Page> {
              is one undo step however many; what is put on another layer is that\n\
              layer's own to undo.\n\
              \n\
+             A connection said by where a shape is drawn is a NESTING: a network in a\n\
+             datacenter, a datacenter in a location. No line is drawn for it. On the\n\
+             shape inside, e lists the box it is directly in: enter draws that box\n\
+             around the shape. On a box, e lists what is directly in it, each as\n\
+             holds: enter puts that shape inside the box, beside what is there. A\n\
+             shape already on the diagram and not in its box is moved into it. A box\n\
+             with no room is made larger, and so are the boxes around it. Nesting is\n\
+             listed a step at a time: e on the network draws the datacenter, and e on\n\
+             the datacenter draws the location.\n\
+             \n\
              On a shape that came from neither, or with nothing left to add, e says\n\
              so. What a shape came from is remembered for the session, not written\n\
              to the file.\n\
@@ -1099,8 +1109,10 @@ fn build_pages() -> Vec<Page> {
              >  gt  gT                the next / previous tab\n\
              >  :tab N                go to tab N\n\
              >  :tabs                 list them\n\
-             >  :tabclose             close this tab (gc, or ^w). With unsaved changes it asks:\n\
-             >                        s saves and closes, y closes, n keeps it\n\
+             >  :tabclose             close this tab (gc, or ^w). With unsaved changes a dialog\n\
+             >                        asks: s saves and closes, y closes without saving,\n\
+             >                        n or esc keeps it open. j / k and enter, or a click,\n\
+             >                        pick an answer; a click off the dialog keeps the tab\n\
              >  gn                    rename this tab: the line opens on :tabrename\n\
              >  right click           on a tab's name: turn to it, and a menu — rename, close\n\
              \n\

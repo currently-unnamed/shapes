@@ -9,6 +9,7 @@
 pub mod browse;
 pub mod canvas;
 pub mod chrome;
+pub mod closedlg;
 pub mod cmdline;
 pub mod colour;
 pub mod conflictpick;
@@ -116,7 +117,8 @@ const UNDO_DEPTH: usize = 200;
 enum Confirm {
     DeleteElement(ElementId),
     DeletePicked,
-    /// Close a tab whose diagram is not on disk.
+    /// Close a tab whose diagram is not on disk. Asked by a dialog of its own
+    /// (`closedlg`, its state in `App::closing`) and not on the footer.
     CloseTab,
     /// Throw away unsaved work, and then…
     Discard(Pending),
@@ -188,6 +190,14 @@ struct Reshape {
 
 /// Which way each handle faces: `(dx, dy)` in {-1, 0, 1}, clockwise from the top-left.
 const HANDLE_DIR: [(f64, f64); 8] = [(-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (-1.0, 1.0), (-1.0, 0.0)];
+
+/// The room `e` leaves between a box and what it puts in it, across and down: enough that
+/// the two outlines are plainly two.
+const NEST_PAD: (f64, f64) = (3.0, 1.0);
+/// The same at the top, where a box's kind and its name are written on its first two rows.
+const NEST_TOP: f64 = 3.0;
+/// The gutter `e` keeps between two things it puts in one box.
+const NEST_GAP: (f64, f64) = (2.0, 1.0);
 
 /// How far a handle moves per keypress with a modifier held.
 const BIG_STEP: f64 = 4.0;
@@ -534,6 +544,9 @@ pub struct App {
     /// Where the dialog on top was put, written by the draw each frame: the ones that keep
     /// no area of their own (`App::plain_dialog`) are backed out of by a click off this.
     dialog_area: Option<Rect>,
+    /// The close dialog's own state — which answer is picked, where it was drawn — while
+    /// `Confirm::CloseTab` is the question. Made afresh each time it is asked.
+    closing: closedlg::State,
     /// The architecture workbench — a live folder of diagrams, docked on the left — while
     /// its panel is up.
     workbench: Option<workbench::State>,
@@ -723,6 +736,7 @@ impl App {
             ctx: None,
             sheet_area: None,
             dialog_area: None,
+            closing: Default::default(),
             workbench: None,
             workbench_root: None,
             user_home: crate::workbench::home(),
@@ -1883,6 +1897,8 @@ impl App {
                     Via::Line(kind) => kind.verb(),
                     // Worked out below, for a frame, and never among the edges read here.
                     Via::Derived => return None,
+                    // Listed after, by a test of its own for what is here already.
+                    Via::Within => return None,
                     Via::Reference => {
                         // On a layer the far end goes on its own layer of the tab; on a
                         // frame it goes on the frame.
@@ -1897,8 +1913,142 @@ impl App {
                 };
                 Some(expandpick::Row { edge, verb, other_kind, other_label })
             })
+            .chain(self.nesting_rows(source))
             .chain(derived)
             .collect()
+    }
+
+    /// The nestings `source` has in the workbench's diagrams that this one does not draw:
+    /// the box it is directly in there, and what is directly in it — each a row for `e`.
+    ///
+    /// A nesting is "already here" when it is drawn — the one wholly inside the other —
+    /// and not when its far end merely is on the diagram, as a line's is: a network beside
+    /// its datacenter is not in it yet, and the row is how it is put there. Read from the
+    /// thing inside, the verb is the ontology's (`holds`); read from the box, it holds.
+    /// A nesting the rules refuse is no edge of the registry's and is never offered.
+    fn nesting_rows(&self, source: ElementId) -> Vec<expandpick::Row> {
+        let (Some(here), Some(reg)) = (self.doc.element(source), &self.registry) else { return Vec::new() };
+        let raw = known(here);
+        let mut rows: Vec<expandpick::Row> = Vec::new();
+        for edge in reg.edges.iter().filter(|e| e.via == Via::Within && e.from != e.to && (e.from == raw || e.to == raw)) {
+            // Two diagrams that draw one nesting say it once.
+            if rows.iter().any(|r| r.edge.from == edge.from && r.edge.to == edge.to) {
+                continue;
+            }
+            let inward = edge.from == raw;
+            let far = if inward { &edge.to } else { &edge.from };
+            let Some((other_kind, other_label)) = self.known_as(far, Via::Within) else { continue };
+            let drawn = self.placed_as(far).and_then(|id| self.doc.element(id)).is_some_and(|other| if inward { here.inside(other) } else { other.inside(here) });
+            if drawn {
+                continue;
+            }
+            let verb = match inward {
+                true => crate::ontology::holds(other_kind, here.kind),
+                false => crate::ontology::holds(here.kind, other_kind).map(|_| "holds"),
+            };
+            let Ok(verb) = verb else { continue };
+            rows.push(expandpick::Row { edge: edge.clone(), verb, other_kind, other_label });
+        }
+        rows
+    }
+
+    /// The nesting half of `add_ontology_connection`: nothing is drawn between the two —
+    /// the one is put inside the other, which is how a nesting is said. `inward` is whether
+    /// `source` is the thing inside. A box not on the diagram yet is drawn around `source`;
+    /// anything else is put into the box, which is made larger if it has no room. Either
+    /// way every box that held the one that grew is grown to hold it still, so what the
+    /// diagram already said by position it still says.
+    fn add_nesting(&mut self, source: ElementId, other_raw: &str, inward: bool) -> Option<ElementId> {
+        let fresh = self.placed_as(other_raw).is_none();
+        // Asked before the far end is drawn: a shape just placed is wherever it was put
+        // down, and that is no statement about anything.
+        let around_source = self.boxes_around(source);
+        let other = self.place_known(other_raw, Via::Within)?;
+        let (thing, boundary) = if inward { (source, other) } else { (other, source) };
+        if fresh && inward {
+            // The boxes the thing is in now are the ones the new box goes inside.
+            let around = around_source;
+            let t = self.doc.element(thing)?;
+            let (x, y, w, h) = (t.x - NEST_PAD.0, t.y - NEST_TOP, t.w + 2.0 * NEST_PAD.0, t.h + NEST_TOP + NEST_PAD.1);
+            if let Some(b) = self.doc.element_mut(boundary) {
+                (b.x, b.y, b.w, b.h) = (x, y, w, h);
+            }
+            // Under what it was drawn around, not over it.
+            self.doc.raise_element(boundary, crate::model::Raise::Back);
+            self.grow_to_hold(&around, boundary);
+        } else {
+            let around = if inward { self.boxes_around(boundary) } else { around_source };
+            self.put_inside(thing, boundary, fresh);
+            self.grow_to_hold(&around, boundary);
+        }
+        Some(other)
+    }
+
+    /// The boxes `id` is wholly inside on this diagram, smallest first.
+    fn boxes_around(&self, id: ElementId) -> Vec<ElementId> {
+        let Some(e) = self.doc.element(id) else { return Vec::new() };
+        let mut boxes: Vec<&Element> = self.doc.elements.iter().filter(|b| b.id != id && b.kind.is_composite() && e.inside(b)).collect();
+        boxes.sort_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)));
+        boxes.into_iter().map(|b| b.id).collect()
+    }
+
+    /// Make each of `boxes` — smallest first, each around the one before — large enough to
+    /// hold `inner` again, after `inner` grew or was drawn: out to the right and down, and
+    /// up and to the left where the new box reaches past them.
+    fn grow_to_hold(&mut self, boxes: &[ElementId], inner: ElementId) {
+        let mut held = inner;
+        for &outer in boxes {
+            let Some((x, y, r, b)) = self.doc.element(held).map(|e| (e.x - NEST_PAD.0, e.y - NEST_TOP, e.right() + NEST_PAD.0, e.bottom() + NEST_PAD.1)) else { return };
+            if let Some(o) = self.doc.element_mut(outer) {
+                let (left, top) = (o.x.min(x), o.y.min(y));
+                let (right, bottom) = (o.right().max(r), o.bottom().max(b));
+                (o.x, o.y, o.w, o.h) = (left, top, right - left, bottom - top);
+            }
+            held = outer;
+        }
+    }
+
+    /// Move `thing` — and, if it is a box, what is in it — to a place inside `boundary`
+    /// that nothing else in the box is on: the first there is, reading across and down.
+    /// With no room, it goes under what the box holds and the box is made taller, and wider
+    /// if the thing is. A thing just drawn (`fresh`) has nothing in it yet, whatever lies
+    /// where it was put down.
+    fn put_inside(&mut self, thing: ElementId, boundary: ElementId, fresh: bool) {
+        let (Some(t), Some(b)) = (self.doc.element(thing).cloned(), self.doc.element(boundary).cloned()) else { return };
+        let mut moved = vec![thing];
+        if !fresh {
+            moved.extend(self.doc.members(thing));
+        }
+        // What is in the box already, each with a gutter kept clear around it.
+        let taken: Vec<(f64, f64, f64, f64)> = self
+            .doc
+            .elements
+            .iter()
+            .filter(|e| e.id != boundary && !moved.contains(&e.id) && e.inside(&b))
+            .map(|e| (e.x - NEST_GAP.0, e.y - NEST_GAP.1, e.right() + NEST_GAP.0, e.bottom() + NEST_GAP.1))
+            .collect();
+        let clear = |x: f64, y: f64| !taken.iter().any(|&(l, top, r, bot)| x < r && l < x + t.w && y < bot && top < y + t.h);
+        let (x0, y0) = (b.x + NEST_PAD.0, b.y + NEST_TOP);
+        let (x1, y1) = (b.right() - NEST_PAD.0 - t.w, b.bottom() - NEST_PAD.1 - t.h);
+        let mut spot = None;
+        let mut y = y0;
+        'rows: while y <= y1 {
+            let mut x = x0;
+            while x <= x1 {
+                if clear(x, y) {
+                    spot = Some((x, y));
+                    break 'rows;
+                }
+                x += 1.0;
+            }
+            y += 1.0;
+        }
+        let (x, y) = spot.unwrap_or_else(|| (x0, taken.iter().map(|&(_, _, _, bot)| bot).fold(y0, f64::max)));
+        self.shift(&moved, x - t.x, y - t.y);
+        if let Some(bx) = self.doc.element_mut(boundary) {
+            bx.w = bx.w.max(x + t.w + NEST_PAD.0 - bx.x);
+            bx.h = bx.h.max(y + t.h + NEST_PAD.1 - bx.y);
+        }
     }
 
     /// The link a foreign-key row in the property browser backs, if any — `e` there expands
@@ -1952,6 +2102,7 @@ impl App {
             }
             // Only a frame offers one.
             Via::Derived => None,
+            Via::Within => self.add_nesting(source, other_raw, outward),
         }
     }
 
@@ -5128,6 +5279,9 @@ impl App {
         if self.loading {
             return None;
         }
+        if self.confirm == Some(Confirm::CloseTab) {
+            return self.closing.hovered(col, row).map(|(r, _)| r);
+        }
         if let Some(st) = &self.start {
             return st.hovered(col, row).map(|(r, _)| r);
         }
@@ -6004,6 +6158,15 @@ impl App {
                 MouseEventKind::ScrollUp => man.wheel(false),
                 MouseEventKind::Down(MouseButton::Left) if man.click(m.column, m.row) => self.manual = None,
                 _ => {}
+            }
+            return;
+        }
+        // The close dialog is over everything and has the mouse to itself: a click on an
+        // answer is that answer, a click off it keeps the tab, and nothing under it is
+        // reached.
+        if self.confirm == Some(Confirm::CloseTab) {
+            if left && let Some(answer) = self.closing.click(m.column, m.row) {
+                self.close_answered(answer);
             }
             return;
         }
@@ -7726,11 +7889,12 @@ impl App {
             }
             return;
         }
-        // Closing a tab over unsaved work has a third answer: save, and then close — and
-        // only if the save went through, so nothing is closed on a write that failed.
-        if c == Confirm::CloseTab && matches!(k.code, KeyCode::Char('s') | KeyCode::Char('S')) {
-            if self.write("") {
-                self.close_tab();
+        // Closing a tab over unsaved work is asked by a dialog, and the dialog reads the key:
+        // one that is no answer leaves the question standing.
+        if c == Confirm::CloseTab {
+            match self.closing.key(k) {
+                Some(answer) => self.close_answered(answer),
+                None => self.confirm = Some(c),
             }
             return;
         }
@@ -7743,7 +7907,8 @@ impl App {
         match c {
             Confirm::DeleteElement(id) => self.delete_element(id),
             Confirm::DeletePicked => self.delete_picked(),
-            Confirm::CloseTab => self.close_tab(),
+            // Answered above, by its dialog.
+            Confirm::CloseTab => {}
             Confirm::Discard(p) => self.discard_then(p),
             Confirm::DeleteWorkbenchEntry(entry) => self.workbench_delete(entry),
             Confirm::DeleteDraft(file) => {
@@ -7754,6 +7919,22 @@ impl App {
             }
             // Answered above, by its own keys.
             Confirm::Recover { .. } => {}
+        }
+    }
+
+    /// What the close dialog was answered, carried out — whether a key answered it or a
+    /// click. Saving comes first and the tab closes only if the save went through, so
+    /// nothing is closed on a write that failed.
+    fn close_answered(&mut self, answer: closedlg::Answer) {
+        self.confirm = None;
+        match answer {
+            closedlg::Answer::Save => {
+                if self.write("") {
+                    self.close_tab();
+                }
+            }
+            closedlg::Answer::Close => self.close_tab(),
+            closedlg::Answer::Keep => self.say("kept open", Tone::Note),
         }
     }
 
@@ -8617,7 +8798,11 @@ impl App {
                 self.say(format!("tab renamed to {arg:?}"), Tone::Good);
             }
             excmd::Op::TabClose => {
-                if self.tabs.len() > 1 && !self.doc.elements.is_empty() && self.dirty() && !bang {
+                // Anything drawn on any of the tab's layers, not only the one on screen: an
+                // architecture tab turned to an empty layer used to close without a word.
+                let drawn = self.layer_docs().iter().any(|d| !d.elements.is_empty());
+                if self.tabs.len() > 1 && drawn && self.dirty() && !bang {
+                    self.closing = Default::default();
                     self.confirm = Some(Confirm::CloseTab);
                 } else {
                     self.close_tab();
@@ -9285,6 +9470,10 @@ impl App {
             let area = chrome::centered(whole, prefs::WIDTH, prefs::height(p, whole.height));
             f.render_widget(prefs::Dialog { state: p }, area);
         }
+        if self.confirm == Some(Confirm::CloseTab) {
+            let area = chrome::centered(whole, closedlg::WIDTH, closedlg::HEIGHT);
+            f.render_widget(closedlg::Dialog { state: &self.closing, name: self.tab_name() }, area);
+        }
         // A menu is over everything: drawn after every panel and dialog, whichever is up,
         // and placed on the whole screen above the footer, not on the diagram's part of it.
         // Kept inside the diagram, the app's own was pushed down below the tabs once they
@@ -9573,7 +9762,8 @@ impl App {
 
     fn draw_footer(&self, f: &mut Frame, foot: Rect) {
         let strip = |text: String, bg: Color| Line::styled(text, Style::new().fg(theme::t().inverse).bg(bg).bold());
-        let line = if let Some(c) = &self.confirm {
+        // The close dialog asks its own question, over the diagram: the footer is left as it is.
+        let line = if let Some(c) = self.confirm.as_ref().filter(|c| **c != Confirm::CloseTab) {
             let q = match c {
                 Confirm::DeleteElement(id) => {
                     let name = self.doc.element(*id).map(|e| e.display()).unwrap_or_default();
@@ -9581,7 +9771,7 @@ impl App {
                     format!(" delete {name:?} and {n} relation{}? y/n ", if n == 1 { "" } else { "s" })
                 }
                 Confirm::DeletePicked => format!(" delete {} picked elements and their relations? d again, or y/n ", self.selection.len()),
-                Confirm::CloseTab => format!(" close {:?} — there are unsaved changes: s save and close   y close without saving   n keep it ", self.tab_name()),
+                Confirm::CloseTab => String::new(),
                 Confirm::Discard(p) => format!(" unsaved changes — {} anyway? y/n ", p.verb()),
                 Confirm::Recover { said, .. } => said.clone(),
                 Confirm::DeleteDraft(_) => " delete the draft? it is the only copy of that work — y/n ".to_string(),
@@ -17432,6 +17622,172 @@ mod tests {
 
         // Gone at once — with no need to raise the panel for it to catch up.
         assert!(!known(&a), "dropped from the last diagram that had it, dropped from the registry");
+    }
+
+    /// A workbench with one diagram: a location, a datacenter in it, and in the datacenter
+    /// two networks side by side.
+    fn nested_bench(tag: &str) -> Bench {
+        let wb = bench(tag);
+        let mut zone = crate::model::Document::on(View::Infrastructure);
+        let boxed = |d: &mut crate::model::Document, kind, name: &str, (x, y, w, h): (f64, f64, f64, f64)| {
+            let id = d.add(kind, name, x, y);
+            let e = d.element_mut(id).unwrap();
+            (e.w, e.h) = (w, h);
+        };
+        boxed(&mut zone, ShapeKind::Location, "Chicago", (0.0, 0.0, 120.0, 40.0));
+        boxed(&mut zone, ShapeKind::Datacenter, "ORD", (4.0, 4.0, 110.0, 30.0));
+        boxed(&mut zone, ShapeKind::Network, "ORD network", (8.0, 8.0, 40.0, 14.0));
+        boxed(&mut zone, ShapeKind::Network, "ORD backup", (56.0, 8.0, 40.0, 14.0));
+        persistence::save(&Workspace::single("zone".into(), zone), &wb.root.join("zone.json")).unwrap();
+        wb
+    }
+
+    /// The rows `e` offers on the shape of this name, as they are read.
+    fn offered(a: &mut App, name: &str) -> Vec<String> {
+        let id = a.doc.elements.iter().find(|e| e.display() == name).unwrap_or_else(|| panic!("no {name}")).id;
+        a.set_cursor(id);
+        press(a, "e");
+        let rows = a.expandpick.as_ref().map(|st| st.rows.iter().map(|r| format!("{} {}", r.verb, r.other_label)).collect()).unwrap_or_default();
+        if a.expandpick.is_some() {
+            key(a, KeyCode::Esc);
+        }
+        rows
+    }
+
+    /// `e` on the shape of this name, and enter on the row that reads so.
+    fn expand_to(a: &mut App, name: &str, row: &str) {
+        let id = a.doc.elements.iter().find(|e| e.display() == name).unwrap_or_else(|| panic!("no {name}")).id;
+        a.set_cursor(id);
+        press(a, "e");
+        let st = a.expandpick.as_mut().unwrap_or_else(|| panic!("e on {name} offers nothing"));
+        st.sel = st.rows.iter().position(|r| format!("{} {}", r.verb, r.other_label) == row).unwrap_or_else(|| panic!("{name} is not offered {row:?}"));
+        key(a, KeyCode::Enter);
+    }
+
+    #[test]
+    fn e_draws_the_box_a_shape_is_in_around_it_and_the_box_that_one_is_in_around_both() {
+        let wb = nested_bench("nest-out");
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        for row in ["shapes", "infrastructure", "Network"] {
+            walk_to(&mut a, row);
+            key(&mut a, KeyCode::Enter);
+        }
+        walk_to(&mut a, "ORD network");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.doc.elements.len(), 1);
+        // One step at a time: the network is in the datacenter, and the location is the
+        // datacenter's to say.
+        assert_eq!(offered(&mut a, "ORD network"), ["is hosted in ORD"]);
+        expand_to(&mut a, "ORD network", "is hosted in ORD");
+        let said = |a: &App| -> Vec<(String, String, &'static str)> {
+            let name = |id| a.doc.element(id).unwrap().display();
+            a.doc.held().into_iter().map(|h| (name(h.thing), name(h.boundary), h.says.unwrap())).collect()
+        };
+        assert_eq!(said(&a), [("ORD network".to_string(), "ORD".to_string(), "is hosted in")], "the datacenter is drawn around it");
+        assert!(a.doc.relations.is_empty(), "and no line: where it is drawn is what says it");
+        assert_eq!(a.doc.elements[0].display(), "ORD", "the box is under what it was drawn around");
+        assert!(offered(&mut a, "ORD network").is_empty(), "drawn, it is not offered again");
+
+        // The datacenter is in the location, and holds a second network.
+        let mut rows = offered(&mut a, "ORD");
+        rows.sort();
+        assert_eq!(rows, ["holds ORD backup", "is located in Chicago"]);
+        expand_to(&mut a, "ORD", "is located in Chicago");
+        let mut now = said(&a);
+        now.sort();
+        assert!(now.contains(&("ORD".to_string(), "Chicago".to_string(), "is located in")), "{now:?}");
+        assert!(now.contains(&("ORD network".to_string(), "ORD".to_string(), "is hosted in")), "the first nesting is as it was: {now:?}");
+        assert_eq!(a.problems(), 0);
+
+        // What the datacenter holds is put in it, beside what is there — and the datacenter
+        // and the location around it are grown to hold it.
+        expand_to(&mut a, "ORD", "holds ORD backup");
+        let nested = |a: &App, thing: &str, boundary: &str| said(a).iter().any(|(t, b, _)| t == thing && b == boundary);
+        assert!(nested(&a, "ORD backup", "ORD") && nested(&a, "ORD network", "ORD") && nested(&a, "ORD", "Chicago"), "{:?}", said(&a));
+        let at = |name: &str| a.doc.elements.iter().find(|e| e.display() == name).map(|e| (e.x, e.y, e.right(), e.bottom())).unwrap();
+        let (one, two) = (at("ORD network"), at("ORD backup"));
+        assert!(one.2 <= two.0 || two.2 <= one.0 || one.3 <= two.1 || two.3 <= one.1, "the two networks do not lie on each other: {one:?} {two:?}");
+        assert!(offered(&mut a, "ORD").is_empty() && offered(&mut a, "Chicago").is_empty(), "nothing is left to add");
+        // One step each: undo takes the second network out and the boxes back to size.
+        press(&mut a, "u");
+        assert_eq!(a.doc.elements.len(), 3);
+        assert!(nested(&a, "ORD", "Chicago"));
+    }
+
+    #[test]
+    fn e_puts_what_a_box_holds_inside_it_and_a_shape_drawn_beside_its_box_is_moved_in() {
+        let wb = nested_bench("nest-in");
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        for row in ["shapes", "infrastructure", "Datacenter"] {
+            walk_to(&mut a, row);
+            key(&mut a, KeyCode::Enter);
+        }
+        walk_to(&mut a, "ORD");
+        key(&mut a, KeyCode::Enter);
+        // Everything the datacenter holds, at once.
+        let id = a.doc.elements[0].id;
+        a.set_cursor(id);
+        press(&mut a, "ea");
+        let held = a.doc.held();
+        // Five things said by position: the datacenter in the location, and each network in
+        // the datacenter and so in the location.
+        assert_eq!((a.doc.elements.len(), held.len()), (4, 5), "the location around it, the two networks in it: {held:?}");
+        assert!(held.iter().all(|h| h.says.is_ok()));
+        assert!(a.doc.relations.is_empty());
+
+        // A network dragged out of the datacenter is offered its place again, and goes back.
+        let net = a.doc.elements.iter().find(|e| e.display() == "ORD backup").unwrap().id;
+        a.doc.element_mut(net).unwrap().x += 400.0;
+        assert_eq!(offered(&mut a, "ORD backup"), ["is hosted in ORD"]);
+        expand_to(&mut a, "ORD backup", "is hosted in ORD");
+        let (n, dc) = (a.doc.element(net).unwrap(), a.doc.elements.iter().find(|e| e.display() == "ORD").unwrap());
+        assert!(n.inside(dc), "moved into the box it is in");
+        assert_eq!(a.doc.elements.len(), 4, "and nothing drawn twice");
+    }
+
+    #[test]
+    fn closing_a_tab_with_unsaved_changes_raises_a_dialog_that_keys_and_clicks_answer() {
+        let mut a = app();
+        two(&mut a);
+        a.run_excmd("tabnew freeform second".into());
+        two(&mut a);
+        press(&mut a, "gc");
+        assert!(matches!(a.confirm, Some(Confirm::CloseTab)));
+        let shown = screen(&mut a);
+        for what in ["close \"second\" — unsaved changes", "s  save and close", "y  close without saving", "n  keep it open"] {
+            assert!(shown.contains(what), "{what}: {shown}");
+        }
+        // A key that is no answer leaves it up, and nothing reaches the diagram under it.
+        let shapes = a.doc.elements.len();
+        press(&mut a, "x");
+        assert!(matches!(a.confirm, Some(Confirm::CloseTab)));
+        assert_eq!(a.doc.elements.len(), shapes);
+        // A click off it keeps the tab open, as esc does.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 0, 10);
+        assert!(a.confirm.is_none());
+        assert_eq!((a.tabs.len(), a.doc.elements.len()), (2, shapes));
+        // The rows are walked, and a click on one is its answer.
+        press(&mut a, "gcj");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.tabs.len(), 1, "enter on the second row closes without saving");
+        a.run_excmd("tabnew freeform third".into());
+        two(&mut a);
+        press(&mut a, "gc");
+        drawn(&mut a);
+        let (row, _) = a.closing.drawn.borrow()[1];
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), row.x + 2, row.y);
+        assert!(a.confirm.is_none());
+        assert_eq!(a.tabs.len(), 1, "closed by the click");
+        // An architecture tab turned to an empty layer still has work on its other layers.
+        a.run_excmd("tabnew architecture fourth".into());
+        two(&mut a);
+        let (views, showing) = a.layers();
+        a.switch_layer((showing + 1) % views.len());
+        assert!(a.doc.elements.is_empty());
+        press(&mut a, "gc");
+        assert!(matches!(a.confirm, Some(Confirm::CloseTab)), "asked, though nothing is drawn on the layer on screen");
     }
 
     #[test]

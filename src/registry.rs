@@ -11,7 +11,9 @@
 //! each other is a line, and becomes an edge of that line's kind; what a thing has to do with
 //! one on the layer beneath is a reference (`Element.refs`), and becomes an edge that says so
 //! (`Via::Reference`) — the registry never turns a reference into a kind of line, because
-//! there is no such line.
+//! there is no such line. And what a thing has to do with the box it is drawn in is said by
+//! where it is: an edge that says that (`Via::Within`), from the thing to the box it is
+//! directly in, so that `e` can draw the nesting again on another diagram.
 //!
 //! Identity, decided once here ([`Key::of`]): a shape that carries a RID — one that came out
 //! of a Foundry export — is that resource and nothing else, whatever it has since been
@@ -474,6 +476,13 @@ pub fn build(root: &Path) -> Registry {
                     let (Some(from_key), Some(to_key)) = (local.get(&r.from), local.get(&r.to)) else { continue };
                     edges.push(Edge { tail_label: r.tail_label.clone(), head_label: r.head_label.clone(), center_label: r.label.clone(), facts: r.facts.clone(), ..plain(Via::Line(r.kind), from_key, to_key) });
                 }
+                // Where a shape is drawn is a statement too: each in the box it is directly
+                // in. Read off position here, as everywhere — nothing in the file says it.
+                for (thing, boundary) in doc.nested() {
+                    if let (Some(from_key), Some(to_key)) = (local.get(&thing), local.get(&boundary)) {
+                        edges.push(plain(Via::Within, from_key, to_key));
+                    }
+                }
                 // A reference whose target has been deleted names nothing, and is no edge.
                 for e in &doc.elements {
                     for to in &e.refs {
@@ -517,6 +526,28 @@ mod tests {
         let mut doc = Document::on(View::Ontology);
         build(&mut doc);
         persistence::save(&Workspace::single("t".into(), doc), path).unwrap();
+    }
+
+    #[test]
+    fn a_shape_drawn_in_a_box_is_an_edge_to_the_box_it_is_directly_in_and_to_no_other() {
+        let root = tmp("within");
+        let mut doc = Document::on(View::Infrastructure);
+        let mut boxed = |kind, name: &str, (x, y, w, h): (f64, f64, f64, f64)| {
+            let id = doc.add(kind, name, x, y);
+            let e = doc.element_mut(id).unwrap();
+            (e.w, e.h) = (w, h);
+        };
+        boxed(ShapeKind::Location, "Chicago", (0.0, 0.0, 100.0, 40.0));
+        boxed(ShapeKind::Datacenter, "ORD", (4.0, 4.0, 80.0, 30.0));
+        boxed(ShapeKind::Network, "ORD network", (8.0, 8.0, 40.0, 14.0));
+        // An account in a location is refused: drawn, and no edge.
+        boxed(ShapeKind::Account, "stray", (86.0, 4.0, 10.0, 6.0));
+        persistence::save(&Workspace::single("t".into(), doc), &root.join("zone.json")).unwrap();
+        let reg = build(&root);
+        let name = |token: &str| reg.by_token(token).unwrap().name.clone();
+        let mut within: Vec<(String, String)> = reg.edges.iter().filter(|e| e.via == Via::Within).map(|e| (name(&e.from), name(&e.to))).collect();
+        within.sort();
+        assert_eq!(within, [("ORD".to_string(), "Chicago".to_string()), ("ORD network".to_string(), "ORD".to_string())], "the network is in the location by way of the datacenter, and that is not said twice");
     }
 
     #[test]
