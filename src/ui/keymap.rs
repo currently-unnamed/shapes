@@ -1193,7 +1193,7 @@ pub static COMMANDS: &[Cmd] = &[
     Cmd {
         keys: "g!",
         short: "",
-        what: |_| "the problems — every line and reference the rules refuse on this tab, listed with its reason; enter goes to one (a click on the header's ⚠ too)",
+        what: |_| "the problems — every line, reference and place in a box the rules refuse on this tab, listed with its reason; enter goes to one (a click on the header's ⚠ too)",
         section: Section::Diagram,
         on: &[Stroke::k('!')],
         prefix: Some(Prefix::G),
@@ -1203,7 +1203,7 @@ pub static COMMANDS: &[Cmd] = &[
     Cmd {
         keys: "gs",
         short: "",
-        what: |_| "trace this shape through the stack — what it rests on, and what rests on it, on every layer; enter goes there",
+        what: |_| "trace this shape — the boxes it is in, what it rests on, and what rests on it, on every layer; enter goes there",
         section: Section::Move,
         on: &[Stroke::k('s')],
         prefix: Some(Prefix::G),

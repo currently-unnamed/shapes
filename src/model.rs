@@ -132,6 +132,10 @@ impl Default for Workspace {
 
 /// The file format. Bumped when a saved file would no longer open the way it was saved.
 ///
+/// 3 (amended): a shape may be a `location` or an `account` — boxes of the infrastructure
+///    layer. Every file written before opens as it did, and nothing new is kept: what a
+///    shape is inside is read off where it is drawn. No bump: a file with neither in it is
+///    what it was, and an older build refuses one that has, by the name it does not know.
 /// 3 (amended): a shape may be a `monolith` or a `serverless` — kinds of the application
 ///    layer. Every file written before opens as it did. No bump: a file with neither in it
 ///    is what it was, and an older build refuses one that has, by the name it does not know.
@@ -1592,6 +1596,18 @@ pub struct Problem {
     pub why: &'static str,
 }
 
+/// One thing a shape's position says: that it is in a box, or lies across one — and what
+/// that means for the two kinds, or why it means nothing true. See [`Document::held`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    pub thing: ElementId,
+    pub boundary: ElementId,
+    /// The verb, read from the thing to the box — "is provisioned in" — or the reason.
+    pub says: Result<&'static str, &'static str>,
+    /// The thing is a box drawn partly over this one, not inside it.
+    pub spans: bool,
+}
+
 impl Document {
     pub fn alloc_element_id(&mut self) -> ElementId {
         let id = self.next_element_id;
@@ -2060,6 +2076,52 @@ impl Document {
             .collect()
     }
 
+    /// What every shape on this diagram says of the boxes it is drawn in, and of the boxes it
+    /// is drawn across — judged, nearest box first. The one place position is read as a
+    /// statement: `:lint`, the header's count, the trace and `--check` all read this.
+    ///
+    /// It is a stricter reading than [`Document::members`], and deliberately a second one.
+    /// `members` answers "what moves with this box" and takes a shape by its centre, so that
+    /// one hanging over the edge still comes along. That is too generous for a claim about
+    /// the model: a region whose centre falls inside a core network would be *in* it. Here a
+    /// shape is in a box only when all of it is, and a box lying partly over another *spans*
+    /// it, in the pairs `ontology::spans` names and no others. A shape that is not a box and
+    /// hangs over an edge says nothing.
+    ///
+    /// Nothing is kept: drag the shape out and the statement is gone. Plain shapes and notes
+    /// say nothing wherever they are, and so does a shape of another layer — on a frame a box
+    /// is drawn around whatever is being shown.
+    ///
+    /// A shape in a subnet in a network is on the subnet; that it is on the network follows,
+    /// and is not said a second time. So of the boxes of one kind that a shape is inside,
+    /// only the innermost is reported.
+    pub fn held(&self) -> Vec<Held> {
+        let within = |e: &Element, b: &Element| e.x >= b.x && e.y >= b.y && e.right() <= b.right() && e.bottom() <= b.bottom() && e.w * e.h < b.w * b.h;
+        let overlap = |e: &Element, b: &Element| e.x < b.right() && b.x < e.right() && e.y < b.bottom() && b.y < e.bottom();
+        let speaks = |e: &Element| !e.kind.is_sketch();
+        let mut boxes: Vec<&Element> = self.elements.iter().filter(|b| b.kind.is_composite() && speaks(b)).collect();
+        boxes.sort_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)));
+        let mut out = Vec::new();
+        for e in self.elements_in_order().into_iter().filter(|e| speaks(e)) {
+            let around: Vec<&&Element> = boxes.iter().filter(|b| b.id != e.id && b.kind.layer() == e.kind.layer() && within(e, b)).collect();
+            for b in &around {
+                let said_nearer = around.iter().any(|n| n.id != b.id && n.kind == b.kind && within(n, b));
+                if !said_nearer {
+                    out.push(Held { thing: e.id, boundary: b.id, says: ontology::holds(b.kind, e.kind), spans: false });
+                }
+            }
+            if !e.kind.is_composite() {
+                continue;
+            }
+            for b in boxes.iter().filter(|b| b.id != e.id && overlap(e, b) && !within(e, b) && !within(b, e)) {
+                if let Some(verb) = ontology::spans(e.kind, b.kind) {
+                    out.push(Held { thing: e.id, boundary: b.id, says: Ok(verb), spans: true });
+                }
+            }
+        }
+        out
+    }
+
     // ─── layers and drawing order ──────────────────────────────────────────
 
     pub fn layer(&self, id: u32) -> Option<&LayerDef> {
@@ -2407,6 +2469,89 @@ mod tests {
         doc.element_mut(outside).unwrap().x = 4.0;
         assert_eq!(doc.members(g).len(), 2, "moving in is joining");
         assert!(doc.members(inside).is_empty(), "only a composite has members");
+    }
+
+    /// An account holding two regions, a core network lying across both, a VPC in one region
+    /// and a segment in the core network below them — a landing zone, as small as it gets.
+    fn landing_zone() -> (Document, [ElementId; 6]) {
+        let mut doc = Document::on(View::Infrastructure);
+        let mut place = |kind, label: &str, x, y, w, h| {
+            let id = doc.add(kind, label, x, y);
+            let e = doc.element_mut(id).unwrap();
+            (e.w, e.h) = (w, h);
+            id
+        };
+        let account = place(ShapeKind::Account, "account", 0.0, 0.0, 100.0, 40.0);
+        let ohio = place(ShapeKind::Location, "ohio", 4.0, 2.0, 40.0, 20.0);
+        let oregon = place(ShapeKind::Location, "oregon", 50.0, 2.0, 40.0, 20.0);
+        let core = place(ShapeKind::Network, "core", 2.0, 10.0, 94.0, 26.0);
+        let vpc = place(ShapeKind::Network, "vpc", 6.0, 4.0, 12.0, 5.0);
+        let segment = place(ShapeKind::Network, "segment", 6.0, 26.0, 12.0, 5.0);
+        (doc, [account, ohio, oregon, core, vpc, segment])
+    }
+
+    #[test]
+    fn a_shape_is_in_a_box_when_all_of_it_is_and_a_box_across_another_spans_it() {
+        let (doc, [account, ohio, oregon, core, vpc, segment]) = landing_zone();
+        let held = doc.held();
+        let said = |thing, boundary| held.iter().find(|h| h.thing == thing && h.boundary == boundary).map(|h| (h.says, h.spans));
+        assert_eq!(said(vpc, ohio), Some((Ok("is located in"), false)));
+        assert_eq!(said(vpc, account), Some((Ok("is provisioned in"), false)));
+        assert_eq!(said(ohio, account), Some((Ok("is used by"), false)));
+        assert_eq!(said(core, account), Some((Ok("is provisioned in"), false)));
+        // The core network lies across both regions: it spans them, and is in neither — and
+        // a region is not in it, though its centre is. `members` would have said it was.
+        assert_eq!(said(core, ohio), Some((Ok("spans"), true)));
+        assert_eq!(said(core, oregon), Some((Ok("spans"), true)));
+        assert_eq!(said(ohio, core), None);
+        assert!(doc.members(core).contains(&ohio), "the box still moves what its centre takes in");
+        // A part does not span what its whole does.
+        assert_eq!(said(segment, core), Some((Ok("is part of"), false)));
+        assert_eq!(said(segment, ohio), None);
+        assert_eq!(said(vpc, core), None, "the VPC is above the core network, not in it");
+        assert!(held.iter().all(|h| h.says.is_ok()));
+    }
+
+    #[test]
+    fn position_says_nothing_kept_so_dragging_out_unsays_it_and_a_refusal_is_listed_not_prevented() {
+        let (mut doc, [account, ohio, _, core, vpc, _]) = landing_zone();
+        let before = serde_json::to_string(&doc).unwrap();
+        doc.held();
+        assert_eq!(serde_json::to_string(&doc).unwrap(), before, "asking writes nothing");
+        // Out of the region, still in the account.
+        doc.element_mut(vpc).unwrap().y = 38.0 - 5.0;
+        doc.element_mut(vpc).unwrap().x = 80.0;
+        let held = doc.held();
+        assert!(!held.iter().any(|h| h.thing == vpc && h.boundary == ohio));
+        assert!(held.iter().any(|h| h.thing == vpc && h.boundary == account && h.says == Ok("is provisioned in")));
+        // An account drawn inside a region is kept where it is, and marked.
+        let inner = doc.add(ShapeKind::Account, "inner", 30.0, 4.0);
+        let e = doc.element_mut(inner).unwrap();
+        (e.w, e.h) = (10.0, 5.0);
+        let bad: Vec<_> = doc.held().into_iter().filter(|h| h.says.is_err()).collect();
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert_eq!((bad[0].thing, bad[0].boundary), (inner, ohio));
+        let _ = core;
+    }
+
+    #[test]
+    fn of_boxes_of_one_kind_only_the_innermost_is_said_and_a_note_says_nothing() {
+        let mut doc = Document::on(View::Infrastructure);
+        let mut place = |kind, label: &str, x, y, w, h| {
+            let id = doc.add(kind, label, x, y);
+            let e = doc.element_mut(id).unwrap();
+            (e.w, e.h) = (w, h);
+            id
+        };
+        let vpc = place(ShapeKind::Network, "vpc", 0.0, 0.0, 60.0, 30.0);
+        let subnet = place(ShapeKind::Network, "subnet", 2.0, 2.0, 40.0, 20.0);
+        let node = place(ShapeKind::Node, "web", 4.0, 4.0, 16.0, 5.0);
+        let note = place(ShapeKind::Note, "todo", 22.0, 4.0, 16.0, 6.0);
+        let held = doc.held();
+        assert!(held.iter().any(|h| h.thing == node && h.boundary == subnet && h.says == Ok("is on")));
+        assert!(!held.iter().any(|h| h.thing == node && h.boundary == vpc), "that follows from the subnet being part of it");
+        assert!(held.iter().any(|h| h.thing == subnet && h.boundary == vpc && h.says == Ok("is part of")));
+        assert!(!held.iter().any(|h| h.thing == note), "a note is not part of the model");
     }
 
     #[test]

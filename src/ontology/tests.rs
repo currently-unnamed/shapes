@@ -57,7 +57,7 @@ fn slugs_are_unique_and_resolve_back_to_their_kind() {
 
 #[test]
 fn every_kind_lists_itself_exactly_once() {
-    assert_eq!(ShapeKind::ALL.len(), 63);
+    assert_eq!(ShapeKind::ALL.len(), 65);
     for (i, k) in ShapeKind::ALL.iter().enumerate() {
         assert!(!ShapeKind::ALL[i + 1..].contains(k), "{} appears twice", k.name());
     }
@@ -82,8 +82,11 @@ fn the_palette_is_limited_to_a_handful_of_kinds_a_layer() {
         assert!((2..=9).contains(&n), "{} has {n} kinds", l.name());
         let lines = RelationKind::ALL.iter().filter(|r| r.layer() == Some(l)).count();
         assert!(lines >= 2, "{} has {lines} kinds of line — a layer is its lines", l.name());
+        // One box a layer, until the infrastructure took the location and the account: what
+        // a shape says by being inside a box comes from the box's kind (`holds`), and a
+        // network, a place and an account are three things to be inside.
         let boxes = ShapeKind::ALL.iter().filter(|k| k.layer() == l && k.is_composite()).count();
-        assert_eq!(boxes, 1, "{} has one box to draw around things", l.name());
+        assert_eq!(boxes, if l == Layer::Infrastructure { 3 } else { 1 }, "{} has its box to draw around things", l.name());
         assert_eq!(View::of(l).grouping().layer(), l, "and wrapping a selection makes that one");
     }
 }
@@ -359,13 +362,83 @@ fn every_element_kind_can_take_at_least_one_specific_relation_somewhere() {
     // A kind that could only ever take a plain link would be a kind the rules had forgotten.
     // The boxes around things are the exception, and it is deliberate: what a schema or a
     // lane says, it says by what is drawn inside it. A network is the one boundary that is
-    // also a thing — two networks are linked.
+    // also a thing — two networks are linked. A location and an account are not: what is in
+    // them is linked.
     for a in ShapeKind::ALL.into_iter().filter(|k| !k.is_sketch()) {
         let some = ShapeKind::ALL.iter().any(|b| {
             RelationKind::ALL.iter().any(|r| r.is_specific() && (allowed(*r, a, *b).is_ok() || allowed(*r, *b, a).is_ok()))
         });
         assert_eq!(some, !a.is_composite() || a == Network, "{}", a.name());
     }
+}
+
+#[test]
+fn what_is_drawn_inside_a_box_says_what_the_two_kinds_mean_and_a_label_says_nothing() {
+    // The three boxes of the infrastructure layer are three things to be inside.
+    assert_eq!(holds(Account, Network), Ok("is provisioned in"));
+    assert_eq!(holds(Account, Node), Ok("is provisioned in"));
+    assert_eq!(holds(Location, Network), Ok("is located in"));
+    assert_eq!(holds(Location, Gateway), Ok("is located in"));
+    assert_eq!(holds(Network, Node), Ok("is on"));
+    assert_eq!(holds(Network, Network), Ok("is part of"));
+    assert_eq!(holds(Location, Location), Ok("is part of"));
+    assert_eq!(holds(Account, Location), Ok("is used by"));
+    // The wrong way round, and what is not yours, are refused — each with what to draw.
+    assert!(holds(Location, Account).is_err() && holds(Network, Account).is_err() && holds(Network, Location).is_err());
+    assert!(holds(Network, Transform).is_err(), "a transform is not on the network");
+    assert_eq!(holds(Account, Transform), Ok("is provisioned in"));
+    for b in [Network, Location, Account] {
+        assert!(holds(b, External).is_err(), "somebody else's network is outside a {}", b.name());
+    }
+    // Every other layer's one box.
+    assert_eq!(holds(Schema, Entity), Ok("belongs to"));
+    assert_eq!(holds(ObjectTypeGroup, ObjectType), Ok("is grouped in"));
+    assert_eq!(holds(System, Service), Ok("is part of"));
+    assert_eq!(holds(Role, Task), Ok("is done by"));
+    // Only a box holds; a plain one says nothing; and a box holds its own layer.
+    assert!(holds(Node, Node).is_err() && holds(Grouping, Box).is_err() && holds(Grouping, Node).is_err());
+    assert!(holds(Network, Service).is_err() && holds(System, Node).is_err());
+    for b in ShapeKind::ALL {
+        for k in ShapeKind::ALL {
+            match holds(b, k) {
+                Ok(verb) => assert!(b.is_composite() && !b.is_sketch() && b.layer() == k.layer() && !verb.is_empty(), "{b:?} holds {k:?}"),
+                Err(why) => assert!(why.len() > 40, "{b:?} around {k:?}: {why:?} teaches nothing"),
+            }
+        }
+        // A box of the five layers holds something, or it is no box.
+        if b.is_composite() && !b.is_sketch() {
+            assert!(ShapeKind::ALL.iter().any(|k| holds(b, *k).is_ok()), "{} holds nothing", b.name());
+        }
+    }
+}
+
+#[test]
+fn a_box_spans_what_it_is_drawn_partly_over_only_in_the_pairs_named() {
+    assert_eq!(spans(Network, Location), Some("spans"));
+    assert_eq!(spans(Network, Account), Some("spans"));
+    assert_eq!(spans(Account, Location), Some("spans"));
+    // Never the other way, never two of a kind, and never a thing that is not a box.
+    assert_eq!(spans(Location, Network), None);
+    assert_eq!(spans(Network, Network), None);
+    for over in ShapeKind::ALL {
+        for under in ShapeKind::ALL {
+            if spans(over, under).is_some() {
+                assert!(over.is_composite() && under.is_composite() && over.layer() == under.layer(), "{over:?} over {under:?}");
+                assert!(spans(under, over).is_none(), "{over:?} and {under:?} cannot each span the other");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_location_and_an_account_take_no_lines() {
+    for b in [Location, Account] {
+        for r in [NetworkLink, Routes, Input] {
+            no(r, b, Node);
+            no(r, Gateway, b);
+        }
+    }
+    ok(NetworkLink, Network, Network);
 }
 
 #[test]
@@ -396,6 +469,9 @@ fn every_idiom_builds_and_lints_clean() {
             assert!(doc.out_of_view().is_empty(), "idiom {} draws something that is not on its own layer", i.name);
             for r in doc.referred(&layers) {
                 assert!(r.says.is_ok(), "idiom {} teaches a refused reference: {:?}", i.name, r);
+            }
+            for h in doc.held() {
+                assert!(h.says.is_ok(), "idiom {} draws a shape in a box that cannot hold it: {:?}", i.name, h);
             }
             // Laid out, nothing overlaps.
             for a in &doc.elements {

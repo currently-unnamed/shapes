@@ -822,13 +822,33 @@ fn build_pages() -> Vec<Page> {
              >  y  p         copy the element; paste it beside the cursor\n\
              >  u  ^r        undo, redo — every edit is one step\n\
              \n\
-             A box around things — a |schema|, a |network|, a |system|, a |role|, an\n\
-             |object_type_group|, a plain |grouping| — moves with everything drawn inside it. What is\n\
+             A box around things — a |schema|, a |network|, a |location|, an |account|,\n\
+             a |system|, a |role|, an |object_type_group|, a plain |grouping| — moves with\n\
+             everything drawn inside it. What is\n\
              inside is decided by position: dragging an element into a box puts it in\n\
              the grouping, and no member list is stored. In visual mode g wraps\n\
              what you picked in one and opens the line to name it; gp goes up to the\n\
              grouping a shape is inside, and gu dissolves the one under the cursor,\n\
              leaving what was inside where it is.\n\
+             \n\
+             # what a box says of what is in it *position*\n\
+             \n\
+             A shape drawn wholly inside a box says something of the box, by the two\n\
+             kinds: a network inside an |account| is provisioned in it, inside a\n\
+             |location| is located in it, a node inside a |network| is on it. Drag the\n\
+             shape in to say it; drag it out to unsay it. Nothing is added to the file.\n\
+             \n\
+             A box drawn partly over another spans it, where the two kinds allow: a\n\
+             network across two locations spans both. A shape that is not a box and\n\
+             hangs over an edge says nothing, and neither does a note or a plain shape.\n\
+             \n\
+             Where a shape is inside several boxes of one kind, the innermost is the\n\
+             one it is in: a node in a subnet in a network is on the subnet.\n\
+             \n\
+             >  gs  (:trace)  where the cursor's shape is, and for a box what is in it\n\
+             >  :lint  g!     a shape inside a box that cannot hold its kind, with the reason\n\
+             \n\
+             Each kind's page lists the boxes it may be in and what that says.\n\
              \n\
              A terminal without the kitty keyboard protocol sends shift+ctrl+h as ctrl+h.\n\
              There, ^h ^j ^k ^l on the diagram are the four-cell move as well, and a\n\
@@ -1701,6 +1721,16 @@ fn build_pages() -> Vec<Page> {
             }
         }
         t.push_str("\nA plain |link| joins anything to anything, and says nothing.\n");
+        // Where it may be drawn: the boxes it may be in or across, and — for a box — what
+        // may be in it. Read from `holds` and `spans`, like every table here.
+        let within: Vec<String> = ShapeKind::ALL.iter().filter_map(|b| ontology::holds(*b, k).ok().map(|verb| format!("{verb} |{}|", b.slug()))).chain(ShapeKind::ALL.iter().filter_map(|b| ontology::spans(k, *b).map(|verb| format!("{verb} |{}|, drawn partly over it", b.slug())))).collect();
+        let holds: Vec<String> = ShapeKind::ALL.iter().filter_map(|i| ontology::holds(k, *i).ok().map(|verb| format!("|{}| {verb} it", i.slug()))).collect();
+        if !within.is_empty() || !holds.is_empty() {
+            t.push_str("\n# drawn inside a box — see |position|\n\n");
+            for line in within.iter().chain(&holds) {
+                let _ = writeln!(t, "▫ {line}");
+            }
+        }
         // Across the layers: what it may refer to, and what may refer to it.
         let to: Vec<String> = ShapeKind::ALL.iter().filter_map(|d| ontology::refers(k, *d).ok().map(|verb| format!("{verb} |{}|", d.slug()))).collect();
         let by: Vec<String> = ShapeKind::ALL.iter().filter(|s| ontology::refers(**s, k).is_ok()).map(|s| format!("|{}|", s.slug())).collect();

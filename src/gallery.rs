@@ -31,8 +31,8 @@ pub fn page(view: View) -> Document {
     doc.metadata.title = Some(format!("{} layer", view.name()));
     let Some(layer) = view.layer() else { return doc };
 
-    // The kinds: four to a row. The box around things last, with a shape inside it — a
-    // boundary with nothing in it shows nothing about how it is drawn.
+    // The kinds: four to a row. The boxes around things last, side by side, each with a
+    // shape inside it — a boundary with nothing in it shows nothing about how it is drawn.
     let kinds: Vec<ShapeKind> = ShapeKind::ALL.into_iter().filter(|k| k.layer() == layer && !k.is_composite()).collect();
     let mut y = 2.0;
     for (i, k) in kinds.iter().enumerate() {
@@ -40,13 +40,16 @@ pub fn page(view: View) -> Document {
         doc.add(*k, k.name(), 2.0 + col * COL, y + row * ROW);
     }
     y += kinds.len().div_ceil(4) as f64 * ROW;
-    if let (Some(boundary), Some(inside)) = (ShapeKind::ALL.into_iter().find(|k| k.layer() == layer && k.is_composite()), kinds.first()) {
-        let b = doc.add(boundary, boundary.name(), 2.0, y);
+    if let Some(inside) = kinds.first() {
         let (bw, bh) = (inside.default_size().0 + 8.0, inside.default_size().1 + 5.0);
-        if let Some(e) = doc.element_mut(b) {
-            (e.w, e.h) = (bw, bh);
+        for (i, boundary) in ShapeKind::ALL.into_iter().filter(|k| k.layer() == layer && k.is_composite()).enumerate() {
+            let x = 2.0 + i as f64 * (bw + 4.0);
+            let b = doc.add(boundary, boundary.name(), x, y);
+            if let Some(e) = doc.element_mut(b) {
+                (e.w, e.h) = (bw, bh);
+            }
+            doc.add(*inside, "inside it", x + 4.0, y + 3.0);
         }
-        doc.add(*inside, "inside it", 6.0, y + 3.0);
         y += bh + 4.0;
     }
 
@@ -148,6 +151,7 @@ mod tests {
                 assert!(doc.relations.iter().any(|x| x.kind == r), "{} is missing from the {} page", r.name(), view.name());
             }
             assert!(doc.lint().is_empty(), "the {} page draws a line the rules refuse", view.name());
+            assert!(doc.held().iter().all(|h| h.says.is_ok()), "the {} page draws a shape in a box that cannot hold it", view.name());
             assert!(doc.out_of_view().is_empty(), "the {} page draws something from another layer", view.name());
             // Laid out so that no two specimens touch — the box around things apart, which
             // is there to have something inside it.

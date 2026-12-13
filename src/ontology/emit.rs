@@ -64,6 +64,30 @@ pub fn spec() -> Value {
         }
     }
     top.insert("references".into(), Value::Object(references));
+    // What being drawn inside a box says, and what a box drawn partly over another says —
+    // read off position, kept nowhere. Keyed by the box, then by what is in it.
+    let (mut inside, mut across) = (Map::new(), Map::new());
+    for b in ShapeKind::ALL {
+        let (mut held, mut spanned) = (Map::new(), Map::new());
+        for k in ShapeKind::ALL {
+            if let Ok(verb) = super::holds(b, k) {
+                held.insert(k.slug().into(), json!(verb));
+            }
+            if let Some(verb) = super::spans(k, b) {
+                spanned.insert(k.slug().into(), json!(verb));
+            }
+        }
+        if !held.is_empty() {
+            inside.insert(b.slug().into(), Value::Object(held));
+        }
+        if !spanned.is_empty() {
+            across.insert(b.slug().into(), Value::Object(spanned));
+        }
+    }
+    let mut position = Map::new();
+    position.insert("inside".into(), Value::Object(inside));
+    position.insert("across".into(), Value::Object(across));
+    top.insert("position".into(), Value::Object(position));
     top.insert("rules".into(), RULES.iter().map(|r| json!(r)).collect());
     top.insert(
         "idioms".into(),
@@ -212,6 +236,11 @@ pub fn report(doc: &Document) -> String {
                 e.kind.name(),
                 doc.metadata.view.name()
             ));
+        }
+    }
+    for h in doc.held() {
+        if let Err(why) = h.says {
+            out.push_str(&format!("position: {} in {} — {why}\n", name(h.thing), name(h.boundary)));
         }
     }
     for w in super::doc::check(doc) {

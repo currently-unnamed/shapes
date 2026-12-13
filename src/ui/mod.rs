@@ -910,6 +910,10 @@ impl App {
                 let who = format!("{} → {} ({})", called(r.from), r.name.as_deref().unwrap_or("(gone)"), r.to.layer.name());
                 out.push(problems::Row { at, layer, what: problems::What::Reference(r.from), who, kind: "reference".into(), why });
             }
+            for h in d.held() {
+                let Err(why) = h.says else { continue };
+                out.push(problems::Row { at, layer, what: problems::What::Thing(h.thing), who: format!("{} in {}", called(h.thing), called(h.boundary)), kind: "position".into(), why });
+            }
             for (id, why) in self.gone(d) {
                 out.push(problems::Row { at, layer, what: problems::What::Thing(id), who: called(id), kind: "not in the export".into(), why });
             }
@@ -1088,10 +1092,10 @@ impl App {
             self.say("put the cursor on a shape to trace it", Tone::Bad);
             return;
         };
-        let state = trace::State::new(&crate::planes::compose(&self.layer_docs()), layer, id);
+        let state = trace::State::new(&crate::planes::compose(&self.layer_docs()), layer, id, &self.doc.held());
         if state.rows.is_empty() {
             // An empty panel would be a question with no answer in it; say the answer.
-            self.say(format!("{} rests on nothing, and nothing rests on it — R makes a reference", state.name), Tone::Note);
+            self.say(format!("{} is in no box, rests on nothing, and nothing rests on it — R makes a reference", state.name), Tone::Note);
             return;
         }
         self.trace = Some(state);
@@ -3582,6 +3586,16 @@ impl App {
                 self.say(format!("{who} → {} ({}): {why}", bad.name.as_deref().unwrap_or("?"), bad.to.layer.name()), Tone::Bad);
                 return;
             }
+            // Then where things are drawn: a shape inside a box that cannot hold its kind.
+            if let Some(bad) = self.doc.held().into_iter().find(|h| h.says.is_err()) {
+                self.push_jump();
+                self.set_cursor(bad.thing);
+                self.follow_camera();
+                let called = |id| self.doc.element(id).map(|e| e.display()).unwrap_or_default();
+                let why = bad.says.err().unwrap_or_default();
+                self.say(format!("{} in {}: {why}", called(bad.thing), called(bad.boundary)), Tone::Bad);
+                return;
+            }
             // Then what is drawn here that the workbench's ontology export no longer has.
             if let Some((id, why)) = self.gone(&self.doc).into_iter().next() {
                 self.push_jump();
@@ -3597,7 +3611,7 @@ impl App {
             let elsewhere = {
                 let docs = self.layer_docs();
                 let showing = self.tabs[self.tab].layer;
-                docs.iter().enumerate().position(|(i, d)| i != showing && (!d.lint().is_empty() || d.referred(&docs).iter().any(|r| r.says.is_err()) || !self.gone(d).is_empty()))
+                docs.iter().enumerate().position(|(i, d)| i != showing && (!d.lint().is_empty() || d.referred(&docs).iter().any(|r| r.says.is_err()) || d.held().iter().any(|h| h.says.is_err()) || !self.gone(d).is_empty()))
             };
             if let Some(at) = elsewhere {
                 self.switch_layer(at);
@@ -11443,11 +11457,52 @@ mod tests {
     }
 
     #[test]
+    fn a_shape_drawn_in_a_box_says_so_in_the_trace_and_a_refused_place_is_counted_and_gone_to() {
+        let mut a = App::new();
+        a.loading = false;
+        a.run_excmd("tabnew architecture".into());
+        key(&mut a, KeyCode::Esc);
+        a.run_excmd("view infrastructure".into());
+        let account = a.doc.add(Account, "AWS Account", 0.0, 0.0);
+        let e = a.doc.element_mut(account).unwrap();
+        (e.w, e.h) = (80.0, 30.0);
+        let vpc = a.doc.add(Network, "prod VPC", 4.0, 3.0);
+        a.set_cursor(vpc);
+        press(&mut a, "gs");
+        let t = a.trace.as_ref().expect("gs opens the trace on a shape that is in a box");
+        assert!(t.rows.iter().any(|r| r.says == Ok("is provisioned in") && r.name == "AWS Account" && r.half == trace::Half::Within), "{:?}", t.rows.iter().map(|r| (r.says, &r.name)).collect::<Vec<_>>());
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let out: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(out.contains("where it is") && out.contains("is provisioned in"), "{out}");
+        key(&mut a, KeyCode::Esc);
+        // From the box: what is in it, read from the other shape.
+        a.set_cursor(account);
+        press(&mut a, "gs");
+        let t = a.trace.as_ref().expect("and on the box");
+        assert!(t.rows.iter().any(|r| r.name == "prod VPC" && r.half == trace::Half::Holds));
+        term.draw(|f| a.draw(f)).unwrap();
+        let out: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        assert!(out.contains("in it") && out.contains("is provisioned in it"), "{out}");
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.problems(), 0);
+        // Somebody else's network inside the account: drawn, counted, and :lint goes to it.
+        let internet = a.doc.add(External, "Internet", 40.0, 3.0);
+        assert!(a.doc.element(internet).is_some(), "it is drawn all the same");
+        assert_eq!(a.problems(), 1);
+        a.set_cursor(vpc);
+        a.run_excmd("lint".into());
+        assert_eq!(a.cursor, Some(internet));
+        assert!(matches!(a.status, Some((ref m, Tone::Bad)) if m.starts_with("Internet in AWS Account")), "{:?}", a.status);
+    }
+
+    #[test]
     fn gs_traces_a_shape_through_the_stack_and_enter_goes_to_the_other_end_and_gr_comes_back() {
         let mut a = stacked("infrastructure", "orders-pg");
         press(&mut a, "gs");
         let t = a.trace.as_ref().expect("gs opens the trace");
-        let said: Vec<(&str, &str, bool, bool)> = t.rows.iter().map(|r| (r.says.unwrap(), r.name.as_str(), r.derived, r.down)).collect();
+        let said: Vec<(&str, &str, bool, bool)> = t.rows.iter().map(|r| (r.says.unwrap(), r.name.as_str(), r.derived, r.half == trace::Half::Down)).collect();
         // The database stores its entities — said, one layer down — and from above it is what
         // embodies the object types, and what the software over them uses: that last derived.
         assert!(said.contains(&("stores", "customer", false, true)) && said.contains(&("stores", "order", false, true)), "{said:?}");
@@ -12407,7 +12462,7 @@ mod tests {
             ("model tree", |a| a.tree = Some(tree::State::new()), |a| a.tree.is_some()),
             ("search", |a| a.grep = Some(grep::State::new()), |a| a.grep.is_some()),
             ("expand", |a| a.expandpick = Some(expandpick::State::new(Vec::new())), |a| a.expandpick.is_some()),
-            ("trace", |a| a.trace = Some(trace::State::new(&crate::planes::compose(&a.layer_docs()), crate::ontology::Layer::Application, 1)), |a| a.trace.is_some()),
+            ("trace", |a| a.trace = Some(trace::State::new(&crate::planes::compose(&a.layer_docs()), crate::ontology::Layer::Application, 1, &[])), |a| a.trace.is_some()),
             ("conflict", |a| a.conflictpick = Some(conflictpick::State::new(Default::default(), Vec::new())), |a| a.conflictpick.is_some()),
         ];
         for (name, open, up) in dialogs {
