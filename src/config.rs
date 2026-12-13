@@ -53,6 +53,15 @@ pub struct Config {
     /// until it has been dragged, and the panel is then its default width.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workbench_width: Option<u16>,
+    /// How much of the screen's width the markdown pane has, in hundredths: set by
+    /// dragging its left edge. Absent until it has been dragged, and the pane is then a
+    /// third. A share and not a width, so that it is a third on any terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown_share: Option<u16>,
+    /// Whether the toolbox is shown down the left of the diagram: set by `:toolbox`.
+    /// Absent until it has been turned off or on, and it is then shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolbox: Option<bool>,
 }
 
 /// What was left open in one workbench, at the last quit.

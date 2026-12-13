@@ -1,0 +1,163 @@
+//! The palette down the left of the diagram — the kinds of shape of the layer on screen,
+//! each with its picture, for a hand on the mouse: click one, then click the diagram where
+//! it goes. On screen it is called the palette; in the code it is the toolbox, since
+//! `palette` is the dialog `a` raises, which this is not.
+//!
+//! A shape could be placed with the mouse before this — a right click on the empty
+//! canvas is `a`, with the place chosen — but nothing on the screen said so, and a hand
+//! that does not know the keys looks for the shapes, to pick one up. It is not a second
+//! list: what it shows is what the add dialog lists (`View::shows`, which is the one place
+//! a layer's kinds are decided), in that order, drawn by the same picture
+//! (`palette::picture`), and what a click on the diagram then does is `a`'s own adding, by
+//! `App::add_kind`. It only shows the kinds and says which was clicked; which is in hand,
+//! and what a click on the diagram does with it, are the app's.
+//!
+//! A kind is a tile: its outline in braille, as the new tab's dialog draws a kind of
+//! diagram, and its name beside it. It was a line of text once — a mark and a name — and a
+//! name is not what a hand looking for a shape is looking for. Tiles are taller than a
+//! screen holds on a layer of many kinds, and on a frame, which is offered every layer's:
+//! the wheel moves through them.
+
+use super::{chrome, theme};
+use crate::ontology::{ShapeKind, View};
+use ratatui::prelude::*;
+
+/// As wide as the column is: a picture, and a kind's short name beside it.
+pub const WIDTH: u16 = 24;
+
+/// The narrowest diagram the column is shown beside: under this the diagram needs the room.
+pub const LEAVES: u16 = 40;
+
+/// A tile's height: a picture is this many rows of braille, four dots to each.
+pub const TILE: u16 = 3;
+
+/// How wide a tile's picture is.
+const ICON: u16 = 9;
+
+/// What stands for the plain text kind, which has no outline.
+const WORDS: &str = "Abc";
+
+/// The kinds a view's palette lists: what its add dialog offers, in the same order.
+pub fn kinds(view: View) -> Vec<ShapeKind> {
+    ShapeKind::ALL.into_iter().filter(|k| view.shows(*k)).collect()
+}
+
+pub struct Toolbox<'a> {
+    pub kinds: &'a [ShapeKind],
+    /// The kind in hand, to be placed by the next click on the diagram.
+    pub armed: Option<ShapeKind>,
+    /// How far the tiles are scrolled: the wheel's to move.
+    pub scroll: &'a chrome::Scroll,
+    /// Where the pointer is, for the tile under it to be tinted.
+    pub pointer: Option<(u16, u16)>,
+    /// The strip's colour: the layer's, as the menu bar over it is.
+    pub accent: Color,
+    /// Where each kind was drawn, for a click to find it: written by this draw.
+    pub drawn: &'a std::cell::RefCell<Vec<(Rect, ShapeKind)>>,
+}
+
+impl Widget for Toolbox<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let mut drawn = self.drawn.borrow_mut();
+        drawn.clear();
+        let inner = chrome::panel(buf, area, "palette", self.accent);
+        // Whole tiles only: half a picture is not a shape.
+        let view = (inner.height / TILE) as usize;
+        if view == 0 {
+            return;
+        }
+        // The tiles stay where the wheel left them, and never past the last: none is
+        // selected, so there is nothing for them to follow.
+        let off = self.scroll.offset(0, self.kinds.len(), view);
+        for (n, kind) in self.kinds.iter().skip(off).take(view).enumerate() {
+            let tile = Rect { x: area.x, y: inner.y + n as u16 * TILE, width: area.width, height: TILE };
+            let colour = theme::layer_color(kind.layer());
+            let held = self.armed == Some(*kind);
+            // The one in hand stands on its own ground, as the kind chosen for a new tab
+            // does; the one under the pointer is tinted, as whatever a click would take is.
+            if held {
+                for y in tile.y..tile.bottom() {
+                    for x in tile.x..tile.right() {
+                        buf[(x, y)].set_bg(theme::t().grid);
+                    }
+                }
+            }
+            super::palette::picture(*kind, ICON, TILE).render(Rect { x: tile.x + 1, width: ICON.min(tile.width.saturating_sub(1)), ..tile }, buf);
+            // Text has no outline to draw — it is words on the diagram and nothing round
+            // them — so its picture is some.
+            if *kind == ShapeKind::Text {
+                buf.set_stringn(tile.x + 1 + (ICON - WORDS.len() as u16) / 2, tile.y + TILE / 2, WORDS, ICON as usize, Style::new().fg(colour).italic());
+            }
+            let text_x = tile.x + ICON + 2;
+            let room = tile.right().saturating_sub(text_x) as usize;
+            let name = format!("{}{}", chrome::marker(held), kind.short());
+            let style = if held { Style::new().fg(colour).bold() } else { Style::new().fg(theme::t().ink) };
+            buf.set_stringn(text_x, tile.y + TILE / 2, name, room, style);
+            if !held && self.pointer.is_some_and(|(col, row)| col >= tile.x && col < tile.right() && row >= tile.y && row < tile.bottom()) {
+                chrome::hover(buf, tile);
+            }
+            drawn.push((tile, *kind));
+        }
+        // More than fit: said at the foot, where the next ones would be.
+        let left = self.kinds.len().saturating_sub(off + view);
+        if left > 0 && !inner.height.is_multiple_of(TILE) {
+            buf.set_stringn(area.x + 1, area.bottom() - 1, format!("↓ {left} more — the wheel"), area.width.saturating_sub(2) as usize, Style::new().fg(theme::t().dim));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draw(kinds: &[ShapeKind], armed: Option<ShapeKind>, h: u16) -> (Buffer, Vec<(Rect, ShapeKind)>) {
+        let area = Rect::new(0, 0, WIDTH, h);
+        let mut buf = Buffer::empty(area);
+        let (scroll, drawn) = (chrome::Scroll::default(), Default::default());
+        Toolbox { kinds, armed, scroll: &scroll, pointer: None, accent: theme::t().aqua, drawn: &drawn }.render(area, &mut buf);
+        (buf, drawn.into_inner())
+    }
+
+    fn rows(buf: &Buffer) -> Vec<String> {
+        (0..buf.area.height).map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()).collect()
+    }
+
+    #[test]
+    fn it_shows_what_the_layer_s_add_dialog_offers_a_picture_and_a_name_to_each_and_a_click_finds_it() {
+        for view in View::FIVE {
+            let kinds = kinds(view);
+            assert!(!kinds.is_empty() && kinds.iter().all(|k| view.shows(*k)), "{}", view.name());
+            let (buf, drawn) = draw(&kinds, None, kinds.len() as u16 * TILE + 1);
+            let rows = rows(&buf);
+            assert!(rows[0].starts_with(" palette"), "{rows:#?}");
+            assert_eq!(drawn.iter().map(|(_, k)| *k).collect::<Vec<_>>(), kinds, "every kind, in the add dialog's order");
+            for (at, kind) in &drawn {
+                assert_eq!((at.x, at.width, at.height), (0, WIDTH, TILE), "the whole tile is the kind's to click");
+                // Its name beside its picture, on the tile's middle row…
+                assert!(rows[at.y as usize + 1].contains(kind.short()), "{}: {:?}", kind.short(), rows[at.y as usize + 1]);
+                // …and the picture: braille, in the colour of the kind's layer.
+                let dots: Vec<(u16, u16)> = (at.y..at.bottom()).flat_map(|y| (1..=ICON).map(move |x| (x, y))).filter(|at| ('\u{2801}'..='\u{28ff}').contains(&buf[*at].symbol().chars().next().unwrap_or(' '))).collect();
+                if *kind == ShapeKind::Text {
+                    assert!(dots.is_empty() && rows[at.y as usize + 1].contains(WORDS), "text is words, and no outline: {rows:#?}");
+                    continue;
+                }
+                assert!(dots.len() >= 4, "{} has no picture: {rows:#?}", kind.short());
+                assert!(dots.iter().all(|at| buf[*at].fg == theme::layer_color(kind.layer())), "{}", kind.short());
+            }
+        }
+    }
+
+    #[test]
+    fn the_kind_in_hand_stands_on_its_own_ground_and_a_short_column_shows_whole_tiles_and_says_how_many_more() {
+        let kinds = kinds(View::Application);
+        let (buf, drawn) = draw(&kinds, Some(kinds[1]), 1 + 2 * TILE + 2);
+        assert_eq!(drawn.len(), 2, "two whole tiles under the strip, and not part of a third");
+        assert_eq!(buf[(WIDTH - 1, drawn[1].0.y)].bg, theme::t().grid);
+        assert_ne!(buf[(WIDTH - 1, drawn[0].0.y)].bg, theme::t().grid);
+        let rows = rows(&buf);
+        assert!(rows[drawn[1].0.y as usize + 1].contains(&format!("▸{}", kinds[1].short())), "{rows:#?}");
+        assert!(rows.last().unwrap().contains(&format!("↓ {} more", kinds.len() - 2)), "{rows:#?}");
+        let (_, all) = draw(&kinds, None, kinds.len() as u16 * TILE + 1);
+        assert_eq!(all.len(), kinds.len());
+    }
+}

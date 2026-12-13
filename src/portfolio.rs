@@ -46,7 +46,8 @@ pub fn diagrams(folder: &Path) -> Vec<PathBuf> {
         }
     }
     let mut out = Vec::new();
-    walk(&workbench::scan(folder), &mut out);
+    // Of the folders in the workbench's portfolio: one taken out of it is not exported.
+    walk(&workbench::scan_portfolio(folder), &mut out);
     out
 }
 

@@ -14,6 +14,11 @@
 //!
 //! `shapes --mock <file> order` writes the other one here: a single object type, the Order,
 //! and only what it touches on each layer — the stack read as one story.
+//!
+//! `shapes --mock <file> source` writes the third: a source system being brought into
+//! Foundry. It is the one with boxes — whose a thing is and who is given access to it is
+//! said by what it is drawn inside — so its infrastructure is placed by hand
+//! ([`place_foundry`]) where the other two are laid out.
 
 use crate::model::{BaseType, Property, Tab, Workspace};
 use crate::ontology::idiom::{self, Idiom};
@@ -177,8 +182,100 @@ pub static ORDER: Idiom = Idiom {
     ],
 };
 
+/// A source system, and Foundry beside it: the path its data takes in.
+///
+/// What an enterprise architect is asked to draw when a system is being moved onto
+/// Foundry. On the infrastructure layer the system that is there today — a server and its
+/// database, in the account they are provisioned in — and Foundry: an enrollment, which is
+/// an account, and in it an organization, a workspace and a project, each inside the one
+/// before. In the project a data connection reads the source's database, a sync lands
+/// what it reads as a raw dataset, and a transform builds from that the dataset the object
+/// type is embodied by. What the project publishes is an artifact — a version of a
+/// Marketplace product — and a deploys line installs it into the project that takes it;
+/// the work of releasing it is a task on the business layer, which delivers it.
+/// Everything up to that dataset is infrastructure — a dataset is a
+/// dataset, and not the storage it sits in; what each dataset holds is on the data layer
+/// beneath, and the ontology begins at the object type.
+pub static FOUNDRY: Idiom = Idiom {
+    name: "source to foundry",
+    view: View::Infrastructure,
+    tagline: "a source system and the path its data takes into Foundry, to the dataset an object type rests on",
+    story: "A system that runs today, and Foundry beside it. A data connection reads the \
+            source's database; a sync lands what it reads as a raw dataset; a transform builds \
+            the clean dataset from it; and the Order, on the ontology layer, is embodied by \
+            that dataset. The source is in its own account. Foundry is an enrollment — an \
+            account — holding an organization, a workspace and a project, each inside the one \
+            before, with the connection, the transforms and the datasets in the project.",
+    elements: &[
+        // data: the source's table, and what each of the two datasets holds
+        ("orders_table", Entity, "orders"),
+        ("orders_raw", Entity, "orders_raw"),
+        ("order", Entity, "order"),
+        // infrastructure: the source system — what runs it, and where its data is kept
+        ("server", Node, "app server"),
+        ("source_db", Database, "orders-db"),
+        // …and Foundry: the connection in, the sync, the raw dataset, the transform and
+        // the dataset that backs the ontology
+        ("connection", DataConnection, "orders-db source"),
+        ("sync", Transform, "sync orders"),
+        ("raw", Dataset, "orders_raw"),
+        ("clean", Transform, "clean orders"),
+        ("backing", Dataset, "order"),
+        // …what is published from it, and where that is installed
+        ("product", Artifact, "Orders product v1"),
+        // whose each of them is, and who is given access: every box is a thing of the
+        // model too, placed round its own by `place_foundry`
+        ("source_account", Account, "Source system account"),
+        ("enrollment", Account, "Foundry enrollment"),
+        ("org", Organization, "Retail organization"),
+        ("space", Workspace, "Operations workspace"),
+        ("project", Project, "Orders project"),
+        ("partner", Project, "Partner project"),
+        // ontology: what the dataset is, to whoever uses it
+        ("Order", ObjectType, "Order"),
+        ("place", ActionType, "Place order"),
+        // application: the system as it is, and the API that reads the ontology
+        ("legacy", Monolith, "Order system"),
+        ("api", Api, "Orders API"),
+        // business: the work that goes on through the move
+        ("received", Event, "Order received"),
+        ("take", Task, "Take order"),
+        // …and the work of delivery, which is work like any other
+        ("release", Task, "Release orders product"),
+    ],
+    relations: &[
+        (Routes, "server", "source_db"),
+        // The connection reads the source: a route it starts, to the database that answers.
+        (Routes, "connection", "source_db"),
+        // And the pipeline: in through the connection, landed, built, kept.
+        (Input, "connection", "sync"),
+        (Output, "sync", "raw"),
+        (Input, "raw", "clean"),
+        (Output, "clean", "backing"),
+        // The product is installed into the project that takes it: a line into the box.
+        (Deploys, "product", "partner"),
+        (Creates, "place", "Order"),
+        (Request, "api", "legacy"),
+        (Trigger, "received", "take"),
+    ],
+    refs: &[
+        // The same data, kept in three places on its way.
+        ("source_db", "orders_table"),
+        ("raw", "orders_raw"),
+        ("backing", "order"),
+        // The ontology rests on the last of them.
+        ("Order", "backing"),
+        // The system that is there today runs where it always did; the API reads the Order.
+        ("legacy", "server"),
+        ("api", "Order"),
+        ("take", "api"),
+        // Delivery is the business's: the task says what it makes.
+        ("release", "product"),
+    ],
+};
+
 /// The examples `--mock` can write, the first the one it writes when none is named.
-pub static ALL: [&Idiom; 2] = [&MOCK, &ORDER];
+pub static ALL: [&Idiom; 3] = [&MOCK, &ORDER, &FOUNDRY];
 
 /// An example by name, or by the start of its name.
 pub fn named(name: &str) -> Option<&'static Idiom> {
@@ -201,6 +298,13 @@ fn schemas(example: &Idiom) -> &'static [(&'static str, &'static [Row])] {
     const ORDER_TYPE: &[Row] = &[("orderId", String, "p"), ("reference", String, "t"), ("placedAt", Timestamp, ""), ("status", String, ""), ("total", Decimal, "")];
     const PLACE: &[Row] = &[("customerId", String, "r"), ("lines", Struct, "ra")];
     match example.name {
+        "source to foundry" => &[
+            ("orders_table", ORDER_TABLE),
+            ("orders_raw", ORDER_TABLE),
+            ("order", &[("order_id", String, "p"), ("customer_id", Long, "f"), ("placed_at", Timestamp, ""), ("status", String, "")]),
+            ("Order", ORDER_TYPE),
+            ("place", PLACE),
+        ],
         "order" => &[
             ("order_raw", ORDER_TABLE),
             ("order_line_raw", ORDER_LINE_TABLE),
@@ -228,7 +332,7 @@ fn schemas(example: &Idiom) -> &'static [(&'static str, &'static [Row])] {
 /// type's, which is what an object's links are asked for by. `(from, to, name)`, by alias.
 fn names(example: &Idiom) -> &'static [(&'static str, &'static str, &'static str)] {
     match example.name {
-        "order" => &[],
+        "order" | "source to foundry" => &[],
         _ => &[("Customer", "Order", "places"), ("Order", "Product", "contains"), ("Order", "Invoice", "is billed by")],
     }
 }
@@ -268,7 +372,64 @@ pub fn tab(example: &Idiom) -> Tab {
             }
         }
     }
+    if example.name == FOUNDRY.name {
+        place_foundry(&mut tab);
+    }
     tab
+}
+
+/// The infrastructure of [`FOUNDRY`], placed: the source system in its account on the
+/// left, and to its right the enrollment with the organization and the workspace inside
+/// it, and in the workspace two projects — the one that holds the pipeline, in a row the
+/// way the data goes, and the one its product is installed into.
+///
+/// A box says something by what is drawn inside it (`Document::held`), and an idiom is
+/// shapes and lines with no places: laid out by the lines alone, nothing would be in
+/// anything. So the things are put in rows here and each box set round its own. The
+/// boxes are the idiom's own elements — an install is a line into one — and only where
+/// they are and how big is said here.
+fn place_foundry(tab: &mut Tab) {
+    let Some(doc) = tab.layers.iter_mut().find(|d| d.metadata.view == View::Infrastructure) else { return };
+    // A row of things, left to right from `x`, tops at `y`: where the row ends, and how
+    // far down its tallest reaches — a thing that refers is taller, by what it says.
+    fn row(doc: &mut crate::model::Document, labels: &[&str], x: f64, y: f64) -> (f64, f64) {
+        /// Between two things in a row: room for the arrow and its head.
+        const GAP: f64 = 8.0;
+        let (mut at, mut bottom) = (x, y);
+        for label in labels {
+            let Some(e) = doc.elements.iter_mut().find(|e| e.label == *label) else { continue };
+            (e.x, e.y) = (at, y);
+            at += e.w + GAP;
+            bottom = bottom.max(y + e.h);
+        }
+        (at - GAP, bottom)
+    }
+    // A box, set from its top left corner to a right-hand edge and a bottom.
+    fn boxed(doc: &mut crate::model::Document, label: &str, (x, y): (f64, f64), (right, bottom): (f64, f64)) {
+        if let Some(e) = doc.elements.iter_mut().find(|e| e.label == label) {
+            (e.x, e.y, e.w, e.h) = (x, y, right - x, bottom - y);
+        }
+    }
+    /// A box's edge is this far outside what is in it, and a row more at its top for its name.
+    const IN: f64 = 3.0;
+    /// How wide the project a product is installed into is: it holds nothing yet.
+    const EMPTY: f64 = 26.0;
+    // The source system.
+    let (right, bottom) = row(doc, &["app server", "orders-db"], 2.0 + IN, 6.0);
+    boxed(doc, "Source system account", (2.0, 3.0), (right + IN, bottom + 2.0));
+    // Foundry: the pipeline and what it publishes, in the project that holds them…
+    let left = right + IN + 12.0;
+    let (right, bottom) = row(doc, &["orders-db source", "sync orders", "orders_raw", "clean orders", "order", "Orders product v1"], left + 4.0 * IN, 12.0);
+    boxed(doc, "Orders project", (left + 3.0 * IN, 9.0), (right + IN, bottom + 2.0));
+    // …the project the product is installed into, beside it…
+    let partner = right + IN + 10.0;
+    boxed(doc, "Partner project", (partner, 9.0), (partner + EMPTY, bottom + 2.0));
+    // …and round the two of them the workspace, the organization and the enrollment.
+    let right = partner + EMPTY;
+    for (depth, label) in ["Operations workspace", "Retail organization", "Foundry enrollment"].into_iter().enumerate() {
+        let out = depth as f64 + 1.0;
+        boxed(doc, label, (left + (3.0 - out) * IN, 9.0 - 2.0 * out), (right + out * IN, bottom + 2.0 * (out + 1.0)));
+    }
 }
 
 /// An example, as a file's worth: one architecture tab.
@@ -297,12 +458,62 @@ mod tests {
             }
             let made: usize = tab.layers.iter().map(|d| d.elements.iter().map(|e| e.refs.len()).sum::<usize>()).sum();
             assert_eq!(made, example.refs.len(), "{}: every reference it lists was made", example.name);
+            // Where a thing is drawn is a statement too, and none of those is refused.
+            for d in &layers {
+                for h in d.held() {
+                    assert!(h.says.is_ok(), "{}: {:?} in {:?}: {:?}", example.name, d.element(h.thing).map(|e| e.display()), d.element(h.boundary).map(|e| e.display()), h.says);
+                }
+            }
             let lines: usize = tab.layers.iter().map(|d| d.relations.len()).sum();
             assert_eq!(lines, example.relations.len(), "{}: and every line drawn — none of them across two layers", example.name);
         }
+        assert_eq!(named("source").map(|i| i.name), Some("source to foundry"));
         assert_eq!(named("order").map(|i| i.name), Some("order"), "the exact name before a longer one that starts with it");
         assert_eq!(named("order to").map(|i| i.name), Some("order to cash"));
         assert!(named("invoice").is_none());
+    }
+
+    #[test]
+    fn a_source_system_is_in_its_account_and_foundry_s_pipeline_in_a_project_in_a_workspace_in_an_organization_in_an_enrollment() {
+        let tab = tab(&FOUNDRY);
+        let infra = tab.layers.iter().find(|d| d.metadata.view == View::Infrastructure).unwrap();
+        let name = |id| infra.element(id).map(|e| e.display()).unwrap_or_default();
+        let said: Vec<(String, &str, String)> = infra.held().iter().map(|h| (name(h.thing), h.says.unwrap(), name(h.boundary))).collect();
+        let says = |thing: &str, verb: &str, boundary: &str| said.iter().any(|(t, v, b)| t == thing && *v == verb && b == boundary);
+        // The source: what runs it and where its data is kept, in its own account — and in
+        // nothing of Foundry's.
+        assert!(says("app server", "is provisioned in", "Source system account") && says("orders-db", "is provisioned in", "Source system account"), "{said:#?}");
+        assert!(!said.iter().any(|(t, _, b)| t == "orders-db" && b != "Source system account"), "{said:#?}");
+        // Foundry: each box inside the one before.
+        for (inner, outer) in [("Orders project", "Operations workspace"), ("Operations workspace", "Retail organization"), ("Retail organization", "Foundry enrollment")] {
+            assert!(says(inner, "is part of", outer), "{inner} in {outer}: {said:#?}");
+        }
+        // And everything of the pipeline in the project — the connection, both transforms
+        // and both datasets — and so in each box round it.
+        for thing in ["orders-db source", "sync orders", "orders_raw", "clean orders", "order", "Orders product v1"] {
+            for boundary in ["Orders project", "Operations workspace", "Retail organization", "Foundry enrollment"] {
+                assert!(says(thing, "is provisioned in", boundary), "{thing} in {boundary}: {said:#?}");
+            }
+        }
+        // The path in, in the layer's own lines: read, landed, built, kept.
+        let lines: Vec<(String, &str, String)> = infra.relations.iter().map(|r| (name(r.from), r.kind.verb(), name(r.to))).collect();
+        for want in [("orders-db source", "routes to", "orders-db"), ("orders-db source", "is an input to", "sync orders"), ("sync orders", "writes", "orders_raw"), ("orders_raw", "is an input to", "clean orders"), ("clean orders", "writes", "order")] {
+            assert!(lines.iter().any(|(a, v, b)| (a.as_str(), *v, b.as_str()) == want), "{want:?}: {lines:#?}");
+        }
+        // What the project publishes is installed into another: a line from the artifact
+        // into the project's box, which is in the same workspace and holds nothing yet.
+        assert!(lines.iter().any(|(a, v, b)| (a.as_str(), *v, b.as_str()) == ("Orders product v1", "is deployed to", "Partner project")), "{lines:#?}");
+        assert!(says("Partner project", "is part of", "Operations workspace") && !said.iter().any(|(_, _, b)| b == "Partner project"), "{said:#?}");
+        // What the ontology rests on is the last dataset, and that dataset is infrastructure.
+        let layers: Vec<&Document> = tab.layers.iter().collect();
+        let words = crate::planes::compose(&layers).listing();
+        // …and each dataset is a dataset: not the storage it sits in.
+        for label in ["orders_raw", "order"] {
+            assert_eq!(infra.elements.iter().find(|e| e.label == label).map(|e| e.kind), Some(Dataset));
+        }
+        for said in ["is embodied by order (infrastructure)", "stores order (data)", "stores orders_raw (data)", "stores orders (data)", "delivers Orders product v1 (infrastructure)", "is delivered by Release orders product (business)"] {
+            assert!(words.contains(said), "nothing {said}:\n{words}");
+        }
     }
 
     #[test]
@@ -356,10 +567,12 @@ mod tests {
                 }
                 // Every alias in the schema table named something: none was mistyped.
                 assert!(crate::ontology::doc::check(d).is_empty(), "{}: {}: {:?}", example.name, d.metadata.view.name(), crate::ontology::doc::check(d));
-                // And nothing is on top of anything else, now that the shapes have grown.
+                // And nothing is on top of anything else, now that the shapes have grown —
+                // but a box is round what is in it, and that is the box saying something:
+                // a thing is apart from another, or wholly inside it.
                 for (i, a) in d.elements.iter().enumerate() {
                     for b in &d.elements[i + 1..] {
-                        let apart = a.right() < b.x || b.right() < a.x || a.bottom() < b.y || b.bottom() < a.y;
+                        let apart = a.right() < b.x || b.right() < a.x || a.bottom() < b.y || b.bottom() < a.y || (b.kind.is_composite() && a.inside(b)) || (a.kind.is_composite() && b.inside(a));
                         assert!(apart, "{}: {} and {} overlap on {}", example.name, a.display(), b.display(), d.metadata.view.name());
                     }
                 }

@@ -23,12 +23,14 @@ use ratatui::widgets::Paragraph;
 /// How tall the picked kind's picture is, in rows.
 const PICTURE_ROWS: u16 = 5;
 
-/// The picked kind as a braille picture: its outline at its own proportions, in its layer's
-/// colour — what the shape will look like on the diagram, before it is added.
-fn picture(kind: ShapeKind, width: u16) -> impl Widget {
+/// A kind as a braille picture `width` cells by `rows`: its outline at its own
+/// proportions, in its layer's colour — what the shape will look like on the diagram,
+/// before it is added. The one place a kind is drawn small: the picked row here, and
+/// each tile of the palette down the left of the diagram (`toolbox`).
+pub fn picture(kind: ShapeKind, width: u16, rows: u16) -> impl Widget {
     let (w, h) = kind.default_size();
     // Fit the shape to the picture's box with a cell of margin, keeping its proportions.
-    let (bw, bh) = (width as f64, PICTURE_ROWS as f64);
+    let (bw, bh) = (width as f64, rows as f64);
     let scale = ((bw - 2.0) / w).min((bh - 1.0) / h).min(1.0);
     let (sw, sh) = (w * scale, h * scale);
     let (x, y) = ((bw - sw) / 2.0, (bh - sh) / 2.0);
@@ -408,7 +410,7 @@ impl Widget for Palette<'_> {
             // The picture, when there is room for it and the words below.
             let mut rest = Rect { y: detail.y + 2, height: detail.height.saturating_sub(2), ..detail };
             if rest.height >= PICTURE_ROWS + 3 {
-                picture(k, rest.width).render(Rect { height: PICTURE_ROWS, ..rest }, buf);
+                picture(k, rest.width, PICTURE_ROWS).render(Rect { height: PICTURE_ROWS, ..rest }, buf);
                 rest = Rect { y: rest.y + PICTURE_ROWS, height: rest.height - PICTURE_ROWS, ..rest };
             }
             let mut d: Vec<Line> = vec![Line::raw("")];
@@ -488,7 +490,7 @@ mod tests {
         assert!(rows.contains(&ShapeKind::Node) && rows.contains(&ShapeKind::Network));
         assert!(!rows.contains(&ShapeKind::Service), "another layer's kinds are not offered");
         assert!(rows.contains(&ShapeKind::Note) && !rows.contains(&ShapeKind::Box), "a note is; the whiteboard is not");
-        assert_eq!(rows.len(), 12, "ten kinds and two annotations: a palette to hold in the head");
+        assert_eq!(rows.len(), 18, "sixteen kinds — seven of them boxes — and two annotations");
         assert!(rows.contains(&ShapeKind::Transform), "a transform is infrastructure");
     }
 

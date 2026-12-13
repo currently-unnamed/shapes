@@ -8,49 +8,99 @@
 //! with the mouse at all — and a hand that does not know the footer is where to look never
 //! saw it. Closing a tab was moved to a dialog first; this is that dialog, asked every
 //! question. The letters are the ones the footer had (`y`, `n`, `s`, `r`, `d`), so the
-//! answer a hand already knows still works; what is new is that the answers are rows, to
-//! be read, picked and clicked.
+//! answer a hand already knows still works.
 //!
-//! The dialog only answers, with the letter of the row that was chosen. What is asked is
-//! `App::question`'s to say and what an answer does is `App::answered`'s.
+//! It is laid out as a dialog is anywhere else: a strip that names what it is about, the
+//! question as a sentence under it, and the answers as buttons along the bottom, the one
+//! `enter` gives lit. The answers were rows once, a list under a title that was also the
+//! question — which read as a menu of things to do, not as something being asked.
+//!
+//! The dialog only answers, with the letter of the button that was chosen. What is asked
+//! is `App::question`'s to say and what an answer does is `App::answered`'s.
 
 use super::{chrome, theme};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::prelude::*;
-use ratatui::widgets::Paragraph;
 
-/// As narrow as the dialog is drawn; a longer title or answer widens it.
+/// As narrow as the dialog is drawn; a longer title or row of buttons widens it.
 pub const WIDTH: u16 = 52;
+
+/// As wide as a long question makes it, before the question is wrapped instead.
+const WIDEST: u16 = 76;
+
+/// The space either side of what is in the dialog: the panel's own column, and one more.
+const MARGIN: u16 = 2;
+
+/// The space between two buttons on a row.
+const BETWEEN: u16 = 2;
 
 /// The answer every question has: do nothing. `esc`, `q` and a click off the dialog give it.
 pub const NO: char = 'n';
 
-/// What is asked: the title, a line more where the title cannot say it all, and the
-/// answers in the order they are listed, each with its letter.
+/// What is asked: the strip's few words for what it is about, the question, a line more
+/// where the question cannot say it all, and the answers in the order their buttons are
+/// drawn, each with its letter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Question {
     pub title: String,
+    pub asks: String,
     pub detail: Option<String>,
     pub rows: Vec<(char, String)>,
-    /// The row the dialog opens on, which is the one `enter` gives if nothing is read:
+    /// The button the dialog opens on, which is the one `enter` gives if nothing is read:
     /// the answer that loses nothing, wherever there is one.
     pub open: usize,
 }
 
+/// A button's words: its letter, then what it does.
+fn button(key: char, what: &str) -> String {
+    format!(" {key}  {what} ")
+}
+
 impl Question {
-    /// How wide the dialog is for this question, on a screen `most` wide.
+    /// How wide the dialog is for this question, on a screen `most` wide: wide enough for
+    /// its buttons on one row and its question on one line, where the screen and
+    /// [`WIDEST`] allow.
     pub fn width(&self, most: u16) -> u16 {
-        let widest = self.rows.iter().map(|(_, what)| what.chars().count() + 5).chain([self.title.chars().count() + 1]).max().unwrap_or(0);
-        (widest as u16 + 2).max(WIDTH).min(most)
+        let buttons: usize = self.rows.iter().map(|(key, what)| button(*key, what).chars().count()).sum::<usize>() + BETWEEN as usize * self.rows.len().saturating_sub(1);
+        let said = self.asks.chars().count().max(self.detail.as_deref().map_or(0, |d| d.chars().count())).min((WIDEST - 2 * MARGIN) as usize);
+        let widest = buttons.max(said).max(self.title.chars().count());
+        (widest as u16 + 2 * MARGIN).max(WIDTH).min(most)
     }
 
-    fn detail_lines(&self, width: u16) -> Vec<String> {
-        self.detail.as_deref().map_or(Vec::new(), |d| chrome::wrap(d, width.saturating_sub(2).max(1) as usize))
+    /// The question and then the detail, wrapped to a dialog `width` wide.
+    fn said(&self, width: u16) -> (Vec<String>, Vec<String>) {
+        let room = width.saturating_sub(2 * MARGIN).max(1) as usize;
+        (chrome::wrap(&self.asks, room), self.detail.as_deref().map_or(Vec::new(), |d| chrome::wrap(d, room)))
     }
 
-    /// The title strip, the detail, the answers, a row of air and the hint.
+    /// The buttons, row by row, in a dialog `width` wide: all on one row where they fit,
+    /// and on as many as it takes where the screen is too narrow for that.
+    fn button_rows(&self, width: u16) -> Vec<Vec<usize>> {
+        let room = width.saturating_sub(2 * MARGIN) as usize;
+        let mut rows: Vec<Vec<usize>> = Vec::new();
+        let mut used = 0;
+        for (i, (key, what)) in self.rows.iter().enumerate() {
+            let wide = button(*key, what).chars().count();
+            match rows.last_mut() {
+                Some(row) if used + BETWEEN as usize + wide <= room => {
+                    row.push(i);
+                    used += BETWEEN as usize + wide;
+                }
+                _ => {
+                    rows.push(vec![i]);
+                    used = wide;
+                }
+            }
+        }
+        rows
+    }
+
+    /// The strip; air; the question and its detail; air; the buttons, a row of air
+    /// between two rows of them; air; the hint.
     pub fn height(&self, width: u16) -> u16 {
-        (1 + self.detail_lines(width).len() + self.rows.len() + 2) as u16
+        let (asks, detail) = self.said(width);
+        let buttons = self.button_rows(width).len();
+        (1 + 1 + asks.len() + detail.len() + 1 + buttons + buttons.saturating_sub(1) + 1 + 1) as u16
     }
 }
 
@@ -65,7 +115,7 @@ pub struct State {
 }
 
 impl State {
-    /// A dialog for a question, standing on the row the question opens on.
+    /// A dialog for a question, standing on the button the question opens on.
     pub fn open(q: &Question) -> State {
         State { sel: q.open.min(q.rows.len().saturating_sub(1)), ..Default::default() }
     }
@@ -75,8 +125,8 @@ impl State {
         chrome::hit(&self.drawn.borrow(), col, row)
     }
 
-    /// What a click at a screen cell answers: the row under it, or — off the dialog —
-    /// [`NO`], as esc does. `None` on the dialog and on no row.
+    /// What a click at a screen cell answers: the button under it, or — off the dialog —
+    /// [`NO`], as esc does. `None` on the dialog and on no button.
     pub fn click(&self, q: &Question, col: u16, row: u16) -> Option<char> {
         if let Some((_, i)) = self.hovered(col, row) {
             return q.rows.get(i).map(|(key, _)| *key);
@@ -93,11 +143,11 @@ impl State {
         let n = q.rows.len().max(1);
         match k.code {
             KeyCode::Esc | KeyCode::Char('q') => Some(NO),
-            KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => {
+            KeyCode::Char('l' | 'j') | KeyCode::Right | KeyCode::Down | KeyCode::Tab => {
                 self.sel = (self.sel + 1) % n;
                 None
             }
-            KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => {
+            KeyCode::Char('h' | 'k') | KeyCode::Left | KeyCode::Up | KeyCode::BackTab => {
                 self.sel = (self.sel + n - 1) % n;
                 None
             }
@@ -119,20 +169,37 @@ impl Widget for Dialog<'_> {
         s.drawn.borrow_mut().clear();
         s.area.set(area);
         let inner = chrome::panel(buf, area, &q.title, theme::t().yellow);
-        let body = chrome::hint(buf, inner, " j/k pick   enter   click   esc cancels");
-        let detail = q.detail_lines(area.width);
-        let mut lines: Vec<Line> = detail.iter().map(|l| Line::styled(format!(" {l}"), Style::new().fg(theme::t().muted))).collect();
-        for (i, (key, what)) in q.rows.iter().enumerate() {
-            let y = body.y + (detail.len() + i) as u16;
-            if y >= body.bottom() {
-                break;
+        let body = chrome::hint(buf, inner, " h/l pick   enter   click   esc cancels");
+        // One more column in than the panel's own, either side.
+        let (left, right) = (body.x + MARGIN - 1, (body.right() + 1).saturating_sub(MARGIN));
+        let room = right.saturating_sub(left) as usize;
+        let (asks, detail) = q.said(area.width);
+        let mut y = body.y + 1;
+        for (line, ink) in asks.iter().map(|l| (l, theme::t().bright)).chain(detail.iter().map(|l| (l, theme::t().muted))) {
+            if y < body.bottom() {
+                buf.set_stringn(left, y, line, room, Style::new().fg(ink));
             }
-            let picked = i == s.sel;
-            s.drawn.borrow_mut().push((Rect { y, height: 1, ..body }, i));
-            let style = if picked { Style::new().fg(theme::t().inverse).bg(theme::t().yellow).bold() } else { Style::new().fg(theme::t().bright) };
-            lines.push(Line::styled(format!("{}{key}  {what}", chrome::marker(picked)), style));
+            y += 1;
         }
-        Paragraph::new(lines).render(body, buf);
+        y += 1;
+        // The buttons, each row of them set to the right-hand edge, as a dialog's are.
+        for row in q.button_rows(area.width) {
+            let words: Vec<String> = row.iter().map(|&i| button(q.rows[i].0, &q.rows[i].1)).collect();
+            let wide: u16 = words.iter().map(|w| w.chars().count() as u16).sum::<u16>() + BETWEEN * words.len().saturating_sub(1) as u16;
+            let mut x = right.saturating_sub(wide).max(left);
+            for (&i, text) in row.iter().zip(&words) {
+                let w = (text.chars().count() as u16).min(right.saturating_sub(x));
+                if y < body.bottom() && w > 0 {
+                    // The one enter gives is in the dialog's own colour; the rest are a
+                    // button's grey, as the export dialog's Cancel is.
+                    let ground = if i == s.sel { theme::t().yellow } else { theme::t().muted };
+                    buf.set_stringn(x, y, text, w as usize, Style::new().fg(theme::t().inverse).bg(ground).bold());
+                    s.drawn.borrow_mut().push((Rect { x, y, width: w, height: 1 }, i));
+                }
+                x += w + BETWEEN;
+            }
+            y += 2;
+        }
     }
 }
 
@@ -143,15 +210,20 @@ mod tests {
 
     fn closing() -> Question {
         Question {
-            title: "close \"orders\" — unsaved changes".into(),
+            title: "close a tab".into(),
+            asks: "Save the changes to \"orders\" before closing it?".into(),
             detail: None,
-            rows: vec![('s', "save and close".into()), ('y', "close without saving".into()), (NO, "keep it open".into())],
+            rows: vec![('s', "Save".into()), ('y', "Don't save".into()), (NO, "Cancel".into())],
             open: 0,
         }
     }
 
     fn press(s: &mut State, code: KeyCode) -> Option<char> {
         s.key(&closing(), KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn text(buf: &Buffer, area: Rect) -> Vec<String> {
+        (area.y..area.bottom()).map(|y| (area.x..area.right()).map(|x| buf[(x, y)].symbol()).collect()).collect()
     }
 
     #[test]
@@ -168,52 +240,89 @@ mod tests {
     }
 
     #[test]
-    fn the_rows_are_walked_and_enter_takes_the_one_picked() {
+    fn the_buttons_are_walked_either_way_and_enter_takes_the_one_that_is_lit() {
         let mut s = State::default();
-        assert_eq!(press(&mut s, KeyCode::Char('j')), None);
+        assert_eq!(press(&mut s, KeyCode::Char('l')), None);
         assert_eq!(press(&mut s, KeyCode::Enter), Some('y'));
-        assert_eq!(press(&mut s, KeyCode::Char('k')), None);
-        assert_eq!(press(&mut s, KeyCode::Char('k')), None);
+        assert_eq!(press(&mut s, KeyCode::Left), None);
+        assert_eq!(press(&mut s, KeyCode::Char('h')), None);
         assert_eq!(press(&mut s, KeyCode::Enter), Some(NO), "and round from the first to the last");
+        // The keys that walked the rows it once had still walk them.
+        assert_eq!(press(&mut s, KeyCode::Char('j')), None);
+        assert_eq!(press(&mut s, KeyCode::Tab), None);
+        assert_eq!(press(&mut s, KeyCode::Char('k')), None);
+        assert_eq!(press(&mut s, KeyCode::Enter), Some('s'));
     }
 
     #[test]
-    fn a_click_on_a_row_answers_it_and_a_click_off_the_dialog_answers_no() {
-        let (s, q) = (State::default(), closing());
+    fn the_question_is_a_sentence_over_a_row_of_buttons_and_the_one_enter_gives_is_lit() {
+        let (s, q) = (State::open(&closing()), closing());
         let area = Rect::new(10, 5, q.width(80), q.height(q.width(80)));
-        assert_eq!((area.width, area.height), (WIDTH, 6));
+        assert_eq!((area.width, area.height), (WIDTH, 7));
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
         Dialog { state: &s, question: &q }.render(area, &mut buf);
-        let out: String = (area.y..area.bottom()).flat_map(|y| (area.x..area.right()).map(move |x| (x, y))).map(|at| buf[at].symbol().to_string()).collect();
-        assert!(out.contains("close \"orders\" — unsaved changes"), "{out}");
-        for what in ["s  save and close", "y  close without saving", "n  keep it open"] {
-            assert!(out.contains(what), "{what}: {out}");
-        }
+        let out = text(&buf, area);
+        assert!(out[0].starts_with(" close a tab"), "the strip names it: {out:#?}");
+        assert!(out[1].trim().is_empty() && out[3].trim().is_empty() && out[5].trim().is_empty(), "air round the question and the buttons: {out:#?}");
+        assert_eq!(out[2].trim(), "Save the changes to \"orders\" before closing it?");
+        // One row of buttons, in the order asked, set to the right-hand edge.
+        assert_eq!(out[4].trim(), "s  Save    y  Don't save    n  Cancel", "{out:#?}");
+        assert!(out[6].contains("h/l pick"), "{out:#?}");
+        let drawn = s.drawn.borrow().clone();
+        assert_eq!(drawn.iter().map(|(r, i)| (r.y, *i)).collect::<Vec<_>>(), [(area.y + 4, 0), (area.y + 4, 1), (area.y + 4, 2)]);
+        assert_eq!(drawn[2].0.right(), area.right() - MARGIN);
+        // The lit one is the dialog's colour; the others are not.
+        let ground = |i: usize| buf[(drawn[i].0.x, drawn[i].0.y)].bg;
+        assert_eq!(ground(0), theme::t().yellow);
+        assert!(ground(1) != theme::t().yellow && ground(1) == ground(2));
+    }
+
+    #[test]
+    fn a_click_on_a_button_answers_it_and_a_click_off_the_dialog_answers_no() {
+        let (s, q) = (State::default(), closing());
+        let area = Rect::new(10, 5, q.width(80), q.height(q.width(80)));
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        Dialog { state: &s, question: &q }.render(area, &mut buf);
+        let at = |i: usize| s.drawn.borrow()[i].0;
         assert_eq!(s.click(&q, area.x + 3, area.y), None, "the title strip is the dialog, and no answer");
-        assert_eq!(s.click(&q, area.x + 3, area.y + 1), Some('s'));
-        assert_eq!(s.click(&q, area.x + 3, area.y + 2), Some('y'));
-        assert_eq!(s.click(&q, area.x + 3, area.y + 3), Some(NO));
+        assert_eq!(s.click(&q, area.x + 3, area.y + 2), None, "nor is the question");
+        assert_eq!(s.click(&q, at(0).x, at(0).y), Some('s'));
+        assert_eq!(s.click(&q, at(1).x + 2, at(1).y), Some('y'));
+        assert_eq!(s.click(&q, at(2).right() - 1, at(2).y), Some(NO));
+        assert_eq!(s.click(&q, at(1).x - 1, at(1).y), None, "between two buttons is neither");
         assert_eq!(s.click(&q, area.x - 1, area.y + 2), Some(NO), "off it, as esc");
     }
 
     #[test]
-    fn a_long_title_widens_it_and_a_detail_is_wrapped_above_the_answers() {
+    fn a_long_question_is_wrapped_and_buttons_too_wide_for_the_screen_go_on_rows_of_their_own() {
         let q = Question {
-            title: format!("delete the folder {:?} and everything in it, from disk", "a-folder-with-a-long-name"),
-            detail: Some("it is the only copy of that work, and there is nothing to bring it back from once it has gone from the disk".into()),
-            rows: vec![('y', "delete".into()), (NO, "keep it".into())],
+            title: "delete a folder".into(),
+            asks: format!("Delete the folder {:?} and everything in it from disk, with every diagram that is in it?", "a-folder-with-a-long-name"),
+            detail: Some("u does not bring it back.".into()),
+            rows: vec![('y', "Delete".into()), (NO, "Cancel".into())],
             open: 1,
         };
         let w = q.width(120);
-        assert!(w > WIDTH && w as usize >= q.title.chars().count() + 2, "{w}");
-        assert_eq!(q.width(40), 40, "and never wider than the screen");
+        assert_eq!(w, WIDEST, "as wide as a question makes it, and then it wraps");
         let s = State::open(&q);
         let area = Rect::new(0, 0, w, q.height(w));
         let mut buf = Buffer::empty(area);
         Dialog { state: &s, question: &q }.render(area, &mut buf);
+        let out = text(&buf, area);
+        assert!(out[2].trim_start().starts_with("Delete the folder") && out[3].trim().ends_with("in it?"), "{out:#?}");
+        assert_eq!(out[4].trim(), "u does not bring it back.");
         let rows = s.drawn.borrow().clone();
         assert_eq!(rows.len(), 2, "both answers are on it");
-        assert!(rows[0].0.y >= 3, "under the detail's lines: {rows:?}");
-        assert_eq!(s.click(&q, 3, rows[1].0.y), Some(NO));
+        assert_eq!((rows[0].0.y, rows[1].0.y), (6, 6), "under the question, its second line and the detail");
+        assert_eq!(s.click(&q, rows[1].0.x + 1, rows[1].0.y), Some(NO));
+        // On a screen too narrow for the row, a button a row — every one still on it.
+        let narrow = closing();
+        assert_eq!(narrow.width(30), 30, "never wider than the screen");
+        let s = State::open(&narrow);
+        let area = Rect::new(0, 0, 30, narrow.height(30));
+        let mut buf = Buffer::empty(area);
+        Dialog { state: &s, question: &narrow }.render(area, &mut buf);
+        let ys: Vec<u16> = s.drawn.borrow().iter().map(|(r, _)| r.y).collect();
+        assert!(ys.len() == 3 && ys[0] < ys[2] && ys[2] < area.bottom() - 1, "{ys:?} in {area:?}");
     }
 }

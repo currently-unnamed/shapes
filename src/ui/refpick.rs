@@ -15,6 +15,13 @@
 //! Enter makes a reference or takes it away; the list stays open, because a service refers
 //! to several things. Underneath is the other direction, which is never stored and always
 //! asked: what refers to *this*.
+//!
+//! It is worked with the mouse as with the keys: every row has a box, ticked when the
+//! reference is made, and a click on the box makes it or takes it away — so does a double
+//! click anywhere on the row — while a click on the row only stands on it, to read its
+//! reason. The wheel moves the list. What the keys do is on buttons along the bottom:
+//! refer or stop, go there, close. It had none of this once, and was the one list in the
+//! app a hand on the mouse could only look at.
 
 use super::{chrome, theme};
 use crate::model::{Document, Element, ElementId, Ref, REFERENCE_GONE};
@@ -34,6 +41,30 @@ pub struct Row {
     pub on: bool,
 }
 
+/// What a click in the picker lands on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hit {
+    /// A row: stand on it.
+    Row(usize),
+    /// A row's box: make the reference, or take it away.
+    Tick(usize),
+    /// The buttons: the same for the row the cursor is on, go to it, close.
+    Toggle,
+    Go,
+    Close,
+}
+
+/// What a click asks for — each a key's doing, and carried out by that key's path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Act {
+    /// `enter`: refer to the row the cursor is on, or stop.
+    Toggle,
+    /// `g`: go to it.
+    Go,
+    /// `esc`.
+    Close,
+}
+
 pub struct State {
     pub from: ElementId,
     pub sel: usize,
@@ -44,6 +75,12 @@ pub struct State {
     /// Why this shape's kind refers to nothing at all, if that is so — said once, in place
     /// of a list in which every row would be refused for the same reason.
     pub nothing: Option<&'static str>,
+    /// How far the list is scrolled: the wheel's to move, the selection's to bring back.
+    pub scroll: chrome::Scroll,
+    /// Where each row, box and button was drawn, written by the draw and read by a click
+    /// and by the pointer resting: the list scrolls and has headings between its rows,
+    /// so only the draw knows where a row is.
+    pub drawn: std::cell::RefCell<Vec<(Rect, Hit)>>,
 }
 
 impl State {
@@ -92,7 +129,7 @@ impl State {
         // Open on what it already refers to, if anything: that is what `R` is most often
         // pressed to look at.
         let sel = rows.iter().position(|r| r.on).unwrap_or(0);
-        State { from: from.id, sel, rows, by, nothing }
+        State { from: from.id, sel, rows, by, nothing, scroll: Default::default(), drawn: Default::default() }
     }
 
     pub fn picked(&self) -> Option<&Row> {
@@ -103,6 +140,31 @@ impl State {
         let n = self.rows.len();
         if n > 0 {
             self.sel = (self.sel as isize + delta).rem_euclid(n as isize) as usize;
+        }
+    }
+
+    /// The row, box or button at a screen cell, and where it is.
+    pub fn hovered(&self, col: u16, row: u16) -> Option<(Rect, Hit)> {
+        chrome::hit(&self.drawn.borrow(), col, row)
+    }
+
+    /// A click, at a screen cell — `double` when it is the second of two there. On a
+    /// row's box it stands on the row and asks for the reference to be made or taken
+    /// away, and so does a double click on the row; a single click on the row only
+    /// stands on it. A button asks for what it says.
+    pub fn click(&mut self, col: u16, row: u16, double: bool) -> Option<Act> {
+        match self.hovered(col, row).map(|(_, hit)| hit)? {
+            Hit::Tick(i) => {
+                self.sel = i;
+                Some(Act::Toggle)
+            }
+            Hit::Row(i) => {
+                self.sel = i;
+                double.then_some(Act::Toggle)
+            }
+            Hit::Toggle => (!self.rows.is_empty()).then_some(Act::Toggle),
+            Hit::Go => (!self.rows.is_empty()).then_some(Act::Go),
+            Hit::Close => Some(Act::Close),
         }
     }
 
@@ -121,7 +183,9 @@ pub fn height(state: &State, avail: u16) -> u16 {
     let by = if state.by.is_empty() { 0 } else { state.by.len() + 2 };
     // A kind that refers to nothing says why, in up to two lines at this width.
     let said = if state.nothing.is_some() { 2 } else { 0 };
-    ((lines(state).len().max(1) + said + by + 3) as u16).min(avail)
+    // The title strip, the list, what refers to this, a row of air, the buttons, a row
+    // of air and the hint.
+    ((lines(state).len().max(1) + said + by + 5) as u16).min(avail)
 }
 
 enum Line_ {
@@ -161,14 +225,51 @@ impl Widget for Picker<'_> {
         let name = self.doc.element(s.from).map(|e| e.display()).unwrap_or_else(|| "?".into());
         let accent = self.doc.element(s.from).map_or(theme::t().yellow, |e| theme::layer_color(e.kind.layer()));
         let inner = chrome::panel(buf, area, &format!("{name} refers to — on the other layers"), accent);
-        let body = chrome::hint(buf, inner, " j/k pick   enter refer / stop   g go there   esc");
+        let body = chrome::hint(buf, inner, " j/k move   click a box, or double click a row: refer or stop   the wheel scrolls");
+        let mut drawn: Vec<(Rect, Hit)> = Vec::new();
+        if body.height < 3 {
+            *s.drawn.borrow_mut() = drawn;
+            return;
+        }
+        // The buttons, along the bottom and set to the right-hand edge, as a dialog's
+        // are: each with its key, the one enter gives lit. The first says what enter
+        // would do to the row the cursor is on.
+        let toggle = match s.picked() {
+            Some(r) if r.on => "Stop referring",
+            _ => "Refer",
+        };
+        let buttons = [("enter", toggle, Hit::Toggle), ("g", "Go there", Hit::Go), ("esc", "Close", Hit::Close)];
+        let words: Vec<(String, Hit)> = buttons.iter().map(|(key, what, hit)| (format!(" {key}  {what} "), *hit)).collect();
+        let wide: u16 = words.iter().map(|(w, _)| w.chars().count() as u16 + 2).sum::<u16>().saturating_sub(2);
+        let y = body.bottom() - 2;
+        let mut x = body.right().saturating_sub(wide + 1).max(body.x);
+        for (text, hit) in &words {
+            let w = (text.chars().count() as u16).min(body.right().saturating_sub(x));
+            if w == 0 {
+                break;
+            }
+            // With nothing to refer to, only Close is a button to press.
+            let live = *hit == Hit::Close || !s.rows.is_empty();
+            let ground = match (*hit == Hit::Toggle, live) {
+                (true, true) => accent,
+                (false, true) => theme::t().muted,
+                (_, false) => theme::t().hover,
+            };
+            buf.set_stringn(x, y, text, w as usize, Style::new().fg(if live { theme::t().inverse } else { theme::t().dim }).bg(ground).bold());
+            if live {
+                drawn.push((Rect { x, y, width: w, height: 1 }, *hit));
+            }
+            x += w + 2;
+        }
+        // The list has what is over the buttons and the row of air above them.
+        let body = Rect { height: body.height - 3, ..body };
         let cols = body.width as usize;
         let dim = Style::new().fg(theme::t().dim);
         let all = lines(s);
         let by_rows = if s.by.is_empty() { 0 } else { s.by.len() + 2 };
         let view = (body.height as usize).saturating_sub(by_rows);
         let cur = all.iter().position(|r| matches!(r, Line_::Item(i) if *i == s.sel)).unwrap_or(0);
-        let off = cur.saturating_sub(view.saturating_sub(2)).min(all.len().saturating_sub(view));
+        let off = s.scroll.offset(cur, all.len(), view);
         let mut out: Vec<Line> = Vec::new();
         match s.nothing {
             // Said once, wrapped, rather than beside every row.
@@ -184,7 +285,7 @@ impl Widget for Picker<'_> {
                 }
                 Line_::Layer(l, lit) => {
                     let ls = if *lit { Style::new().fg(theme::layer_color(*l)).italic() } else { dim.italic() };
-                    out.push(Line::from(vec![Span::styled(format!(" ── {} ", l.name()), ls), Span::styled(format!("· {}", l.tagline()), dim.italic())]));
+                    out.push(Line::from(vec![Span::styled(format!(" {} ", l.name()), ls.bold()), Span::styled(format!("· {}", l.tagline()), dim.italic())]));
                     continue;
                 }
                 Line_::Item(i) => *i,
@@ -192,8 +293,14 @@ impl Widget for Picker<'_> {
             let r = &s.rows[i];
             let on = i == s.sel;
             let colour = theme::layer_color(r.to.layer);
-            // A tick for a reference that is made; the row's own colours for the rest.
-            let head = format!("{}{} {:<24} {:<12}", chrome::marker(on), if r.on { "✓" } else { " " }, clip(&r.name, 24), r.kind.map_or("", |k| k.short()));
+            // Where it is on the screen: the row, and the box at its start — which comes
+            // first, so that a click on the box is the box's.
+            let at = Rect { y: body.y + out.len() as u16, height: 1, ..body };
+            drawn.push((Rect { x: at.x + 1, width: 2, ..at }, Hit::Tick(i)));
+            drawn.push((at, Hit::Row(i)));
+            // A box to each row, ticked for a reference that is made; the row's own
+            // colours for the rest.
+            let head = format!("{}{} {:<24} {:<12}", chrome::marker(on), if r.on { "☑" } else { "☐" }, clip(&r.name, 24), r.kind.map_or("", |k| k.short()));
             let (hs, ts) = match (on, r.says.is_ok()) {
                 (true, _) => (Style::new().fg(theme::t().inverse).bg(colour).bold(), Style::new().fg(theme::t().ink)),
                 (false, true) => (Style::new().fg(colour).bold(), Style::new().fg(theme::t().muted)),
@@ -227,6 +334,7 @@ impl Widget for Picker<'_> {
             }
         }
         Paragraph::new(out).render(body, buf);
+        *s.drawn.borrow_mut() = drawn;
     }
 }
 
@@ -313,8 +421,9 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(WIDTH, 18)).unwrap();
         term.draw(|f| f.render_widget(Picker { state: &st, doc: &t.layers[1] }, f.area())).unwrap();
         let out: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
-        assert!(out.contains("orders-pg refers to") && out.contains("── data") && out.contains("── application"), "{out}");
-        assert!(out.contains("✓ order") && out.contains("stores"), "{out}");
+        assert!(out.contains("orders-pg refers to") && out.contains(" data · ") && out.contains(" application · "), "{out}");
+        assert!(out.contains("☑ order") && out.contains("☐ customer") && out.contains("stores"), "{out}");
+        assert!(out.contains(" enter  Stop referring ") && out.contains(" g  Go there ") && out.contains(" esc  Close "), "the keys, as buttons: {out}");
         assert!(out.contains("refused from here") && out.contains("· a database or a storage service refers to the entitie"), "{out}");
         assert_eq!(out.matches("· a database or a storage service refers to").count(), 1, "the reason is the shape's own: said once for the run, not beside every row");
         // Empty, it says how to get something to refer to.
@@ -325,5 +434,54 @@ mod tests {
         term.draw(|f| f.render_widget(Picker { state: &st, doc: &d }, f.area())).unwrap();
         let out: String = term.backend().buffer().content.iter().map(|c| c.symbol()).collect();
         assert!(out.contains("nothing on the other layers yet"), "{out}");
+    }
+
+    #[test]
+    fn a_click_on_a_box_asks_for_the_reference_and_on_a_row_only_stands_on_it_and_the_buttons_are_the_keys() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut t = tab();
+        t.layers[1].toggle_ref(0, Ref { layer: Layer::Data, id: 1 });
+        let mut st = State::new(t.layers[1].element(0).unwrap(), &t.layers[1], &docs(&t));
+        let mut term = Terminal::new(TestBackend::new(WIDTH, 20)).unwrap();
+        let mut draw = |st: &State| {
+            term.draw(|f| f.render_widget(Picker { state: st, doc: &t.layers[1] }, f.area())).unwrap();
+            (0..20).map(|y| (0..WIDTH).map(|x| term.backend().buffer()[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>()
+        };
+        let out = draw(&st);
+        let at = |st: &State, want: Hit| st.drawn.borrow().iter().find(|(_, hit)| *hit == want).map(|(r, _)| *r).unwrap_or_else(|| panic!("{want:?}"));
+        // Every row has a place, under the headings that are not rows; its box is at its start.
+        let (row, tick) = (at(&st, Hit::Row(0)), at(&st, Hit::Tick(0)));
+        assert!(out[row.y as usize].contains("☐ customer") && tick.y == row.y && tick.x == row.x + 1, "{out:#?}");
+        assert_eq!(st.sel, 1, "it opened on the reference there is");
+        // A click on a row stands on it; the second of a double asks for the reference.
+        assert_eq!(st.click(row.x + 20, row.y, false), None);
+        assert_eq!(st.sel, 0);
+        assert_eq!(st.click(row.x + 20, row.y, true), Some(Act::Toggle));
+        // A click on a box stands on its row and asks at once.
+        let tick = at(&st, Hit::Tick(2));
+        assert_eq!(st.click(tick.x, tick.y, false), Some(Act::Toggle));
+        assert_eq!(st.sel, 2);
+        // A heading is no row, and the title strip is nothing.
+        assert_eq!(st.click(row.x + 2, row.y - 1, false), None);
+        assert_eq!(st.click(3, 0, true), None);
+        assert_eq!(st.sel, 2);
+        // The buttons are the keys: the first says what enter does to the cursor's row.
+        st.sel = 1;
+        let out = draw(&st);
+        let (toggle, go, close) = (at(&st, Hit::Toggle), at(&st, Hit::Go), at(&st, Hit::Close));
+        assert!(out[toggle.y as usize].contains(" enter  Stop referring ") && toggle.right() < go.x && go.right() < close.x, "{out:#?}");
+        assert!(out[toggle.y as usize - 1].trim().is_empty(), "under a row of air");
+        st.sel = 0;
+        assert!(draw(&st).iter().any(|r| r.contains(" enter  Refer ")));
+        let (toggle, go, close) = (at(&st, Hit::Toggle), at(&st, Hit::Go), at(&st, Hit::Close));
+        assert_eq!((st.click(toggle.x + 1, toggle.y, false), st.click(go.x + 1, go.y, false), st.click(close.x + 1, close.y, false)), (Some(Act::Toggle), Some(Act::Go), Some(Act::Close)));
+        // With nothing to refer to, only Close is there to press.
+        let lone = Tab::new("empty", View::Infrastructure);
+        let mut d = lone.layers[1].clone();
+        let id = d.add(ShapeKind::Database, "e", 0.0, 0.0);
+        let st = State::new(d.element(id).unwrap(), &d, &lone.layers.iter().collect::<Vec<_>>());
+        let mut term = Terminal::new(TestBackend::new(WIDTH, 10)).unwrap();
+        term.draw(|f| f.render_widget(Picker { state: &st, doc: &d }, f.area())).unwrap();
+        assert_eq!(st.drawn.borrow().iter().map(|(_, hit)| *hit).collect::<Vec<_>>(), [Hit::Close]);
     }
 }

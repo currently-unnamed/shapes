@@ -80,7 +80,13 @@ pub struct State {
     /// the title strip. `None` for a folder that is neither. The app's to set: it is the
     /// one that knows where the two are.
     pub which: Option<&'static str>,
+    /// Every folder and diagram on disk under the root, in the portfolio or not.
     pub nodes: Vec<wb::Node>,
+    /// Which of those folders are the workbench's, read with them.
+    pub portfolio: wb::Portfolio,
+    /// `.`: the folders that are not in the portfolio are rows too, to be added. Off, they
+    /// are not listed — which is how the panel opens.
+    pub show_all: bool,
     /// Every workbench opened before, most recent first — the rows, while `root` is `None`.
     pub recents: Vec<PathBuf>,
     /// Folders open, by path. A folder just renamed or moved loses its fold, which is not
@@ -124,12 +130,12 @@ pub struct State {
 
 impl State {
     pub fn recents(recents: Vec<PathBuf>) -> State {
-        State { root: None, which: None, nodes: Vec::new(), recents, expanded: HashSet::new(), groups: HashSet::new(), sel: 0, editing: None, grabbed: None, filter: String::new(), filtering: false, pending_g: false, drawn: Default::default(), scroll: Default::default(), pinned: false, blurred: false, pin_at: Default::default() }
+        State { root: None, which: None, nodes: Vec::new(), portfolio: Default::default(), show_all: false, recents, expanded: HashSet::new(), groups: HashSet::new(), sel: 0, editing: None, grabbed: None, filter: String::new(), filtering: false, pending_g: false, drawn: Default::default(), scroll: Default::default(), pinned: false, blurred: false, pin_at: Default::default() }
     }
 
     pub fn opened(root: PathBuf) -> State {
-        let nodes = wb::scan(&root);
-        State { root: Some(root), nodes, ..State::recents(Vec::new()) }
+        let (nodes, portfolio) = (wb::scan(&root), wb::Portfolio::load(&root));
+        State { root: Some(root), nodes, portfolio, ..State::recents(Vec::new()) }
     }
 
     /// Read the folder from disk again — after every create, rename, move or delete, and
@@ -137,6 +143,7 @@ impl State {
     pub fn rescan(&mut self) {
         if let Some(root) = &self.root {
             self.nodes = wb::scan(root);
+            self.portfolio = wb::Portfolio::load(root);
         }
     }
 
@@ -148,7 +155,7 @@ impl State {
     /// reaches the whole list and not only what was already open.
     pub fn rows(&self, registry: Option<&Registry>) -> Vec<Row> {
         let filter = self.filter.trim().to_ascii_lowercase();
-        let mut out = rows(&self.nodes, &self.expanded, &filter);
+        let mut out = rows(&self.nodes, &self.expanded, &filter, &|folder| self.show_all || self.portfolio.has(folder));
         if let Some(reg) = registry {
             let elements = element_rows(reg, &self.groups, &filter);
             // A gap between the two, when there are two.
@@ -175,7 +182,7 @@ impl State {
     pub fn current_dir(&self, registry: Option<&Registry>) -> Option<PathBuf> {
         match self.selected(registry) {
             Some(Row { kind: RowKind::Folder { .. }, path, .. }) => Some(path),
-            Some(Row { kind: RowKind::Diagram, path, .. }) => path.parent().map(PathBuf::from),
+            Some(Row { kind: RowKind::Diagram | RowKind::Page, path, .. }) => path.parent().map(PathBuf::from),
             _ => self.root.clone(),
         }
     }
@@ -228,7 +235,7 @@ impl State {
     /// `d`. A row that is no longer there leaves the cursor where it is, in range.
     pub fn stay_on(&mut self, was: Option<&Row>, registry: Option<&Registry>) {
         let same = |row: &Row, was: &Row| match (&row.kind, &was.kind) {
-            (RowKind::Folder { .. }, RowKind::Folder { .. }) | (RowKind::Diagram, RowKind::Diagram) => row.path == was.path,
+            (RowKind::Folder { .. }, RowKind::Folder { .. }) | (RowKind::Diagram, RowKind::Diagram) | (RowKind::Page, RowKind::Page) => row.path == was.path,
             (RowKind::Group { id: a, .. }, RowKind::Group { id: b, .. }) => a == b,
             (RowKind::Element { key: a, .. }, RowKind::Element { key: b, .. }) => a == b && row.depth == was.depth,
             _ => false,
@@ -306,6 +313,7 @@ impl Row {
         let kind = match self.kind {
             RowKind::Folder { .. } => wb::NodeKind::Folder,
             RowKind::Diagram => wb::NodeKind::Diagram,
+            RowKind::Page => wb::NodeKind::Page,
             RowKind::Gap | RowKind::Group { .. } | RowKind::Element { .. } => return None,
         };
         Some(wb::Entry { path: self.path.clone(), name: self.name.clone(), kind })
@@ -318,6 +326,8 @@ impl Row {
 pub enum RowKind {
     Folder { expanded: bool },
     Diagram,
+    /// A markdown file: `enter` reads it.
+    Page,
     /// The empty line between the files and the elements. Spacing carries the structure
     /// here, as everywhere in the app's chrome: no rule is drawn.
     Gap,
@@ -330,25 +340,30 @@ pub enum RowKind {
 
 /// The tree's rows, folded as `expanded` has them — or, while `filter` (already lowercased
 /// and trimmed) is not empty, by the search's rule instead: the folds are ignored, and only a
-/// folder on a path to a match, or a diagram that matches, is shown at all.
-pub fn rows(nodes: &[wb::Node], expanded: &HashSet<PathBuf>, filter: &str) -> Vec<Row> {
+/// folder on a path to a match, or a diagram that matches, is shown at all. A folder
+/// `shown` says no to is not a row, and neither is anything in it: the search does not
+/// reach into a folder that is not listed.
+pub fn rows(nodes: &[wb::Node], expanded: &HashSet<PathBuf>, filter: &str, shown: &dyn Fn(&Path) -> bool) -> Vec<Row> {
     let mut out = Vec::new();
-    walk(nodes, 0, expanded, filter, &mut out);
+    walk(nodes, 0, expanded, filter, shown, &mut out);
     out
 }
 
-fn walk(nodes: &[wb::Node], depth: usize, expanded: &HashSet<PathBuf>, filter: &str, out: &mut Vec<Row>) {
+fn walk(nodes: &[wb::Node], depth: usize, expanded: &HashSet<PathBuf>, filter: &str, shown: &dyn Fn(&Path) -> bool, out: &mut Vec<Row>) {
     for n in nodes {
         match n {
             wb::Node::Folder { path, name, children } => {
-                let matches = filter.is_empty() || name.to_ascii_lowercase().contains(filter) || any_match(children, filter);
+                if !shown(path) {
+                    continue;
+                }
+                let matches = filter.is_empty() || name.to_ascii_lowercase().contains(filter) || any_match(children, filter, shown);
                 if !matches {
                     continue;
                 }
                 let open = expanded.contains(path) || !filter.is_empty();
                 out.push(Row { path: path.clone(), depth, name: name.clone(), kind: RowKind::Folder { expanded: open } });
                 if open {
-                    walk(children, depth + 1, expanded, filter, out);
+                    walk(children, depth + 1, expanded, filter, shown, out);
                 }
             }
             wb::Node::Diagram { path, name } => {
@@ -356,14 +371,19 @@ fn walk(nodes: &[wb::Node], depth: usize, expanded: &HashSet<PathBuf>, filter: &
                     out.push(Row { path: path.clone(), depth, name: name.clone(), kind: RowKind::Diagram });
                 }
             }
+            wb::Node::Page { path, name } => {
+                if filter.is_empty() || name.to_ascii_lowercase().contains(filter) {
+                    out.push(Row { path: path.clone(), depth, name: name.clone(), kind: RowKind::Page });
+                }
+            }
         }
     }
 }
 
-fn any_match(nodes: &[wb::Node], filter: &str) -> bool {
+fn any_match(nodes: &[wb::Node], filter: &str, shown: &dyn Fn(&Path) -> bool) -> bool {
     nodes.iter().any(|n| match n {
-        wb::Node::Folder { name, children, .. } => name.to_ascii_lowercase().contains(filter) || any_match(children, filter),
-        wb::Node::Diagram { name, .. } => name.to_ascii_lowercase().contains(filter),
+        wb::Node::Folder { path, name, children } => shown(path) && (name.to_ascii_lowercase().contains(filter) || any_match(children, filter, shown)),
+        wb::Node::Diagram { name, .. } | wb::Node::Page { name, .. } => name.to_ascii_lowercase().contains(filter),
     })
 }
 
@@ -535,7 +555,7 @@ impl Widget for Browser<'_> {
             (true, _, _, _) => " type — enter keeps it, esc clears",
             (false, Some(_), _, _) => " type a name — enter, or esc",
             (false, None, Some(_), _) => " to a folder, then p — esc cancels",
-            (false, None, None, Some(_)) => " enter i  n F N new  r m p d  / g/ esc",
+            (false, None, None, Some(_)) => " enter i  n F N  r m p d  . + -  / g/",
             (false, None, None, None) => " j/k move  enter opens it  esc closes",
         };
         let body = chrome::hint(buf, inner, hint);
@@ -598,12 +618,19 @@ impl Widget for Browser<'_> {
                 RowKind::Folder { expanded: true } | RowKind::Group { expanded: true, .. } => "▾",
                 RowKind::Folder { expanded: false } | RowKind::Group { expanded: false, .. } => "▸",
                 RowKind::Diagram => "▪",
+                // A page is a file too, and not a diagram: the same square, hollow.
+                RowKind::Page => "▫",
                 // An object type with actions under it says so, and which way it is folded.
                 RowKind::Element { actions: Some(true), .. } => "◆▾",
                 RowKind::Element { actions: Some(false), .. } => "◆▸",
                 RowKind::Element { .. } => "◆",
                 RowKind::Gap => "",
             };
+            // A folder says it is one by how its name ends, the way a path does: the arrow
+            // in front is the fold, and "shapes" and its groups have that too. One that is
+            // not in the portfolio — shown only after `.` — is dim, and says so at its end.
+            let folder = matches!(row.kind, RowKind::Folder { .. });
+            let outside = folder && !s.portfolio.has(&row.path);
             // Marked as no longer the one to use: said, and struck through below.
             let deprecated = row.kind == RowKind::Diagram && self.registry.is_some_and(|r| r.deprecated.contains(&row.path));
             let text = match (&s.editing, on, &row.kind) {
@@ -611,11 +638,13 @@ impl Widget for Browser<'_> {
                 _ if deprecated => format!(" {indent}{glyph} {} (deprecated)", row.name),
                 // How many diagrams draw it, when it is more than one: worth a look for drift.
                 (_, _, RowKind::Element { seen_in, .. }) if *seen_in > 1 => format!(" {indent}{glyph} {} ({seen_in})", row.name),
+                _ if folder => format!(" {indent}{glyph} {}/", row.name),
                 _ => format!(" {indent}{glyph} {}", row.name),
             };
             let base = match row.kind {
+                RowKind::Folder { .. } if outside => theme::t().dim,
                 RowKind::Folder { .. } | RowKind::Group { .. } => theme::t().yellow,
-                RowKind::Diagram | RowKind::Element { .. } | RowKind::Gap => theme::t().ink,
+                RowKind::Diagram | RowKind::Page | RowKind::Element { .. } | RowKind::Gap => theme::t().ink,
             };
             let style = match (on, grabbed) {
                 (true, _) => selected,
@@ -626,6 +655,9 @@ impl Widget for Browser<'_> {
             // What kind of diagram the file is, at the end of its row: a word for each kind
             // of tab it holds, each in its own colour. Not while its name is being typed.
             let marks = match (row.kind == RowKind::Diagram, &s.editing, on) {
+                (false, Some((Typing::Rename, _)), true) => Vec::new(),
+                (false, ..) if outside => vec![(NOT_IN, theme::t().dim)],
+                (false, ..) if row.kind == RowKind::Page => vec![("md", theme::t().muted)],
                 (false, ..) | (true, Some((Typing::Rename, _)), true) => Vec::new(),
                 _ => kind_marks(self.registry.and_then(|r| r.kinds.get(&row.path)).map_or(&[][..], Vec::as_slice)),
             };
@@ -649,6 +681,9 @@ impl Widget for Browser<'_> {
         Paragraph::new(lines).render(list, buf);
     }
 }
+
+/// What the row of a folder that is not in the portfolio ends in.
+pub const NOT_IN: &str = "not in portfolio";
 
 /// The words a diagram's row ends in, and the colour of each: one for each kind of tab the
 /// file holds (`Registry::kinds`). Short, since the panel is narrow and the name is what
@@ -709,13 +744,13 @@ mod tests {
     #[test]
     fn a_folded_folder_hides_its_children_until_expanded() {
         let expanded = HashSet::new();
-        let closed = rows(&sample(), &expanded, "");
+        let closed = rows(&sample(), &expanded, "", &|_| true);
         assert_eq!(closed.len(), 2, "Billing folded, plus the top-level diagram");
         assert!(matches!(closed[0].kind, RowKind::Folder { expanded: false }));
 
         let mut expanded = HashSet::new();
         expanded.insert(PathBuf::from("/root/Billing"));
-        let opened = rows(&sample(), &expanded, "");
+        let opened = rows(&sample(), &expanded, "", &|_| true);
         assert_eq!(opened.len(), 3);
         assert_eq!(opened[1].name, "Overview.json");
         assert_eq!(opened[1].depth, 1);
@@ -724,13 +759,13 @@ mod tests {
     #[test]
     fn a_search_ignores_fold_state_and_shows_every_matching_path() {
         // Billing is folded, but searching for its own child must still reveal it.
-        let found = rows(&sample(), &HashSet::new(), "overview");
+        let found = rows(&sample(), &HashSet::new(), "overview", &|_| true);
         assert_eq!(found.len(), 2, "Billing (a path to the match) plus the match itself");
         assert!(matches!(found[0].kind, RowKind::Folder { expanded: true }), "forced open by the search");
         assert_eq!(found[1].name, "Overview.json");
 
         // A query matching nothing at all shows nothing, not everything.
-        assert!(rows(&sample(), &HashSet::new(), "nothing-like-this").is_empty());
+        assert!(rows(&sample(), &HashSet::new(), "nothing-like-this", &|_| true).is_empty());
     }
 
     #[test]
@@ -780,7 +815,7 @@ mod tests {
 
     #[test]
     fn a_row_s_own_entry_is_what_move_and_delete_take() {
-        let rows = rows(&sample(), &HashSet::new(), "");
+        let rows = rows(&sample(), &HashSet::new(), "", &|_| true);
         let e = rows[0].entry().expect("a folder is on disk");
         assert_eq!(e.path, PathBuf::from("/root/Billing"));
         assert_eq!(e.kind, wb::NodeKind::Folder);

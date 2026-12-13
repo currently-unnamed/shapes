@@ -327,8 +327,17 @@ pub enum ShapeKind {
     Database,
     /// Object, file or block storage.
     Storage,
+    /// A named, versioned table of data that a transform writes and the next one reads —
+    /// Foundry's dataset, a lakehouse table. What it holds is an entity, on the data layer.
+    Dataset,
+    /// A built, versioned thing, kept until it is put somewhere to run or be used — a
+    /// container image, a package, a version of a Marketplace product.
+    Artifact,
     /// What traffic passes through: a router, a firewall, a load balancer, a VPN endpoint.
     Gateway,
+    /// A connection to a source system that data is brought in through — Foundry's Data
+    /// Connection source, a replication link, an ingestion endpoint.
+    DataConnection,
     /// A network that is not yours: the internet, a partner's network, a provider.
     External,
     /// Code that builds data from data: a transform, in Foundry's word — a step of a pipeline.
@@ -344,6 +353,15 @@ pub enum ShapeKind {
     /// What a provider bills and administers as one — an account, a subscription, a project:
     /// a box around what is provisioned in it.
     Account,
+    /// The body that owns accounts or is given access as one — an AWS organization, a
+    /// Foundry organization: a box around what is its.
+    Organization,
+    /// A space work is done in, under an organization — a Foundry space, a Databricks
+    /// workspace: a box around the projects in it.
+    Workspace,
+    /// What resources are kept in and access is granted on — a Foundry project, a
+    /// resource group: a box around what is in it.
+    Project,
     // ── the ontology layer: a data platform's types ─────────────────────────────
     /// "The schema definition of a real-world entity or event": what an object is an instance
     /// of. Carries its properties, one of them the primary key and one the title.
@@ -442,9 +460,9 @@ use ShapeKind::*;
 impl ShapeKind {
     /// Palette order: layer by layer, and within a layer the thing the layer is named for
     /// first and the box around things last.
-    pub const ALL: [ShapeKind; 66] = [
+    pub const ALL: [ShapeKind; 72] = [
         Entity, Schema,
-        Node, Database, Storage, Gateway, External, Transform, Network, Datacenter, Location, Account,
+        Node, Database, Storage, Dataset, Artifact, Gateway, DataConnection, External, Transform, Network, Datacenter, Location, Account, Organization, Workspace, Project,
         ObjectType, Interface, ActionType, Function, SharedProperty, ValueType, ObjectTypeGroup,
         Service, Microservice, Monolith, Serverless, MicroUi, Api, Topic, ExternalSystem, System,
         Process, Task, Event, Decision, Role,
@@ -460,13 +478,19 @@ impl ShapeKind {
             Node => "Node",
             Database => "Database",
             Storage => "Storage",
+            Dataset => "Dataset",
+            Artifact => "Artifact",
             Gateway => "Gateway",
+            DataConnection => "Data Connection",
             Transform => "Transform",
             External => "External Network",
             Network => "Network",
             Datacenter => "Datacenter",
             Location => "Location",
             Account => "Account",
+            Organization => "Organization",
+            Workspace => "Workspace",
+            Project => "Project",
             ObjectType => "Object Type",
             Interface => "Interface",
             ActionType => "Action Type",
@@ -533,13 +557,19 @@ impl ShapeKind {
             Node => "node",
             Database => "database",
             Storage => "storage",
+            Dataset => "dataset",
+            Artifact => "artifact",
             Gateway => "gateway",
+            DataConnection => "connection",
             Transform => "transform",
             External => "external",
             Network => "network",
             Datacenter => "datacenter",
             Location => "location",
             Account => "account",
+            Organization => "org",
+            Workspace => "workspace",
+            Project => "project",
             ObjectType => "object",
             Interface => "interface",
             ActionType => "action",
@@ -605,13 +635,19 @@ impl ShapeKind {
             Node => "node",
             Database => "database",
             Storage => "storage",
+            Dataset => "dataset",
+            Artifact => "artifact",
             Gateway => "gateway",
+            DataConnection => "data_connection",
             Transform => "transform",
             External => "external",
             Network => "network",
             Datacenter => "datacenter",
             Location => "location",
             Account => "account",
+            Organization => "organization",
+            Workspace => "workspace",
+            Project => "project",
             ObjectType => "object_type",
             Interface => "interface",
             ActionType => "action_type",
@@ -694,7 +730,7 @@ impl ShapeKind {
     pub fn layer(self) -> Layer {
         match self {
             Entity | Schema => Layer::Data,
-            Node | Database | Storage | Gateway | External | Transform | Network | Datacenter | Location | Account => Layer::Infrastructure,
+            Node | Database | Storage | Dataset | Artifact | Gateway | DataConnection | External | Transform | Network | Datacenter | Location | Account | Organization | Workspace | Project => Layer::Infrastructure,
             ObjectType | Interface | ActionType | Function | SharedProperty | ValueType | ObjectTypeGroup => Layer::Ontology,
             Service | Microservice | Monolith | Serverless | MicroUi | Api | Topic | ExternalSystem | System => Layer::Application,
             Process | Task | Event | Decision | Role => Layer::Business,
@@ -706,10 +742,10 @@ impl ShapeKind {
 
     pub fn category(self) -> Category {
         match self {
-            Node | Gateway | External | Service | Microservice | Monolith | Serverless | MicroUi | ExternalSystem => Category::Active,
+            Node | Gateway | DataConnection | External | Service | Microservice | Monolith | Serverless | MicroUi | ExternalSystem => Category::Active,
             ActionType | Function | Transform | Process | Task | Event | Decision => Category::Behaviour,
-            Entity | Database | Storage | ObjectType | Interface | SharedProperty | ValueType | Api | Topic => Category::Passive,
-            Schema | Network | Datacenter | Location | Account | ObjectTypeGroup | System | Role | Grouping => Category::Composite,
+            Entity | Database | Storage | Dataset | Artifact | ObjectType | Interface | SharedProperty | ValueType | Api | Topic => Category::Passive,
+            Schema | Network | Datacenter | Location | Account | Organization | Workspace | Project | ObjectTypeGroup | System | Role | Grouping => Category::Composite,
             Box | RoundedBox | Circle | Diamond | Cylinder | Cloud | Parallelogram | Hexagon | Text => Category::Shape,
             Square | Ellipse | Triangle | PredefinedProcess | Document | InternalStorage | Cube | Step | Trapezoid | Tape | Note | Card | Callout | StickFigure | DataStorage | Delay | Display | ManualInput | OffPage | BlockArrow | DoubleArrow | And | Or => Category::Shape,
         }
@@ -727,7 +763,16 @@ impl ShapeKind {
             Node => Shape::Rectangle,
             Database => Shape::Cylinder,
             Storage => Shape::DataStorage,
+            // A dataset is a table: the box ruled across its top and down its left, which
+            // is what a table looks like and what nothing else on the layer is.
+            Dataset => Shape::InternalStorage,
+            // An artifact is a file that was made: the sheet with the curled foot, which
+            // every flowchart reads as something written out.
+            Artifact => Shape::Document,
             Gateway => Shape::Hexagon,
+            // A data connection leans the way data comes in through it: the flowchart's
+            // box for what goes in or out, which nothing else on the layer is.
+            DataConnection => Shape::Parallelogram,
             // A step that stands for more inside it: the double-sided box of a routine.
             Transform => Shape::PredefinedProcess,
             External => Shape::Cloud,
@@ -760,7 +805,7 @@ impl ShapeKind {
             Event => Shape::Ellipse,
             Decision => Shape::Diamond,
             // Every box around things is dashed and open, on every layer.
-            Schema | Network | Datacenter | Location | Account | ObjectTypeGroup | System | Role | Grouping => Shape::Dashed,
+            Schema | Network | Datacenter | Location | Account | Organization | Workspace | Project | ObjectTypeGroup | System | Role | Grouping => Shape::Dashed,
             // The plain shapes are their own outline, and nothing else.
             Box => Shape::Rectangle,
             RoundedBox => Shape::RoundedRectangle,
@@ -805,10 +850,10 @@ impl ShapeKind {
     pub fn default_size(self) -> (f64, f64) {
         match self {
             Grouping => (30.0, 12.0),
-            Schema | Network | Datacenter | Location | Account | ObjectTypeGroup | System => (36.0, 14.0),
+            Schema | Network | Datacenter | Location | Account | Organization | Workspace | Project | ObjectTypeGroup | System => (36.0, 14.0),
             Role => (60.0, 10.0),
             SharedProperty | ValueType => (16.0, 4.0),
-            Database | Storage => (14.0, 5.0),
+            Database | Storage | Dataset | Artifact => (14.0, 5.0),
             Microservice => (18.0, 5.0),
             // The cube's depth takes a row and two columns off the face the label is on.
             Monolith => (20.0, 6.0),
@@ -873,13 +918,19 @@ impl ShapeKind {
             Node => "a computing resource — a server, a virtual machine, a cluster, a container host",
             Database => "a database server or managed instance — where entities are stored",
             Storage => "object, file or block storage — a bucket, a share, a volume",
+            Dataset => "a dataset — a named, versioned table a transform writes and the next one reads",
+            Artifact => "a built, versioned thing — a container image, a package, a product version",
             Gateway => "what traffic passes through — a router, a firewall, a load balancer, a VPN endpoint",
+            DataConnection => "a connection to a source system — what data is brought in through, to be synced",
             Transform => "code that builds data from data — a transform, a step of a pipeline",
             External => "a network that is not yours — the internet, a partner, a provider",
             Network => "a network of your own — a subnet, a VLAN, a VPC — a box around what is on it",
             Datacenter => "a building that houses infrastructure — a datacenter, a colo hall — a box around it",
             Location => "a place — a city, a region, an availability zone — a box around what is there",
-            Account => "an account, a subscription, a project — a box around what is provisioned in it",
+            Account => "an account, a subscription, an enrollment — a box around what is provisioned in it",
+            Organization => "an organization — what owns accounts, or is given access as one — a box around them",
+            Workspace => "a workspace — a space work is done in, under an organization — a box around it",
+            Project => "a project — what resources are kept in and access is granted on — a box around them",
             ObjectType => "the schema of an entity or event — an Airport, an Order — with its properties",
             Interface => "the shape object types share — abstract, implemented, extended",
             ActionType => "a set of edits made at once — parameters in, create / modify / delete rules out",
@@ -946,13 +997,19 @@ impl ShapeKind {
             Node => "Something that computes: a physical server, a VM, a cluster, a container host. Joined to the rest of the infrastructure by network links, which say how much can pass, and by routes, which say what traffic is allowed. Services on the application layer refer to the nodes they run on.",
             Database => "A database server or a managed instance — the engine, not the tables. The entities stored in it are on the data layer and refer to it, which is how two entities that relate to each other can be seen to live in one place, or in two. Traffic is routed to a database; it does not start any.",
             Storage => "Somewhere bytes are kept that is not a database: an object store, a file share, a block volume. Entities that are files or extracts refer to it. Like a database, it answers traffic rather than starting it.",
+            Dataset => "A named, versioned table of data: Foundry's dataset, a lakehouse table. A transform writes it along an output line and the next transform reads it along an input line, so a pipeline reads dataset, transform, dataset; a data connection's sync lands one. It is not the storage it sits in — a bucket or a volume is a storage — and it is not on the network. What it holds is an entity on the data layer, which it refers to; an object type on the ontology layer is embodied by the last one.",
+            Artifact => "A built, versioned thing, kept until it is put somewhere to run or to be used: a container image, a package, a release, a version of a Foundry Marketplace product. It is what delivery makes — the process or the task on the business layer that builds and releases it refers to it, as what it delivers, and the software on the application layer refers to the artifact it is packaged as. A deploys line takes it to where it lands: the node it runs on, or the project it is installed into. Draw it inside the project or the account that publishes it. It is not on the network and keeps no data.",
             Gateway => "A device or service that traffic passes through and that decides what gets through: a router, a firewall, a load balancer, a VPN endpoint, a NAT. Draw one wherever two networks meet — a route that crosses a boundary without a gateway on it is a hole or an omission.",
+            DataConnection => "A connection to a source system that data is brought in through: Foundry's Data Connection source, a replication link, an ingestion endpoint. Draw it inside the project or account that owns it. A network link or a route joins it to the database or the gateway of the system it reads; an input line takes what it reads to the transform that syncs it, and an output line to the dataset the sync writes. It keeps no data itself.",
             Transform => "Code that builds data from data: Foundry's transform, the step a pipeline is made of. It is on the infrastructure layer. Its inputs come to it along input lines, from the database or storage that keeps the raw data or from the transform before it; the dataset it writes is the entity it outputs, on the data layer beneath; and the object type it builds refers to it, on the ontology layer above — the transform constructs the object type. An object type that is only ever edited has a transform and no dataset: draw the transform, and let it output nothing.",
             External => "A network you do not run: the public internet, a partner's network, a cloud provider's backbone. Drawn as a cloud; what is inside it is not drawn. It is where routes from outside begin and where routes to third parties end.",
             Network => "A network of your own — a subnet, a VLAN, a VPC, a site's LAN. A dashed box: what is drawn inside it is on that network and moves with it, and a network drawn inside it is part of it. A network drawn partly over a location or an account spans it. Network links between two networks say how they are joined and how much the join can carry.",
             Datacenter => "A building that houses infrastructure: a datacenter of your own, a colocation hall, a server room. A dashed box — what is drawn inside it is hosted in it and moves with it, and a datacenter drawn inside it is part of it. Draw it inside the location it stands in, and outside any account. A network drawn partly over it spans it. It takes no lines of its own: link the networks and gateways inside it.",
             Location => "A place: a city, a cloud region, an availability zone. A dashed box — what is drawn inside it is located there and moves with it, and a location drawn inside it is part of it. A datacenter is drawn inside the location it stands in. Drawn inside an account, it is a location the account uses. It takes no lines of its own: link the networks and gateways inside it.",
             Account => "What a provider bills and administers as one: an AWS account, an Azure subscription, a Google Cloud project — or the organization that holds several. A dashed box — what is drawn inside it is provisioned in it and moves with it. Drawn partly over a location, it spans that location. It takes no lines of its own: link the networks and gateways inside it.",
+            Organization => "The body that owns accounts or is given access as one: an AWS organization over its accounts, a Foundry organization inside its enrollment. A dashed box — an account, a workspace or a project drawn inside it is part of it, and anything else is provisioned in it. Drawn inside an account, it is part of that account: Foundry's enrollment is an account, and its organizations are in it. It takes no lines of its own.",
+            Workspace => "A space work is done in, under an organization: a Foundry space, a Databricks workspace. A dashed box — a project drawn inside it is part of it, and anything else is provisioned in it. Draw it inside the organization or the account it belongs to. It takes no lines of its own.",
+            Project => "What resources are kept in and access is granted on: a Foundry project, an Azure resource group, a Google Cloud project. A dashed box — the datasets, transforms and connections drawn inside it are provisioned in it and move with it. Draw it inside the workspace, the organization or the account it belongs to. It takes no lines of its own.",
             ObjectType => "The schema definition of a real-world entity or event; an object is one instance, an object set many. Carries its properties — one the primary key, one the title — its API name and status. Joined to other object types by link types, implements interfaces, is edited by action types. It refers to the entity on the data layer that backs it.",
             Interface => "An Ontology type that describes the shape of an object type and its capabilities. Abstract: never backed by data, never instantiated directly. Object types implement it, mapping their properties to its; a child interface extends it. An action may act on everything that implements it.",
             ActionType => "The schema definition of a set of changes a user makes at once: parameters in, rules out — create, modify or delete objects, create or delete links, on an object type or on everything implementing an interface — with submission criteria and side effects. Drawn as a node of its own, joined by its verbs to the types it touches.",
@@ -1037,6 +1094,13 @@ pub enum RelationKind {
     /// Data comes into a transform from here — Foundry's Input: where the raw data is kept, or
     /// the transform before this one.
     Input,
+    /// A transform writes this: the dataset it builds, in the storage or the database
+    /// that keeps it — or what a data connection's sync lands.
+    Output,
+    /// An artifact is deployed here: to the node it runs on, or into the project it is
+    /// installed in — a Marketplace product into a project. The one line that may end on
+    /// a box, since what an install is into is the project, not anything in it.
+    Deploys,
     // ── the ontology layer's relations ──────────────────────────────────────────
     /// "The schema definition of a relationship between two object types"; its ends carry
     /// the cardinality — a bar for one, a crow's foot for many.
@@ -1629,12 +1693,14 @@ impl RelationKind {
     /// each layer's lines in the order of the layers, and last the plain link, which says
     /// nothing at all. The link must stay last: the picker's default is the first allowed
     /// row, and that has to be the most specific one.
-    pub const ALL: [RelationKind; 24] = [
+    pub const ALL: [RelationKind; 26] = [
         Identifying,
         NonIdentifying,
         NetworkLink,
         Routes,
         Input,
+        Output,
+        Deploys,
         LinkType,
         Implements,
         Extends,
@@ -1660,7 +1726,7 @@ impl RelationKind {
     pub fn family(self) -> Family {
         match self {
             Identifying | NonIdentifying => Family::Relationships,
-            NetworkLink | Routes | Input => Family::Networking,
+            NetworkLink | Routes | Input | Output | Deploys => Family::Networking,
             LinkType | Implements | Extends | Uses => Family::Schema,
             Creates | Modifies | Deletes | Links | Unlinks | Calls => Family::Rules,
             Request | Publishes | Subscribes | Stream => Family::Messaging,
@@ -1696,6 +1762,8 @@ impl RelationKind {
             NetworkLink => "network-link",
             Routes => "route",
             Input => "input",
+            Output => "output",
+            Deploys => "deploys",
             LinkType => "link-type",
             Implements => "implements",
             Extends => "extends",
@@ -1726,6 +1794,8 @@ impl RelationKind {
             NetworkLink => "is networked with",
             Routes => "routes to",
             Input => "is an input to",
+            Output => "writes",
+            Deploys => "is deployed to",
             LinkType => "is linked to",
             Implements => "implements",
             Extends => "extends",
@@ -1769,6 +1839,8 @@ impl RelationKind {
             NetworkLink => "these two are joined, and this much can pass — no direction, a bandwidth",
             Routes => "traffic is allowed from this to that, on a protocol and port",
             Input => "data comes into this transform from that — where it is kept, or the transform before",
+            Output => "this transform writes that — the dataset it builds",
+            Deploys => "this artifact is deployed there — a node it runs on, or a project it is installed in",
             LinkType => "a link type between two object types — the ends say one or many",
             Implements => "this object type conforms to that interface",
             Extends => "a child interface inheriting its parent's properties",
@@ -1798,6 +1870,8 @@ impl RelationKind {
             NetworkLink => "Connectivity: two pieces of infrastructure are joined and traffic can physically or logically pass — a cable, a peering, a VPN tunnel, an attachment to a subnet. It has no direction and no arrowhead. It carries a bandwidth, which says how much can pass; give every network link one.",
             Routes => "Permission and direction: traffic may go from this to that, on this protocol and port. A firewall rule, a load balancer's listener, a path through a gateway. Drawn dashed with an arrow, from where the traffic starts. A database or a storage service is routed to, never from — it answers. Where a network link says traffic *can* pass, a route says which traffic *may*.",
             Input => "Lineage: what a transform is built from. From the database or the storage that keeps the data to the transform that reads it, and from one transform to the next — the first one's output is the second one's input. Solid, with an arrow the way the data goes. Both its ends are on the infrastructure layer; the dataset a transform writes is on the data layer, and the transform refers to it as its output.",
+            Output => "Lineage: what a transform writes. From the transform to the dataset it builds — or to the storage or the database that keeps it — and from a data connection to the dataset its sync lands. Solid, with an arrow the way the data goes. With input lines it reads as a pipeline: dataset, transform, dataset. The final dataset is the one the object type on the ontology layer is embodied by.",
+            Deploys => "Delivery: where a built thing lands. From an artifact to the node it runs on, or to the project it is installed into — a version of a Marketplace product into the project that takes it. Dashed, with an arrow from the artifact: it is there once it has been deployed, and not before. It is the one line that may end on a box — a project — because an install is into the project and not into anything in it. The work of building and releasing is on the business layer, as a process that delivers the artifact.",
             LinkType => "The schema definition of a relationship between two object types; a link is one instance. The ends are the cardinality, the way an entity-relationship diagram says it: a bar is one, a crow's foot is many — one-to-many by default, crow to crow for many-to-many (one-to-one is not offered). The centre label is the link type's name; the tail and head labels are the API name on each side. Between object types, or an interface as a link constraint.",
             Implements => "An object type conforms to an interface, mapping its properties to the interface's. Drawn from the object type to the interface, dashed, with a hollow head.",
             Extends => "A child interface inherits its parent's properties and constraints. Interface to interface, solid, hollow head.",
@@ -1825,11 +1899,11 @@ impl RelationKind {
         match self {
             // Structure, and what waits on the other end.
             // A reference is what a thing rests on.
-            Identifying | NetworkLink | Input | LinkType | Extends | Request | Stream | Sequence | Refers | Link => Tie::Holds,
+            Identifying | NetworkLink | Input | Output | LinkType | Extends | Request | Stream | Sequence | Refers | Link => Tie::Holds,
             // Apart in time, by permission, by conforming, on a condition.
             // What is derived holds only by way of what is between: dashed, as the planes
             // draw it.
-            NonIdentifying | Routes | Implements | Publishes | Trigger | Derived => Tie::Loose,
+            NonIdentifying | Routes | Deploys | Implements | Publishes | Trigger | Derived => Tie::Loose,
             // An action's effect on a type; a dependency.
             Creates | Modifies | Deletes | Links | Unlinks | Calls | Uses | Subscribes => Tie::Leans,
         }
@@ -1860,7 +1934,7 @@ impl RelationKind {
         match self {
             Identifying | NonIdentifying => n(End::ExactlyOne, End::ZeroOrMany),
             NetworkLink => heavy(End::None, End::None),
-            Routes | Input => n(End::None, End::Arrow),
+            Routes | Input | Output | Deploys => n(End::None, End::Arrow),
             LinkType => n(End::Bar, End::Crow),
             Implements | Extends => n(End::None, End::Triangle),
             Creates => n(End::None, End::Arrow),
@@ -1955,7 +2029,7 @@ impl RelationKind {
             Stream => &[PROTOCOL],
             Sequence => &[CONDITION],
             LinkType => &[DESCRIPTION, FOREIGN_KEY, RID],
-            Input | Identifying | NonIdentifying | Implements | Extends | Creates | Modifies | Deletes | Links | Unlinks | Calls | Uses | Trigger | Refers | Derived | Link => &[],
+            Input | Output | Deploys | Identifying | NonIdentifying | Implements | Extends | Creates | Modifies | Deletes | Links | Unlinks | Calls | Uses | Trigger | Refers | Derived | Link => &[],
         }
     }
 
@@ -2132,19 +2206,37 @@ fn allowed_infrastructure(rel: RelationKind, src: ShapeKind, dst: ShapeKind) -> 
     // A datacenter, a location and an account are where things are, and whose: none is on
     // the network, so neither end of a link or a route can be one. A network is the one
     // boundary that is also a thing.
-    const NOT_A_THING: &str = "a datacenter, a location or an account is a box around what is in it, not a thing on the network — draw the line to the network or the gateway inside it";
+    const NOT_A_THING: &str = "a datacenter, a location, an account, an organization, a workspace or a project is a box around what is in it, not a thing on the network — draw the line to the network, the gateway or the dataset inside it";
+    let boxed = |k: ShapeKind| matches!(k, Datacenter | Location | Account | Organization | Workspace | Project);
     match rel {
-        _ if matches!(src, Datacenter | Location | Account) || matches!(dst, Datacenter | Location | Account) => Err(NOT_A_THING),
+        // Asked before the boxes are refused: a deploy into a project is the one line that
+        // ends on one.
+        Deploys => match (src, dst) {
+            (Artifact, Node | Project) => Ok(()),
+            (Artifact, Account | Organization | Workspace) => Err("an artifact is installed into a project, not into the account, the organization or the workspace around it — draw the line to the project inside it"),
+            (Artifact, _) => Err("an artifact is deployed to where it runs or is installed — a node, or a project; a database, a dataset, a gateway and a network take none"),
+            _ => Err("only an artifact is deployed — a built, versioned thing; draw the line from the artifact to the node or the project it lands in"),
+        },
+        _ if boxed(src) || boxed(dst) => Err(NOT_A_THING),
         NetworkLink | Routes if src == Transform || dst == Transform => Err(NOT_NETWORKED),
+        NetworkLink | Routes | Input | Output if src == Artifact || dst == Artifact => Err("an artifact is a built thing, kept until it is deployed — it is not on the network and is no part of a pipeline's data; draw a deploys line from it to the node or the project it lands in"),
+        NetworkLink | Routes if src == Dataset || dst == Dataset => Err("a dataset is not on the network — it is data a transform writes and reads; draw an output line to it from the transform that builds it, and an input line from it to the one that reads it"),
         NetworkLink => Ok(()),
         Routes => match src {
             Database | Storage => Err("a database or a storage service answers traffic, it does not start it — draw the route from the node or gateway that calls it"),
             _ => Ok(()),
         },
         Input => match (src, dst) {
-            (Database | Storage | Transform, Transform) => Ok(()),
-            (_, Transform) => Err("a transform's input is data — it comes from the database or the storage that keeps it, or from the transform before this one; a node, a gateway and a network keep none"),
+            // A data connection keeps nothing, and is where what a sync reads comes from.
+            (Database | Storage | Dataset | Transform | DataConnection, Transform) => Ok(()),
+            (_, Transform) => Err("a transform's input is data — it comes from the dataset, the database or the storage that keeps it, from a data connection, or from the transform before this one; a node, a gateway and a network keep none"),
             _ => Err("an input is into a transform — from where the data is kept, or from the transform before it; between two things on the network the line is a network link or a route"),
+        },
+        Output => match (src, dst) {
+            (Transform | DataConnection, Dataset | Storage | Database) => Ok(()),
+            (Transform | DataConnection, Transform) => Err("what one transform hands the next is an input to the next — draw an input line; an output is to the dataset it writes, or the storage or database that keeps it"),
+            (Transform | DataConnection, _) => Err("an output is written to where data is kept — a dataset, a storage or a database; a node, a gateway and a network keep none"),
+            _ => Err("an output is written by a transform, or landed by a data connection — draw it from the transform that builds the dataset to the dataset"),
         },
         _ => unreachable!("only the infrastructure's relations are routed here"),
     }
@@ -2294,8 +2386,9 @@ pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static s
     // The kinds that refer to nothing, whatever is beneath them.
     match src {
         Entity => return Err("an entity refers to nothing — the data layer is the lowest of the five; the database or storage that stores an entity refers to it"),
-        Node | Gateway | External => return Err("only what keeps data refers to it — a database or a storage service stores entities; a node, a gateway and an external network store nothing"),
+        Node | Gateway | DataConnection | External => return Err("only what keeps data refers to it — a database or a storage service stores entities; a node, a gateway, a data connection and an external network store nothing"),
         Interface | ActionType | SharedProperty | ValueType => return Err("on the ontology layer it is the object type that refers — to the database or storage that embodies it, or the transform that constructs it; a function refers to the node it runs on"),
+        Artifact => return Err("an artifact refers to nothing — it is a built thing, kept until it is deployed; the software packaged as it and the work that delivers it refer to it"),
         Topic => return Err("a topic refers to nothing — it is where messages wait; the services that publish and subscribe to it apply the ontology"),
         ExternalSystem => return Err("an external system refers to nothing — what it runs on is not part of the model; the task or process that uses it refers to it"),
         Event | Decision => return Err("an event or a decision refers to nothing — the task that handles it refers to the software that realizes it"),
@@ -2314,10 +2407,10 @@ pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static s
     }
     // The pairs that may be said, each with its verb. Everything else is refused.
     match (src, dst) {
-        (Database | Storage, Entity) => Ok("stores"),
+        (Database | Storage | Dataset, Entity) => Ok("stores"),
         // Foundry's word: a transform has outputs, and each is a dataset.
         (Transform, Entity) => Ok("outputs"),
-        (ObjectType, Database | Storage) => Ok("is embodied by"),
+        (ObjectType, Database | Storage | Dataset) => Ok("is embodied by"),
         // The transform constructs the object type; said from the object type, which refers.
         (ObjectType, Transform) => Ok("is constructed by"),
         (ObjectType, Entity) => Err("an object type refers to the database or storage that embodies it or the transform that constructs it, on the infrastructure layer directly beneath — the entity that backs it is derived from that"),
@@ -2328,10 +2421,16 @@ pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static s
         // Where it is deployed: said straight to the infrastructure.
         (Service | Microservice | Monolith | Serverless | Api | MicroUi, Node) => Ok("runs on"),
         (Service | Microservice | Monolith | Serverless | Api | MicroUi, Gateway) => Ok("sits behind"),
-        (Service | Microservice | Monolith | Serverless | Api | MicroUi, Database | Storage | Transform | External) => Err("software runs on a node and sits behind a gateway — refer to those; the database or storage it uses is derived from the object types it applies"),
+        // And what it is shipped as: the artifact that a deploys line takes to that node.
+        (Service | Microservice | Monolith | Serverless | Api | MicroUi, Artifact) => Ok("is packaged as"),
+        (Service | Microservice | Monolith | Serverless | Api | MicroUi, Database | Storage | Dataset | Transform | External) => Err("software runs on a node and sits behind a gateway — refer to those; the database or storage it uses is derived from the object types it applies"),
         (Service | Microservice | Monolith | Serverless | Api | MicroUi, Entity) => Err(SOFTWARE),
         (Service | Microservice | Monolith | Serverless | Api | MicroUi, _) => Err("software applies the ontology's object types, action types and functions — an interface, a shared property or a value type is applied through the object type that has it"),
         (Process | Task, Service | Microservice | Monolith | Serverless | MicroUi | Api | ExternalSystem) => Ok("realizes"),
+        // Delivery is work: the process that builds and releases, and the task in it, say
+        // what they make. Said straight to the infrastructure — nothing between could
+        // bear it out, since the software an artifact carries is not what builds it.
+        (Process | Task, Artifact) => Ok("delivers"),
         (Process | Task, Topic) => Err("work is realized by software that does something — a service, a micro UI, an API, an external system; a topic only holds messages"),
         (Process | Task, _) => Err("work refers to the software that realizes it, on the application layer directly beneath — what it has to do with anything further down is derived from that"),
         _ => unreachable!("every other kind was refused above"),
@@ -2350,15 +2449,16 @@ pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static s
 ///
 /// The verb comes from the two kinds, never from a label: a box called "AWS Account" that
 /// is a network says *is part of*, because a network is what it is. That is why the
-/// infrastructure layer has three boxes where every other layer has one — an account, a
-/// location and a network are three different things to be inside.
+/// infrastructure layer has seven boxes where every other layer has one — a network, a
+/// building, a place, and an account, an organization, a workspace and a project are
+/// different things to be inside, and a thing is inside several of them at once.
 ///
 /// Like `allowed` and `refers` it is advisory: a shape drawn where the table refuses it
 /// stays where it is and is listed with the reason.
 pub fn holds(boundary: ShapeKind, inside: ShapeKind) -> Result<&'static str, &'static str> {
     const NOT_YOURS: &str = "a network that is not yours is drawn outside your own boxes — join it to what is inside them with a network link or a route";
     if !boundary.is_composite() {
-        return Err("only a box around things has anything inside it — a schema, a network, a datacenter, a location, an account, a group, a system or a role");
+        return Err("only a box around things has anything inside it — a schema, a network, a datacenter, a location, an account, an organization, a workspace, a project, a group, a system or a role");
     }
     if boundary.is_sketch() || inside.is_sketch() {
         return Err("a plain grouping or a plain shape has no kind, so being inside says nothing — give both a kind from this layer");
@@ -2368,13 +2468,29 @@ pub fn holds(boundary: ShapeKind, inside: ShapeKind) -> Result<&'static str, &'s
     }
     match (boundary, inside) {
         (Schema, Entity) => Ok("belongs to"),
-        (Schema | Network | Datacenter | Location | Account | System | Role, k) if k == boundary => Ok("is part of"),
+        (Schema | Network | Datacenter | Location | Account | Organization | Workspace | Project | System | Role, k) if k == boundary => Ok("is part of"),
         (_, External) => Err(NOT_YOURS),
-        (Network, Node | Database | Storage | Gateway) => Ok("is on"),
+        (Network, Node | Database | Storage | Gateway | DataConnection) => Ok("is on"),
+        (Network, Artifact) => Err("an artifact is not on the network — it is a built thing, kept in a project or an account; draw it inside that, and outside the network"),
+        (Network, Dataset) => Err("a dataset is not on the network — it is data, kept in a project or an account; draw it inside that, and outside the network"),
         (Network, Transform) => Err("a transform is not on the network — it is code that runs when its inputs change; draw it inside the location or the account, and outside the network"),
         (Network, _) => Err("a network is in a datacenter, a location and an account, not around one — draw the network inside it, or partly over it where it spans it"),
         (Datacenter, Location) => Err("a datacenter stands in a location, not around one — draw the datacenter inside the location"),
         (Datacenter | Location, Account) => Err("an account is not in one place — draw the location inside the account, or the account partly over each location it spans"),
+        (Datacenter | Location, Organization | Workspace | Project) => Err("an organization, a workspace or a project is not in one place — draw the location inside it, or it partly over each location it spans"),
+        // Who owns what, and who is given access to it: an account, an organization, a
+        // workspace and a project nest. Which is the outermost is the platform's to say
+        // — Foundry's enrollment is an account with its organizations in it, an AWS
+        // organization has its accounts in it — so an account and an organization hold
+        // each other. A workspace is under either, and a project under any of the three.
+        (Account, Organization) | (Organization, Account) => Ok("is part of"),
+        (Account | Organization, Workspace) => Ok("is part of"),
+        (Account | Organization | Workspace, Project) => Ok("is part of"),
+        (Workspace, Account | Organization) => Err("a workspace is under an organization or an account, not around one — draw the workspace inside it"),
+        (Project, Account | Organization | Workspace) => Err("a project is the innermost of the four — draw it inside the workspace, the organization or the account it belongs to"),
+        (Organization | Workspace | Project, Datacenter) => Err("a datacenter is a building, not something that is provisioned — draw it inside its location, outside the organization, the workspace and the project"),
+        (Organization | Workspace | Project, Location) => Ok("is used by"),
+        (Organization | Workspace | Project, _) => Ok("is provisioned in"),
         (Datacenter, _) => Ok("is hosted in"),
         (Location, _) => Ok("is located in"),
         (Account, Datacenter) => Err("a datacenter is a building, not something a provider provisions — draw it inside its location, outside the account"),
@@ -2398,7 +2514,7 @@ pub fn holds(boundary: ShapeKind, inside: ShapeKind) -> Result<&'static str, &'s
 /// it is drawn over.
 pub fn spans(over: ShapeKind, under: ShapeKind) -> Option<&'static str> {
     match (over, under) {
-        (Network, Datacenter | Location | Account) | (Account, Location) => Some("spans"),
+        (Network, Datacenter | Location | Account | Organization | Workspace | Project) | (Account | Organization | Workspace | Project, Location) => Some("spans"),
         _ => None,
     }
 }
@@ -2418,6 +2534,8 @@ pub fn read_back(verb: &str) -> Option<&'static str> {
         "realizes" => "is realized by",
         "runs on" => "runs",
         "sits behind" => "is in front of",
+        "is packaged as" => "packages",
+        "delivers" => "is delivered by",
         // What is derived reads back too.
         "is backed by" => "backs",
         "uses" => "is used by",
@@ -2801,10 +2919,13 @@ pub static RULES: &[&str] = &[
      role's lane, an object type group: each layer has its own, and what is drawn inside it \
      belongs to it. It takes no lines — the things inside it do. Group what belongs together, \
      not what is the same kind.",
-    "WHERE A THING IS DRAWN SAYS WHERE IT IS. The infrastructure layer has four boxes: a \
-     network, a datacenter, a location and an account. A shape drawn wholly inside one says \
+    "WHERE A THING IS DRAWN SAYS WHERE IT IS. The infrastructure layer has seven boxes: a \
+     network, a datacenter, a location, and the four that say whose a thing is and who is \
+     given access to it — an account, an organization, a workspace and a project, each \
+     drawn inside the one it belongs to. A shape drawn wholly inside one says \
      so by the two kinds — a network is provisioned in an account, is hosted in a \
-     datacenter, is located in a location, a node is on a network — and a network drawn \
+     datacenter, is located in a location, a node is on a network, a dataset is \
+     provisioned in a project — and a network drawn \
      partly over two locations spans both. Nothing is \
      stored for it and no line is drawn for it: move the shape and the statement moves. \
      Give a box the kind of the thing it is; a network labelled as an account is a network.",

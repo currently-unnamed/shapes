@@ -334,7 +334,9 @@ impl Registry {
 
 /// Every diagram file under a workbench's root, in the panel's order.
 pub fn diagram_files(root: &Path) -> Vec<PathBuf> {
-    diagram_paths(&crate::workbench::scan(root))
+    // The folders of the portfolio only: what is drawn in a folder that is not the
+    // workbench's — a tool's own `.json` under `.claude` — is no element of it.
+    diagram_paths(&crate::workbench::scan_portfolio(root))
 }
 
 /// Every `.json` file under a scanned tree, depth-first — reuses `workbench::scan`'s own walk
@@ -345,6 +347,7 @@ fn diagram_paths(nodes: &[Node]) -> Vec<PathBuf> {
         match n {
             Node::Folder { children, .. } => out.extend(diagram_paths(children)),
             Node::Diagram { path, .. } => out.push(path.clone()),
+            Node::Page { .. } => {}
         }
     }
     out

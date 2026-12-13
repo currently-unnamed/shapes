@@ -986,8 +986,9 @@ impl Index {
     /// type, an interface or an action are named in the export; anything else is an opaque
     /// id an edge points at — a function's, from `Calls`; a datasource's, from the reference
     /// an object type makes to what embodies it — told apart by how the edge crosses. A
-    /// datasource is a `Storage`: the infrastructure layer's kind for what keeps data and is
-    /// not a database, which is all the export says of it.
+    /// datasource is a `Dataset`: what Foundry backs an object type with. (It was a
+    /// `Storage` until the layer had a dataset of its own; a diagram drawn then still has
+    /// the storage, matched by its RID as it always was.)
     pub fn kind_of(&self, id: &str, via: Via) -> ShapeKind {
         if self.object_types.contains_key(id) {
             ShapeKind::ObjectType
@@ -998,7 +999,7 @@ impl Index {
         } else if via == Via::Line(RelationKind::Calls) {
             ShapeKind::Function
         } else {
-            ShapeKind::Storage
+            ShapeKind::Dataset
         }
     }
 
@@ -1597,20 +1598,20 @@ mod tests {
     }
 
     #[test]
-    fn a_datasource_is_a_reference_to_a_storage_and_never_a_kind_of_line() {
+    fn a_datasource_is_a_reference_to_a_dataset_and_never_a_kind_of_line() {
         let index = from_json(&fixture()).unwrap();
         let none: HashSet<&str> = HashSet::new();
         let backing: Vec<&Edge> = index.connections("ot.customer", &none).into_iter().filter(|e| e.via == Via::Reference).collect();
         assert_eq!(backing.len(), 1, "Customer has the one datasource");
         assert_eq!((backing[0].from.as_str(), backing[0].to.as_str()), ("ot.customer", "ri.foundry.main.dataset.customers"), "the object type refers; the dataset is referred to");
         let kind = index.kind_of(&backing[0].to, Via::Reference);
-        assert_eq!(kind, ShapeKind::Storage);
+        assert_eq!(kind, ShapeKind::Dataset, "what backs an object type in Foundry is a dataset");
         assert_eq!(index.display_name(&backing[0].to), "customers", "named by the legible end of its rid");
         // The ontology is asked, not told: this is only a reference because the rules say an
-        // object type refers to a storage — and, for the same pair, pass no line.
+        // object type refers to a dataset — and, for the same pair, pass no line.
         assert!(crate::ontology::refers(ShapeKind::ObjectType, kind).is_ok());
         let mut doc = Document::default();
         let id = add_opaque(&mut doc, kind, &backing[0].to);
-        assert_eq!(doc.element(id).map(|e| (e.kind, e.display())), Some((ShapeKind::Storage, "customers".to_string())));
+        assert_eq!(doc.element(id).map(|e| (e.kind, e.display())), Some((ShapeKind::Dataset, "customers".to_string())));
     }
 }

@@ -201,6 +201,12 @@ impl Default for Workspace {
 ///    the other names it is found by — and a link type the facts `description`, `foreign key`
 ///    and `rid`. Each is absent from the file when empty, and an older file opens with none.
 ///    No bump — an older build reads the file and drops what it does not know.
+/// 3 (amended): the infrastructure layer has six more kinds — `dataset`, `artifact`,
+///    `data_connection`, `organization`, `workspace`, `project` — and two more lines,
+///    `output` and `deploys`. Nothing
+///    written before has any of them, so every older file opens as it did. No bump: a
+///    file with none of them in it is what it was, and an older build refuses one that
+///    has, by the name it does not know.
 /// 3 (amended): a shape may carry `rid` — the RID of the Foundry resource it is. Absent from
 ///    the file for a shape that has none, so a file with no imported shape is byte for byte
 ///    what it was; an older file opens with none, and its shapes are simply not matched to

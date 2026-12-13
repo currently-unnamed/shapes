@@ -46,6 +46,10 @@ pub struct Scene<'a> {
     pub letters: Option<&'a [(ElementId, char)]>,
     /// A label being typed, and what it reads so far.
     pub insert: Option<(Target, &'a str)>,
+    /// The whole of what is being typed is selected — a double click on a label — and
+    /// the next character typed takes its place: it is drawn as a selection is, with no
+    /// caret after it.
+    pub selected: bool,
     /// Relations the rules refuse.
     pub refused: &'a [RelationId],
     /// An element being reshaped: which of its eight handles the cursor is on, and whether
@@ -681,6 +685,7 @@ impl Scene<'_> {
             let composite = e.kind.is_composite();
             let typing = matches!(self.insert, Some((Target::Element(id), _)) if id == e.id);
             let label = match self.insert {
+                Some((Target::Element(id), s)) if id == e.id && self.selected => s.to_string(),
                 Some((Target::Element(id), s)) if id == e.id => format!("{s}█"),
                 _ => e.label.clone(),
             };
@@ -712,7 +717,10 @@ impl Scene<'_> {
                 }
             }
             let plain = !typing && !on && !picked;
-            let label_style = if typing {
+            let label_style = if typing && self.selected {
+                // Selected, to be typed over: the colour a selection is everywhere.
+                Style::new().fg(theme::t().inverse).bg(theme::t().aqua).bold()
+            } else if typing {
                 Style::new().fg(theme::t().inverse).bg(theme::t().green).bold()
             } else if on && self.focus_rel.is_none() {
                 Style::new().fg(theme::t().inverse).bg(theme::t().yellow).bold()
@@ -817,7 +825,9 @@ impl Scene<'_> {
                 // Whole while it is being typed; cut short otherwise, on the screen — a
                 // sentence written across the diagram hides what it is written over. The
                 // picture a render or an export makes has every word.
+                let typed = matches!(self.insert, Some((Target::Relation(id, n), _)) if id == r.id && n == node);
                 let text = match self.insert {
+                    Some((Target::Relation(id, n), s)) if id == r.id && n == node && self.selected => Some(s.to_string()),
                     Some((Target::Relation(id, n), s)) if id == r.id && n == node => Some(format!("{s}█")),
                     _ if self.labels => self.doc.caption(r, node).map(|t| abbreviated(&t).into_owned()),
                     _ => self.doc.caption(r, node),
@@ -838,7 +848,9 @@ impl Scene<'_> {
                 // The focused node's label is inverse, the same yellow its braille mark wears;
                 // labels sit a row above the line so the marks underneath stay whole.
                 let plain = !focused && !(refused && node == Node::Centre);
-                let style = if focused && node == self.focus_node {
+                let style = if typed && self.selected {
+                    Style::new().fg(theme::t().inverse).bg(theme::t().aqua).bold()
+                } else if focused && node == self.focus_node {
                     Style::new().fg(theme::t().inverse).bg(theme::t().yellow).bold()
                 } else if refused && node == Node::Centre {
                     Style::new().fg(theme::t().red).bold()
@@ -1028,7 +1040,7 @@ mod page_tests {
         let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
         term.draw(|f| {
             f.render_widget(
-                Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None, fills: false },
+                Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, selected: false, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None, fills: false },
                 f.area(),
             )
         })
@@ -1084,7 +1096,7 @@ mod page_tests {
             let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
             term.draw(|f| {
                 f.render_widget(
-                    Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None, fills: false },
+                    Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, selected: false, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None, fills: false },
                     f.area(),
                 )
             })
@@ -1164,6 +1176,7 @@ mod tests {
             zoom: 1.0, camera: (0.0, 0.0),
             letters: None,
             insert: None,
+            selected: false,
             refused: &[],
             reshape: None,
             labels: true,
@@ -1316,6 +1329,7 @@ mod tests {
                 zoom: 1.0, camera: (0.0, 0.0),
                 letters: None,
                 insert: None,
+                selected: false,
                 refused: &[],
                 reshape: None,
                 labels: true,
@@ -1352,6 +1366,7 @@ mod tests {
             zoom: 1.0, camera: (0.0, 0.0),
             letters: None,
             insert: None,
+            selected: false,
             refused: &[],
             reshape: None,
             labels: true,
@@ -1506,6 +1521,7 @@ mod tests {
                 zoom: 1.0, camera: (0.0, 0.0),
                 letters: None,
                 insert: None,
+                selected: false,
                 refused: &[],
                 reshape: None,
                 labels: true,
@@ -1571,6 +1587,7 @@ mod tests {
             zoom: 1.0,
             letters: None,
             insert,
+            selected: false,
             refused: &[],
             reshape: None,
             labels: true,

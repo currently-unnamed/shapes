@@ -1301,6 +1301,16 @@ pub static COMMANDS: &[Cmd] = &[
         run: &[Stroke::k(' '), Stroke::k('w')],
     },
     Cmd {
+        keys: "gm",
+        short: "",
+        what: |_| "the markdown pane, to the right of the diagram: give it the keys — esc there gives them back; a .md row of the workbench, or :markdown <file>, opens a page in it",
+        section: Section::File,
+        on: &[Stroke::k('m')],
+        prefix: Some(Prefix::G),
+        avail: |w| need(w.normal(), ONLY_NORMAL),
+        run: &[Stroke::k('g'), Stroke::k('m')],
+    },
+    Cmd {
         keys: "W",
         short: "",
         what: |_| "the architecture workbench, docked on the left: a folder of diagrams to open, make, rename and move — shows or hides it, as :workbench",

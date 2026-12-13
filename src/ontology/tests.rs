@@ -57,7 +57,7 @@ fn slugs_are_unique_and_resolve_back_to_their_kind() {
 
 #[test]
 fn every_kind_lists_itself_exactly_once() {
-    assert_eq!(ShapeKind::ALL.len(), 66);
+    assert_eq!(ShapeKind::ALL.len(), 72);
     for (i, k) in ShapeKind::ALL.iter().enumerate() {
         assert!(!ShapeKind::ALL[i + 1..].contains(k), "{} appears twice", k.name());
     }
@@ -81,7 +81,15 @@ fn the_palette_is_limited_to_a_handful_of_kinds_a_layer() {
         let n = ShapeKind::ALL.iter().filter(|k| k.layer() == l).count();
         // Nine, until the infrastructure took the datacenter: its boxes are four, because
         // what a shape is inside is said by the box's kind, and it has six things beside.
-        assert!((2..=10).contains(&n), "{} has {n} kinds", l.name());
+        // Ten, until it took who owns and who is given access — the organization, the
+        // workspace and the project, a platform's hierarchy over what is provisioned —
+        // and the data connection a source system is read through; fifteen with the
+        // dataset, which is not the storage it sits in; sixteen with the artifact, the
+        // built thing that is deployed. The infrastructure is
+        // the one layer let past ten, and that because seven of its kinds are boxes: a
+        // thing is in several at once, and each says something different of it.
+        let most = if l == Layer::Infrastructure { 16 } else { 10 };
+        assert!((2..=most).contains(&n), "{} has {n} kinds", l.name());
         let lines = RelationKind::ALL.iter().filter(|r| r.layer() == Some(l)).count();
         assert!(lines >= 2, "{} has {lines} kinds of line — a layer is its lines", l.name());
         // One box a layer, until the infrastructure took the datacenter, the location and
@@ -89,7 +97,7 @@ fn the_palette_is_limited_to_a_handful_of_kinds_a_layer() {
         // (`holds`), and a network, a building, a place and an account are four things to
         // be inside.
         let boxes = ShapeKind::ALL.iter().filter(|k| k.layer() == l && k.is_composite()).count();
-        assert_eq!(boxes, if l == Layer::Infrastructure { 4 } else { 1 }, "{} has its box to draw around things", l.name());
+        assert_eq!(boxes, if l == Layer::Infrastructure { 7 } else { 1 }, "{} has its box to draw around things", l.name());
         assert_eq!(View::of(l).grouping().layer(), l, "and wrapping a selection makes that one");
     }
 }
@@ -366,12 +374,13 @@ fn every_element_kind_can_take_at_least_one_specific_relation_somewhere() {
     // The boxes around things are the exception, and it is deliberate: what a schema or a
     // lane says, it says by what is drawn inside it. A network is the one boundary that is
     // also a thing — two networks are linked. A location and an account are not: what is in
-    // them is linked.
+    // them is linked. A project is the other exception: an artifact is deployed into it —
+    // an install is into the project, and not into anything in it.
     for a in ShapeKind::ALL.into_iter().filter(|k| !k.is_sketch()) {
         let some = ShapeKind::ALL.iter().any(|b| {
             RelationKind::ALL.iter().any(|r| r.is_specific() && (allowed(*r, a, *b).is_ok() || allowed(*r, *b, a).is_ok()))
         });
-        assert_eq!(some, !a.is_composite() || a == Network, "{}", a.name());
+        assert_eq!(some, !a.is_composite() || a == Network || a == Project, "{}", a.name());
     }
 }
 
@@ -675,7 +684,9 @@ fn references_cross_layers_and_only_layers_and_say_what_they_mean() {
                 // Down, to any layer beneath; and past the next one only for a pair named for it.
                 assert!(a.layer().is_above(b.layer()), "{a:?} {verb} {b:?} — and that is not beneath it");
                 if a.layer().beneath() != Some(b.layer()) {
-                    assert!(matches!(verb, "runs on" | "sits behind"), "{a:?} {verb} {b:?} skips a layer: name it here when it is meant");
+                    // Where software is deployed, and what it is shipped as; and what the
+                    // work of delivery makes. None has anything between to derive it from.
+                    assert!(matches!(verb, "runs on" | "sits behind" | "is packaged as" | "delivers"), "{a:?} {verb} {b:?} skips a layer: name it here when it is meant");
                 }
                 if !verbs.contains(&verb) {
                     verbs.push(verb);
@@ -684,7 +695,7 @@ fn references_cross_layers_and_only_layers_and_say_what_they_mean() {
         }
     }
     verbs.sort();
-    assert_eq!(verbs, ["applies", "is constructed by", "is embodied by", "outputs", "realizes", "runs on", "sits behind", "stores"], "a verb a step down the stack — on the two steps a transform is part of, its own — and two for where software is deployed");
+    assert_eq!(verbs, ["applies", "delivers", "is constructed by", "is embodied by", "is packaged as", "outputs", "realizes", "runs on", "sits behind", "stores"], "a verb a step down the stack — on the two steps a transform is part of, its own — two for where software is deployed, one for what it is shipped as, and one for what the work of delivery makes");
     // Application qua deployment: software runs on a node and sits behind a gateway, said
     // straight to the infrastructure. A function runs on a node too.
     for software in [Service, Microservice, Monolith, Serverless, Api, MicroUi] {
@@ -922,3 +933,129 @@ fn a_frame_is_offered_every_layer_s_kinds_and_between_two_things_only_the_lines_
     assert_eq!((Refers.notation().line, Derived.notation().line), (LineStyle::Solid, LineStyle::Dashed));
     assert!(Refers.layer().is_none() && Derived.layer().is_none(), "they belong to no layer: they cross");
 }
+
+#[test]
+fn an_account_an_organization_a_workspace_and_a_project_nest_and_what_is_in_one_is_provisioned_in_it() {
+    // Foundry: an enrollment is an account, and under it organization, workspace, project.
+    assert_eq!(holds(Account, Organization), Ok("is part of"));
+    assert_eq!(holds(Organization, Workspace), Ok("is part of"));
+    assert_eq!(holds(Workspace, Project), Ok("is part of"));
+    // AWS: an organization has its accounts in it. So the two hold each other.
+    assert_eq!(holds(Organization, Account), Ok("is part of"));
+    // A level may be left out, and one of a kind is part of another of it.
+    assert_eq!(holds(Account, Project), Ok("is part of"));
+    assert_eq!(holds(Organization, Project), Ok("is part of"));
+    assert_eq!(holds(Account, Workspace), Ok("is part of"));
+    for b in [Organization, Workspace, Project] {
+        assert_eq!(holds(b, b), Ok("is part of"), "{b:?}");
+        // What is kept, run and connected there is provisioned in it — a dataset in a
+        // project, as a database in an account.
+        for k in [Node, Database, Storage, Gateway, DataConnection, Transform, Network] {
+            assert_eq!(holds(b, k), Ok("is provisioned in"), "{k:?} in {b:?}");
+        }
+        assert_eq!(holds(b, Location), Ok("is used by"));
+        assert!(holds(b, Datacenter).is_err() && holds(Location, b).is_err() && holds(Datacenter, b).is_err() && holds(Network, b).is_err(), "{b:?}");
+        assert!(holds(b, External).is_err(), "somebody else's network is outside every box of yours");
+        assert_eq!(spans(Network, b), Some("spans"));
+        assert_eq!(spans(b, Location), Some("spans"));
+        // A box is not on the network: no line of the layer ends on one.
+        for r in [NetworkLink, Routes, Input, Output] {
+            assert!(allowed(r, b, Node).is_err() && allowed(r, Storage, b).is_err(), "{r:?} / {b:?}");
+        }
+        assert!(refers(b, Entity).is_err() && refers(ObjectType, b).is_err(), "a box refers to nothing and is referred to by nothing");
+    }
+    // The smaller is not around the larger, and the reason says which way round to draw them.
+    assert!(holds(Project, Workspace).unwrap_err().contains("innermost"));
+    assert!(holds(Project, Account).is_err() && holds(Workspace, Organization).unwrap_err().contains("inside it") && holds(Workspace, Account).is_err());
+}
+
+#[test]
+fn a_data_connection_is_networked_to_the_source_and_feeds_the_sync_and_a_transform_writes_its_dataset() {
+    // To the system it reads: a link, or a route it starts.
+    ok(NetworkLink, DataConnection, Database);
+    ok(NetworkLink, Gateway, DataConnection);
+    ok(Routes, DataConnection, Database);
+    assert_eq!(holds(Network, DataConnection), Ok("is on"));
+    assert_eq!(holds(Account, DataConnection), Ok("is provisioned in"));
+    // What it reads goes to the transform that syncs it — or straight to the dataset landed.
+    ok(Input, DataConnection, Transform);
+    ok(Output, DataConnection, Storage);
+    // A transform writes the dataset it builds, in the storage or the database that keeps it.
+    ok(Output, Transform, Storage);
+    ok(Output, Transform, Database);
+    // And that is all an output is: what one transform hands the next is an input, and
+    // nothing but a transform or a connection writes.
+    assert!(allowed(Output, Transform, Transform).unwrap_err().contains("input line"));
+    assert!(allowed(Output, Transform, Node).unwrap_err().contains("where data is kept"));
+    assert!(allowed(Output, Storage, Transform).is_err() && allowed(Output, Storage, Storage).is_err() && allowed(Output, Node, Storage).is_err());
+    assert!(allowed(Input, Transform, Storage).is_err(), "an input is into a transform; out of one is an output");
+    // It keeps nothing, so it refers to nothing; the dataset written is what stores.
+    assert!(refers(DataConnection, Entity).unwrap_err().contains("a data connection"));
+    assert_eq!(refers(Storage, Entity), Ok("stores"));
+    assert_eq!(refers(ObjectType, Storage), Ok("is embodied by"));
+    // A pipeline reads as one: storage, transform, storage — and the picker's first
+    // choice from a transform to a storage is the output.
+    assert_eq!(allowed_kinds(Transform, Storage).first(), Some(&Output));
+    assert_eq!(allowed_kinds(Storage, Transform).first(), Some(&Input));
+    // A dataset is what a transform writes and the next reads: dataset, transform, dataset.
+    ok(Output, Transform, Dataset);
+    ok(Output, DataConnection, Dataset);
+    ok(Input, Dataset, Transform);
+    assert_eq!(allowed_kinds(Transform, Dataset).first(), Some(&Output));
+    assert_eq!(allowed_kinds(Dataset, Transform).first(), Some(&Input));
+    assert!(allowed(Output, Dataset, Dataset).is_err() && allowed(Input, Dataset, Dataset).is_err(), "between two datasets is the transform that builds one from the other");
+    // It is data, not a thing on the network — and not the storage it sits in.
+    for r in [NetworkLink, Routes] {
+        assert!(allowed(r, Node, Dataset).unwrap_err().contains("not on the network") && allowed(r, Dataset, Storage).is_err(), "{r:?}");
+    }
+    assert!(holds(Network, Dataset).unwrap_err().contains("not on the network"));
+    for b in [Account, Organization, Workspace, Project] {
+        assert_eq!(holds(b, Dataset), Ok("is provisioned in"), "{b:?}");
+    }
+    // What it holds is on the data layer, and the ontology rests on it.
+    assert_eq!(refers(Dataset, Entity), Ok("stores"));
+    assert_eq!(refers(ObjectType, Dataset), Ok("is embodied by"));
+    assert!(refers(Api, Dataset).is_err(), "software applies the ontology; it does not reach under it");
+}
+
+#[test]
+fn an_artifact_is_deployed_to_a_node_or_installed_into_a_project_and_delivery_is_the_business_s() {
+    // Where a built thing lands: the node it runs on, or the project it is installed into
+    // — the one line that ends on a box.
+    ok(Deploys, Artifact, Node);
+    ok(Deploys, Artifact, Project);
+    assert_eq!(allowed_kinds(Artifact, Project).first(), Some(&Deploys));
+    assert_eq!(allowed_kinds(Artifact, Node).first(), Some(&Deploys));
+    // Into the project, and not into the boxes round it; and to nothing that only keeps
+    // or carries.
+    for b in [Account, Organization, Workspace] {
+        assert!(allowed(Deploys, Artifact, b).unwrap_err().contains("into a project"), "{b:?}");
+    }
+    for k in [Database, Storage, Dataset, Gateway, Network, Transform, Artifact] {
+        assert!(allowed(Deploys, Artifact, k).is_err(), "{k:?}");
+    }
+    // Only an artifact is deployed, and a project takes no other line.
+    assert!(allowed(Deploys, Transform, Node).unwrap_err().contains("only an artifact"));
+    assert!(allowed(Deploys, Node, Project).is_err() && allowed(Deploys, Project, Artifact).is_err());
+    for r in [NetworkLink, Routes, Input, Output] {
+        assert!(allowed(r, Node, Project).is_err() && allowed(r, Artifact, Project).is_err(), "{r:?}");
+        // It is no part of the network or of a pipeline's data.
+        assert!(allowed(r, Artifact, Node).unwrap_err().contains("deploys line") && allowed(r, Transform, Artifact).is_err(), "{r:?}");
+    }
+    // It is kept in a project or an account, and not on a network.
+    assert_eq!(holds(Project, Artifact), Ok("is provisioned in"));
+    assert_eq!(holds(Account, Artifact), Ok("is provisioned in"));
+    assert!(holds(Network, Artifact).unwrap_err().contains("not on the network"));
+    // Delivery is work, on the business layer: the process and the task say what they make.
+    assert_eq!(refers(Process, Artifact), Ok("delivers"));
+    assert_eq!(refers(Task, Artifact), Ok("delivers"));
+    // And software says what it is shipped as — every kind of it that runs on a node.
+    for k in [Service, Microservice, Monolith, Serverless, Api, MicroUi] {
+        assert_eq!(refers(k, Artifact), Ok("is packaged as"), "{k:?}");
+        assert_eq!(refers(k, Node), Ok("runs on"));
+    }
+    // An artifact itself refers to nothing, and the ontology does not rest on one.
+    assert!(refers(Artifact, Entity).unwrap_err().contains("built thing") && refers(ObjectType, Artifact).is_err() && refers(Event, Artifact).is_err());
+    assert_eq!((read_back("delivers"), read_back("is packaged as")), (Some("is delivered by"), Some("packages")));
+}
+

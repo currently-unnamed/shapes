@@ -3,12 +3,18 @@
 //! the panel (`ui::workbench`) only shows what this reads, the way `persistence` only reads
 //! and writes and `ui::sheet` only shows.
 //!
-//! Every real folder is shown, even an empty one — a folder in a workbench is org structure
+//! A folder is shown even when it is empty — a folder in a workbench is org structure
 //! under active management, not a grouping derived from what happens to be inside it, so a
 //! folder just made to put something in has to be visible before it holds anything. A
 //! `.json` file is a diagram leaf by extension alone, never opened just to draw a row: its
 //! validity is only checked when it is actually opened, through `persistence::load`.
+//!
+//! Which folders are the workbench's is its [`Portfolio`]: a workbench is very often a
+//! repository, and `.git`, `.claude`, a `node_modules` are folders on the disk and no part
+//! of the architecture. [`scan`] is still everything there is; [`scan_portfolio`] is what
+//! the registry and an export read, and the panel shows the rest only when asked.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -21,18 +27,23 @@ use crate::persistence;
 pub enum NodeKind {
     Folder,
     Diagram,
+    /// A markdown file: the writing kept beside the diagrams.
+    Page,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Node {
     Folder { path: PathBuf, name: String, children: Vec<Node> },
     Diagram { path: PathBuf, name: String },
+    /// A `.md` file — read and edited in the app (`ui::markdown`), and no diagram: the
+    /// registry and an export pass it by.
+    Page { path: PathBuf, name: String },
 }
 
 impl Node {
     pub fn name(&self) -> &str {
         match self {
-            Node::Folder { name, .. } | Node::Diagram { name, .. } => name,
+            Node::Folder { name, .. } | Node::Diagram { name, .. } | Node::Page { name, .. } => name,
         }
     }
 }
@@ -50,6 +61,20 @@ pub struct Entry {
 /// file as a diagram leaf, folders first then files, both alphabetical. `root` missing or
 /// unreadable is an empty tree, not an error — the panel says so itself.
 pub fn scan(root: &Path) -> Vec<Node> {
+    walk(root, &|_| true)
+}
+
+/// The same, of the folders in the portfolio only: what the workbench is made of, as
+/// against what is on its disk. `root` may be a folder inside a workbench — a portfolio
+/// exported from one row — and is then read by that workbench's list ([`Portfolio::over`]).
+pub fn scan_portfolio(root: &Path) -> Vec<Node> {
+    let portfolio = Portfolio::over(root);
+    walk(root, &|folder| portfolio.has(folder))
+}
+
+/// The tree under `root`, of the folders `wanted` says yes to. One that is not wanted is
+/// not gone into: nothing under it is.
+fn walk(root: &Path, wanted: &dyn Fn(&Path) -> bool) -> Vec<Node> {
     let Ok(entries) = fs::read_dir(root) else { return Vec::new() };
     let mut folders: Vec<Node> = Vec::new();
     let mut files: Vec<Node> = Vec::new();
@@ -58,15 +83,173 @@ pub fn scan(root: &Path) -> Vec<Node> {
         let name = entry.file_name().to_string_lossy().to_string();
         let Ok(ty) = entry.file_type() else { continue };
         if ty.is_dir() {
-            let children = scan(&path);
+            if !wanted(&path) {
+                continue;
+            }
+            let children = walk(&path, wanted);
             folders.push(Node::Folder { path, name, children });
         } else if ty.is_file() && path.extension().is_some_and(|e| e == "json") {
             files.push(Node::Diagram { path, name });
+        } else if ty.is_file() && is_page(&path) {
+            files.push(Node::Page { path, name });
         }
     }
     folders.sort_by(|a, b| a.name().cmp(b.name()));
     files.sort_by(|a, b| a.name().cmp(b.name()));
     folders.into_iter().chain(files).collect()
+}
+
+/// Whether a file is a page: markdown, by its ending.
+pub fn is_page(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+}
+
+/// The file a workbench keeps its portfolio in, in its own folder: one folder a line, as a
+/// path from the root. In the workbench and not in the config beside the app, so that a
+/// team sharing the folder shares what it is made of — and in lines, sorted, so that two
+/// people adding a folder each is a merge and not a conflict. Not a `.json`: [`scan`]
+/// lists every `.json` as a diagram.
+pub const PORTFOLIO: &str = "portfolio.folders";
+
+/// What the file starts with, for whoever finds it in the folder.
+const PORTFOLIO_SAYS: &str = "# The folders of this workbench that are in its portfolio, one a line.\n# shapes writes this file: + and - on a folder's row in the workbench panel.\n";
+
+/// Which folders of a workbench are the workbench's.
+///
+/// With no file, every folder is in but one whose name starts with a dot, and what is
+/// under one: that is what a workbench was before there was a list, less the folders no
+/// one drew. The first time one is added or taken out the list is written, whole, and
+/// from then on a folder is in because it is listed — one made outside the app is not,
+/// until it is added.
+///
+/// A folder in the list has every folder above it in the list ([`Portfolio::add`] sees to
+/// it), so the tree shown is a tree, and taking one out takes out what is under it.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Portfolio {
+    root: PathBuf,
+    /// The folders listed, each as its path from the root with `/` between — `None` with
+    /// no file.
+    listed: Option<BTreeSet<String>>,
+}
+
+impl Portfolio {
+    /// The portfolio of the workbench at `root`, as its file has it.
+    pub fn load(root: &Path) -> Portfolio {
+        let listed = fs::read_to_string(root.join(PORTFOLIO)).ok().map(|text| text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string).collect());
+        Portfolio { root: root.to_path_buf(), listed }
+    }
+
+    /// The portfolio `folder` is read by: its own, if it keeps a list; else that of the
+    /// nearest folder above it that keeps one and has `folder` in it — a folder of a
+    /// workbench, exported by itself; else its own, by the rule for no list. A workbench
+    /// inside another that does not list it is its own.
+    pub fn over(folder: &Path) -> Portfolio {
+        let own = Portfolio::load(folder);
+        if own.listed.is_some() {
+            return own;
+        }
+        match folder.ancestors().skip(1).map(Portfolio::load).find(|p| p.listed.is_some()) {
+            Some(above) if above.has(folder) => above,
+            _ => own,
+        }
+    }
+
+    /// A folder's line in the file: its path from the root. `None` for the root itself
+    /// and for a folder that is not under it.
+    fn line(&self, folder: &Path) -> Option<String> {
+        let rest = folder.strip_prefix(&self.root).ok()?;
+        let parts: Vec<String> = rest.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+        (!parts.is_empty()).then(|| parts.join("/"))
+    }
+
+    /// Whether `folder` is in the portfolio. The root always is. The one place it is
+    /// decided — the panel, the registry, an export and the watch all ask here.
+    pub fn has(&self, folder: &Path) -> bool {
+        let Some(line) = self.line(folder) else { return folder == self.root };
+        match &self.listed {
+            Some(listed) => listed.contains(&line),
+            None => !line.split('/').any(|part| part.starts_with('.')),
+        }
+    }
+
+    /// The list, made of what the rule for no list has in: the first change writes down
+    /// what was true until then.
+    fn listed(&mut self) -> &mut BTreeSet<String> {
+        if self.listed.is_none() {
+            let mut all = BTreeSet::new();
+            self.gather(&self.root.clone(), &mut all);
+            self.listed = Some(all);
+        }
+        self.listed.as_mut().expect("just made")
+    }
+
+    /// Every folder under `dir` whose name does not start with a dot, into `into`.
+    fn gather(&self, dir: &Path, into: &mut BTreeSet<String>) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|ty| ty.is_dir())
+                && !entry.file_name().to_string_lossy().starts_with('.')
+                && let Some(line) = self.line(&path)
+            {
+                into.insert(line);
+                self.gather(&path, into);
+            }
+        }
+    }
+
+    /// Put `folder` in: itself, every folder above it — it is reached through them — and
+    /// every folder in it but those whose names start with a dot.
+    pub fn add(&mut self, folder: &Path) {
+        let lines: Vec<String> = folder.ancestors().take_while(|a| *a != self.root).filter_map(|a| self.line(a)).collect();
+        let mut under = BTreeSet::new();
+        self.gather(folder, &mut under);
+        let listed = self.listed();
+        listed.extend(lines);
+        listed.extend(under);
+    }
+
+    /// Take `folder` out, and every folder in it. Nothing on disk is touched.
+    pub fn remove(&mut self, folder: &Path) {
+        let Some(line) = self.line(folder) else { return };
+        let under = format!("{line}/");
+        self.listed().retain(|l| *l != line && !l.starts_with(&under));
+    }
+
+    /// A folder just made by the app at `folder`: in, if the folder it was made in is —
+    /// which with no list it is by the rule, and nothing is written.
+    pub fn made(&mut self, folder: &Path) {
+        if self.listed.is_some() && folder.parent().is_some_and(|parent| self.has(parent)) {
+            self.add(folder);
+        }
+    }
+
+    /// A folder renamed or moved by the app, from `from` to `to`: its lines, and those of
+    /// the folders in it, follow it — or go, if it has left this workbench.
+    pub fn moved(&mut self, from: &Path, to: &Path) {
+        let (Some(was), Some(listed)) = (self.line(from), self.listed.take()) else { return };
+        let now = self.line(to);
+        let under = format!("{was}/");
+        self.listed = Some(
+            listed
+                .into_iter()
+                .filter_map(|l| match (&now, l.strip_prefix(&under)) {
+                    _ if l == was => now.clone(),
+                    (Some(now), Some(rest)) => Some(format!("{now}/{rest}")),
+                    (None, Some(_)) => None,
+                    (_, None) => Some(l),
+                })
+                .collect(),
+        );
+    }
+
+    /// Write the list, less the folders that are no longer on disk. With no list there is
+    /// nothing to write, and no file is made.
+    pub fn save(&self) -> io::Result<()> {
+        let Some(listed) = &self.listed else { return Ok(()) };
+        let lines: String = listed.iter().filter(|l| self.root.join(l).is_dir()).map(|l| format!("{l}\n")).collect();
+        persistence::write_atomic(&self.root.join(PORTFOLIO), format!("{PORTFOLIO_SAYS}{lines}").as_bytes())
+    }
 }
 
 /// The Foundry ontology export a workbench was last brought up to date from, kept in the
@@ -143,6 +326,11 @@ pub fn rename(entry: &Entry, new_name: &str) -> io::Result<PathBuf> {
     let to = match entry.kind {
         NodeKind::Folder => parent.join(stem),
         NodeKind::Diagram => parent.join(format!("{stem}.json")),
+        // A page keeps the ending it had, whichever of the two that is.
+        NodeKind::Page => parent.join(match entry.path.extension() {
+            Some(ext) if !stem.to_ascii_lowercase().ends_with(&format!(".{}", ext.to_string_lossy().to_ascii_lowercase())) => format!("{stem}.{}", ext.to_string_lossy()),
+            _ => stem,
+        }),
     };
     fs::rename(&entry.path, &to)?;
     Ok(to)
@@ -178,7 +366,7 @@ pub fn set_deprecated(path: &Path, deprecated: bool) -> io::Result<()> {
 pub fn delete(entry: &Entry) -> io::Result<()> {
     match entry.kind {
         NodeKind::Folder => fs::remove_dir_all(&entry.path),
-        NodeKind::Diagram => fs::remove_file(&entry.path),
+        NodeKind::Diagram | NodeKind::Page => fs::remove_file(&entry.path),
     }
 }
 
@@ -222,6 +410,86 @@ mod tests {
         assert_eq!(children.len(), 1);
         assert!(matches!(&children[0], Node::Diagram { name, .. } if name == "Overview.json"));
 
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn with_no_list_every_folder_is_in_the_portfolio_but_one_whose_name_starts_with_a_dot() {
+        let root = tmp("default");
+        for dir in ["Billing/Ledgers", ".git/objects", "Billing/.cache"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join(".git").join("config.json"), "{}").unwrap();
+        fs::write(root.join("Billing").join("Ledgers").join("ledger.json"), "{}").unwrap();
+        let p = Portfolio::load(&root);
+        assert!(p.has(&root) && p.has(&root.join("Billing")) && p.has(&root.join("Billing").join("Ledgers")));
+        assert!(!p.has(&root.join(".git")) && !p.has(&root.join(".git").join("objects")) && !p.has(&root.join("Billing").join(".cache")));
+        // Everything is still there to be scanned; the portfolio's scan leaves those out,
+        // and what is in them.
+        let names = |nodes: &[Node]| nodes.iter().map(|n| n.name().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(&scan(&root)), [".git", "Billing"]);
+        let of = scan_portfolio(&root);
+        assert_eq!(names(&of), ["Billing"]);
+        assert!(matches!(&of[0], Node::Folder { children, .. } if names(children) == ["Ledgers"]));
+        assert!(!root.join(PORTFOLIO).exists(), "and nothing is written by asking");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_first_change_writes_the_list_and_from_then_on_a_folder_is_in_because_it_is_listed() {
+        let root = tmp("listed");
+        for dir in ["Billing/Ledgers", "Orders", ".claude/skills", "scratch/deep/deeper"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        // Taking one out lists the rest as they were, and takes what is under it too.
+        let mut p = Portfolio::load(&root);
+        p.remove(&root.join("scratch"));
+        p.save().unwrap();
+        let read = fs::read_to_string(root.join(PORTFOLIO)).unwrap();
+        assert_eq!(read.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>(), ["Billing", "Billing/Ledgers", "Orders"], "a line a folder, sorted");
+        assert_eq!(Portfolio::load(&root), p, "and it is read back as it was written");
+        // A folder made outside the app is on disk and not in it.
+        fs::create_dir(root.join("Imported")).unwrap();
+        assert!(!Portfolio::load(&root).has(&root.join("Imported")));
+        // Adding one brings the folders above it and the folders in it — a dot folder
+        // only when it is the one named.
+        let mut p = Portfolio::load(&root);
+        p.add(&root.join("scratch").join("deep"));
+        assert!(p.has(&root.join("scratch")) && p.has(&root.join("scratch").join("deep").join("deeper")));
+        p.add(&root.join(".claude"));
+        assert!(p.has(&root.join(".claude")) && p.has(&root.join(".claude").join("skills")));
+        // One the app makes is in if where it was made is; one renamed keeps its place.
+        fs::create_dir(root.join("Orders").join("Returns")).unwrap();
+        fs::create_dir(root.join("Imported").join("Old")).unwrap();
+        p.made(&root.join("Orders").join("Returns"));
+        p.made(&root.join("Imported").join("Old"));
+        assert!(p.has(&root.join("Orders").join("Returns")) && !p.has(&root.join("Imported").join("Old")));
+        fs::rename(root.join("Billing"), root.join("Finance")).unwrap();
+        p.moved(&root.join("Billing"), &root.join("Finance"));
+        assert!(p.has(&root.join("Finance").join("Ledgers")) && !p.has(&root.join("Billing")));
+        // Moved out of the workbench, it is no longer this one's; and a folder deleted is
+        // not written back.
+        p.moved(&root.join("Orders"), Path::new("/somewhere/else/Orders"));
+        assert!(!p.has(&root.join("Orders")) && !p.has(&root.join("Orders").join("Returns")));
+        fs::remove_dir_all(root.join("scratch")).unwrap();
+        p.save().unwrap();
+        assert!(!fs::read_to_string(root.join(PORTFOLIO)).unwrap().contains("scratch"));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_folder_of_a_workbench_is_read_by_the_workbench_s_list_and_a_workbench_it_does_not_list_by_its_own() {
+        let root = tmp("over");
+        for dir in ["audit/kept", "audit/dropped", "personal/mine"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let mut p = Portfolio::load(&root);
+        p.remove(&root.join("audit").join("dropped"));
+        p.remove(&root.join("personal"));
+        p.save().unwrap();
+        let names = |nodes: Vec<Node>| nodes.iter().map(|n| n.name().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(scan_portfolio(&root.join("audit"))), ["kept"], "what the workbench took out of it is not exported with it");
+        assert_eq!(names(scan_portfolio(&root.join("personal"))), ["mine"], "not listed above, so its own");
         fs::remove_dir_all(&root).ok();
     }
 

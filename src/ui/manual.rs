@@ -392,6 +392,7 @@ fn build_pages() -> Vec<Page> {
              |rules|        the rules, in words\n\
              |files|        saving, opening, exporting\n\
              |workbench|    a folder of diagrams, docked on the left, kept as it is on disk\n\
+             |markdown|     a markdown file: read it, scroll it, edit it\n\
              |tree|         what a Foundry ontology export holds, to start a diagram from\n\
              |conflicts|    a newer export: what changed, and what is drawn differently\n\
              |render|       the diagram as a picture\n\
@@ -498,11 +499,30 @@ fn build_pages() -> Vec<Page> {
              \n\
              Everything can be done from the keyboard. The mouse does this:\n\
              \n\
+             >  a button       press it and it turns grey; let go on it and it does\n\
+             >                 what it says. Move off it before letting go and\n\
+             >                 nothing happens. This is every button: a question's\n\
+             >                 answers, a dialog's (OK, Cancel, Export, Close), the\n\
+             >                 manual's, the ✕ of a tab, + and the workbench button\n\
+             >  the palette    the column down the left of the diagram: the kinds of\n\
+             >                 shape of the layer on screen, each with its picture.\n\
+             >                 Click a kind to pick it up — the footer shows PLACING\n\
+             >                 and its name — then click the diagram where it goes,\n\
+             >                 and type its label. Click the kind again, or press\n\
+             >                 esc, to put it back. Turn the wheel over it to see\n\
+             >                 the kinds that do not fit. :palette (or Palette on\n\
+             >                 the View menu) hides it and shows it; the choice is\n\
+             >                 kept in the config file\n\
+             >  any press      close the command line (: or /) if it is open, as esc\n\
+             >                 does, and then do what the press does where it landed\n\
              >  click          stand on the shape or the line under the pointer (^o goes\n\
              >                 back); on the legend, turn to the layer clicked; on a\n\
              >                 tab's name in the header, turn to that tab; on the\n\
+             >                 ✕ at the end of a tab, close it, as :tabclose; on the\n\
              >                 menu bar — the header's first row, the width of the\n\
-             >                 screen, the open word shown dark — always there, the\n\
+             >                 screen, in the colour of the layer on screen (the\n\
+             >                 app's own on a frame or a freeform tab), the open\n\
+             >                 word shown dark — always there, the\n\
              >                 app's name its first word — the menu under that word,\n\
              >                 over everything else, which is faded behind it while\n\
              >                 it is open (a click on the word again closes it; the\n\
@@ -545,8 +565,12 @@ fn build_pages() -> Vec<Page> {
              >                 place on its shape when the shape is moved or resized.\n\
              >                 To make it straight or curved, set route on its sheet.\n\
              >                 Not a corner: a corner resizes\n\
-             >  double click   type the shape's label, as t does; on a line, the label\n\
-             >                 of the node nearest the pointer — its tail, middle or head\n\
+             >  double click   type the shape's label, with all of it selected: the\n\
+             >                 first character typed replaces it, backspace clears\n\
+             >                 it, → keeps it to add to. On a line, the label of the\n\
+             >                 node nearest the pointer — its tail, middle or head.\n\
+             >                 Double click a label being typed to select it again.\n\
+             >                 t from the keyboard adds to the end of the label\n\
              >  click a line   stand on it — inside a grouping too, where the line is\n\
              >                 over the grouping\n\
              >  drag a shape   by its inside: move it\n\
@@ -559,6 +583,11 @@ fn build_pages() -> Vec<Page> {
              >  ctrl+click     on a shape: pick it, or put it back — as v and space do\n\
              >                 (see |editing|). The first one starts picking, and the\n\
              >                 shape the cursor is on is picked with it\n\
+             >  shift+click    the same on a shape; on a line, pick the line — the two\n\
+             >                 shapes it joins — or put it back. Drag a picked shape\n\
+             >                 or a picked line to move everything picked together.\n\
+             >                 Many terminals keep shift+click for selecting text and\n\
+             >                 do not pass it on: use ctrl+click on the shapes there\n\
              >  ctrl+drag      on the empty canvas, or inside a grouping: a box. Let go,\n\
              >                 and every shape wholly inside it is picked, added to\n\
              >                 what is picked\n\
@@ -688,9 +717,17 @@ fn build_pages() -> Vec<Page> {
              from a file as on one just drawn:\n\
              \n\
              >  j / k        the row (g and G: the first and the last)\n\
-             >  enter        add that one\n\
-             >  a            add everything listed\n\
-             >  esc          add nothing\n\
+             >  space        pick the row, or put it back — its box is ticked\n\
+             >  J / K        pick the rows gone over (shift+j, shift+k, shift+arrows)\n\
+             >  enter        OK: add the rows picked — with none picked, the row\n\
+             >               the cursor is on\n\
+             >  a            Expand all: add everything listed\n\
+             >  esc          Cancel: add nothing\n\
+             \n\
+             With the mouse: click a row to stand on it; ctrl+click picks it or\n\
+             puts it back; shift+click picks every row from the last one clicked\n\
+             to this one, where the terminal passes shift to the app. Click OK,\n\
+             Expand all or Cancel at the foot of the dialog.\n\
              \n\
              A connection to something on this layer is a LINE: the far end is drawn\n\
              beside the shape — under it, when the line's label is long enough to want\n\
@@ -700,7 +737,7 @@ fn build_pages() -> Vec<Page> {
              and no line is drawn for it (|references|): the far end is put on the\n\
              layer it belongs on, the reference is made as R makes one, and the view\n\
              stays where it is — gr goes to it. So the dataset a Foundry object type\n\
-             is backed by becomes a storage on the infrastructure layer, which the\n\
+             is backed by becomes a dataset on the infrastructure layer, which the\n\
              object type is embodied by; and a database met in one diagram offers the\n\
              entities it stores and the object types it embodies. What is added here\n\
              is one undo step however many; what is put on another layer is that\n\
@@ -1112,13 +1149,18 @@ fn build_pages() -> Vec<Page> {
              turns to whichever layer has something the rules refuse.\n\
              \n\
              >  ^t                   a new tab — type its name, select its kind (↑/↓, or a\n\
-             >                       click on one), then press enter. The name is required.\n\
+             >                       click on one), then press enter or click Create;\n\
+             >                       a double click on a kind makes it too. Click\n\
+             >                       Cancel, or off the dialog, to close it. The name\n\
+             >                       is required.\n\
              >  :tabnew <kind> [name] the same, in one line\n\
              >  :newdiagram <name>    a new diagram file, opened as a tab (:nd, or the +)\n\
              >  :tabrename <name>     rename this tab\n\
              >  gt  gT                the next / previous tab\n\
              >  :tab N                go to tab N\n\
              >  :tabs                 list them\n\
+             >  :tabnew <kind>        with no name: the new tab's dialog, that kind picked,\n\
+             >                        to type the name in. A tab is named when it is made\n\
              >  :tabclose             close this tab (gc, or ^w). With unsaved changes a dialog\n\
              >                        asks: s saves and closes, y closes without saving,\n\
              >                        n or esc keeps it open. j / k and enter, or a click,\n\
@@ -1430,13 +1472,15 @@ fn build_pages() -> Vec<Page> {
              \n\
              *questions*  the dialog before a quit, a close or a delete\n\
              \n\
-             Before a quit, a close or a delete, a dialog asks. Each answer is a row\n\
-             with its letter in front.\n\
+             Before a quit, a close or a delete, a dialog asks. The question is\n\
+             under the title, and each answer is a button along the bottom with\n\
+             its letter in front: s Save, y Don't save, n Cancel. The button enter\n\
+             gives is the lit one.\n\
              \n\
              >  the letter        that answer\n\
-             >  j k  tab          walk the answers; the arrows too\n\
-             >  enter             the answer the marker is on\n\
-             >  click             on an answer: that answer\n\
+             >  h l  tab          walk the buttons; j k and the arrows too\n\
+             >  enter             the button that is lit\n\
+             >  click             on a button: that answer\n\
              >  n  esc  q         do nothing — a click off the dialog too\n\
              \n\
              Any other key leaves the question up. The answers:\n\
@@ -1552,8 +1596,9 @@ fn build_pages() -> Vec<Page> {
              teammate saved, renamed or deleted, a folder added. The rows and the\n\
              shapes e offers follow; the cursor stays on its row. A diagram already\n\
              open in a tab is not reloaded: close the tab and open the row again.\n\
-             Every folder in it is shown, an empty one included.\n\
-             A .json file is a row; anything else is not listed. :workbench\n\
+             A folder's row ends in / — Billing/ — and an empty one is listed too.\n\
+             A .json file is a row, and so is a markdown file (.md) — enter on\n\
+             one opens it to read: |markdown|. Anything else is not listed. :workbench\n\
              on a file is refused: name the folder. shapes <folder> at the shell is\n\
              the same: the app starts in that workbench, the panel showing.\n\
              \n\
@@ -1566,6 +1611,28 @@ fn build_pages() -> Vec<Page> {
              opened before, most recent first, to pick from.\n\
              The start dialog (see |intro|) offers that\n\
              same list as its third choice, to open straight into one.\n\
+             \n\
+             # the portfolio\n\
+             \n\
+             The PORTFOLIO is the folders of the workbench that hold its diagrams.\n\
+             The panel lists those and no others. The shapes under them, and what\n\
+             E and :portfolio export, are read from the same folders.\n\
+             \n\
+             >  .              show the folders that are not in the portfolio, or hide\n\
+             >                 them again. Shown, each is dim and ends: not in portfolio\n\
+             >  +              on a folder: add it — with the folders above it and\n\
+             >                 the folders in it\n\
+             >  -              on a folder: take it out, with the folders in it. The\n\
+             >                 folder and its files stay on disk\n\
+             \n\
+             Until a folder is added or taken out, every folder is in the portfolio\n\
+             except one whose name starts with a dot (.git, .claude) and the\n\
+             folders in it. The first + or - writes the list to portfolio.folders\n\
+             in the workbench, one folder a line. After that a folder is in the\n\
+             portfolio when it is on the list: a folder made with N in a listed\n\
+             folder is added, a folder renamed or moved here keeps its place, and\n\
+             a folder made outside shapes is not in it until you press + on it.\n\
+             Everyone who opens the workbench reads the same list.\n\
              \n\
              # home and personal\n\
              \n\
@@ -1757,6 +1824,107 @@ fn build_pages() -> Vec<Page> {
              from by pressing W. Quitting with all of them closed is remembered too, and\n\
              then nothing comes back. The folders opened and what was left open in each\n\
              are kept in the config file, beside the theme.\n"
+                .to_string(),
+        ),
+        page(
+            "markdown",
+            "*markdown*  a markdown file: read it, scroll it, edit it\n\
+             \n\
+             A markdown file (.md) in a folder of the |workbench| is a row, marked\n\
+             md. Enter on the row opens it, and so does :markdown <file.md> (:md) —\n\
+             a path from the workbench's folder, or a whole one.\n\
+             \n\
+             # the pane\n\
+             \n\
+             Pages open in a pane down the right of the diagram, a third of the\n\
+             width. The diagram stays beside it and is worked on as usual. Each page\n\
+             is a tab on the pane's top row: the file, a dot while it has changes to\n\
+             save, and a ✕. The mode is at the end of the row.\n\
+             \n\
+             >  drag the pane's left edge   make it wider or narrower; the width is\n\
+             >                              kept in the config file (markdown_share)\n\
+             >  click a tab's name          turn to that page\n\
+             >  click a tab's ✕             close that page; refused while it has\n\
+             >                              changes to save\n\
+             >  tab / shift+tab             the next page / the one before (not in INSERT)\n\
+             >  the wheel, over the pane    scroll the page, whichever has the keys\n\
+             \n\
+             The keys go to the pane or to the diagram:\n\
+             \n\
+             >  click the pane, or gm       the keys to the page; the footer says so\n\
+             >  click the diagram, or esc   the keys to the diagram; the page stays open\n\
+             >                              (esc while READ)\n\
+             >  :markdown                   the keys to the page, as gm\n\
+             \n\
+             :q on the command line does not quit while a page has changes to\n\
+             save: the page says so. Save it with :w or close it with :q! there.\n\
+             \n\
+             # READ\n\
+             \n\
+             The page opens set to read: headings, lists, task boxes, quotes, code,\n\
+             tables, bold, italic and links.\n\
+             \n\
+             >  j / k  ↓ / ↑     a line down / up\n\
+             >  the wheel        three lines\n\
+             >  ^d / ^u          half a page down / up\n\
+             >  space, PgDn/PgUp a page\n\
+             >  gg / G           the top / the end\n\
+             >  i  e  enter      turn to its source, to edit\n\
+             >  q                close the page\n\
+             >  esc              the keys back to the diagram\n\
+             \n\
+             # NORMAL — move in the source\n\
+             \n\
+             i shows the file as it is typed, each line numbered, with a cursor.\n\
+             \n\
+             >  h j k l, arrows  a character, a line\n\
+             >  w / b            the next word / the word before\n\
+             >  0  ^  $          the line's start, its first letter, its end\n\
+             >  gg / G           the first line / the last\n\
+             >  ^d / ^u, wheel   half a page; three lines\n\
+             >  click            put the cursor there\n\
+             >  i  a             INSERT before / after the cursor\n\
+             >  I  A             INSERT at the line's start / end\n\
+             >  o  O             a new line under / over, and INSERT\n\
+             >  x                delete the character\n\
+             >  dd  yy           delete / copy the line\n\
+             >  p                put what was copied or deleted after the cursor —\n\
+             >                   a line, under this one\n\
+             >  v                VISUAL: mark from here\n\
+             >  u                undo\n\
+             >  esc              back to READ, the page set from what is typed\n\
+             \n\
+             # INSERT — type\n\
+             \n\
+             >  type             letters go in at the cursor\n\
+             >  enter            a new line\n\
+             >  backspace        delete back; at a line's start, join it to the one above\n\
+             >  tab              four spaces\n\
+             >  arrows           move\n\
+             >  esc              NORMAL\n\
+             \n\
+             # VISUAL — mark\n\
+             \n\
+             Move as in NORMAL: the text from where v was pressed to the cursor is\n\
+             marked.\n\
+             \n\
+             >  y                copy it\n\
+             >  d  x             delete it\n\
+             >  esc  v           NORMAL\n\
+             \n\
+             # save and close\n\
+             \n\
+             Press : in READ or NORMAL, type the command, press enter.\n\
+             \n\
+             >  :w               save the file\n\
+             >  :q               close; refused while there are changes to save\n\
+             >  :wq  :x          save and close\n\
+             >  :q!              close without saving\n\
+             \n\
+             :markdown on a file that is not there opens an empty page; :w makes\n\
+             the file. What is typed is what is saved: nothing is reformatted.\n\
+             r, m and d on the row in the workbench rename, move and delete the\n\
+             file; it keeps its .md.\n"
                 .to_string(),
         ),
         page(
@@ -2067,6 +2235,11 @@ fn build_pages() -> Vec<Page> {
         >                the reference says; the rest dimmed, with the reason\n\
         >    j/k         pick                enter   refer to it, or stop referring\n\
         >    g           go there            esc     close\n\
+        >    the mouse   each row has a box, ticked when the reference is made:\n\
+        >                click the box to refer or stop; click a row to stand\n\
+        >                on it, double click it to refer or stop; turn the\n\
+        >                wheel to scroll; click Refer / Stop referring, Go\n\
+        >                there or Close at the foot; click off it to close\n\
         >  gr            follow this shape's reference to its layer; 2gr the second\n\
         >  gR            back to where the last one was followed from\n\
         \n\

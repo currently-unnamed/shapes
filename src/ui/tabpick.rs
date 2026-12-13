@@ -36,6 +36,15 @@ pub enum Makes {
     FileIn(std::path::PathBuf),
 }
 
+/// The dialog's buttons.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Button {
+    /// Make it, as enter does — refused, as enter is, until it has a name.
+    Create,
+    /// Close, as esc does.
+    Cancel,
+}
+
 #[derive(Default)]
 pub struct State {
     pub sel: usize,
@@ -47,6 +56,8 @@ pub struct State {
     /// Where each tile was drawn, with which of [`KINDS`] it is — written by the draw and
     /// read by a click and by the pointer resting.
     pub drawn: std::cell::RefCell<Vec<(Rect, usize)>>,
+    /// Where its two buttons were drawn: what enter and esc do, for a hand on the mouse.
+    pub buttons: std::cell::RefCell<Vec<(Rect, Button)>>,
     /// Where the whole panel was drawn: a click off it backs out.
     pub area: std::cell::Cell<Option<Rect>>,
 }
@@ -93,6 +104,11 @@ impl State {
         chrome::hit(&self.drawn.borrow(), col, row)
     }
 
+    /// The button at a screen cell, and where it is.
+    pub fn button(&self, col: u16, row: u16) -> Option<(Rect, Button)> {
+        chrome::hit(&self.buttons.borrow(), col, row)
+    }
+
     pub fn contains(&self, col: u16, row: u16) -> bool {
         self.area.get().is_some_and(|a| col >= a.x && col < a.right() && row >= a.y && row < a.bottom())
     }
@@ -106,9 +122,9 @@ const ICON: u16 = 12;
 pub const WIDTH: u16 = 58;
 /// The name's caption, its field, and a row of air under them.
 const NAME: u16 = 3;
-/// The title, the name, the three tiles with a row between them, a row of air — where a
-/// refusal is said — and the hint.
-pub const HEIGHT: u16 = 1 + NAME + KINDS.len() as u16 * (TILE + 1) + 1;
+/// The title, the name, the three tiles with a row between them — the row under the last
+/// is where a refusal is said — the buttons, a row of air and the hint.
+pub const HEIGHT: u16 = 1 + NAME + KINDS.len() as u16 * (TILE + 1) + 2 + 1;
 
 pub struct Picker<'a> {
     pub state: &'a State,
@@ -122,10 +138,27 @@ impl Widget for Picker<'_> {
         drawn.clear();
         let title = if s.makes != Makes::Tab { "new diagram file — type a name, select a kind of diagram" } else { "new tab — type a name, select a kind of diagram" };
         let inner = chrome::panel(buf, area, title, theme::t().aqua);
-        let body = chrome::hint(buf, inner, " type a name   ↑/↓ or click: select a kind   enter: make it   esc: cancel");
-        if body.height < NAME {
+        let body = chrome::hint(buf, inner, " type a name   ↑/↓ or click: select a kind   double click: make it");
+        let mut buttons = s.buttons.borrow_mut();
+        buttons.clear();
+        if body.height < NAME + 2 {
             return;
         }
+        // The buttons, along the bottom and set to the right-hand edge, as a dialog's
+        // are: each with its key, the one enter gives lit.
+        let words = [(" enter  Create ", Button::Create), (" esc  Cancel ", Button::Cancel)];
+        let wide: u16 = words.iter().map(|(w, _)| w.chars().count() as u16 + 2).sum::<u16>() - 2;
+        let y = body.bottom() - 2;
+        let mut x = body.right().saturating_sub(wide + 1).max(body.x);
+        for (text, button) in words {
+            let w = (text.chars().count() as u16).min(body.right().saturating_sub(x));
+            let ground = if button == Button::Create { theme::t().aqua } else { theme::t().muted };
+            buf.set_stringn(x, y, text, w as usize, Style::new().fg(theme::t().inverse).bg(ground).bold());
+            buttons.push((Rect { x, y, width: w, height: 1 }, button));
+            x += w + 2;
+        }
+        // What is over the buttons is the form's.
+        let body = Rect { height: body.height - 2, ..body };
         buf.set_stringn(body.x, body.y, " name", body.width as usize, Style::new().fg(theme::t().bright).bold());
         // The end of a long name is the part being typed: that is what stays in view.
         let room = (body.width as usize).saturating_sub(2);
@@ -197,7 +230,14 @@ mod tests {
         assert!(s.contains(1, 1) && !s.contains(WIDTH + 2, 1));
         // The name is a field over the tiles, and a refusal is said under them.
         assert!(rows[2].contains("Payments█") && drawn[0].0.y > 2, "{}", rows[2]);
-        assert!(rows[HEIGHT as usize - 2].contains("type a name"), "{}", rows[HEIGHT as usize - 2]);
+        assert!(rows[HEIGHT as usize - 4].contains("type a name"), "{}", rows[HEIGHT as usize - 4]);
+        // Its buttons are under that: what enter and esc do, each with its key.
+        let buttons = s.buttons.borrow().clone();
+        assert_eq!(buttons.iter().map(|(_, b)| *b).collect::<Vec<_>>(), [Button::Create, Button::Cancel]);
+        assert!(rows[HEIGHT as usize - 3].contains(" enter  Create ") && rows[HEIGHT as usize - 3].trim_end().ends_with(" esc  Cancel"), "{}", rows[HEIGHT as usize - 3]);
+        assert_eq!((buttons[0].0.y, buttons[1].0.right()), (HEIGHT - 3, WIDTH - 2));
+        assert_eq!(s.button(buttons[1].0.x + 1, buttons[1].0.y).map(|(_, b)| b), Some(Button::Cancel));
+        assert_eq!(s.button(buttons[0].0.right(), buttons[0].0.y), None, "between the two is neither");
         assert_eq!(s.named(), Some("Payments"));
         s.name = "  ".into();
         assert_eq!(s.named(), None, "spaces are not a name");

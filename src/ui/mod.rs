@@ -29,6 +29,7 @@ pub mod keymap;
 pub mod layers;
 pub mod legend;
 pub mod manual;
+pub mod markdown;
 pub mod palette;
 pub mod problems;
 pub mod props;
@@ -39,6 +40,7 @@ pub mod splash;
 pub mod start;
 pub mod prefs;
 pub mod tabpick;
+pub mod toolbox;
 pub mod trace;
 pub mod tree;
 pub mod theme;
@@ -65,6 +67,16 @@ use crate::persistence;
 fn file_name(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string())
 }
+
+/// The cells at the end of a tab that close it: its ✕, and the space either side.
+const TAB_CLOSE: u16 = 3;
+
+/// How much of the width the markdown pane has until its edge is dragged: a third, in
+/// hundredths. The diagram is what is being worked on, and the page is read beside it.
+const PAGE_SHARE: u16 = 33;
+
+/// As narrow as the pane, or the diagram beside it, is left by a drag: enough to read in.
+const PAGE_MIN: u16 = 24;
 
 fn exportdlg_slug(name: &str) -> String {
     name.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect()
@@ -176,6 +188,10 @@ pub enum Tone {
 struct Insert {
     target: Target,
     buf: String,
+    /// All of `buf` is selected — the label was double-clicked — and the next character
+    /// typed takes its place, as anywhere text is selected and typed over. Any other key
+    /// lets the selection go and keeps the words.
+    all: bool,
 }
 
 /// A stop on the walk: a shape, or a relation.
@@ -457,6 +473,37 @@ pub struct App {
     palette: Option<palette::State>,
     help: Option<help::State>,
     manual: Option<manual::State>,
+    /// The button the left mouse button went down on and is still held over — where it
+    /// is on the screen. A button does what it does when the mouse's button comes up on
+    /// it, and nothing if it comes up anywhere else (see [`App::button_at`]).
+    pressed: Option<Rect>,
+    /// The press that a button was let go on is being carried out now: it goes to
+    /// whatever handles a click there, and is not held a second time.
+    releasing: bool,
+    /// Whether the toolbox is shown down the left of the diagram (see [`toolbox`]). Off
+    /// in an `App` as it is made: `main` turns it on from the config, so a test's diagram
+    /// starts at the left-hand edge unless the test is about the toolbox.
+    pub toolbox: bool,
+    /// The kind picked up from the toolbox: the next click on the diagram places it.
+    armed: Option<ShapeKind>,
+    /// Where the toolbox was drawn — `None` when it is not on screen — and each kind in it.
+    toolbox_at: std::cell::Cell<Option<Rect>>,
+    tools_at: std::cell::RefCell<Vec<(Rect, ShapeKind)>>,
+    tools_scroll: chrome::Scroll,
+    /// The markdown pages open — the second group of tabs, in a pane of their own down
+    /// the right of the diagram's (see [`markdown`]) — and which is in front.
+    pages: Vec<markdown::State>,
+    page_on: usize,
+    /// The pane has the keys: it was the last of the two clicked, or `gm` was pressed.
+    /// Off, every key is the diagram's and the page beside it is only read.
+    page_focus: bool,
+    /// How much of the width the pane has, in hundredths: a drag of its left edge sets
+    /// it, and letting go keeps it in the config file.
+    page_share: u16,
+    /// The pane's left edge is in hand, being dragged.
+    page_sizing: bool,
+    /// Where each of the pane's tabs was drawn, for a click to turn to it.
+    page_tabs_at: std::cell::RefCell<Vec<(Rect, markdown::Hit)>>,
     relpick: Option<relpick::State>,
     /// The reference picker: what the cursor's shape refers to on the other layers.
     refpick: Option<refpick::State>,
@@ -504,6 +551,8 @@ pub struct App {
     bench_width: u16,
     /// The panel's right edge is in hand, being dragged.
     bench_sizing: bool,
+    /// The width the markdown pane was laid out in, at the last draw: what its share is of.
+    page_room: u16,
     /// How wide the screen under the header was at the last draw: what a drag of the
     /// panel's edge is clamped by.
     bench_room: u16,
@@ -539,6 +588,8 @@ pub struct App {
     planesdlg: Option<planesdlg::State>,
     confirm: Option<Confirm>,
     status: Option<(String, Tone)>,
+    /// Where the pane was drawn, for a click in it to be placed: written by the draw.
+    page_at: std::cell::Cell<Rect>,
     /// A picture being written on a thread of its own (see [`job`]): one at a time.
     job: Option<job::Job>,
     /// How often the workbench's folder is looked at for what was changed on disk by
@@ -727,6 +778,7 @@ impl App {
             bench_drag: None,
             bench_width: workbench::WIDTH,
             bench_sizing: false,
+            page_room: 0,
             bench_room: 0,
             config_file: None,
             bench_open: false,
@@ -748,6 +800,20 @@ impl App {
             titleblock: None,
             confirm: None,
             status: None,
+            pressed: None,
+            releasing: false,
+            toolbox: false,
+            armed: None,
+            toolbox_at: Default::default(),
+            tools_at: Default::default(),
+            tools_scroll: Default::default(),
+            pages: Vec::new(),
+            page_on: 0,
+            page_focus: false,
+            page_share: PAGE_SHARE,
+            page_sizing: false,
+            page_tabs_at: Default::default(),
+            page_at: Default::default(),
             job: None,
             watch_every: None,
             watch: None,
@@ -1062,9 +1128,12 @@ impl App {
                 let (now, grew) = self.toggle_reference(from, to);
                 let who = self.doc.element(from).map(|e| e.display()).unwrap_or_default();
                 // The list stays up — a service refers to several things — rebuilt, with
-                // the selection where it was.
+                // the selection where it was and the list no further scrolled.
+                let scroll = self.refpick.as_mut().map(|p| std::mem::take(&mut p.scroll)).unwrap_or_default();
                 if let Some(e) = self.doc.element(from) {
-                    self.refpick = Some(refpick::State::new(e, &self.doc, &self.layer_docs()).keep(Some(to)));
+                    let mut again = refpick::State::new(e, &self.doc, &self.layer_docs()).keep(Some(to));
+                    again.scroll = scroll;
+                    self.refpick = Some(again);
                 }
                 match (now, says) {
                     (true, Ok(verb)) => self.say(format!("{who} {verb} {name}{}", if grew { " — and is taller" } else { "" }), Tone::Good),
@@ -2254,6 +2323,7 @@ impl App {
             expandpick::Outcome::Nothing => return,
             expandpick::Outcome::Cancel => Vec::new(),
             expandpick::Outcome::One(i) => st.rows.get(i).map(|r| r.edge.clone()).into_iter().collect(),
+            expandpick::Outcome::Picked(rows) => rows.iter().filter_map(|i| st.rows.get(*i)).map(|r| r.edge.clone()).collect(),
             expandpick::Outcome::All => st.rows.iter().map(|r| r.edge.clone()).collect(),
         };
         self.expandpick = None;
@@ -3385,7 +3455,7 @@ impl App {
             Target::Diagram => self.doc.metadata.title.clone().unwrap_or_default(),
             Target::Picked => String::new(),
         };
-        self.insert = Some(Insert { target, buf });
+        self.insert = Some(Insert { target, buf, all: false });
     }
 
     fn commit_insert(&mut self) {
@@ -4496,6 +4566,7 @@ impl App {
             let was = self.workbench.as_ref().and_then(|st| st.selected(self.registry.as_ref()));
             if let Some(st) = self.workbench.as_mut().filter(|st| st.root == self.workbench_root) {
                 st.nodes = found.nodes;
+                st.portfolio = found.portfolio;
             }
             self.take_registry(found.registry);
             if let Some(st) = &mut self.workbench {
@@ -4623,6 +4694,11 @@ impl App {
             self.say(format!("{name}: {e}"), Tone::Bad);
             return;
         }
+        // Its line goes from the portfolio's list with it: a save writes no folder that
+        // is not there.
+        if entry.kind == crate::workbench::NodeKind::Folder {
+            self.portfolio_edit(|_| {});
+        }
         self.rescan_workbench();
         if let Some(st) = &mut self.workbench
             && st.grabbed.as_ref().is_some_and(|g| g.path == entry.path)
@@ -4635,19 +4711,332 @@ impl App {
     /// `N` or `r`, typed and entered: make a folder in `dir`, or rename `selected` —
     /// whichever `what` says.
     fn workbench_commit_name(&mut self, what: workbench::Typing, text: String, dir: Option<PathBuf>, selected: Option<crate::workbench::Entry>) {
+        // The folder a rename is of, as it was: a diagram has no line in the portfolio.
+        let was = selected.as_ref().filter(|e| e.kind == crate::workbench::NodeKind::Folder).map(|e| e.path.clone());
         let made = match (what, dir, selected) {
             (workbench::Typing::NewFolder, Some(d), _) => crate::workbench::new_folder(&d, &text),
             (workbench::Typing::Rename, _, Some(entry)) => crate::workbench::rename(&entry, &text),
             (workbench::Typing::Rename, ..) => return self.say("nothing selected", Tone::Bad),
             _ => return self.say("no folder to add it to", Tone::Bad),
         };
-        if let Err(e) = made {
-            return self.say(e.to_string(), Tone::Bad);
+        let made = match made {
+            Ok(made) => made,
+            Err(e) => return self.say(e.to_string(), Tone::Bad),
+        };
+        // A folder made here is in the portfolio if where it was made is, and one renamed
+        // keeps its place in it under its new name.
+        match (what, was) {
+            (workbench::Typing::NewFolder, _) => self.portfolio_edit(|p| p.made(&made)),
+            (workbench::Typing::Rename, Some(was)) => self.portfolio_edit(|p| p.moved(&was, &made)),
+            _ => {}
         }
         self.rescan_workbench();
         match what {
             workbench::Typing::NewFolder => self.say(format!("{text} added"), Tone::Good),
             workbench::Typing::Rename => self.say(format!("renamed to {text}"), Tone::Good),
+        }
+    }
+
+    /// Open a markdown file to read — a row of the workbench, or `:markdown`. Whether it
+    /// was opened. Only a page: a diagram is opened as tabs, by `:open`.
+    fn open_page(&mut self, path: PathBuf) -> bool {
+        if !crate::workbench::is_page(&path) {
+            self.say(format!("{} is not markdown — name a .md file; :open opens a diagram", path.display()), Tone::Bad);
+            return false;
+        }
+        // One that is open already is turned to, not opened twice: two copies of a file
+        // being edited are two answers to what is in it.
+        if let Some(at) = self.pages.iter().position(|p| p.path == path) {
+            (self.page_on, self.page_focus) = (at, true);
+            return true;
+        }
+        match markdown::State::open(path) {
+            Ok(page) => {
+                self.hover = None;
+                self.pages.push(page);
+                (self.page_on, self.page_focus) = (self.pages.len() - 1, true);
+                true
+            }
+            Err(e) => {
+                self.say(e, Tone::Bad);
+                false
+            }
+        }
+    }
+
+    /// The page in front is done with: its tab goes, and the one before it is in front.
+    /// The last one closed, the pane goes and the diagram has the whole width and the
+    /// keys. One written where there was none is a row of the workbench from now, so the
+    /// folder is read again.
+    fn close_page(&mut self) {
+        if self.page_on >= self.pages.len() {
+            return;
+        }
+        let page = self.pages.remove(self.page_on);
+        self.page_on = self.page_on.saturating_sub(1);
+        self.page_focus &= !self.pages.is_empty();
+        if self.workbench_root.as_deref().is_some_and(|root| page.path.starts_with(root)) {
+            self.rescan_workbench();
+        }
+    }
+
+    /// The button at a screen cell, if the cell is on one — where the button is. The one
+    /// place it is decided what is a button: the answers of a question, a dialog's own
+    /// (OK, Expand all, Cancel; Refer, Go there, Close; Export; Set them), the manual's
+    /// strip, the ✕ of a tab of either group, and the header's `+` and workbench button.
+    /// A row of a list, a box to tick, a tab's name, a word of the menu bar and a kind in
+    /// the toolbox are not: those are picked, and picking is done by the press.
+    ///
+    /// Asked in the order the mouse is given to what is up: whatever is over the rest is
+    /// the only thing that has buttons. The planes exporter holds its own, as it did
+    /// before any other dialog had them.
+    fn button_at(&self, col: u16, row: u16) -> Option<Rect> {
+        fn among<T: Copy>(drawn: &[(Rect, T)], col: u16, row: u16, is: impl Fn(T) -> bool) -> Option<Rect> {
+            chrome::hit(drawn, col, row).filter(|(_, hit)| is(*hit)).map(|(r, _)| r)
+        }
+        if self.loading {
+            return None;
+        }
+        if self.confirm.is_some() {
+            return self.asking.hovered(col, row).map(|(r, _)| r);
+        }
+        if let Some(m) = &self.manual {
+            return among(&m.drawn.borrow(), col, row, |hit| !matches!(hit, manual::Hit::Link(_)));
+        }
+        if let Some(d) = &self.expandpick {
+            return among(&d.drawn.borrow(), col, row, |hit| !matches!(hit, expandpick::Hit::Row(_)));
+        }
+        if let Some(d) = &self.refpick {
+            return among(&d.drawn.borrow(), col, row, |hit| matches!(hit, refpick::Hit::Toggle | refpick::Hit::Go | refpick::Hit::Close));
+        }
+        if let Some(d) = &self.export {
+            return among(&d.drawn.borrow(), col, row, |hit| !matches!(hit, exportdlg::Hit::Row(_)));
+        }
+        if let Some(d) = &self.titleblock {
+            return among(&d.drawn.borrow(), col, row, |hit| hit == blockdlg::Hit::Go);
+        }
+        if let Some(d) = &self.prefs {
+            return among(&d.drawn.borrow(), col, row, |hit| hit == prefs::Hit::Save);
+        }
+        if let Some(d) = &self.tabpick {
+            return d.button(col, row).map(|(r, _)| r);
+        }
+        // Under a dialog, a menu or the command line the header and the pane are not what
+        // a press is for — but the workbench's panel is beside them, not over them.
+        if self.ctx.is_some() || (self.modal() && !self.bench_focused()) {
+            return None;
+        }
+        let on = |r: &Rect| r.contains((col, row).into());
+        // A diagram's tab: the ✕ at its end, and the space either side of it.
+        if let Some(tab) = self.tabs_at.borrow().iter().find(|r| on(r)) {
+            let close = Rect { x: tab.right().saturating_sub(TAB_CLOSE), width: TAB_CLOSE.min(tab.width), ..*tab };
+            return Some(close).filter(on);
+        }
+        if let Some(button) = [self.new_at.get(), self.bench_at.get()].into_iter().flatten().find(on) {
+            return Some(button);
+        }
+        if self.pages.is_empty() {
+            return None;
+        }
+        among(&self.page_tabs_at.borrow(), col, row, |hit| matches!(hit, markdown::Hit::Close(_)))
+    }
+
+    /// The button in hand, drawn grey — while the pointer is over it. Slid off, it is as
+    /// it was: let go there, nothing happens, and it says so by not looking pressed.
+    fn draw_pressed(&self, buf: &mut Buffer) {
+        let Some(button) = self.pressed.filter(|b| self.pointer.is_some_and(|at| b.contains(at.into()))) else { return };
+        let within = button.intersection(buf.area);
+        for y in within.y..within.bottom() {
+            for x in within.x..within.right() {
+                buf[(x, y)].set_style(Style::new().fg(theme::t().panel).bg(theme::t().dim).remove_modifier(Modifier::BOLD));
+            }
+        }
+    }
+
+    /// The toolbox's mouse, for an event over its column. Whether the event was its.
+    fn toolbox_mouse(&mut self, m: &MouseEvent) -> bool {
+        let over = self.toolbox_at.get().is_some_and(|a| m.column >= a.x && m.column < a.right() && m.row >= a.y && m.row < a.bottom());
+        if !over || self.modal() || self.confirm.is_some() || self.manual.is_some() || self.insert.is_some() {
+            return false;
+        }
+        match m.kind {
+            MouseEventKind::ScrollDown => self.tools_scroll.wheel(true),
+            MouseEventKind::ScrollUp => self.tools_scroll.wheel(false),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let kind = chrome::hit(&self.tools_at.borrow(), m.column, m.row).map(|(_, kind)| kind);
+                self.hover = None;
+                // The one in hand, clicked again, is put back.
+                self.armed = kind.filter(|k| self.armed != Some(*k));
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// `:palette`: show the palette down the left or hide it, and keep that in the config file.
+    fn toggle_toolbox(&mut self) {
+        self.toolbox = !self.toolbox;
+        self.armed = None;
+        let on = self.toolbox;
+        let kept = match &self.config_file {
+            Some(file) => crate::config::save_to(file, |c| c.toolbox = Some(on)).err(),
+            None => None,
+        };
+        match (on, kept) {
+            (_, Some(why)) => self.say(format!("palette {} for this run — not kept: {why}", if on { "shown" } else { "hidden" }), Tone::Bad),
+            (true, None) => self.say("palette shown — click a kind, then click the diagram where it goes", Tone::Note),
+            (false, None) => self.say("palette hidden — :palette shows it", Tone::Note),
+        }
+    }
+
+    /// Whether the next key is the page's: the pane has the keys, and nothing is over
+    /// the app that has them first — a question, a dialog, the manual, the command line.
+    fn page_has_keys(&self) -> bool {
+        self.page_focus && !self.pages.is_empty() && !self.modal() && self.confirm.is_none() && self.manual.is_none()
+    }
+
+    /// `gm`, and a bare `:markdown`: the keys to the pane.
+    fn focus_pages(&mut self) {
+        if self.pages.is_empty() {
+            return self.say("no markdown is open — enter on a .md row of the workbench, or :markdown <file.md>", Tone::Bad);
+        }
+        self.page_focus = true;
+    }
+
+    /// Where the pane goes in `full`, the room under the header: down the right, as wide
+    /// as its share — no narrower than a page can be read in, and leaving the diagram
+    /// as much where the screen has it. `None` with no page open.
+    fn page_pane(&self, full: Rect) -> Option<Rect> {
+        if self.pages.is_empty() {
+            return None;
+        }
+        let least = PAGE_MIN.min(full.width);
+        let most = full.width.saturating_sub(PAGE_MIN).max(least);
+        let w = ((full.width as u32 * self.page_share as u32 / 100) as u16).clamp(least, most);
+        Some(Rect { x: full.right() - w, width: w, ..full })
+    }
+
+    /// The pane's left edge, which is what is dragged to resize it: its own first
+    /// column, the margin beside its text, so nothing of the page is under it.
+    fn page_grip(&self) -> Option<Rect> {
+        let a = Some(self.page_at.get()).filter(|a| !self.pages.is_empty() && a.width > 0 && a.height > 1)?;
+        Some(Rect { x: a.x, y: a.y + 1, width: 1, height: a.height - 1 })
+    }
+
+    /// The share the config file had when the app started; none, and it is a third.
+    pub fn remember_page_share(&mut self, share: Option<u16>) {
+        self.page_share = share.unwrap_or(PAGE_SHARE).clamp(5, 95);
+    }
+
+    /// The pane's share, written to the config file — once, when its edge is let go.
+    fn keep_page_share(&mut self) {
+        let (Some(file), share) = (self.config_file.clone(), self.page_share) else { return };
+        if let Err(why) = crate::config::save_to(&file, |c| c.markdown_share = Some(share)) {
+            self.say(format!("width not saved: {why}"), Tone::Bad);
+        }
+    }
+
+    /// Whether the app is to quit now — asked by the loop in `main.rs` in place of
+    /// reading `should_quit`. Not over a page with changes that are not saved: every way
+    /// of quitting ends here, so this is the one place they are kept from being lost.
+    /// The page is brought in front with the keys, and says what to do.
+    pub fn quitting(&mut self) -> bool {
+        if !self.should_quit {
+            return false;
+        }
+        let Some(at) = self.pages.iter().position(|p| p.dirty()) else { return true };
+        self.should_quit = false;
+        (self.page_on, self.page_focus) = (at, true);
+        let name = self.pages[at].name();
+        self.pages[at].refuse(format!("{name} has unsaved changes — :w saves it, :q! closes it without saving; then quit"));
+        false
+    }
+
+    /// The pane's mouse, for an event over it — or anywhere, while its edge is in hand.
+    /// Whether the event was the pane's. The wheel scrolls the page whoever has the
+    /// keys: it is read while the diagram is worked on. A click gives the pane the keys.
+    fn page_mouse(&mut self, m: &MouseEvent) -> bool {
+        if self.page_sizing {
+            // The edge is where the pointer is: the share is what is to its right. Let go
+            // is `on_mouse`'s, with every other button coming up.
+            if m.kind == MouseEventKind::Drag(MouseButton::Left) {
+                let room = self.page_room.max(1);
+                let right = self.page_at.get().right();
+                let w = right.saturating_sub(m.column).clamp(PAGE_MIN.min(room), room.saturating_sub(PAGE_MIN).max(PAGE_MIN.min(room)));
+                self.page_share = ((w as u32 * 100).div_ceil(room as u32) as u16).clamp(5, 95);
+            }
+            return true;
+        }
+        let pane = self.page_at.get();
+        let over = !self.pages.is_empty() && m.column >= pane.x && m.column < pane.right() && m.row >= pane.y && m.row < pane.bottom();
+        if !over || self.modal() || self.confirm.is_some() || self.manual.is_some() {
+            return false;
+        }
+        let text = markdown::text_area(pane);
+        let tab = chrome::hit(&self.page_tabs_at.borrow(), m.column, m.row).map(|(_, hit)| hit);
+        match m.kind {
+            MouseEventKind::ScrollDown => self.pages[self.page_on].wheel(true),
+            MouseEventKind::ScrollUp => self.pages[self.page_on].wheel(false),
+            MouseEventKind::Down(MouseButton::Left) if self.page_grip().is_some_and(|g| m.column == g.x && m.row >= g.y) => self.page_sizing = true,
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.page_focus = true;
+                self.hover = None;
+                if let Some(markdown::Hit::Tab(i)) = tab {
+                    self.page_on = i;
+                } else if let Some(markdown::Hit::Close(i)) = tab {
+                    // Brought in front first: closed, the one beside it is seen to take
+                    // its place; refused, it is the one saying why.
+                    self.page_on = i;
+                    if self.pages[i].ask_close() == markdown::Outcome::Close {
+                        self.close_page();
+                    }
+                } else if m.column >= text.x && m.column < text.right() && m.row >= text.y && m.row < text.bottom() {
+                    self.pages[self.page_on].click(m.column - text.x, m.row - text.y);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Change the workbench's portfolio and write it: read from its file, changed by
+    /// `change`, written back. The one writer of the list in the app — every caller reads
+    /// the folder again after, which is where the panel and the registry take it up.
+    fn portfolio_edit(&mut self, change: impl FnOnce(&mut crate::workbench::Portfolio)) {
+        let Some(root) = self.workbench_root.clone() else { return };
+        let mut portfolio = crate::workbench::Portfolio::load(&root);
+        change(&mut portfolio);
+        if let Err(e) = portfolio.save() {
+            self.say(format!("{}: {e}", root.join(crate::workbench::PORTFOLIO).display()), Tone::Bad);
+        }
+    }
+
+    /// `+` and `-` on a folder's row: put it in the workbench's portfolio, or take it
+    /// out. Nothing on disk moves; what changes is whether the folder is a row, and
+    /// whether what is drawn in it is the workbench's.
+    fn workbench_portfolio(&mut self, entry: crate::workbench::Entry, add: bool) {
+        let Some(root) = self.workbench_root.clone() else { return };
+        let is_in = crate::workbench::Portfolio::load(&root).has(&entry.path);
+        match (add, is_in) {
+            (true, true) => return self.say(format!("{} is in the portfolio — - takes it out", entry.name), Tone::Note),
+            (false, false) => return self.say(format!("{} is not in the portfolio — + adds it", entry.name), Tone::Note),
+            (true, false) => self.portfolio_edit(|p| p.add(&entry.path)),
+            (false, true) => self.portfolio_edit(|p| p.remove(&entry.path)),
+        }
+        let failed = matches!(&self.status, Some((_, Tone::Bad)));
+        let was = self.workbench.as_ref().and_then(|st| st.selected(self.registry.as_ref()));
+        self.rescan_workbench();
+        if let Some(st) = &mut self.workbench {
+            st.stay_on(was.as_ref(), self.registry.as_ref());
+        }
+        if failed {
+            return;
+        }
+        let shown = self.workbench.as_ref().is_some_and(|st| st.show_all);
+        match (add, shown) {
+            (true, _) => self.say(format!("{} added to the portfolio", entry.name), Tone::Good),
+            (false, true) => self.say(format!("{} taken out of the portfolio — + adds it again", entry.name), Tone::Note),
+            (false, false) => self.say(format!("{} taken out of the portfolio — . shows it, + adds it again", entry.name), Tone::Note),
         }
     }
 
@@ -4702,6 +5091,18 @@ impl App {
                     st.grabbed = None;
                     st.expand(&dest);
                 }
+                // A folder keeps its place in the portfolio where it has gone: under its
+                // new path here, or — promoted — in the list of the workbench it went to.
+                if entry.kind == crate::workbench::NodeKind::Folder {
+                    let was_in = self.workbench_root.as_deref().is_some_and(|root| crate::workbench::Portfolio::load(root).has(&entry.path));
+                    self.portfolio_edit(|p| p.moved(&entry.path, &to));
+                    if was_in && !self.workbench_root.as_deref().is_some_and(|root| to.starts_with(root)) {
+                        let mut there = crate::workbench::Portfolio::over(&dest);
+                        there.made(&to);
+                        // Not said if it fails: the folder is moved, and + there adds it.
+                        let _ = there.save();
+                    }
+                }
                 // A file moved is the same diagrams at another path: the registry names
                 // the files an element is drawn in, so it is compiled again with the list.
                 self.rescan_workbench();
@@ -4740,6 +5141,10 @@ impl App {
         let row = st.selected(self.registry.as_ref());
         let deprecated = row.as_ref().is_some_and(|r| self.registry.as_ref().is_some_and(|reg| reg.deprecated.contains(&r.path)));
         let (enter, ch) = (KeyCode::Enter, KeyCode::Char);
+        // A folder's place in the portfolio, whichever way it can go; and the folders
+        // that are not in it, shown or put away.
+        let listed: (&str, &'static str, KeyCode) = if row.as_ref().is_some_and(|r| st.portfolio.has(&r.path)) { ("Take out of portfolio", "-", ch('-')) } else { ("Add to portfolio", "+", ch('+')) };
+        let rest: (&str, &'static str, KeyCode) = if st.show_all { ("Hide other folders", ".", ch('.')) } else { ("Show other folders", ".", ch('.')) };
         let new: [(&str, &'static str, KeyCode); 3] = [("New diagram here…", "n", ch('n')), ("New frame here…", "F", ch('F')), ("New folder here…", "N", ch('N'))];
         // Only where it can be done: on a row of the personal workbench.
         let promote: Option<(&str, &'static str, KeyCode)> = (st.which == Some("personal")).then_some(("Promote to home", "U", ch('U')));
@@ -4748,9 +5153,10 @@ impl App {
                 name,
                 [("Open", "enter", enter), ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), (if deprecated { "Unmark deprecated" } else { "Mark deprecated" }, "D", ch('D')), ("Delete…", "d", ch('d'))].into_iter().chain(promote).chain(new).collect(),
             ),
-            Some((K::Folder { .. }, name)) => (name, new.into_iter().chain([("Export portfolio…", "E", ch('E')), ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), ("Delete…", "d", ch('d'))]).chain(promote).collect()),
+            Some((K::Page, name)) => (name, [("Open", "enter", enter), ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), ("Delete…", "d", ch('d'))].into_iter().chain(promote).chain(new).collect()),
+            Some((K::Folder { .. }, name)) => (name, new.into_iter().chain([("Export portfolio…", "E", ch('E')), listed, ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), ("Delete…", "d", ch('d'))]).chain(promote).chain([rest]).collect()),
             Some((K::Element { .. }, name)) => (name, vec![("Open in a tab of its own", "enter", enter), ("Put in the diagram open", "i", ch('i'))]),
-            _ => ("workbench".into(), new.into_iter().chain([("Export portfolio…", "E", ch('E'))]).collect()),
+            _ => ("workbench".into(), new.into_iter().chain([("Export portfolio…", "E", ch('E')), rest]).collect()),
         };
         let entries = wanted.into_iter().map(|(label, keys, key)| ctxmenu::Entry { label: label.into(), act: ctxmenu::Act::Bench { keys, key }, avail: Avail::Yes }).collect();
         self.ctx = Some(ctxmenu::State::new(title, theme::t().aqua, at, entries));
@@ -4906,7 +5312,18 @@ impl App {
                 Some((workbench::RowKind::Element { key, actions: Some(true), .. }, _)) => st.toggle_group(workbench::GroupId::Actions(key.token())),
                 _ => {}
             },
-            KeyCode::Char('n' | 'N' | 'F' | 'r' | 'm' | 'd' | 'U') if among_elements => self.say(NOT_A_FILE, Tone::Bad),
+            KeyCode::Char('n' | 'N' | 'F' | 'r' | 'm' | 'd' | 'U' | '+' | '-') if among_elements => self.say(NOT_A_FILE, Tone::Bad),
+            // The folders that are not in the portfolio, shown to be added, or put away again.
+            KeyCode::Char('.') => {
+                st.show_all = !st.show_all;
+                let all = st.show_all;
+                st.stay_on(sel.as_ref(), registry);
+                self.say(if all { "every folder shown — + adds one to the portfolio, - takes one out, . hides the rest" } else { "folders in the portfolio — . shows the rest" }, Tone::Note);
+            }
+            KeyCode::Char(c @ ('+' | '-')) => match on_disk {
+                Some(entry) if entry.kind == crate::workbench::NodeKind::Folder => self.workbench_portfolio(entry, c == '+'),
+                _ => self.say("only a folder is added to the portfolio or taken out — stand on one", Tone::Bad),
+            },
             // The folder the cursor is in, as a portfolio: its export dialog, over the panel.
             KeyCode::Char('E') => match dir {
                 Some(dir) => self.open_portfolio(dir),
@@ -4970,6 +5387,11 @@ impl App {
                 self.workbench_open_diagram(row.path);
                 self.leave_workbench();
             }
+            workbench::RowKind::Page => {
+                if self.open_page(row.path) {
+                    self.leave_workbench();
+                }
+            }
             workbench::RowKind::Group { id, .. } => {
                 if let Some(st) = &mut self.workbench {
                     st.toggle_group(id);
@@ -5019,7 +5441,7 @@ impl App {
                     let row = st.selected(self.registry.as_ref());
                     match row.as_ref().map(|r| &r.kind) {
                         // Held until the button comes up: dragged meanwhile, it is moved.
-                        Some(workbench::RowKind::Diagram) => {
+                        Some(workbench::RowKind::Diagram | workbench::RowKind::Page) => {
                             self.bench_open = double || ctrl;
                             self.bench_drag = row.and_then(|r| r.entry()).map(|entry| (entry, i, false));
                         }
@@ -5046,7 +5468,8 @@ impl App {
     /// The mouse in whichever pick-list is up — asked in the order the keyboard is given to
     /// them. The wheel moves the list and leaves the cursor on its row; a click puts the
     /// cursor on the row under it and then presses enter, so a row means the same whichever
-    /// picked it.
+    /// picked it. The expand picker is the one that is not a list alone: several of its
+    /// rows may be wanted, so a click there only stands on a row, and its buttons add.
     fn list_mouse(&mut self, m: &MouseEvent) {
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         let wheel = match m.kind {
@@ -5059,8 +5482,10 @@ impl App {
             if let Some(down) = wheel {
                 return st.scroll.wheel(down);
             }
-            if st.hovered(m.column, m.row).filter(|_| click).map(|(_, i)| st.sel = i).is_some() {
-                let outcome = st.key(enter);
+            // A click on a row stands on it — or, ctrl or shift held, picks — and adds
+            // nothing: the buttons under the rows are what add, and what cancel.
+            if click {
+                let outcome = st.click(m.column, m.row, m.modifiers);
                 self.expand_decided(outcome);
             }
         } else if let Some(st) = &mut self.tree {
@@ -5199,7 +5624,9 @@ impl App {
     /// either way.
     pub fn pointer_shape(&self) -> Pointer {
         let on = self.bench_sizing || (self.bench_grip().is_some() && self.pointed() == self.bench_grip());
-        if on { Pointer::Resize } else { Pointer::Plain }
+        // The same for the markdown pane's edge.
+        let page = self.page_sizing || self.page_grip().zip(self.pointer).is_some_and(|(g, (col, row))| !self.modal() && col == g.x && row >= g.y && row < g.bottom());
+        if on || page { Pointer::Resize } else { Pointer::Plain }
     }
 
     /// The place on the diagram under a screen cell, if the cell is on the diagram at all.
@@ -5448,6 +5875,9 @@ impl App {
         if let Some(p) = &self.palette {
             return p.hovered(col, row).map(|(r, _)| r);
         }
+        if let Some(p) = &self.refpick {
+            return p.hovered(col, row).map(|(r, _)| r);
+        }
         if let Some(p) = &self.issues {
             return p.hovered(col, row).map(|(r, _)| r);
         }
@@ -5477,7 +5907,7 @@ impl App {
             return p.hovered(col, row).map(|(r, _)| r);
         }
         if let Some(p) = &self.tabpick {
-            return p.hovered(col, row).map(|(r, _)| r);
+            return p.button(col, row).map(|(r, _)| r).or_else(|| p.hovered(col, row).map(|(r, _)| r));
         }
         // A row being typed is the keyboard's; any other row, and a button, is a click's.
         if let Some(d) = &self.export {
@@ -5663,9 +6093,18 @@ impl App {
     /// along the header's first row every frame; the same thing, with a menu open under a
     /// word, is what `open_app_ctx` makes — so the bar closed and the bar open are one
     /// layout, and cannot come to sit a cell apart.
-    fn closed_bar(at: (u16, u16)) -> ctxmenu::State {
+    fn closed_bar(&self, at: (u16, u16)) -> ctxmenu::State {
         let entries = Self::bar_words().into_iter().map(|w| ctxmenu::Entry { label: w.into(), act: ctxmenu::Act::Menu(Vec::new()), avail: Avail::Yes }).collect();
-        ctxmenu::State { across: true, dropped: true, sel: usize::MAX, ..ctxmenu::State::new(String::new(), theme::t().aqua, at, entries) }
+        ctxmenu::State { across: true, dropped: true, sel: usize::MAX, ..ctxmenu::State::new(String::new(), self.bar_colour(), at, entries) }
+    }
+
+    /// The menu bar's colour: that of the layer on screen — the colour of its bar in the
+    /// legend and of its shapes — so the top of the screen says which layer the keys are
+    /// working on. A frame and a freeform tab are of no one layer, and have the app's own.
+    /// The one place it is decided: the bar closed, the bar open and the word picked on
+    /// it all ask here.
+    fn bar_colour(&self) -> Color {
+        self.doc.metadata.view.layer().map_or(theme::t().aqua, theme::layer_color)
     }
 
     /// Which word of the menu bar a press is on, if it is on one.
@@ -5686,7 +6125,7 @@ impl App {
         // The bar itself, where the header draws it, with the word clicked picked and its
         // menu open under it.
         let brand = self.brand_at.get();
-        let mut bar = ctxmenu::State { across: true, dropped: true, ..ctxmenu::State::new(String::new(), theme::t().aqua, (brand.x, brand.y), entries) };
+        let mut bar = ctxmenu::State { across: true, dropped: true, ..ctxmenu::State::new(String::new(), self.bar_colour(), (brand.x, brand.y), entries) };
         bar.sel = word.min(bar.entries.len() - 1);
         bar.open();
         self.ctx = Some(bar);
@@ -5950,6 +6389,16 @@ impl App {
             Some(Avail::No(why)) => self.say(why, Tone::Bad),
             _ => self.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE)),
         }
+        // By the mouse the label comes up selected: typing replaces it, where `t` — a
+        // hand already on the keys — adds to its end.
+        self.select_typed();
+    }
+
+    /// Select all of the label being typed, if there is any of it.
+    fn select_typed(&mut self) {
+        if let Some(ins) = &mut self.insert {
+            ins.all = !ins.buf.is_empty();
+        }
     }
 
     /// The left button went down on a line: stand on it, and take hold of it by whatever
@@ -6140,6 +6589,47 @@ impl App {
         allowed
     }
 
+    /// Whether a press is one that picks: ctrl or shift held. Shift is what a hand on a
+    /// mouse reaches for to pick several; ctrl is what always arrives — most terminals
+    /// keep a shift+click for selecting text and never pass it on — so both pick.
+    fn picks(m: &MouseEvent) -> bool {
+        m.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+    }
+
+    /// Shift+click on a line: pick it — which is to pick the two shapes it joins, since
+    /// a line is where its ends are and moves when they do, its bends with it
+    /// (`Document::shift_bends`). Both picked already, both are put back. Ctrl+click on
+    /// a line is not this: that resets its route, as `0` does.
+    fn pick_line(&mut self, rel: RelationId) {
+        let Some(r) = self.doc.relation(rel) else { return };
+        let mut ends = vec![r.from];
+        if r.to != r.from {
+            ends.push(r.to);
+        }
+        self.hover = None;
+        // Not picking yet: begun on the line's own first end, and not on whatever the
+        // cursor happened to be on.
+        if !self.visual {
+            self.push_jump();
+            self.set_cursor(ends[0]);
+            if !self.tap(KeyCode::Char('v')) {
+                return;
+            }
+        }
+        let both = ends.iter().all(|id| self.selection.contains(id));
+        for id in ends {
+            if both || !self.selection.contains(&id) {
+                self.set_cursor(id);
+                self.tap(KeyCode::Char(' '));
+            }
+        }
+    }
+
+    /// Whether a line is picked: both the shapes it joins are.
+    fn line_picked(&self, rel: RelationId) -> bool {
+        self.doc.relation(rel).is_some_and(|r| self.selection.contains(&r.from) && self.selection.contains(&r.to))
+    }
+
     /// Ctrl+click on a shape: pick it, or put it back. It is `space` on that shape; with
     /// nothing being picked yet it is `v` first — on the shape the cursor was on, when it
     /// was on one, so that a shape clicked and then another ctrl+clicked are both picked,
@@ -6220,12 +6710,27 @@ impl App {
     /// canvas is dragged as ever, boxed with ctrl, and clicked to stop picking.
     fn picking_mouse(&mut self, m: &MouseEvent) {
         self.hover = None;
-        let ctrl = m.modifiers.contains(KeyModifiers::CONTROL);
+        let ctrl = Self::picks(m);
+        let shift = m.modifiers.contains(KeyModifiers::SHIFT);
         match m.kind {
             MouseEventKind::Drag(MouseButton::Left) => self.pulled_to(m),
             MouseEventKind::Down(MouseButton::Left) => {
                 self.drag = None;
                 let Some(at) = self.world_at(m.column, m.row) else { return };
+                // A line, where no shape is under the pointer: shift picks it or puts
+                // it back, and one that is picked is dragged with the set, as a picked
+                // shape is.
+                if self.element_at(at).is_none()
+                    && let Some((rel, _)) = self.relation_at(at)
+                {
+                    if shift {
+                        return self.pick_line(rel);
+                    }
+                    if self.line_picked(rel) {
+                        self.drag = Some(Drag::Shape { last: at, moved: false });
+                        return;
+                    }
+                }
                 match self.element_at(at) {
                     // Ctrl inside a grouping: a box begun there — or, let go where it was
                     // pressed, the grouping picked ([`App::released`]).
@@ -6282,6 +6787,41 @@ impl App {
 
     fn mouse_event(&mut self, m: MouseEvent) {
         self.pointer = Some((m.column, m.row));
+        // A press of any button puts the command line away, as esc does: a hand that has
+        // gone to the mouse is not typing a command, and a line left open took the next
+        // keys for itself. The press then does what it does where it landed. The wheel
+        // and the pointer moving leave what is being typed alone.
+        if matches!(m.kind, MouseEventKind::Down(_)) {
+            self.cmdline = None;
+        }
+        // A button is pressed and let go, not clicked: it is held while the mouse's button
+        // is down on it — drawn grey, while the pointer is still over it — and does what it
+        // does when the button comes up there. Let go anywhere else, nothing happens: the
+        // way out of a press that was not meant. So the press itself does nothing here but
+        // take hold, and the release, if it is on the same button, is handed on as the
+        // click it always was — to whatever handles one there, by its own path.
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) if !self.releasing => {
+                if let Some(button) = self.button_at(m.column, m.row) {
+                    self.pressed = Some(button);
+                    self.hover = None;
+                    return;
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(button) = self.pressed.take() {
+                    if button.contains((m.column, m.row).into()) {
+                        self.releasing = true;
+                        self.mouse_event(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), ..m });
+                        self.releasing = false;
+                    }
+                    return;
+                }
+            }
+            // Dragged with a button in hand: nothing is dragged, on it or off it.
+            MouseEventKind::Drag(MouseButton::Left) if self.pressed.is_some() => return,
+            _ => {}
+        }
         let left = m.kind == MouseEventKind::Down(MouseButton::Left);
         let double = left && self.double_click(&m);
         // A button of the planes exporter is done when the mouse's button comes up on it:
@@ -6291,6 +6831,11 @@ impl App {
         {
             let outcome = d.release(m.column, m.row);
             return self.planes_decided(outcome);
+        }
+        // The markdown pane's edge let go: the share it was dragged to is kept.
+        if m.kind == MouseEventKind::Up(MouseButton::Left) && self.page_sizing {
+            self.page_sizing = false;
+            return self.keep_page_share();
         }
         // The workbench's edge let go: the width it was dragged to is kept.
         if m.kind == MouseEventKind::Up(MouseButton::Left) && self.bench_sizing {
@@ -6311,6 +6856,20 @@ impl App {
             return;
         }
         if self.loading {
+            return;
+        }
+        // The markdown pane has the mouse over its own column, and the diagram beside it
+        // is used as if the pane were not there: a press anywhere else takes the keys
+        // back to the diagram, and goes on to do what it does there.
+        if self.page_mouse(&m) {
+            return;
+        }
+        if matches!(m.kind, MouseEventKind::Down(_)) {
+            self.page_focus = false;
+        }
+        // The toolbox has the mouse over its own column: a click on a kind picks it up —
+        // or, on the one in hand, puts it back — and the wheel moves through a frame's.
+        if self.toolbox_mouse(&m) {
             return;
         }
         // The manual owns the mouse as it owns the keyboard: the wheel scrolls it, a click
@@ -6364,6 +6923,27 @@ impl App {
             }
             return;
         }
+        // The reference picker: the wheel moves its list, a click on a row stands on it,
+        // and a click on a row's box or on a button is the key that does that — by the
+        // key's own path, so a reference made by the mouse is one made by enter.
+        if let Some(p) = &mut self.refpick {
+            match m.kind {
+                MouseEventKind::ScrollDown => p.scroll.wheel(true),
+                MouseEventKind::ScrollUp => p.scroll.wheel(false),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let key = p.click(m.column, m.row, double).map(|act| match act {
+                        refpick::Act::Toggle => KeyCode::Enter,
+                        refpick::Act::Go => KeyCode::Char('g'),
+                        refpick::Act::Close => KeyCode::Esc,
+                    });
+                    if let Some(code) = key {
+                        self.refpick_key(KeyEvent::new(code, KeyModifiers::NONE));
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if let Some(p) = &mut self.palette {
             match m.kind {
                 MouseEventKind::ScrollDown => p.scroll.wheel(true),
@@ -6406,14 +6986,23 @@ impl App {
             return;
         }
         // The new-tab question has the mouse while it is up: a click on a tile selects that
-        // kind — the tab is made by enter, which is where the name is asked for — and a
-        // click off the panel backs out, as esc does.
+        // kind, and the second of a double makes it — as its Create button does, and enter,
+        // which is where a name is asked for if there is none. Cancel, and a click off the
+        // panel, back out as esc does.
         if let Some(p) = &mut self.tabpick {
             if let MouseEventKind::Down(MouseButton::Left) = m.kind {
-                match p.hovered(m.column, m.row) {
-                    Some((_, i)) => p.sel = i,
-                    None if !p.contains(m.column, m.row) => self.tabpick_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-                    None => {}
+                let key = match (p.button(m.column, m.row).map(|(_, b)| b), p.hovered(m.column, m.row)) {
+                    (Some(tabpick::Button::Create), _) => Some(KeyCode::Enter),
+                    (Some(tabpick::Button::Cancel), _) => Some(KeyCode::Esc),
+                    (None, Some((_, i))) => {
+                        p.sel = i;
+                        double.then_some(KeyCode::Enter)
+                    }
+                    (None, None) if !p.contains(m.column, m.row) => Some(KeyCode::Esc),
+                    (None, None) => None,
+                };
+                if let Some(code) = key {
+                    self.tabpick_key(KeyEvent::new(code, KeyModifiers::NONE));
                 }
             }
             return;
@@ -6703,7 +7292,11 @@ impl App {
                 Target::Diagram => false,
                 Target::Picked => return,
             };
+            // On it: the typing goes on — and a double click there selects what is typed.
             if on_it {
+                if double {
+                    self.select_typed();
+                }
                 return;
             }
             self.commit_insert();
@@ -6711,6 +7304,20 @@ impl App {
         if self.modal() || !matches!(self.mode(), Mode::Normal | Mode::Visual) {
             self.hover = None;
             return;
+        }
+        // A kind in hand from the toolbox: a click on the diagram puts one there, and the
+        // hand is empty again. It is `a`, with the kind and the place chosen — by `a`'s own
+        // adding, and refused where `a` is, with its reason.
+        if left
+            && let Some(kind) = self.armed
+            && let Some(at) = self.world_at(m.column, m.row)
+        {
+            self.armed = None;
+            self.drag = None;
+            return match keymap::COMMANDS.iter().find(|c| c.keys == "a").map(|c| (c.avail)(&self.whereami())) {
+                Some(Avail::No(why)) => self.say(why, Tone::Bad),
+                _ => self.add_kind(kind, Some(at)),
+            };
         }
         // While shapes are being picked the mouse picks, moves what is picked and moves
         // the view, and nothing else: the header and the legend are for when it is done.
@@ -6730,8 +7337,15 @@ impl App {
         if left {
             let on = self.tabs_at.borrow().iter().position(|r| m.row == r.y && m.column >= r.x && m.column < r.right());
             if let Some(i) = on {
+                // Its ✕, and the space either side: the tab is closed, by `:tabclose`'s
+                // own path — turned to first, so that a question about unsaved work is
+                // asked of the tab on screen.
+                let close = self.tabs_at.borrow().get(i).is_some_and(|r| m.column + TAB_CLOSE >= r.right());
                 if i != self.tab {
                     self.switch_tab(i);
+                }
+                if close {
+                    self.run_excmd("tabclose".into());
                 }
                 return;
             }
@@ -6833,7 +7447,15 @@ impl App {
                 let Some(at) = self.world_at(m.column, m.row) else { return };
                 // Ctrl held, on a shape — its outline as much as its inside: pick it, and
                 // start picking. Asked before anything else a press on a shape could mean.
-                let ctrl = m.modifiers.contains(KeyModifiers::CONTROL);
+                let ctrl = Self::picks(&m);
+                // Shift held, on a line and on no shape: the line is picked, and picking
+                // is begun with it.
+                if m.modifiers.contains(KeyModifiers::SHIFT)
+                    && self.element_at(at).is_none()
+                    && let Some((rel, _)) = self.relation_at(at)
+                {
+                    return self.pick_line(rel);
+                }
                 if ctrl && let Some(id) = self.element_at(at) {
                     // Inside a grouping it may be a box begun, to pick what the grouping
                     // holds: held as one, and a click if it is let go where it was pressed.
@@ -7008,6 +7630,11 @@ impl App {
     fn key_pressed(&mut self, k: KeyEvent) {
         // A key is the keyboard taking over: the arrows the pointer left on a shape go.
         self.hover = None;
+        // And so does a kind in hand from the toolbox, which only a click places: esc is
+        // putting it back and nothing more, and any other key then does what it does.
+        if self.armed.take().is_some() && k.code == KeyCode::Esc {
+            return;
+        }
         // And if a click on the canvas took the cursor off everything, the keyboard has to
         // be standing somewhere to do anything: back where it was — or, if that has gone,
         // on the first shape. For a motion that is the whole of the move; any other key
@@ -7058,6 +7685,22 @@ impl App {
             return;
         }
 
+        // The pane with the keys has all of them, `:` included: its command line is its
+        // own. Tab turns to the next page — while nothing is being typed, where it is four
+        // spaces.
+        if self.page_has_keys() {
+            let typing = self.pages[self.page_on].mode() == markdown::Mode::Insert;
+            match k.code {
+                KeyCode::Tab if !typing => self.page_on = (self.page_on + 1) % self.pages.len(),
+                KeyCode::BackTab if !typing => self.page_on = (self.page_on + self.pages.len() - 1) % self.pages.len(),
+                _ => match self.pages[self.page_on].key(k) {
+                    markdown::Outcome::Close => self.close_page(),
+                    markdown::Outcome::Leave => self.page_focus = false,
+                    markdown::Outcome::Stay => {}
+                },
+            }
+            return;
+        }
         if self.manual.is_some() {
             if k.code == KeyCode::Char(':') {
                 self.manual = None;
@@ -7355,6 +7998,7 @@ impl App {
             (Some(Prefix::G), KeyCode::Char('f')) => self.frame_of_cursor(""),
             (Some(Prefix::G), KeyCode::Char('!')) => self.open_problems(),
             (Some(Prefix::G), KeyCode::Char('V')) => self.planes_preview(),
+            (Some(Prefix::G), KeyCode::Char('m')) => self.focus_pages(),
             (Some(Prefix::G), KeyCode::Char('k')) => self.toggle_legend(),
             (Some(Prefix::G), KeyCode::Char('x')) => self.open_planes_dialog(),
             (Some(Prefix::G), KeyCode::Char('n')) => {
@@ -8053,17 +8697,31 @@ impl App {
     fn insert_key(&mut self, k: KeyEvent) {
         match k.code {
             KeyCode::Esc | KeyCode::Enter => self.commit_insert(),
+            // With the label selected, backspace takes all of it and a character typed
+            // takes its place.
             KeyCode::Backspace => {
                 if let Some(ins) = &mut self.insert {
-                    ins.buf.pop();
+                    if std::mem::take(&mut ins.all) {
+                        ins.buf.clear();
+                    } else {
+                        ins.buf.pop();
+                    }
                 }
             }
             KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(ins) = &mut self.insert {
+                    if std::mem::take(&mut ins.all) {
+                        ins.buf.clear();
+                    }
                     ins.buf.push(c);
                 }
             }
-            _ => {}
+            // Any other key lets the selection go: the words stay, to be added to.
+            _ => {
+                if let Some(ins) = &mut self.insert {
+                    ins.all = false;
+                }
+            }
         }
     }
 
@@ -8073,37 +8731,50 @@ impl App {
         self.confirm = Some(c);
     }
 
-    /// What a question says: its title, its answers and their letters, and the one the
-    /// dialog opens on. The one place it is said — the draw, a key and a click all read it.
+    /// What a question says: the strip's words for what it is about, the question, its
+    /// answers and their letters, and the one the dialog opens on. The one place it is
+    /// said — the draw, a key and a click all read it.
+    ///
+    /// The question is a sentence that ends in a question mark and names what it is
+    /// about; the answers are a button's word or two — what pressing it does — and the
+    /// one that does nothing is Cancel wherever that is what it is.
     ///
     /// The dialog opens on the answer that loses nothing wherever there is one: saving,
     /// over unsaved work, and keeping, for what is deleted from disk. A delete on the
     /// diagram opens on deleting — `u` puts it back, and `d` then enter is two keys.
     fn question(&self, c: &Confirm) -> ask::Question {
         let rows = |rows: &[(char, &str)]| rows.iter().map(|(key, what)| (*key, what.to_string())).collect::<Vec<_>>();
-        let (title, detail, rows, open) = match c {
+        let delete = || rows(&[('y', "Delete"), (ask::NO, "Cancel")]);
+        let save = |all: bool| rows(&[('s', if all { "Save all" } else { "Save" }), ('y', "Don't save"), (ask::NO, "Cancel")]);
+        let (title, asks, detail, rows, open) = match c {
             Confirm::DeleteElement(id) => {
                 let name = self.doc.element(*id).map(|e| e.display()).unwrap_or_default();
-                let n = self.doc.incident(*id).len();
-                (format!("delete {name:?} and {n} relation{}", if n == 1 { "" } else { "s" }), None, rows(&[('y', "delete"), (ask::NO, "keep it")]), 0)
-            }
-            Confirm::DeletePicked => (format!("delete {} picked elements and their relations", self.selection.len()), None, rows(&[('y', "delete"), (ask::NO, "keep them")]), 0),
-            Confirm::CloseTab => (format!("close {:?} — unsaved changes", self.tab_name()), None, rows(&[('s', "save and close"), ('y', "close without saving"), (ask::NO, "keep it open")]), 0),
-            Confirm::Discard(p) => {
-                let verb = p.verb();
-                (format!("{verb} — unsaved changes"), None, vec![('s', format!("save all, then {verb}")), ('y', format!("{verb} without saving")), (ask::NO, "keep working".to_string())], 0)
-            }
-            Confirm::DeleteWorkbenchEntry(entry) => {
-                let title = match entry.kind {
-                    crate::workbench::NodeKind::Folder => format!("delete the folder {:?} and everything in it, from disk", entry.name),
-                    crate::workbench::NodeKind::Diagram => format!("delete {:?} from disk", entry.name),
+                let asks = match self.doc.incident(*id).len() {
+                    0 => format!("Delete {name:?}?"),
+                    1 => format!("Delete {name:?} and its 1 relation?"),
+                    n => format!("Delete {name:?} and its {n} relations?"),
                 };
-                (title, None, rows(&[('y', "delete from disk"), (ask::NO, "keep it")]), 1)
+                ("delete a shape", asks, None, delete(), 0)
             }
-            Confirm::DeleteDraft(_) => ("delete the draft".to_string(), Some("It is the only copy of that work.".to_string()), rows(&[('y', "delete"), (ask::NO, "keep it")]), 1),
-            Confirm::Recover { said, .. } => (said.clone(), None, rows(&[('r', "restore it"), ('d', "delete it"), (ask::NO, "keep it for later")]), 0),
+            Confirm::DeletePicked => ("delete shapes", format!("Delete {} picked elements and their relations?", self.selection.len()), None, delete(), 0),
+            Confirm::CloseTab => ("close a tab", format!("Save the changes to {:?} before closing it?", self.tab_name()), None, save(false), 0),
+            Confirm::Discard(p) => ("unsaved changes", format!("Save your changes before you {}?", p.verb()), None, save(true), 0),
+            Confirm::DeleteWorkbenchEntry(entry) => {
+                let (title, asks) = match entry.kind {
+                    crate::workbench::NodeKind::Folder => ("delete a folder", format!("Delete the folder {:?} and everything in it from disk?", entry.name)),
+                    crate::workbench::NodeKind::Diagram | crate::workbench::NodeKind::Page => ("delete a file", format!("Delete {:?} from disk?", entry.name)),
+                };
+                (title, asks, Some("u does not bring it back.".to_string()), delete(), 1)
+            }
+            Confirm::DeleteDraft(_) => ("delete a draft", "Delete the draft?".to_string(), Some("It is the only copy of that work.".to_string()), delete(), 1),
+            Confirm::Recover { said, .. } => {
+                // `said` is which draft, then what is in it: the first is asked about and
+                // the second is the line under the question.
+                let (which, holds) = said.split_once(": ").unwrap_or((said, ""));
+                ("a draft was found", format!("Restore the {which}?"), Some(holds.to_string()).filter(|h| !h.is_empty()), rows(&[('r', "Restore"), ('d', "Delete"), (ask::NO, "Later")]), 0)
+            }
         };
-        ask::Question { title, detail, rows, open }
+        ask::Question { title: title.to_string(), asks, detail, rows, open }
     }
 
     fn confirm_key(&mut self, k: KeyEvent) {
@@ -8829,6 +9500,15 @@ impl App {
                     self.say(e, Tone::Bad);
                 }
             }
+            excmd::Op::Markdown => {
+                // Bare, the keys to the pane and the page in front of it.
+                if arg.is_empty() {
+                    return self.focus_pages();
+                }
+                // Under the workbench unless it says where: that is where its row is.
+                let base = self.workbench_root.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                self.open_page(crate::workbench::typed_folder(&arg, &base, self.user_home.clone()));
+            }
             excmd::Op::Import => {
                 // No path yet: a folder to find one in.
                 if arg.is_empty() {
@@ -8948,6 +9628,7 @@ impl App {
             excmd::Op::Problems => self.open_problems(),
             excmd::Op::Planes => self.planes_preview_of(&arg),
             excmd::Op::Legend => self.toggle_legend(),
+            excmd::Op::Toolbox => self.toggle_toolbox(),
             excmd::Op::Layer => {
                 let (views, showing) = self.layers();
                 if arg.is_empty() {
@@ -9018,10 +9699,14 @@ impl App {
                         return;
                     }
                 };
-                self.new_tab(view);
-                if !name.is_empty() {
-                    self.tabs[self.tab].name = name.to_string();
+                // A tab is named when it is made: with no name given, the dialog asks for
+                // one, the kind already chosen. Nothing is made called "diagram N".
+                if name.is_empty() {
+                    self.tabpick = Some(tabpick::State::making(tabpick::Makes::Tab, view));
+                    return;
                 }
+                self.new_tab(view);
+                self.tabs[self.tab].name = name.to_string();
                 self.say(format!("new {} tab: {}", view.kind(), self.tab_name()), Tone::Good);
             }
             excmd::Op::TabRename => {
@@ -9654,6 +10339,7 @@ impl App {
                     zoom: self.z(),
                     letters: None,
                     insert: None,
+                    selected: false,
                     refused: &refused,
                     reshape: None,
                     labels: true,
@@ -9689,6 +10375,11 @@ impl App {
         if let (Some(st), Some(area), true) = (&self.workbench, dock, pinned) {
             f.render_widget(workbench::Browser { state: st, registry: self.registry.as_ref() }, area);
         }
+        // The markdown pane is a column down the right while a page is open, and part of
+        // the layout: the diagram has what is left, and is worked on beside it.
+        self.page_room = full.width;
+        let pane = self.page_pane(full);
+        let full = pane.map_or(full, |p| Rect { width: full.width - p.width, ..full });
         // The sheet follows the cursor: point it at whatever is under the cursor now.
         let target = self.sheet_target();
         if let Some(sh) = &mut self.sheet
@@ -9701,6 +10392,16 @@ impl App {
         // The drawing layers' browser docks on the right when there is room; on a narrow
         // terminal it floats over the diagram. A shape's schema and its properties are
         // dialogs by the shape, and take no room from the diagram.
+        // The toolbox is a column down the left of the diagram, where there is room for
+        // both: the kinds of the layer on screen. One in hand that the layer turned to
+        // does not have is put back.
+        let kinds = toolbox::kinds(self.doc.metadata.view);
+        if self.armed.is_some_and(|k| !kinds.contains(&k)) {
+            self.armed = None;
+        }
+        let tools = (self.toolbox && full.width >= toolbox::WIDTH + toolbox::LEAVES).then_some(Rect { width: toolbox::WIDTH, ..full });
+        self.toolbox_at.set(tools);
+        let full = tools.map_or(full, |t| Rect { x: t.right(), width: full.width - t.width, ..full });
         let docked = self.layers.is_some() && full.width >= sheet::DOCK_MIN;
         let body = if docked { Rect { width: full.width - sheet::DOCK_WIDTH, ..full } } else { full };
         self.view_origin = (body.x, body.y);
@@ -9710,11 +10411,33 @@ impl App {
         }
         self.draw_header(f, top, plan);
 
+        if let Some(area) = tools {
+            let pointer = self.pointer.filter(|_| !self.modal() && self.confirm.is_none());
+            f.render_widget(toolbox::Toolbox { kinds: &kinds, armed: self.armed, scroll: &self.tools_scroll, pointer, accent: self.bar_colour(), drawn: &self.tools_at }, area);
+        }
+        // The markdown pane, in the column kept for it: the page in front, its tabs over
+        // it. Drawn before anything that is laid over the app, which a dialog still is.
+        if let Some(area) = pane {
+            let focused = self.page_has_keys();
+            let tabs: Vec<(String, bool)> = self.pages.iter().map(|p| (p.name(), p.dirty())).collect();
+            let text = markdown::text_area(area);
+            let page = &mut self.pages[self.page_on];
+            page.fit(text.width, text.height);
+            self.page_at.set(area);
+            f.render_widget(markdown::Page { state: page, tabs: &tabs, on: self.page_on, focused, drawn: &self.page_tabs_at }, area);
+            // Its edge, lit while it is in hand: what is being dragged.
+            if self.page_sizing {
+                for y in area.y + 1..area.bottom() {
+                    f.buffer_mut()[(area.x, y)].set_bg(theme::t().aqua);
+                }
+            }
+        }
         if let Some(m) = &mut self.manual {
             m.view = body.height.saturating_sub(2) as usize;
             // The pointer is the manual's while it is up — unless the command line is over it.
             let pointer = self.pointer.filter(|_| self.cmdline.is_none());
             f.render_widget(manual::Manual { state: m, pointer }, body);
+            self.draw_pressed(f.buffer_mut());
             self.draw_footer(f, foot);
             return;
         }
@@ -9737,6 +10460,7 @@ impl App {
                 zoom: self.z(),
                 letters: letters.as_deref(),
                 insert,
+                selected: self.insert.as_ref().is_some_and(|i| i.all),
                 refused: &refused,
                 reshape: self.cursor.zip(self.reshape).map(|(id, r)| (id, r.handle, r.held)),
                 labels: true,
@@ -10007,9 +10731,10 @@ impl App {
         }
         // What the pointer is resting on, tinted — after every dialog has drawn, since each
         // draw is what says where its rows are.
-        if let Some(rect) = self.pointed() {
+        if let Some(rect) = self.pointed().filter(|_| self.pressed.is_none()) {
             chrome::hover(f.buffer_mut(), rect);
         }
+        self.draw_pressed(f.buffer_mut());
         self.draw_footer(f, foot);
 
         // The wildmenu opens upward from just above the command line.
@@ -10020,9 +10745,12 @@ impl App {
             let show = !cands.is_empty() && !(cands.len() == 1 && cands[0] == cl.buf);
             if show {
                 let menu = wildmenu::WildMenu { candidates: &cands, current: &cl.buf };
+                // Over what is being typed, which is at the footer's left-hand end — not
+                // the diagram's: a pinned workbench moves the diagram over and leaves
+                // the command line where it was, and the menu went with the diagram.
                 let h = menu.height(body.height);
-                let w = menu.width(body.width);
-                let area = Rect { x: body.x + 1, y: foot.y.saturating_sub(h), width: w, height: h };
+                let w = menu.width(foot.width);
+                let area = Rect { x: foot.x + 1, y: foot.y.saturating_sub(h), width: w, height: h };
                 f.render_widget(menu, area);
             }
         }
@@ -10061,6 +10789,7 @@ impl App {
             (self.importdlg.is_some(), "import"),
             (self.help.is_some(), "help"),
             (self.manual.is_some(), "manual"),
+            (self.page_has_keys(), "markdown"),
             (self.export.is_some(), "export"),
             (self.titleblock.is_some(), "title block"),
             (self.planesdlg.is_some(), "planes"),
@@ -10150,11 +10879,14 @@ impl App {
         let name = match (&self.doc.metadata.title, &self.path) {
             (Some(t), _) => t.clone(),
             (None, Some(p)) => p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-            (None, None) => "[no name]".into(),
+            // Neither: nothing is said. It read `[no name]` here, always, in a workbench —
+            // a diagram opened from a row is its tab's file, never the session's — and
+            // named nothing that was missing.
+            (None, None) => String::new(),
         };
         // Unsaved work is a dot, as an editor's tab wears one: a `+` here read as something
         // to click, and the `+` that is one is after the tabs.
-        let name = Span::styled(format!("{name}{}", if self.dirty() { " ●" } else { "" }), Style::new().fg(theme::t().bright));
+        let name = Span::styled([name.as_str(), if self.dirty() { "●" } else { "" }].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" "), Style::new().fg(theme::t().bright));
         let lead = bench.right() + 1 + name.width() as u16 + 2;
         let fixed = vec![(bench.x, button), (bench.right() + 1, name)];
 
@@ -10183,7 +10915,9 @@ impl App {
         // is tinted, as whatever a click would take is in a dialog.
         let mut tabs = Vec::with_capacity(self.tabs.len());
         for (i, t) in self.tabs.iter().enumerate() {
-            let text = format!(" {} {} ", i + 1, t.name);
+            // Each ends in the ✕ that closes it, as a markdown tab does: the same mark,
+            // in the same place, for the same thing.
+            let text = format!(" {} {} {} ", i + 1, t.name, markdown::CLOSE);
             let at = place(0, Span::raw(text.as_str()).width() as u16);
             let style = if i == self.tab {
                 Style::new().fg(theme::t().inverse).bg(theme::t().ink).bold()
@@ -10232,7 +10966,7 @@ impl App {
         // The menu bar, along the first row — unless a menu of it is open, when the open
         // bar is drawn in its place, last of all, over whatever else is up. Its name is
         // the app's, and wears the app's colour while nothing is open.
-        let closed = Self::closed_bar((area.x, area.y));
+        let closed = self.closed_bar((area.x, area.y));
         let row = Rect { height: 1.min(area.height), ..area };
         if !self.ctx.as_ref().is_some_and(|m| m.across) {
             f.render_widget(ctxmenu::Menu { state: &closed }, row);
@@ -10247,7 +10981,7 @@ impl App {
             && let Some(word) = words.iter().find(|w| r == w.y && col >= w.x && col < w.right())
         {
             // As the open word is drawn: dark, with the bar's colour for ink.
-            f.buffer_mut().set_style(*word, Style::new().fg(theme::t().aqua).bg(theme::t().inverse));
+            f.buffer_mut().set_style(*word, Style::new().fg(self.bar_colour()).bg(theme::t().inverse));
         }
         *self.bar_at.borrow_mut() = words;
         self.bench_at.set(Some(on_screen(plan.bench)).filter(|r| r.right() <= area.right()));
@@ -10279,7 +11013,14 @@ impl App {
     fn draw_footer(&self, f: &mut Frame, foot: Rect) {
         let strip = |text: String, bg: Color| Line::styled(text, Style::new().fg(theme::t().inverse).bg(bg).bold());
         // A question is asked by its dialog, over the diagram: the footer is left as it is.
-        let line = if let Some(cl) = &self.cmdline {
+        let line = if self.page_has_keys() {
+            // The diagram's keys are not what a key does now: say whose they are, and
+            // how to have them back.
+            strip(" MARKDOWN has the keys   esc, or a click on the diagram: the diagram   tab: the next page ".into(), theme::t().muted)
+        } else if let Some(kind) = self.armed.filter(|_| self.cmdline.is_none() && self.insert.is_none()) {
+            // What is in hand, and what to do with it, in the colour of its layer.
+            strip(format!(" PLACING {}   click the diagram where it goes   esc: put it back ", kind.name()), theme::layer_color(kind.layer()))
+        } else if let Some(cl) = &self.cmdline {
             Line::from(vec![
                 Span::styled(format!("{}{}", cl.prompt, cl.buf), Style::new().fg(theme::t().ink)),
                 Span::styled("█", Style::new().fg(theme::t().aqua)),
@@ -10295,7 +11036,10 @@ impl App {
                     Node::Head => "HEAD LABEL",
                 },
             };
-            strip(format!(" {what}   type, then esc or enter "), theme::t().green)
+            match ins.all {
+                true => strip(format!(" {what} selected   type to replace it   → to add to it   esc or enter "), theme::t().aqua),
+                false => strip(format!(" {what}   type, then esc or enter "), theme::t().green),
+            }
         } else if let Some((msg, tone)) = &self.status {
             match tone {
                 Tone::Good => strip(format!(" {msg} "), theme::t().green),
@@ -10357,6 +11101,8 @@ mod tests {
     use crate::model::Node as LinkNode;
     use crate::ontology::ShapeKind::*;
     use crate::ontology::{End, LineStyle};
+    // Named, since a kind of shape is called Workspace too: the file's is the one meant here.
+    use crate::model::Workspace;
     use keymap::Stroke;
 
     /// Held by every test that points the config file somewhere of its own. The place is
@@ -10418,7 +11164,7 @@ mod tests {
         a.run_excmd("quit".into());
         assert_eq!(a.confirm, Some(Confirm::Discard(Pending::Quit)));
         let out = drawn(&mut a);
-        for said in ["quit — unsaved changes", "▸s  save all, then quit", "y  quit without saving", "n  keep working"] {
+        for said in ["unsaved changes", "Save your changes before you quit?", " s  Save all ", " y  Don't save ", " n  Cancel "] {
             assert!(out.contains(said), "{said}");
         }
         assert!(!out.contains("y/n"), "and nothing of it on the footer");
@@ -10431,11 +11177,13 @@ mod tests {
         a.run_excmd("quit".into());
         drawn(&mut a);
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 0, 0);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 0, 0);
         assert!(a.confirm.is_none() && !a.should_quit, "off it, as esc");
         a.run_excmd("quit".into());
         drawn(&mut a);
         let (row, _) = a.asking.drawn.borrow()[1];
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), row.x + 2, row.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), row.x + 2, row.y);
         assert!(a.should_quit && a.dirty(), "quit, and nothing written");
 
         // Saving first: with no file to save to it says so and does not quit…
@@ -10459,17 +11207,19 @@ mod tests {
         let (crm, api) = two(&mut a);
         press(&mut a, "d");
         let out = drawn(&mut a);
-        for said in ["delete \"CRM\" and 0 relations", "▸y  delete", "n  keep it"] {
+        for said in ["delete a shape", "Delete \"CRM\"?", " y  Delete ", " n  Cancel "] {
             assert!(out.contains(said), "{said}");
         }
         // A click on keeping it keeps it; a click on deleting deletes, as one undo step.
         let (keep, _) = a.asking.drawn.borrow()[1];
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), keep.x + 2, keep.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), keep.x + 2, keep.y);
         assert!(a.confirm.is_none() && a.doc.element(crm).is_some());
         press(&mut a, "d");
         drawn(&mut a);
         let (delete, _) = a.asking.drawn.borrow()[0];
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), delete.x + 2, delete.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), delete.x + 2, delete.y);
         assert!(a.confirm.is_none() && a.doc.element(crm).is_none());
         press(&mut a, "u");
         assert!(a.doc.element(crm).is_some());
@@ -12297,7 +13047,7 @@ mod tests {
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), chip.x + 2, chip.y);
         assert!(a.legend_open, "and a click on the chip opens it");
         // A freeform tab has no layers: no legend, the word in the header, and gk says why.
-        a.run_excmd("tabnew freeform".into());
+        a.run_excmd("tabnew freeform another".into());
         let rows = screen(&mut a, 120, 30);
         assert!(a.legend_area.is_none() && rows[1].contains(" freeform "), "{}", rows[1]);
         press(&mut a, "gk");
@@ -12316,7 +13066,7 @@ mod tests {
         assert!(a.doc.lint().is_empty() && a.doc.out_of_view().is_empty());
         press(&mut a, "u");
         assert!(a.doc.elements.is_empty(), "one undo step, on that layer");
-        a.run_excmd("tabnew freeform".into());
+        a.run_excmd("tabnew freeform another".into());
         a.run_excmd("idiom erd".into());
         assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("architecture")), "{:?}", a.status);
         assert!(a.doc.elements.is_empty());
@@ -12415,7 +13165,7 @@ mod tests {
     fn stacked(layer: &str, label: &str) -> App {
         let mut a = App::new();
         a.loading = false;
-        a.run_excmd("tabnew architecture".into());
+        a.run_excmd("tabnew architecture another".into());
         key(&mut a, KeyCode::Esc);
         a.run_excmd("idiom stack".into());
         a.run_excmd(format!("view {layer}"));
@@ -12429,7 +13179,7 @@ mod tests {
     fn a_shape_drawn_in_a_box_says_so_in_the_trace_and_a_refused_place_is_counted_and_gone_to() {
         let mut a = App::new();
         a.loading = false;
-        a.run_excmd("tabnew architecture".into());
+        a.run_excmd("tabnew architecture another".into());
         key(&mut a, KeyCode::Esc);
         a.run_excmd("view infrastructure".into());
         let account = a.doc.add(Account, "AWS Account", 0.0, 0.0);
@@ -12464,6 +13214,65 @@ mod tests {
         a.run_excmd("lint".into());
         assert_eq!(a.cursor, Some(internet));
         assert!(matches!(a.status, Some((ref m, Tone::Bad)) if m.starts_with("Internet in AWS Account")), "{:?}", a.status);
+    }
+
+    /// The reference picker was the one list a hand on the mouse could only look at.
+    #[test]
+    fn the_reference_picker_is_worked_with_the_mouse_alone() {
+        let mut a = stacked("infrastructure", "orders-pg");
+        let from = a.cursor.unwrap();
+        let refs = |a: &App| a.doc.element(from).unwrap().refs.len();
+        let at = |a: &mut App, want: refpick::Hit| {
+            rows_on_screen(a, 120, 34);
+            a.refpick.as_ref().expect("the picker").drawn.borrow().iter().find(|(_, hit)| *hit == want).map(|(r, _)| *r).unwrap_or_else(|| panic!("{want:?}"))
+        };
+        press(&mut a, "R");
+        let before = refs(&a);
+        assert!(before > 0, "the stack's database stores its entities");
+        // It opens on a reference that is made. A click on that row's box takes it away,
+        // and the list stays up with the box empty; another puts it back.
+        let on = a.refpick.as_ref().unwrap().sel;
+        let tick = at(&mut a, refpick::Hit::Tick(on));
+        a.last_click = None;
+        click(&mut a, tick.x, tick.y);
+        assert!(a.refpick.as_ref().is_some_and(|p| p.sel == on && !p.rows[on].on) && refs(&a) == before - 1, "{:?}", a.status);
+        assert!(matches!(&a.status, Some((m, Tone::Note)) if m.contains("no longer refers to")), "{:?}", a.status);
+        let shown = rows_on_screen(&mut a, 120, 34);
+        assert!(shown[tick.y as usize].contains("▸☐") && shown.iter().any(|r| r.contains(" enter  Refer ")), "{shown:#?}");
+        a.last_click = None;
+        click(&mut a, tick.x, tick.y);
+        assert!(refs(&a) == before && rows_on_screen(&mut a, 120, 34).iter().any(|r| r.contains(" enter  Stop referring ")));
+        // A click on another row stands on it and changes nothing; the second of a
+        // double is enter there.
+        let other = (0..a.refpick.as_ref().unwrap().rows.len()).find(|i| *i != on).expect("more than one thing to refer to");
+        let row = at(&mut a, refpick::Hit::Row(other));
+        a.last_click = None;
+        click(&mut a, row.x + 30, row.y);
+        assert!(a.refpick.as_ref().is_some_and(|p| p.sel == other) && refs(&a) == before);
+        click(&mut a, row.x + 30, row.y);
+        assert_ne!(refs(&a), before, "{:?}", a.status);
+        // The wheel moves the list and makes nothing.
+        let now = refs(&a);
+        mouse(&mut a, MouseEventKind::ScrollDown, row.x + 30, row.y);
+        assert!(a.refpick.is_some() && refs(&a) == now);
+        // Go there is g: the picker goes, and the layer of the row is the one on screen.
+        let to = a.refpick.as_ref().unwrap().rows[other].to;
+        let go = at(&mut a, refpick::Hit::Go);
+        a.last_click = None;
+        click(&mut a, go.x + 1, go.y);
+        assert!(a.refpick.is_none());
+        assert_eq!((a.doc.metadata.view.layer(), a.cursor), (Some(to.layer), Some(to.id)));
+        // Close is esc, and so is a click off the dialog.
+        press(&mut a, "gRR");
+        let close = at(&mut a, refpick::Hit::Close);
+        a.last_click = None;
+        click(&mut a, close.x + 1, close.y);
+        assert!(a.refpick.is_none());
+        press(&mut a, "R");
+        rows_on_screen(&mut a, 120, 34);
+        a.last_click = None;
+        click(&mut a, 0, 12);
+        assert!(a.refpick.is_none());
     }
 
     #[test]
@@ -12624,8 +13433,9 @@ mod tests {
         assert_eq!(a.tab, 0, "a click on the first name is :tab 1");
         assert_eq!(a.doc.elements.len(), 2, "and its diagram is the one on screen");
         // The names moved nowhere, so the same places still answer; the last cell of a
-        // name is the name, and the cell after it is the next one's.
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at[1].right() - 1, at[1].y);
+        // name — before the ✕ that closes it — is the name, and the cell after the tab is
+        // the next one's.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at[1].right() - 1 - TAB_CLOSE, at[1].y);
         assert_eq!(a.tab, 1);
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at[1].right(), at[1].y);
         assert_eq!(a.tab, 2);
@@ -12961,9 +13771,10 @@ mod tests {
         // The bar is in front, at full strength, the width of the screen: the open word
         // dark with the bar's colour for ink, every other cell the bar's colour.
         let bar = a.ctx.as_ref().unwrap().drawn.get();
-        assert_eq!((under[(bar.x + 1, bar.y)].bg, under[(bar.x + 1, bar.y)].fg), (theme::t().inverse, theme::t().aqua));
-        assert!((9..140).all(|x| under[(x, bar.y)].bg == theme::t().aqua && under[(x, bar.y)].fg == theme::t().inverse), "the other words are not faded with what is behind");
-        assert_eq!(plain[(139, 0)].bg, theme::t().aqua, "and closed, it is the same strip");
+        let colour = a.bar_colour();
+        assert_eq!((under[(bar.x + 1, bar.y)].bg, under[(bar.x + 1, bar.y)].fg), (theme::t().inverse, colour));
+        assert!((9..140).all(|x| under[(x, bar.y)].bg == colour && under[(x, bar.y)].fg == theme::t().inverse), "the other words are not faded with what is behind");
+        assert_eq!(plain[(139, 0)].bg, colour, "and closed, it is the same strip");
         let own = a.ctx.as_ref().unwrap().sub.as_ref().unwrap().drawn.get();
         assert_eq!(under[(own.x + 2, own.y + 1)].fg, theme::t().ink);
         // Closed, everything is as it was; and a shape's own menu fades nothing.
@@ -13108,7 +13919,14 @@ mod tests {
         let words = a.ctx.as_ref().unwrap().sub.as_ref().unwrap().sub.as_ref().unwrap().drawn.get();
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), words.x + 3, words.y);
         assert!(a.ctx.is_none(), "all three menus go");
-        assert_eq!(a.tabs.len(), 2);
+        // A tab is named when it is made: the dialog is up for the name, the kind chosen
+        // on the menu already picked, and nothing is made until one is typed.
+        assert!(a.tabpick.is_some() && a.tabs.len() == 1);
+        key(&mut a, KeyCode::Enter);
+        assert!(a.tabpick.as_ref().is_some_and(|p| p.error.as_deref() == Some("type a name")) && a.tabs.len() == 1);
+        press(&mut a, "billing");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!((a.tabs.len(), a.tab_name()), (2, "billing"));
         // One that wants something typed after it is put on the line to be finished.
         let tabs = open(&mut a, "Tabs");
         press(&mut a, &"j".repeat(tabs.iter().position(|l| l.starts_with("Rename")).unwrap()));
@@ -13135,6 +13953,56 @@ mod tests {
     }
 
     #[test]
+    fn the_new_tab_s_dialog_is_worked_with_the_mouse_once_its_name_is_typed() {
+        let mut a = app();
+        let find = |a: &mut App, want: tabpick::Button| {
+            drawn(a);
+            a.tabpick.as_ref().expect("the dialog").buttons.borrow().iter().find(|(_, b)| *b == want).map(|(r, _)| *r).unwrap()
+        };
+        let tile = |a: &mut App, view: View| {
+            drawn(a);
+            let p = a.tabpick.as_ref().unwrap();
+            p.drawn.borrow().iter().find(|(_, i)| tabpick::KINDS[*i] == view).map(|(r, _)| *r).unwrap()
+        };
+        // Create with no name says what to type, and makes nothing.
+        a.on_key(Stroke::ctrl('t').event());
+        let create = find(&mut a, tabpick::Button::Create);
+        click(&mut a, create.x + 2, create.y);
+        assert!(a.tabs.len() == 1 && a.tabpick.as_ref().is_some_and(|p| p.error.as_deref() == Some("type a name")));
+        // A click on a kind selects it; the button is pressed and let go, as every button is.
+        press(&mut a, "Sketches");
+        let at = tile(&mut a, View::Freeform);
+        a.last_click = None;
+        click(&mut a, at.x + 20, at.y + 1);
+        assert!(a.tabpick.as_ref().is_some_and(|p| p.picked() == View::Freeform) && a.tabs.len() == 1, "selected, not made");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), create.x + 2, create.y);
+        assert!(a.tabpick.is_some() && a.tabs.len() == 1, "held");
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), create.x + 2, create.y);
+        assert!(a.tabpick.is_none());
+        assert_eq!((a.tabs.len(), a.tab_name(), a.doc.metadata.view), (2, "Sketches", View::Freeform));
+        // The second of a double click on a kind makes it too.
+        a.on_key(Stroke::ctrl('t').event());
+        press(&mut a, "Overview");
+        let at = tile(&mut a, View::Frame);
+        a.last_click = None;
+        click(&mut a, at.x + 20, at.y + 1);
+        assert!(a.tabpick.is_some());
+        click(&mut a, at.x + 20, at.y + 1);
+        assert_eq!((a.tabs.len(), a.tab_name(), a.doc.metadata.view), (3, "Overview", View::Frame));
+        // Cancel closes it, and so does a click off it; neither makes anything.
+        a.on_key(Stroke::ctrl('t').event());
+        press(&mut a, "Never");
+        let cancel = find(&mut a, tabpick::Button::Cancel);
+        click(&mut a, cancel.x + 2, cancel.y);
+        assert!(a.tabpick.is_none() && a.tabs.len() == 3);
+        a.on_key(Stroke::ctrl('t').event());
+        drawn(&mut a);
+        a.last_click = None;
+        click(&mut a, 0, 20);
+        assert!(a.tabpick.is_none() && a.tabs.len() == 3);
+    }
+
+    #[test]
     fn a_click_on_the_plus_after_the_tabs_asks_for_a_name_and_makes_a_diagram_in_the_workbench_s_folder() {
         let mut a = app();
         let wb = in_bench(&mut a, "plus");
@@ -13143,6 +14011,7 @@ mod tests {
         let at = a.new_at.get().expect("the header drew a +");
         assert_eq!(at.x, a.tabs_at.borrow().last().unwrap().right(), "straight after the last tab");
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 1, at.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), at.x + 1, at.y);
         assert!(a.cmdline.is_none() && a.tabpick.as_ref().is_some_and(|p| p.makes == tabpick::Makes::File), "the new tab's own dialog, asking for a file");
         assert!(drawn(&mut a).contains("new diagram file"));
         // No name, no file: enter says what to type, and esc is still a way out.
@@ -13163,6 +14032,7 @@ mod tests {
         drawn(&mut a);
         let at = a.new_at.get().unwrap();
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 1, at.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), at.x + 1, at.y);
         key(&mut a, KeyCode::Down);
         // A name the folder already has is refused on the dialog, which stays for another.
         press(&mut a, "Orders");
@@ -13191,14 +14061,17 @@ mod tests {
         assert!(out.contains("≡ workbench"), "{}", out.chars().take(140).collect::<String>());
         let at = a.bench_at.get().expect("the header drew the button");
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 1, at.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), at.x + 1, at.y);
         assert_eq!(a.workbench.as_ref().and_then(|st| st.root.clone()), Some(wb.root.canonicalize().unwrap()), "a click is W");
         drawn(&mut a);
         let at = a.bench_at.get().unwrap();
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 1, at.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), at.x + 1, at.y);
         assert!(a.workbench.is_none(), "and W again");
         // While a name is being typed in the panel, W is a letter and the click is nothing.
         press(&mut a, "WN");
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 1, at.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), at.x + 1, at.y);
         assert!(a.workbench.as_ref().is_some_and(|st| st.editing.is_some()));
     }
 
@@ -13221,7 +14094,7 @@ mod tests {
         assert!(tabs.iter().any(|t| t.y == 1) && tabs.iter().any(|t| t.y == 2), "they begin under the menu bar, and some went onto a row of their own: {tabs:?}");
         // The menu bar has the whole of the first row, to the right-hand edge.
         assert!(row(0).starts_with(" shapes  File  Tabs ") && row(0).trim_end().ends_with("Help"), "{:?}", row(0));
-        assert!((0..100).all(|x| buf[(x, 0)].bg == theme::t().aqua), "a strip the width of the screen");
+        assert!((0..100).all(|x| buf[(x, 0)].bg == a.bar_colour()), "a strip the width of the screen");
         // The layer of what the cursor is on is whole, at the end of the row under it, and
         // no tab on that row reaches it.
         let layer = row(1).rfind("application").expect("the layer, at the right of the tabs' first row") as u16;
@@ -13231,7 +14104,7 @@ mod tests {
         for (i, t) in a.tabs.iter().enumerate() {
             let at = tabs[i];
             let shown: String = (at.x..at.right()).map(|x| buf[(x, at.y)].symbol().to_string()).collect();
-            assert_eq!(shown, format!(" {} {} ", i + 1, t.name));
+            assert_eq!(shown, format!(" {} {} ✕ ", i + 1, t.name));
         }
         let plus = a.new_at.get().unwrap();
         assert_eq!(buf[(plus.x + 1, plus.y)].symbol(), "+", "the + follows the last of them, wherever that is");
@@ -13565,7 +14438,7 @@ mod tests {
         assert!(a.refpick.is_some(), ":refer is the same picker");
         key(&mut a, KeyCode::Esc);
         // A whiteboard has no other layers.
-        a.run_excmd("tabnew freeform".into());
+        a.run_excmd("tabnew freeform another".into());
         a.run_excmd("add box".into());
         key(&mut a, KeyCode::Esc);
         assert!(matches!((cmd("R").avail)(&a.whereami()), keymap::Avail::No(why) if why.contains("freeform")));
@@ -13682,7 +14555,10 @@ mod tests {
         drawn(&mut a);
         let at = |a: &App, want: exportdlg::Hit| a.export.as_ref().unwrap().drawn.borrow().iter().find(|(_, h)| *h == want).map(|(r, _)| *r).unwrap();
         let row = |f: exportdlg::Field| exportdlg::Hit::Row(exportdlg::Field::ALL.iter().position(|x| *x == f).unwrap());
-        let click = |a: &mut App, r: Rect| mouse(a, MouseEventKind::Down(MouseButton::Left), r.x + 2, r.y);
+        let click = |a: &mut App, r: Rect| {
+            mouse(a, MouseEventKind::Down(MouseButton::Left), r.x + 2, r.y);
+            mouse(a, MouseEventKind::Up(MouseButton::Left), r.x + 2, r.y);
+        };
         // A row that is chosen turns to its next choice on a click.
         let r = at(&a, row(exportdlg::Field::Format));
         click(&mut a, r);
@@ -13731,6 +14607,7 @@ mod tests {
         a.run_excmd("export".into());
         drawn(&mut a);
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 0, 12);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 0, 12);
         assert!(a.export.is_none());
     }
 
@@ -13753,7 +14630,10 @@ mod tests {
         a.run_excmd("titleblock".into());
         drawn(&mut a);
         let at = |a: &App, want: blockdlg::Hit| a.titleblock.as_ref().unwrap().drawn.borrow().iter().find(|(_, h)| *h == want).map(|(r, _)| *r).unwrap();
-        let click = |a: &mut App, r: Rect| mouse(a, MouseEventKind::Down(MouseButton::Left), r.x + 2, r.y);
+        let click = |a: &mut App, r: Rect| {
+            mouse(a, MouseEventKind::Down(MouseButton::Left), r.x + 2, r.y);
+            mouse(a, MouseEventKind::Up(MouseButton::Left), r.x + 2, r.y);
+        };
         // A click on a row types into it; a click on the next keeps what was typed.
         let r = at(&a, blockdlg::Hit::Row(1));
         click(&mut a, r);
@@ -13780,6 +14660,7 @@ mod tests {
         a.run_excmd("titleblock".into());
         drawn(&mut a);
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 0, 12);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 0, 12);
         assert!(a.titleblock.is_none());
     }
 
@@ -14511,9 +15392,53 @@ mod tests {
         assert!(a.insert.is_none() && a.cursor == Some(y), "one click stands on it");
         click(&mut a, 36, 5);
         assert!(matches!(a.insert.as_ref().map(|i| (i.target, i.buf.as_str())), Some((Target::Element(id), "Contacts API")) if id == y), "the second types its label, starting from what it says");
+        // And all of it selected: drawn as a selection, with no caret, and said so.
+        assert!(a.insert.as_ref().is_some_and(|i| i.all));
+        let shown = rows_on_screen(&mut a, 120, 30);
+        assert!(shown.iter().any(|r| r.contains("Contacts API")) && !shown.iter().any(|r| r.contains("Contacts API█")), "{shown:#?}");
+        assert!(shown[29].contains("LABEL selected") && shown[29].contains("type to replace it"), "{:?}", shown[29]);
+        // What is typed takes its place, from the first character; the rest adds to that.
+        press(&mut a, "Orders");
+        assert!(a.insert.as_ref().is_some_and(|i| i.buf == "Orders" && !i.all));
+        assert!(rows_on_screen(&mut a, 120, 30).iter().any(|r| r.contains("Orders█")));
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.doc.element(y).unwrap().label, "Orders");
+        // A double click on the label while it is being typed selects it again;
+        // backspace then takes all of it.
+        a.last_click = None;
+        click(&mut a, 36, 5);
+        click(&mut a, 36, 5);
+        press(&mut a, "x");
+        assert!(a.insert.as_ref().is_some_and(|i| i.buf == "x"));
+        a.last_click = None;
+        click(&mut a, 36, 5);
+        click(&mut a, 36, 5);
+        assert!(a.insert.as_ref().is_some_and(|i| i.buf == "x" && i.all), "still typing, and selected");
+        key(&mut a, KeyCode::Backspace);
+        assert!(a.insert.as_ref().is_some_and(|i| i.buf.is_empty() && !i.all));
+        press(&mut a, "Orders API");
+        key(&mut a, KeyCode::Enter);
+        // Any other key lets the selection go and keeps the words, to be added to.
+        a.last_click = None;
+        click(&mut a, 36, 5);
+        click(&mut a, 36, 5);
+        key(&mut a, KeyCode::Right);
+        assert!(a.insert.as_ref().is_some_and(|i| !i.all));
         press(&mut a, " v2");
         key(&mut a, KeyCode::Enter);
-        assert_eq!(a.doc.element(y).unwrap().label, "Contacts API v2");
+        assert_eq!(a.doc.element(y).unwrap().label, "Orders API v2");
+        // esc with it selected changes nothing; and t, from the keys, selects nothing —
+        // it adds to the end, as it did.
+        a.last_click = None;
+        click(&mut a, 36, 5);
+        click(&mut a, 36, 5);
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.doc.element(y).unwrap().label, "Orders API v2");
+        press(&mut a, "t");
+        assert!(a.insert.as_ref().is_some_and(|i| !i.all));
+        press(&mut a, "!");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.doc.element(y).unwrap().label, "Orders API v2!");
         // Two clicks on two different shapes are two clicks.
         a.last_click = None;
         click(&mut a, 6, 5);
@@ -14547,6 +15472,9 @@ mod tests {
         let (c, row) = cell(&a, (marks[1].1.0.round(), marks[1].1.1.round()));
         click(&mut a, c, row);
         click(&mut a, c, row);
+        // It comes up selected, as a shape's does: → keeps it, to be added to.
+        assert!(a.insert.as_ref().is_some_and(|i| i.all));
+        key(&mut a, KeyCode::Right);
         press(&mut a, " more");
         click(&mut a, c, row);
         assert!(a.insert.is_some(), "a click on the line itself is not a click off it");
@@ -14569,7 +15497,7 @@ mod tests {
         // Three links into one gateway along a rail: half way along each is on the rail,
         // so the app slides each label to a stretch of its own.
         let mut a = app();
-        a.run_excmd("tabnew architecture".into());
+        a.run_excmd("tabnew architecture another".into());
         key(&mut a, KeyCode::Esc);
         a.run_excmd("view infrastructure".into());
         let gw = a.doc.add(Gateway, "gw", 100.0, 20.0);
@@ -15984,7 +16912,7 @@ mod tests {
         press(&mut a, "gl");
         let further = a.doc.metadata.view;
         assert_ne!(further, View::Data);
-        a.run_excmd("tabnew freeform".into());
+        a.run_excmd("tabnew freeform another".into());
         assert_eq!(a.tab, 1);
         // Back: the layer turned to, the entity, the database, where it all began.
         a.on_key(back);
@@ -16131,6 +17059,80 @@ mod tests {
     }
 
     #[test]
+    fn shift_click_picks_shapes_and_lines_and_what_is_picked_is_dragged_together() {
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        let z = a.doc.add(Service, "Billing", 2.0, 14.0);
+        let w = a.doc.add(Service, "Ledger", 30.0, 14.0);
+        let far = a.doc.add(Service, "Apart", 60.0, 14.0);
+        let r = a.doc.connect(RelationKind::Request, z, w).unwrap();
+        drawn(&mut a);
+        let with = |a: &mut App, kind, at: (f64, f64), mods| {
+            let (column, row) = cell(a, at);
+            a.on_mouse(MouseEvent { kind, column, row, modifiers: mods });
+        };
+        let (down, up, moved) = (MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left), MouseEventKind::Drag(MouseButton::Left));
+        let middle = |a: &App, id: ElementId| a.doc.element(id).map(|e| (e.x + 2.0, e.y + 1.0)).unwrap();
+        let place = |a: &App, id: ElementId| a.doc.element(id).map(|e| (e.x, e.y)).unwrap();
+        let shift = KeyModifiers::SHIFT;
+        // A click stands on one shape; shift+click on another picks both.
+        let at = middle(&a, x);
+        with(&mut a, down, at, KeyModifiers::NONE);
+        with(&mut a, up, at, KeyModifiers::NONE);
+        let at = middle(&a, y);
+        with(&mut a, down, at, shift);
+        with(&mut a, up, at, shift);
+        assert!(a.visual && a.selection.len() == 2 && a.selection.contains(&x) && a.selection.contains(&y), "{:?}", a.selection);
+        // Shift+click on a line picks the line: the two shapes it joins, and so itself.
+        let on = a.doc.label_point(a.doc.relation(r).unwrap(), LinkNode::Centre).unwrap();
+        let on = (on.0.round(), on.1.round());
+        assert!(!a.line_picked(r));
+        with(&mut a, down, on, shift);
+        with(&mut a, up, on, shift);
+        assert!(a.line_picked(r) && a.selection.len() == 4 && !a.selection.contains(&far), "{:?}", a.selection);
+        // A picked shape dragged takes all of it: the four shapes, and the line with them.
+        let before: Vec<(f64, f64)> = [x, y, z, w, far].iter().map(|id| place(&a, *id)).collect();
+        let from = middle(&a, x);
+        with(&mut a, down, from, KeyModifiers::NONE);
+        with(&mut a, moved, (from.0 + 6.0, from.1 + 3.0), KeyModifiers::NONE);
+        with(&mut a, up, (from.0 + 6.0, from.1 + 3.0), KeyModifiers::NONE);
+        let after: Vec<(f64, f64)> = [x, y, z, w, far].iter().map(|id| place(&a, *id)).collect();
+        for i in 0..4 {
+            assert_eq!(after[i], (before[i].0 + 6.0, before[i].1 + 3.0), "picked, and moved with the rest");
+        }
+        assert_eq!(after[4], before[4], "what is not picked stays");
+        let ends = a.doc.relation(r).unwrap();
+        assert_eq!((ends.from, ends.to), (z, w), "the line still joins the two it joined");
+        // The picked line itself is something to take hold of: dragged, the set goes with it.
+        let on = a.doc.label_point(a.doc.relation(r).unwrap(), LinkNode::Centre).unwrap();
+        let on = (on.0.round(), on.1.round());
+        with(&mut a, down, on, KeyModifiers::NONE);
+        with(&mut a, moved, (on.0 - 4.0, on.1), KeyModifiers::NONE);
+        with(&mut a, up, (on.0 - 4.0, on.1), KeyModifiers::NONE);
+        assert_eq!(place(&a, x), (after[0].0 - 4.0, after[0].1));
+        assert_eq!(place(&a, w), (after[3].0 - 4.0, after[3].1));
+        // Shift+click on what is picked puts it back: a shape, and a line's two ends.
+        let at = middle(&a, y);
+        with(&mut a, down, at, shift);
+        with(&mut a, up, at, shift);
+        assert!(!a.selection.contains(&y) && a.selection.len() == 3);
+        let on = a.doc.label_point(a.doc.relation(r).unwrap(), LinkNode::Centre).unwrap();
+        with(&mut a, down, (on.0.round(), on.1.round()), shift);
+        with(&mut a, up, (on.0.round(), on.1.round()), shift);
+        assert_eq!(a.selection, vec![x], "{:?}", a.selection);
+        // Begun on a line with nothing picked: its two ends, and not whatever the cursor was on.
+        key(&mut a, KeyCode::Esc);
+        a.set_cursor(far);
+        let on = a.doc.label_point(a.doc.relation(r).unwrap(), LinkNode::Centre).unwrap();
+        with(&mut a, down, (on.0.round(), on.1.round()), shift);
+        assert!(a.visual && a.line_picked(r) && a.selection.len() == 2, "{:?}", a.selection);
+        // And every move is undone a step at a time.
+        key(&mut a, KeyCode::Esc);
+        press(&mut a, "uu");
+        assert_eq!(place(&a, x), before[0]);
+    }
+
+    #[test]
     fn the_menu_is_about_what_was_clicked_a_line_an_entity_a_shape_on_a_whiteboard() {
         let mut a = app();
         let (x, y) = two(&mut a);
@@ -16158,7 +17160,7 @@ mod tests {
         assert!(labels(&a).contains(&"Attributes…".to_string()), "{:?}", labels(&a));
         key(&mut a, KeyCode::Esc);
         // On a whiteboard there are no other layers, so nothing to refer to is offered.
-        a.run_excmd("tabnew freeform".into());
+        a.run_excmd("tabnew freeform another".into());
         a.run_excmd("add box".into());
         key(&mut a, KeyCode::Esc);
         let e = a.doc.elements[0].clone();
@@ -16332,7 +17334,7 @@ mod tests {
     #[test]
     fn closing_a_tab_with_unsaved_work_asks_first() {
         let mut a = app();
-        a.run_excmd("tabnew architecture".into());
+        a.run_excmd("tabnew architecture another".into());
         a.run_excmd("add node".into());
         key(&mut a, KeyCode::Esc);
         a.run_excmd("tabclose".into());
@@ -16932,6 +17934,573 @@ mod tests {
         assert!(a.workbench_root.as_ref().is_some_and(|r| r.ends_with("audit")));
     }
 
+    /// The header said `[no name]` beside the workbench's button, always: the session
+    /// has a file only when it was opened from one, and a workbench's diagrams are their
+    /// tabs'.
+    #[test]
+    fn the_header_names_the_session_s_file_or_title_when_there_is_one_and_says_nothing_when_there_is_not() {
+        let mut a = app();
+        let row = |a: &mut App| rows_on_screen(a, 120, 30)[1].clone();
+        assert!(!row(&mut a).contains("[no name]") && !row(&mut a).contains('●'), "{:?}", row(&mut a));
+        // Unsaved work is still a dot there.
+        two(&mut a);
+        let shown = row(&mut a);
+        assert!(shown.starts_with(" ≡ workbench  ●   1 ") && !shown.contains("[no name]"), "{shown:?}");
+        // A title, or the file the session is, is named as it was.
+        a.run_excmd("title Order to cash".into());
+        assert!(row(&mut a).contains("Order to cash ●"), "{:?}", row(&mut a));
+        a.run_excmd("title".into());
+        a.path = Some(PathBuf::from("/work/shop.json"));
+        assert!(row(&mut a).contains("shop.json ●"), "{:?}", row(&mut a));
+        // :tabnew with a kind and no name asks for the name, with that kind picked.
+        a.run_excmd("tabnew frame".into());
+        assert!(a.tabs.len() == 1 && a.tabpick.as_ref().is_some_and(|p| p.picked() == View::Frame && p.makes == tabpick::Makes::Tab));
+        key(&mut a, KeyCode::Esc);
+        a.run_excmd("tabnew frame overview".into());
+        assert_eq!((a.tabs.len(), a.tab_name()), (2, "overview"));
+    }
+
+    /// A shape could be placed with the mouse — a right click on the empty canvas — and
+    /// nothing on the screen said so.
+    #[test]
+    fn a_kind_clicked_in_the_toolbox_is_placed_by_the_next_click_on_the_diagram() {
+        let wb = bench("toolbox");
+        let config = wb.root.join("config.json");
+        let mut a = app();
+        a.config_file = Some(config.clone());
+        // An app as it is made has none, and the diagram starts at the left-hand edge.
+        rows_on_screen(&mut a, 120, 30);
+        assert!(a.toolbox_at.get().is_none() && a.view_origin.0 == 0);
+        // :toolbox shows it: a column down the left, the layer's kinds in it, and the
+        // diagram beside it. That it is shown is kept.
+        a.run_excmd("toolbox".into());
+        let shown = rows_on_screen(&mut a, 120, 30);
+        let area = a.toolbox_at.get().expect("shown");
+        assert_eq!((area.x, area.y, area.width, a.view_origin.0), (0, 2, toolbox::WIDTH, toolbox::WIDTH));
+        assert!(shown[2].starts_with(" palette"), "{:?}", shown[2]);
+        let kinds = toolbox::kinds(a.doc.metadata.view);
+        // A tile to each kind the add dialog offers on this layer, in its order — as many
+        // whole tiles as the column is tall, and the wheel for the rest.
+        let fit = ((area.height - 1) / toolbox::TILE) as usize;
+        assert_eq!(a.tools_at.borrow().iter().map(|(_, k)| *k).collect::<Vec<_>>(), kinds[..fit.min(kinds.len())]);
+        assert!(shown.iter().any(|r| r.chars().take(toolbox::WIDTH as usize).any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))), "each with its picture: {shown:#?}");
+        assert_eq!(crate::config::load_from(&config).toolbox, Some(true));
+        let row = |a: &App, kind: ShapeKind| a.tools_at.borrow().iter().find(|(_, k)| *k == kind).map(|(r, _)| *r).unwrap_or_else(|| panic!("{}", kind.name()));
+        // A click on a kind picks it up: its row is lit, the footer says what to do, and
+        // nothing is on the diagram yet.
+        let at = row(&a, Service);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 4, at.y);
+        assert_eq!((a.armed, a.doc.elements.len()), (Some(Service), 0));
+        let shown = rows_on_screen(&mut a, 120, 30);
+        assert!(shown[29].contains("PLACING Service") && shown[29].contains("click the diagram where it goes"), "{:?}", shown[29]);
+        // A click on the diagram puts one there, its middle under the pointer, and its
+        // label is being typed — as a adds one. The hand is empty again.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 70, 14);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 70, 14);
+        assert!(a.armed.is_none() && a.doc.elements.len() == 1 && a.insert.is_some());
+        let e = a.doc.elements[0].clone();
+        let under = a.world_at(70, 14).unwrap();
+        assert!(e.kind == Service && e.x <= under.0 && under.0 <= e.right() && e.y <= under.1 && under.1 <= e.bottom(), "{e:?} / {under:?}");
+        press(&mut a, "Billing");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.doc.elements[0].label, "Billing");
+        // Undone as one added by a is: its label, and then the shape.
+        press(&mut a, "uu");
+        assert!(a.doc.elements.is_empty());
+        // The one in hand clicked again is put back; so is one by esc, or by any key —
+        // and a click on the diagram then places nothing.
+        let at = row(&a, Api);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 4, at.y);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 4, at.y);
+        assert!(a.armed.is_none());
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 4, at.y);
+        key(&mut a, KeyCode::Esc);
+        assert!(a.armed.is_none());
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 70, 14);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 70, 14);
+        assert!(a.doc.elements.is_empty());
+        // Another layer has other kinds, and one in hand that it does not have is put back.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 4, at.y);
+        on_layer(&mut a, View::Data);
+        rows_on_screen(&mut a, 120, 30);
+        assert!(a.armed.is_none());
+        assert_eq!(a.tools_at.borrow().iter().map(|(_, k)| *k).collect::<Vec<_>>(), toolbox::kinds(View::Data));
+        // A frame's are every layer's, more than the column is tall: the wheel moves them.
+        a.run_excmd("tabnew frame overview".into());
+        rows_on_screen(&mut a, 120, 30);
+        let first = a.tools_at.borrow()[0].1;
+        assert!(a.tools_at.borrow().len() < toolbox::kinds(View::Frame).len());
+        mouse(&mut a, MouseEventKind::ScrollDown, 4, 10);
+        rows_on_screen(&mut a, 120, 30);
+        assert_ne!(a.tools_at.borrow()[0].1, first);
+        // On a screen too narrow for both, the diagram has the room.
+        rows_on_screen(&mut a, 50, 30);
+        assert!(a.toolbox_at.get().is_none() && a.view_origin.0 == 0);
+        // :toolbox again hides it, and that is kept.
+        a.run_excmd("toolbox".into());
+        rows_on_screen(&mut a, 120, 30);
+        assert!(a.toolbox_at.get().is_none());
+        assert_eq!(crate::config::load_from(&config).toolbox, Some(false));
+    }
+
+    /// A button did what it does the moment the mouse's button went down on it: there
+    /// was no way out of a press that landed on the wrong one.
+    #[test]
+    fn a_button_is_held_grey_while_it_is_pressed_and_does_what_it_does_only_when_let_go_on_it() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = app();
+        let (crm, _) = two(&mut a);
+        let ground = |a: &mut App, at: Rect| {
+            let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            term.backend().buffer()[(at.x + 1, at.y)].bg
+        };
+        let (down, up, drag) = (MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left), MouseEventKind::Drag(MouseButton::Left));
+        press(&mut a, "d");
+        drawn(&mut a);
+        let (delete, _) = a.asking.drawn.borrow()[0];
+        let lit = ground(&mut a, delete);
+        // Down on it: held, grey, and nothing done.
+        mouse(&mut a, down, delete.x + 1, delete.y);
+        assert!(a.pressed == Some(delete) && a.confirm.is_some() && a.doc.element(crm).is_some());
+        assert_eq!(ground(&mut a, delete), theme::t().dim, "grey while it is held");
+        assert_ne!(lit, theme::t().dim);
+        // Slid off it, it is as it was; slid back, held again. Still nothing is done.
+        mouse(&mut a, drag, 0, 0);
+        assert_eq!(ground(&mut a, delete), lit);
+        mouse(&mut a, drag, delete.x + 2, delete.y);
+        assert_eq!(ground(&mut a, delete), theme::t().dim);
+        assert!(a.confirm.is_some() && a.doc.element(crm).is_some());
+        // Let go off it: nothing at all — not the button, and not what a click there does.
+        mouse(&mut a, drag, 0, 0);
+        mouse(&mut a, up, 0, 0);
+        assert!(a.pressed.is_none() && a.confirm.is_some() && a.doc.element(crm).is_some(), "the question still stands");
+        // Let go on another button than the one pressed: nothing either.
+        let (cancel, _) = a.asking.drawn.borrow()[1];
+        mouse(&mut a, down, delete.x + 1, delete.y);
+        mouse(&mut a, up, cancel.x + 1, cancel.y);
+        assert!(a.confirm.is_some() && a.doc.element(crm).is_some());
+        // Pressed and let go on it, it does what it does.
+        mouse(&mut a, down, delete.x + 1, delete.y);
+        mouse(&mut a, up, delete.x + 2, delete.y);
+        assert!(a.confirm.is_none() && a.doc.element(crm).is_none());
+        // The ✕ of a tab is a button, and its name is not: the name turns to it on the press.
+        a.run_excmd("tabnew freeform second".into());
+        a.run_excmd("tabnew freeform third".into());
+        drawn(&mut a);
+        let tabs = a.tabs_at.borrow().clone();
+        mouse(&mut a, down, tabs[1].x + 3, tabs[1].y);
+        assert_eq!((a.tab, a.pressed), (1, None), "picked by the press");
+        mouse(&mut a, up, tabs[1].x + 3, tabs[1].y);
+        mouse(&mut a, down, tabs[2].right() - 2, tabs[2].y);
+        assert!(a.tabs.len() == 3 && a.pressed.is_some(), "held, not closed");
+        mouse(&mut a, up, tabs[2].right() - 2, tabs[2].y + 5);
+        assert_eq!(a.tabs.len(), 3, "let go off it");
+        mouse(&mut a, down, tabs[2].right() - 2, tabs[2].y);
+        mouse(&mut a, up, tabs[2].right() - 2, tabs[2].y);
+        assert_eq!(a.tabs.len(), 2, "let go on it");
+        // A dialog's own buttons the same: the expand picker's and the reference picker's
+        // say which of their places are buttons, and a row or a box is not one.
+        let mut a = stacked("infrastructure", "orders-pg");
+        press(&mut a, "R");
+        drawn(&mut a);
+        let find = |a: &App, want: refpick::Hit| a.refpick.as_ref().unwrap().drawn.borrow().iter().find(|(_, hit)| *hit == want).map(|(r, _)| *r).unwrap();
+        let (close, on) = (find(&a, refpick::Hit::Close), a.refpick.as_ref().unwrap().sel);
+        let tick = find(&a, refpick::Hit::Tick(on));
+        assert!(a.button_at(close.x + 1, close.y) == Some(close) && a.button_at(tick.x, tick.y).is_none());
+        mouse(&mut a, down, close.x + 1, close.y);
+        assert!(a.refpick.is_some());
+        mouse(&mut a, up, close.x + 1, close.y);
+        assert!(a.refpick.is_none());
+    }
+
+    #[test]
+    fn a_press_of_the_mouse_puts_the_command_line_away_and_then_does_what_it_does() {
+        let mut a = app();
+        let (crm, api) = two(&mut a);
+        drawn(&mut a);
+        a.set_cursor(crm);
+        press(&mut a, ":expo");
+        assert!(a.cmdline.is_some());
+        // The pointer moving and the wheel are not a press: what is typed stays.
+        mouse(&mut a, MouseEventKind::Moved, 50, 12);
+        mouse(&mut a, MouseEventKind::ScrollDown, 50, 12);
+        assert!(a.cmdline.as_ref().is_some_and(|cl| cl.buf == "expo"));
+        // A click on a shape closes it and stands on the shape, in the one click; nothing
+        // of what was typed is run.
+        let at = a.doc.element(api).map(|e| (e.x as u16 + 2 + a.view_origin.0, e.y as u16 + 1 + a.view_origin.1)).unwrap();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.0, at.1);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), at.0, at.1);
+        assert!(a.cmdline.is_none() && a.export.is_none());
+        assert_eq!(a.cursor, Some(api));
+        assert!(!rows_on_screen(&mut a, 120, 30)[29].starts_with(':'));
+        // A search being typed is put away the same, and so by the right button.
+        press(&mut a, "/cr");
+        assert!(a.cmdline.is_some());
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), 100, 20);
+        assert!(a.cmdline.is_none());
+    }
+
+    #[test]
+    fn the_command_line_s_menu_opens_over_the_command_line_whether_or_not_the_workbench_is_pinned() {
+        let mut a = app();
+        // Where the first candidate is drawn, with the command line open on a bare `:`.
+        let menu_at = |a: &mut App| {
+            let rows = rows_on_screen(a, 120, 30);
+            assert!(rows[29].starts_with(':'), "the command line, at the footer's left: {:?}", rows[29]);
+            let row = rows.iter().find(|r| r.contains(" add ")).unwrap_or_else(|| panic!("{rows:#?}"));
+            row.chars().position(|c| c == 'a').unwrap()
+        };
+        press(&mut a, ":");
+        let alone = menu_at(&mut a);
+        assert_eq!(alone, 2, "a column in from the edge, over the `:`");
+        key(&mut a, KeyCode::Esc);
+        // A pinned workbench is a column of the layout: the diagram moves over, and the
+        // command line and its menu do not.
+        let _wb = in_bench(&mut a, "wildmenu");
+        press(&mut a, "WP");
+        rows_on_screen(&mut a, 120, 30);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 100, 15);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 100, 15);
+        rows_on_screen(&mut a, 120, 30);
+        assert!(a.workbench.as_ref().is_some_and(|st| st.pinned && st.blurred) && a.view_origin.0 > 0);
+        press(&mut a, ":");
+        assert_eq!(menu_at(&mut a), alone);
+    }
+
+    #[test]
+    fn the_menu_bar_is_the_colour_of_the_layer_on_screen_and_the_app_s_own_where_there_is_none() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = app();
+        let bar = |a: &mut App| {
+            let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            let buf = term.backend().buffer();
+            assert!((0..100).all(|x| buf[(x, 0)].bg == buf[(0, 0)].bg), "one colour, the width of the screen");
+            buf[(0, 0)].bg
+        };
+        // Each layer turned to, the bar is that layer's colour — the legend's, and its shapes'.
+        let mut seen = Vec::new();
+        for view in View::FIVE {
+            on_layer(&mut a, view);
+            let colour = bar(&mut a);
+            assert_eq!(colour, theme::layer_color(view.layer().unwrap()), "{}", view.name());
+            seen.push(colour);
+        }
+        seen.dedup();
+        assert_eq!(seen.len(), 5, "and no two layers' are the same");
+        // Turned by the key, as by anything else: it is read off what is on screen.
+        let before = bar(&mut a);
+        press(&mut a, "gl");
+        assert_ne!(bar(&mut a), before);
+        // The menu open under a word is the same bar: the word picked takes the colour for ink.
+        a.open_app_ctx(1);
+        let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let word = a.bar_at.borrow()[1];
+        let cell = &term.backend().buffer()[(word.x + 1, word.y)];
+        assert_eq!((cell.fg, cell.bg), (a.bar_colour(), theme::t().inverse));
+        a.ctx = None;
+        // A freeform tab and a frame are of no one layer.
+        a.run_excmd("tabnew freeform sketch".into());
+        assert_eq!(bar(&mut a), theme::t().aqua);
+        a.run_excmd("tabnew frame overview".into());
+        assert_eq!(bar(&mut a), theme::t().aqua);
+    }
+
+    /// A portfolio is diagrams and the writing about them, and the writing was not listed.
+    /// Opened, it was over the whole diagram: a page about a model could not be read
+    /// with the model in sight.
+    #[test]
+    fn a_markdown_file_opens_in_a_pane_beside_the_diagram_which_goes_on_being_worked_on() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "pages");
+        let notes = wb.root.join("notes.md");
+        let body: String = (1..=60).map(|n| format!("- item {n}\n")).collect();
+        std::fs::write(&notes, format!("# Notes\n\n{body}")).unwrap();
+        std::fs::write(wb.root.join("adr.md"), "# ADR\n").unwrap();
+        diagram_of(&wb.root.join("orders.json"), &["Order"]);
+        a.rescan_workbench();
+        two(&mut a);
+        press(&mut a, "W");
+        // A row, marked as a page — and no part of the model.
+        let shown = rows_on_screen(&mut a, 120, 30);
+        assert!(shown.iter().any(|r| r.contains("▫ notes.md") && r.contains(" md")), "{shown:#?}");
+        assert!(a.registry.as_ref().is_some_and(|r| !r.kinds.contains_key(&notes)), "a page is not read as a diagram");
+        assert_eq!(crate::portfolio::diagrams(&wb.root), [wb.root.join("orders.json")], "nor exported as one");
+        // enter opens it down the right, a third of the width, with the keys; the diagram
+        // has the rest and is still drawn.
+        walk_to(&mut a, "notes.md");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.pages.len() == 1 && a.page_focus && a.workbench.is_none());
+        let shown = rows_on_screen(&mut a, 120, 30);
+        let pane = a.page_at.get();
+        assert_eq!((pane.x, pane.width, pane.y, pane.bottom()), (81, 39, 2, 29), "a third, under the header and over the footer");
+        assert_eq!(a.view_size.0, 81, "the diagram has what is left");
+        let cut = |row: &str, from: u16, to: u16| row.chars().skip(from as usize).take((to - from) as usize).collect::<String>();
+        let (left, right) = (|r: &str| cut(r, 0, 81), |r: &str| cut(r, 81, 120));
+        assert!(right(&shown[2]).contains("notes.md ✕") && right(&shown[2]).trim_end().ends_with("READ"), "{:?}", shown[2]);
+        assert!(shown.iter().any(|r| right(r).trim() == "Notes") && shown.iter().any(|r| right(r).trim() == "• item 1") && !shown.iter().any(|r| r.contains("# Notes")), "{shown:#?}");
+        assert!(shown.iter().any(|r| left(r).contains("CRM")) && !shown.iter().any(|r| right(r).contains("CRM")), "the diagram beside it: {shown:#?}");
+        assert!(right(&shown[28]).contains("i edit"), "the pane's last line is the page's keys: {:?}", shown[28]);
+        assert!(shown[29].contains("MARKDOWN has the keys"), "and the footer says whose the keys are: {:?}", shown[29]);
+        // The wheel and ^d / ^u scroll it.
+        let top = |a: &mut App| rows_on_screen(a, 120, 30).iter().find(|r| r.contains("• item")).cloned().unwrap_or_default();
+        let first = top(&mut a);
+        mouse(&mut a, MouseEventKind::ScrollDown, 100, 10);
+        mouse(&mut a, MouseEventKind::ScrollDown, 100, 10);
+        let wheeled = top(&mut a);
+        assert_ne!(wheeled, first);
+        a.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_ne!(top(&mut a), wheeled);
+        a.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(top(&mut a), wheeled);
+        let shapes = a.doc.elements.len();
+        press(&mut a, "a");
+        assert!(a.palette.is_none() && a.doc.elements.len() == shapes, "with the keys, a key is the page's");
+        // esc gives the keys to the diagram and leaves the page where it is: the diagram
+        // is worked on, and the wheel over the pane still scrolls what is being read.
+        key(&mut a, KeyCode::Esc);
+        assert!(!a.page_focus && a.pages.len() == 1);
+        assert!(!rows_on_screen(&mut a, 120, 30)[29].contains("MARKDOWN"));
+        press(&mut a, "a");
+        assert!(a.palette.is_some(), "a is the diagram's again");
+        key(&mut a, KeyCode::Esc);
+        mouse(&mut a, MouseEventKind::ScrollDown, 100, 10);
+        assert!(top(&mut a) != wheeled && !a.page_focus, "read without taking the keys");
+        // A click on either gives it the keys; so does gm, from the diagram.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 100, 10);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 100, 10);
+        assert!(a.page_focus);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 40, 20);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 40, 20);
+        assert!(!a.page_focus && a.pages.len() == 1);
+        press(&mut a, "gm");
+        assert!(a.page_focus);
+        // i is its source: NORMAL moves, INSERT types, and the strip says which.
+        press(&mut a, "ggi");
+        assert!(right(&rows_on_screen(&mut a, 120, 30)[2]).trim_end().ends_with("NORMAL"));
+        press(&mut a, "A!");
+        let shown = rows_on_screen(&mut a, 120, 30);
+        assert!(right(&shown[2]).contains("notes.md ● ✕") && right(&shown[2]).trim_end().ends_with("INSERT") && shown.iter().any(|r| right(r).contains("1  # Notes!")), "{shown:#?}");
+        key(&mut a, KeyCode::Esc);
+        // No way of quitting goes over what is typed and not saved: it is said on the
+        // page, which is brought in front with the keys.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 40, 20);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 40, 20);
+        a.run_excmd("q!".into());
+        assert!(a.should_quit && !a.quitting() && !a.should_quit && a.page_focus);
+        assert!(right(&rows_on_screen(&mut a, 120, 30)[28]).contains("unsaved changes"));
+        // :w writes the file, and then a quit is a quit.
+        press(&mut a, ":w");
+        key(&mut a, KeyCode::Enter);
+        assert!(std::fs::read_to_string(&notes).unwrap().starts_with("# Notes!\n\n- item 1\n"));
+        a.should_quit = true;
+        assert!(a.quitting());
+        a.should_quit = false;
+        // A second page is a second tab; one open already is turned to, not opened twice.
+        a.run_excmd("markdown adr.md".into());
+        a.run_excmd("markdown notes.md".into());
+        a.run_excmd("markdown adr.md".into());
+        assert_eq!((a.pages.len(), a.page_on), (2, 1));
+        let strip = right(&rows_on_screen(&mut a, 120, 30)[2]);
+        assert!(strip.contains("notes.md ✕") && strip.contains("adr.md ✕"), "{strip:?}");
+        key(&mut a, KeyCode::Tab);
+        assert_eq!(a.page_on, 0);
+        key(&mut a, KeyCode::BackTab);
+        assert_eq!(a.page_on, 1);
+        // A click on a tab's name turns to it, and on its ✕ closes it.
+        let at = |a: &mut App, want: markdown::Hit| {
+            drawn(a);
+            a.page_tabs_at.borrow().iter().find(|(_, hit)| *hit == want).map(|(r, _)| *r).unwrap_or_else(|| panic!("{want:?}"))
+        };
+        let name = at(&mut a, markdown::Hit::Tab(0));
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), name.x + 2, name.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), name.x + 2, name.y);
+        assert_eq!((a.pages.len(), a.page_on), (2, 0));
+        let close = at(&mut a, markdown::Hit::Close(1));
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), close.x + 1, close.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), close.x + 1, close.y);
+        assert_eq!((a.pages.len(), a.page_on), (1, 0), "adr.md is closed, and notes.md is in front");
+        // The ✕ of one with changes is refused as :q is, and :q! gives them up.
+        press(&mut a, "x");
+        let close = at(&mut a, markdown::Hit::Close(0));
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), close.x + 1, close.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), close.x + 1, close.y);
+        assert!(a.pages.len() == 1 && right(&rows_on_screen(&mut a, 120, 30)[28]).contains("unsaved changes"));
+        press(&mut a, ":q!");
+        key(&mut a, KeyCode::Enter);
+        // The last page closed, the pane goes and the diagram has the width and the keys.
+        assert!(a.pages.is_empty() && !a.page_focus && !a.should_quit, "the page's :q closes the page");
+        drawn(&mut a);
+        assert_eq!(a.view_size.0, 140);
+        press(&mut a, "gm");
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.starts_with("no markdown is open")), "{:?}", a.status);
+        // One not there yet is made by :w and is then a row; a diagram is not a page.
+        a.run_excmd("markdown decisions.md".into());
+        press(&mut a, "iWhy");
+        key(&mut a, KeyCode::Esc);
+        press(&mut a, ":wq");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(std::fs::read_to_string(wb.root.join("decisions.md")).unwrap(), "Why\n");
+        press(&mut a, "W");
+        assert!(a.workbench.as_ref().unwrap().rows(a.registry.as_ref()).iter().any(|r| r.name == "decisions.md" && r.kind == workbench::RowKind::Page));
+        // A page is renamed with its ending kept.
+        walk_to(&mut a, "decisions.md");
+        press(&mut a, "r");
+        for _ in "decisions.md".chars() {
+            key(&mut a, KeyCode::Backspace);
+        }
+        press(&mut a, "adr2");
+        key(&mut a, KeyCode::Enter);
+        assert!(wb.root.join("adr2.md").is_file() && !wb.root.join("decisions.md").exists(), "{:?}", a.status);
+        key(&mut a, KeyCode::Esc);
+        a.run_excmd("markdown orders.json".into());
+        assert!(a.pages.is_empty() && matches!(&a.status, Some((m, Tone::Bad)) if m.contains("is not markdown")), "{:?}", a.status);
+    }
+
+    #[test]
+    fn the_markdown_pane_is_a_third_until_its_edge_is_dragged_and_its_share_is_kept_in_the_config() {
+        let wb = bench("share");
+        let config = wb.root.join("config.json");
+        std::fs::write(wb.root.join("notes.md"), "# Notes\n").unwrap();
+        let mut a = app();
+        a.config_file = Some(config.clone());
+        a.run_excmd(format!("markdown {}", wb.root.join("notes.md").display()));
+        drawn(&mut a);
+        let pane = a.page_at.get();
+        assert_eq!((pane.x, pane.width), (94, 46), "a third of 140, until it is dragged");
+        // Over its left edge the pointer asks to be a resizer.
+        mouse(&mut a, MouseEventKind::Moved, pane.x + 1, 10);
+        assert_eq!(a.pointer_shape(), Pointer::Plain);
+        mouse(&mut a, MouseEventKind::Moved, pane.x, 10);
+        assert_eq!(a.pointer_shape(), Pointer::Resize);
+        // Dragged, the edge is where the pointer is, and the diagram has what is left of
+        // it; nothing is written until it is let go.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), pane.x, 10);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 70, 12);
+        drawn(&mut a);
+        assert_eq!((a.page_at.get().x, a.view_size.0, a.page_share), (70, 70, 50));
+        assert_eq!(a.pointer_shape(), Pointer::Resize, "in hand, wherever the pointer has got to");
+        assert!(!config.exists());
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 70, 12);
+        assert_eq!(crate::config::load_from(&config).markdown_share, Some(50));
+        // Neither the pane nor the diagram is dragged away to nothing.
+        for (to, want) in [(2, 116..=116), (139, 24..=25)] {
+            let edge = a.page_at.get().x;
+            mouse(&mut a, MouseEventKind::Down(MouseButton::Left), edge, 10);
+            mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), to, 10);
+            mouse(&mut a, MouseEventKind::Up(MouseButton::Left), to, 10);
+            drawn(&mut a);
+            assert!(want.contains(&a.page_at.get().width), "{to}: {:?}", a.page_at.get());
+        }
+        // The next run opens it as it was left; with nothing kept, a third.
+        let kept = crate::config::load_from(&config).markdown_share;
+        let mut b = app();
+        b.remember_page_share(kept);
+        assert_eq!(b.page_share, a.page_share);
+        b.remember_page_share(None);
+        assert_eq!(b.page_share, 33);
+    }
+
+    #[test]
+    fn a_diagram_s_tab_ends_in_a_mark_that_closes_it_as_tabclose_does() {
+        let mut a = app();
+        two(&mut a);
+        a.run_excmd("tabnew freeform second".into());
+        a.run_excmd("tabnew freeform third".into());
+        let shown = rows_on_screen(&mut a, 120, 30);
+        assert!(shown[1].contains(" 2 second ✕ ") && shown[1].contains(" 3 third ✕ "), "{:?}", shown[1]);
+        // On a tab's name, a click turns to it and no more.
+        let tabs = a.tabs_at.borrow().clone();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), tabs[1].x + 3, tabs[1].y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), tabs[1].x + 3, tabs[1].y);
+        assert_eq!((a.tab, a.tabs.len()), (1, 3));
+        // On its ✕, it is closed — an empty one at once.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), tabs[2].right() - 2, tabs[2].y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), tabs[2].right() - 2, tabs[2].y);
+        assert_eq!(a.tabs.len(), 2);
+        // One with work not saved is turned to and asked about, as gc asks.
+        rows_on_screen(&mut a, 120, 30);
+        let tabs = a.tabs_at.borrow().clone();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), tabs[0].right() - 2, tabs[0].y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), tabs[0].right() - 2, tabs[0].y);
+        assert!(a.tab == 0 && matches!(a.confirm, Some(Confirm::CloseTab)) && a.tabs.len() == 2);
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.tabs.len(), 2);
+    }
+
+    /// The panel listed every folder on the disk, and a workbench is very often a
+    /// repository: `.git` and `.claude` were rows, and a tool's `.json` under one of them
+    /// was read for shapes.
+    #[test]
+    fn the_workbench_lists_the_folders_in_its_portfolio_and_dot_shows_the_rest_to_be_added_or_taken_out() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "portfolio-folders");
+        let folder = |name: &str| crate::workbench::new_folder(&wb.root, name).unwrap();
+        diagram_of(&folder("Billing").join("ledger.json"), &["Ledger"]);
+        diagram_of(&folder(".claude").join("settings.json"), &["Not ours"]);
+        diagram_of(&folder("scratch").join("try.json"), &["Scratch"]);
+        std::fs::create_dir_all(wb.root.join(".git").join("objects")).unwrap();
+        a.rescan_workbench();
+        press(&mut a, "W");
+        let names = |a: &App| a.workbench.as_ref().unwrap().rows(a.registry.as_ref()).into_iter().filter(|r| r.entry().is_some()).map(|r| r.name).collect::<Vec<_>>();
+        let known = |a: &App, name: &str| a.registry.as_ref().is_some_and(|r| r.entries.values().any(|e| e.name == name));
+        let list = wb.root.join(crate::workbench::PORTFOLIO);
+        // As it opens: the folders that are not a tool's own, and what is drawn in them.
+        assert_eq!(names(&a), ["Billing", "scratch"]);
+        assert!(known(&a, "Ledger") && known(&a, "Scratch") && !known(&a, "Not ours"));
+        assert!(!list.exists(), "nothing is written until something is added or taken out");
+        // A folder's row says it is one.
+        let shown = rows_on_screen(&mut a, 120, 30);
+        assert!(shown.iter().any(|r| r.contains("▸ Billing/")), "{shown:#?}");
+        // - takes one out: the row goes, and so do its shapes. Its files stay.
+        walk_to(&mut a, "scratch");
+        press(&mut a, "-");
+        assert_eq!(names(&a), ["Billing"]);
+        assert!(!known(&a, "Scratch") && wb.root.join("scratch").join("try.json").is_file());
+        assert!(matches!(&a.status, Some((m, Tone::Note)) if m == "scratch taken out of the portfolio — . shows it, + adds it again"), "{:?}", a.status);
+        assert!(std::fs::read_to_string(&list).unwrap().lines().any(|l| l == "Billing"), "and the list is the workbench's, in its folder");
+        // . shows the rest — dim, and saying so — and + on one adds it.
+        press(&mut a, ".");
+        assert_eq!(names(&a), [".claude", ".git", "Billing", "scratch"]);
+        let shown = rows_on_screen(&mut a, 120, 30);
+        let row = |name: &str| shown.iter().find(|r| r.contains(name)).unwrap_or_else(|| panic!("{name}: {shown:#?}")).clone();
+        assert!(row(".git/").contains(workbench::NOT_IN) && row("scratch/").contains(workbench::NOT_IN) && !row("Billing/").contains(workbench::NOT_IN));
+        walk_to(&mut a, "scratch");
+        press(&mut a, "+");
+        assert!(known(&a, "Scratch") && a.workbench.as_ref().unwrap().portfolio.has(&wb.root.join("scratch")));
+        assert_eq!(a.workbench.as_ref().unwrap().selected(a.registry.as_ref()).map(|r| r.name).as_deref(), Some("scratch"), "the cursor stays on it");
+        press(&mut a, "+");
+        assert!(matches!(&a.status, Some((m, Tone::Note)) if m == "scratch is in the portfolio — - takes it out"), "{:?}", a.status);
+        // Only a folder: a diagram has no place in the list of its own.
+        key(&mut a, KeyCode::Enter);
+        walk_to(&mut a, "try.json");
+        press(&mut a, "-");
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.starts_with("only a folder")), "{:?}", a.status);
+        // . again puts the rest away, where the panel started.
+        press(&mut a, ".");
+        assert!(!names(&a).iter().any(|n| n.starts_with('.')), "{:?}", names(&a));
+        // A folder made here is in it; one renamed stays in it; one made outside is not.
+        walk_to(&mut a, "Billing");
+        press(&mut a, "NReturns");
+        key(&mut a, KeyCode::Enter);
+        press(&mut a, "r");
+        for _ in "Billing".chars() {
+            key(&mut a, KeyCode::Backspace);
+        }
+        press(&mut a, "Finance");
+        key(&mut a, KeyCode::Enter);
+        std::fs::create_dir(wb.root.join("from-outside")).unwrap();
+        a.rescan_workbench();
+        let now = names(&a);
+        assert!(now.contains(&"Finance".to_string()) && !now.contains(&"Billing".to_string()) && !now.contains(&"from-outside".to_string()), "{now:?}");
+        let p = crate::workbench::Portfolio::load(&wb.root);
+        assert!(p.has(&wb.root.join("Finance")) && p.has(&wb.root.join("Finance").join("Returns")) && known(&a, "Ledger"), "{p:?}");
+        // The export of the workbench is of its portfolio.
+        assert_eq!(crate::portfolio::diagrams(&wb.root).iter().map(|p| file_name(p)).collect::<Vec<_>>(), ["ledger.json", "try.json"]);
+    }
+
     /// `j` until the workbench's cursor is on the row of this name.
     fn walk_to(a: &mut App, name: &str) {
         for _ in 0..a.workbench.as_ref().unwrap().count(a.registry.as_ref()) {
@@ -17529,7 +19098,7 @@ mod tests {
         walk_to(&mut a, "Billing");
         press(&mut a, "d");
         let rows = rows_on_screen(&mut a, 120, 30);
-        for said in ["delete the folder \"Billing\" and everything in it, from disk", "y  delete from disk", "▸n  keep it"] {
+        for said in ["delete a folder", "Delete the folder \"Billing\" and everything in it from disk?", "u does not bring it back.", " y  Delete ", " n  Cancel "] {
             assert!(rows.iter().any(|r| r.contains(said)), "{said}: {rows:#?}");
         }
         key(&mut a, KeyCode::Enter);
@@ -17940,7 +19509,7 @@ mod tests {
         // On a folder: what goes in it, and what can be done to it.
         let folder = bench_row(&mut a, "Billing");
         mouse(&mut a, MouseEventKind::Down(MouseButton::Right), folder.x + 4, folder.y);
-        assert_eq!(labels(&a), ["New diagram here… [n]", "New frame here… [F]", "New folder here… [N]", "Export portfolio… [E]", "Rename… [r]", "Move: then p on a folder [m]", "Delete… [d]"]);
+        assert_eq!(labels(&a), ["New diagram here… [n]", "New frame here… [F]", "New folder here… [N]", "Export portfolio… [E]", "Take out of portfolio [-]", "Rename… [r]", "Move: then p on a folder [m]", "Delete… [d]", "Show other folders [.]"]);
         // New folder: the panel's own N, so the name is typed where it always is.
         press(&mut a, "jj");
         key(&mut a, KeyCode::Enter);
@@ -18139,7 +19708,7 @@ mod tests {
     }
 
     #[test]
-    fn a_datasource_is_a_storage_on_the_layer_beneath_and_the_object_type_refers_to_it_with_no_line_drawn() {
+    fn a_datasource_is_a_dataset_on_the_layer_beneath_and_the_object_type_refers_to_it_with_no_line_drawn() {
         let mut a = app();
         let _wb = in_bench(&mut a, "datasource");
         import_export(&mut a, "datasource", &foundry_fixture_json(""));
@@ -18149,16 +19718,16 @@ mod tests {
         let infra = View::FIVE.iter().position(|v| *v == View::Infrastructure).unwrap();
 
         // The verb is the ontology's, and this only works because the ontology says an
-        // object type refers to a storage: nothing here knows the words.
-        let verb = crate::ontology::refers(ObjectType, Storage).expect("an object type refers to a storage");
+        // object type refers to a dataset: nothing here knows the words.
+        let verb = crate::ontology::refers(ObjectType, Dataset).expect("an object type refers to a dataset");
         expand_on(&mut a, Via::Reference);
-        assert!(screen(&mut a).contains(&format!("{verb} customers (Storage)")), "listed by the reference's verb: {}", screen(&mut a));
+        assert!(screen(&mut a).contains(&format!("{verb} customers (Dataset)")), "listed by the reference's verb: {}", screen(&mut a));
         key(&mut a, KeyCode::Enter);
 
         assert_eq!(a.doc.metadata.view, View::Ontology, "the view is left where it is");
         assert_eq!((a.doc.elements.len(), a.doc.relations.len()), (1, 0), "nothing is drawn on the ontology layer: no storage, and no line to one");
         let storage = &a.tabs[a.tab].layers[infra].doc;
-        assert_eq!(storage.elements.iter().map(|e| (e.kind, e.display())).collect::<Vec<_>>(), [(Storage, "customers".to_string())], "the dataset is a storage, on the infrastructure layer");
+        assert_eq!(storage.elements.iter().map(|e| (e.kind, e.display())).collect::<Vec<_>>(), [(Dataset, "customers".to_string())], "the dataset is a dataset, on the infrastructure layer");
         let to = Ref { layer: crate::ontology::Layer::Infrastructure, id: storage.elements[0].id };
         assert_eq!(a.doc.element(customer).unwrap().refs, [to], "and the object type refers to it");
         let said: Vec<_> = a.referred().into_iter().map(|r| (r.name, r.says)).collect();
@@ -18257,6 +19826,7 @@ mod tests {
         mouse(&mut a, MouseEventKind::Moved, col, crm);
         assert_eq!(a.pointed().map(|r| r.y), Some(crm), "the row under the pointer is the one a click would take");
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), col, crm);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), col, crm);
         assert_eq!(tree::rows(&a.model_tree, "").len(), 3, "a click on a group unfolds it, as enter does");
         let on = a.tree.as_ref().unwrap().sel;
         mouse(&mut a, MouseEventKind::ScrollDown, col, crm);
@@ -18265,21 +19835,29 @@ mod tests {
         // through to.
         let strip = a.dialog_area.unwrap();
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), strip.x + 1, strip.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), strip.x + 1, strip.y);
         assert!(a.tree.is_some() && a.modal());
         let rows = rows_on_screen(&mut a, 120, 34);
         let order = rows.iter().position(|r| r.contains("●▸ Order")).expect("Order, with its own link folded under it") as u16;
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), col + 4, order);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), col + 4, order);
         assert!(a.tree.is_none());
         assert_eq!((a.tab_name(), a.doc.elements.len()), ("Order", 1), "a click on a resource starts its tab");
 
-        // The expand picker takes a click the same way.
+        // The expand picker is a dialog with buttons: a click on a connection stands on
+        // it, and its OK adds it.
         press(&mut a, "e");
         let rows = rows_on_screen(&mut a, 120, 34);
         let row = rows.iter().position(|r| r.contains("Customer (Object Type)")).expect("the one connection is listed") as u16;
-        let col = rows[row as usize].find("Customer").unwrap() as u16;
+        let col = rows[row as usize].chars().position(|c| c == 'C').unwrap() as u16;
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), col, row);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), col, row);
+        assert!(a.expandpick.is_some() && a.doc.elements.len() == 1, "a click picks nothing up yet");
+        let ok = a.expandpick.as_ref().unwrap().drawn.borrow().iter().find(|(_, hit)| *hit == expandpick::Hit::Ok).map(|(r, _)| *r).expect("the OK button");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), ok.x + 1, ok.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), ok.x + 1, ok.y);
         assert!(a.expandpick.is_none());
-        assert_eq!(a.doc.elements.len(), 2, "a click on a connection adds it");
+        assert_eq!(a.doc.elements.len(), 2, "OK adds the connection the cursor is on");
     }
 
     #[test]
@@ -18859,7 +20437,7 @@ mod tests {
         press(&mut a, "gc");
         assert!(matches!(a.confirm, Some(Confirm::CloseTab)));
         let shown = screen(&mut a);
-        for what in ["close \"second\" — unsaved changes", "s  save and close", "y  close without saving", "n  keep it open"] {
+        for what in ["close a tab", "Save the changes to \"second\" before closing it?", " s  Save ", " y  Don't save ", " n  Cancel "] {
             assert!(shown.contains(what), "{what}: {shown}");
         }
         // A key that is no answer leaves it up, and nothing reaches the diagram under it.
@@ -18869,18 +20447,20 @@ mod tests {
         assert_eq!(a.doc.elements.len(), shapes);
         // A click off it keeps the tab open, as esc does.
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 0, 10);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 0, 10);
         assert!(a.confirm.is_none());
         assert_eq!((a.tabs.len(), a.doc.elements.len()), (2, shapes));
-        // The rows are walked, and a click on one is its answer.
-        press(&mut a, "gcj");
+        // The buttons are walked, and a click on one is its answer.
+        press(&mut a, "gcl");
         key(&mut a, KeyCode::Enter);
-        assert_eq!(a.tabs.len(), 1, "enter on the second row closes without saving");
+        assert_eq!(a.tabs.len(), 1, "enter on the second button closes without saving");
         a.run_excmd("tabnew freeform third".into());
         two(&mut a);
         press(&mut a, "gc");
         drawn(&mut a);
         let (row, _) = a.asking.drawn.borrow()[1];
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), row.x + 2, row.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), row.x + 2, row.y);
         assert!(a.confirm.is_none());
         assert_eq!(a.tabs.len(), 1, "closed by the click");
         // An architecture tab turned to an empty layer still has work on its other layers.

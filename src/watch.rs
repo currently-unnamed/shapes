@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crate::registry::Registry;
-use crate::workbench::Node;
+use crate::workbench::{Node, Portfolio};
 
 /// How often the folder is looked at: soon enough that a file saved by someone else is a
 /// row by the time anyone looks for it, seldom enough that a large shared folder is not
@@ -46,34 +46,42 @@ pub const THREAD: &str = "shapes-watch";
 /// The folder as it was found changed: its listing, and what is drawn under it.
 pub struct Found {
     pub nodes: Vec<Node>,
+    /// Which of its folders are the workbench's: a teammate adds one as they add a file.
+    pub portfolio: Portfolio,
     pub registry: Registry,
     /// How many times the app had read the folder itself when this reading was begun
     /// (see [`Watch::read_here`]).
     begun: u64,
 }
 
-/// What a folder looks like from outside, without opening a file: every folder and every
-/// `.json` under it, with a file's size and when it was written. Two of these the same is
-/// nothing changed that a row or the registry could show.
+/// What a folder looks like from outside, without opening a file: every folder, every
+/// `.json` and every page under it, and the portfolio's own file, with a file's size and when it was
+/// written. Two of these the same is nothing changed that a row or the registry could show.
+///
+/// A folder that is not in the portfolio is seen and not gone into: it is a row when the
+/// panel shows them, and what is in it — a `.git` is thousands of files, rewritten at
+/// every commit — is nothing the workbench reads.
 type Looks = Vec<(PathBuf, Option<(u64, Option<SystemTime>)>)>;
 
 fn looks(root: &Path) -> Looks {
-    fn walk(dir: &Path, out: &mut Looks) {
+    fn walk(dir: &Path, portfolio: &Portfolio, out: &mut Looks) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for entry in entries.flatten() {
             let path = entry.path();
             let Ok(ty) = entry.file_type() else { continue };
             if ty.is_dir() {
                 out.push((path.clone(), None));
-                walk(&path, out);
-            } else if ty.is_file() && path.extension().is_some_and(|e| e == "json") {
+                if portfolio.has(&path) {
+                    walk(&path, portfolio, out);
+                }
+            } else if ty.is_file() && (path.extension().is_some_and(|e| e == "json") || crate::workbench::is_page(&path) || entry.file_name() == crate::workbench::PORTFOLIO) {
                 let meta = entry.metadata().ok();
                 out.push((path, Some((meta.as_ref().map_or(0, |m| m.len()), meta.and_then(|m| m.modified().ok())))));
             }
         }
     }
     let mut out = Looks::new();
-    walk(root, &mut out);
+    walk(root, &Portfolio::load(root), &mut out);
     // A folder is listed in no promised order.
     out.sort();
     out
@@ -114,7 +122,7 @@ impl Watch {
                         continue;
                     }
                     last = now;
-                    let reading = Found { nodes: crate::workbench::scan(&of), registry: crate::registry::build(&of), begun };
+                    let reading = Found { nodes: crate::workbench::scan(&of), portfolio: Portfolio::load(&of), registry: crate::registry::build(&of), begun };
                     if say.send(reading).is_err() {
                         return;
                     }
@@ -203,7 +211,7 @@ mod tests {
         let (say, found) = mpsc::channel();
         let (held, _gone) = mpsc::channel::<()>();
         let w = Watch { root: PathBuf::new(), found, newest: Default::default(), read_here: Arc::new(AtomicU64::new(0)), _held: held };
-        let reading = |begun| Found { nodes: Vec::new(), registry: Registry::default(), begun };
+        let reading = |begun| Found { nodes: Vec::new(), portfolio: Portfolio::default(), registry: Registry::default(), begun };
         say.send(reading(0)).unwrap();
         w.read_here();
         assert!(w.take().is_none(), "what the app holds is the newer");
