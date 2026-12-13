@@ -1041,7 +1041,7 @@ mod tests {
         assert!(dashes.len() == 3 && dashes.iter().all(|c| *c != INK && *c == dashes[0]), "a grouping's outline is its tint toward ink, not ink: {dashes:?}");
         // A line's label is banded with what it lies on, so the band is not a patch.
         let (cx, cy) = d.label_point(&d.relations[0], Node::ALL.into_iter().find(|n| d.caption(&d.relations[0], *n).is_some()).unwrap()).unwrap();
-        let on = [(outer, wash), (mid, PAPER), (inner, wash)].into_iter().filter(|(id, _)| d.element(*id).unwrap().contains((cx, cy))).last().map_or(PAPER, |(_, c)| c);
+        let on = [(outer, wash), (mid, PAPER), (inner, wash)].into_iter().rfind(|(id, _)| d.element(*id).unwrap().contains((cx, cy))).map_or(PAPER, |(_, c)| c);
         assert!(p.items.iter().any(|i| matches!(i, Item::Text { text, band: Some(b), .. } if text == "joined" && *b == on)), "the caption's band is the ground under it");
         // A grouping's name is over the lines, on its own ground.
         let line = p.items.iter().rposition(|i| matches!(i, Item::Polyline { dash: None, .. })).unwrap();
