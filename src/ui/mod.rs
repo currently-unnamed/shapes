@@ -1371,6 +1371,40 @@ impl App {
         self.layer_docs().iter().filter_map(|d| d.metadata.view.layer().map(|l| (l, d.elements.len()))).collect()
     }
 
+    /// What a click at a screen cell would be to the legend, where it was last drawn.
+    fn legend_hit(&self, col: u16, row: u16) -> Option<legend::Hit> {
+        let stack = self.legend_layers();
+        let legend = legend::Legend { layers: &stack, showing: self.tabs[self.tab].layer, open: self.legend_open, frame: self.doc.metadata.view.is_frame() };
+        self.legend_area.and_then(|area| legend.hit(area, col, row))
+    }
+
+    /// Whether the add dialog is up to add a shape on its own. The legend then still takes
+    /// a click: the dialog stays up and lists the kinds of the layer turned to. Not while
+    /// it opens a shape off another — that shape is on this layer, and so is the line.
+    fn adding(&self) -> bool {
+        self.palette.as_ref().is_some_and(|p| p.purpose == palette::Purpose::Add) && self.cmdline.is_none() && self.confirm.is_none() && self.ctx.is_none()
+    }
+
+    /// A click on the legend while the add dialog is up: a bar turns the diagram and the
+    /// dialog to that layer, the title or the chip folds the legend, and the planes
+    /// exporter is not opened over the dialog.
+    fn legend_while_adding(&mut self, hit: legend::Hit) {
+        match hit {
+            legend::Hit::Toggle => self.toggle_legend(),
+            legend::Hit::Export => {}
+            legend::Hit::Layer(at) => {
+                self.look_at(self.layers().0[at]);
+                // A place chosen by a right-click was on the layer left behind, under its
+                // camera: the new shape goes where `a` puts one.
+                self.add_at = None;
+                let view = self.doc.metadata.view;
+                if let Some(p) = &mut self.palette {
+                    p.turn_to(view);
+                }
+            }
+        }
+    }
+
     /// `gk`: fold the legend to its chip, or open it again.
     fn toggle_legend(&mut self) {
         if self.layers().0.len() == 1 && !self.doc.metadata.view.is_frame() {
@@ -6174,6 +6208,14 @@ impl App {
         // references, the trace, the drawing layers, the command list, the export, the
         // import, a conflict, and the lists a pick is made from: a click off it backs out,
         // as esc does. The rest of what the mouse does in each is its own, below.
+        // The legend is beside the add dialog, not under it, and a click on it is not a click
+        // off the dialog: it turns the layer, and the dialog with it.
+        if left
+            && self.adding()
+            && let Some(hit) = self.legend_hit(m.column, m.row)
+        {
+            return self.legend_while_adding(hit);
+        }
         if left && self.plain_dialog() && self.off_dialog(&m) {
             return self.back_out();
         }
@@ -6638,9 +6680,7 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.drag = None;
                 // The legend first: it sits over the diagram, so a click on it is for it.
-                let stack = self.legend_layers();
-                let legend = legend::Legend { layers: &stack, showing: self.tabs[self.tab].layer, open: self.legend_open, frame: self.doc.metadata.view.is_frame() };
-                match self.legend_area.and_then(|area| legend.hit(area, m.column, m.row)) {
+                match self.legend_hit(m.column, m.row) {
                     Some(legend::Hit::Toggle) => return self.toggle_legend(),
                     Some(legend::Hit::Layer(at)) => return self.look_at(self.layers().0[at]),
                     Some(legend::Hit::Export) => return self.open_planes_dialog(),
@@ -9337,7 +9377,8 @@ impl App {
         if let Some(area) = self.legend_area {
             // Only while a click there would be the legend's: with a dialog up, or a label
             // being typed, the mouse is theirs and the legend shows nothing.
-            let live = !self.modal() && self.mode() == Mode::Normal && self.ctx.is_none() && self.props.is_none() && self.issues.is_none() && self.sheet.is_none() && self.colour.is_none();
+            // The add dialog is the one exception: it leaves the legend its clicks.
+            let live = (!self.modal() || self.adding()) && self.mode() == Mode::Normal && self.ctx.is_none() && self.props.is_none() && self.issues.is_none() && self.sheet.is_none() && self.colour.is_none();
             legend.draw(area, f.buffer_mut(), self.pointer.filter(|_| live));
         }
         self.draw_counts(f, body);
@@ -9438,6 +9479,15 @@ impl App {
 
         if let Some(p) = &self.palette {
             let area = chrome::centered(body, palette::WIDTH, palette::height(body.height));
+            // Adding, the legend stays in use: a dialog that would lie over it is centred
+            // in the rows above it instead, so the bars can be seen and clicked.
+            let area = match self.legend_area.filter(|l| self.adding() && l.intersects(area)) {
+                Some(l) => {
+                    let above = Rect { height: l.y.saturating_sub(body.y), ..body };
+                    chrome::centered(above, palette::WIDTH, palette::height(above.height))
+                }
+                None => area,
+            };
             f.render_widget(palette::Palette { state: p }, area);
             self.dialog_area = Some(area);
         }
@@ -11475,6 +11525,60 @@ mod tests {
         assert_eq!(a.doc.elements[0].kind, ObjectType);
         press(&mut a, "gL");
         assert!(a.doc.elements.is_empty(), "and the other layers there, empty, to be drawn on");
+    }
+
+    #[test]
+    fn the_add_dialog_stays_up_while_the_legend_turns_the_layer_and_lists_that_layer_s_kinds() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = App::new();
+        a.loading = false;
+        let draw = |a: &mut App| {
+            let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+        };
+        a.run_excmd("view data".into());
+        press(&mut a, "a");
+        press(&mut a, "e");
+        draw(&mut a);
+        // The dialog is clear of the legend, which is where it always is.
+        let (legend, dialog) = (a.legend_area.expect("the legend"), a.dialog_area.expect("the dialog"));
+        assert!(!legend.intersects(dialog) && legend.height > 1, "{legend:?} {dialog:?}");
+        // The top bar is business: the diagram turns to it, and the dialog with it.
+        click(&mut a, legend.x + 4, legend.y + 1);
+        let p = a.palette.as_ref().expect("still up");
+        assert_eq!((a.doc.metadata.view, p.view, p.filter.as_str(), p.sel), (View::Business, View::Business, "e", 0));
+        assert!(p.rows().iter().all(|k| View::Business.shows(*k)));
+        // Each bar in turn, and each time the kinds are that layer's.
+        for (row, view) in [(5, View::Data), (4, View::Infrastructure), (3, View::Ontology), (2, View::Application)] {
+            draw(&mut a);
+            let legend = a.legend_area.unwrap();
+            click(&mut a, legend.x + 4, legend.y + row);
+            assert_eq!(a.palette.as_ref().map(|p| p.view), Some(view));
+        }
+        // Enter adds to the layer turned to.
+        key(&mut a, KeyCode::Backspace);
+        press(&mut a, "service");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.palette.is_none() && a.doc.metadata.view == View::Application);
+        assert!(a.doc.elements.iter().any(|e| e.kind == Service), "added where the legend turned to");
+        key(&mut a, KeyCode::Esc);
+        // The button under the bars is not pressed over the dialog, and a click beside
+        // both still closes it.
+        press(&mut a, "a");
+        draw(&mut a);
+        let legend = a.legend_area.unwrap();
+        click(&mut a, legend.x + 4, legend.bottom() - 2);
+        assert!(a.palette.is_some() && a.planesdlg.is_none());
+        click(&mut a, 0, legend.y);
+        assert!(a.palette.is_none(), "off the dialog and off the legend");
+        // Opening a shape off another, the legend is not in use: the dialog lies where it
+        // always did, and a click where a bar is turns nothing.
+        press(&mut a, "o");
+        assert!(matches!(a.palette.as_ref().map(|p| p.purpose), Some(palette::Purpose::Relate(_))));
+        draw(&mut a);
+        let legend = a.legend_area.unwrap();
+        click(&mut a, legend.x + 4, legend.y + 1);
+        assert_eq!((a.doc.metadata.view, a.palette.as_ref().map(|p| p.view)), (View::Application, Some(View::Application)));
     }
 
     #[test]

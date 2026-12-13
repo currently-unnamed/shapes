@@ -187,6 +187,15 @@ impl State {
         self.sel = (self.sel as isize + delta).rem_euclid(n as isize) as usize;
     }
 
+    /// The diagram under the palette turned to another layer: offer that layer's kinds.
+    /// What was typed is kept — it is still what is being looked for — and the selection
+    /// and the scroll go back to the top, as they do when the list changes under a search.
+    pub fn turn_to(&mut self, view: View) {
+        self.view = view;
+        self.sel = 0;
+        self.scroll = Default::default();
+    }
+
     pub fn retype(&mut self, f: impl FnOnce(&mut String)) {
         f(&mut self.filter);
         self.sel = 0;
@@ -262,6 +271,7 @@ impl Widget for Palette<'_> {
             return;
         }
         let hint = match (self.state.purpose, self.state.dir.is_some(), self.state.compass) {
+            (Purpose::Add, ..) if self.state.view.layer().is_some() => " type to search   ↑/↓ pick   enter add   click a layer in the legend: its kinds   esc",
             (Purpose::Add, ..) => " type to search   ↑/↓ pick   enter add   esc",
             (_, true, true) => " hjkl / yubn change the direction   tab back to the search   enter add and relate   esc",
             (_, true, false) => " type to search   ↑/↓ pick   ^hjkl / ^yubn or tab: the direction   enter add and relate   esc",
@@ -528,6 +538,17 @@ mod tests {
     fn adding_and_freeform_suggest_nothing() {
         assert!(State::new(View::Ontology).suggested().is_empty());
         assert!(State::relating(View::Freeform, ShapeKind::Box, None).suggested().is_empty());
+    }
+
+    #[test]
+    fn turned_to_another_layer_it_offers_that_layer_s_kinds_and_keeps_the_search() {
+        let mut s = State::new(View::Infrastructure);
+        s.retype(|f| f.push_str("e"));
+        s.move_by(2);
+        s.turn_to(View::Application);
+        assert_eq!((s.sel, s.filter.as_str()), (0, "e"), "from the top, with what was typed");
+        let rows = s.rows();
+        assert!(rows.contains(&ShapeKind::Service) && !rows.contains(&ShapeKind::Node), "{rows:?}");
     }
 
     #[test]

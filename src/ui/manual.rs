@@ -606,7 +606,8 @@ fn build_pages() -> Vec<Page> {
              a line's label, off that line — finishes it and keeps what was typed, as\n\
              esc does — so a shape just added can be left unnamed by clicking away.\n\
              In the palette the wheel moves through the list, a click picks a row and a\n\
-             double click adds it. In the start dialog a click on new, open or\n\
+             double click adds it; a click on a layer in the legend lists that layer's\n\
+             kinds. In the start dialog a click on new, open or\n\
              workbench turns to it, a click picks the kind of diagram and a double click\n\
              submits the form; in its folder a click stands on a row, a double click\n\
              goes into the folder or opens the file, and the wheel moves through the\n\
@@ -1094,6 +1095,10 @@ fn build_pages() -> Vec<Page> {
              >  :view                which layer this is\n\
              >  gk  (:legend)        fold the legend to its chip, or open it again\n\
              >  click a bar          turn to that layer; click the title, or the chip, to fold\n\
+             \n\
+             The legend takes a click while the palette is up to add a shape (a, :add):\n\
+             click a bar and the diagram turns to that layer, and the palette lists that\n\
+             layer's kinds. What was typed in the search stays.\n\
              \n\
              The palette offers the layer's own kinds and the picker its own lines; see\n\
              |layers|. Nothing drawn on one layer can be joined to, grouped with or moved\n\
