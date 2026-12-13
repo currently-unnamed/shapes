@@ -726,6 +726,25 @@ fn build_pages() -> Vec<Page> {
              >  gd           go to the element at this end (from the centre: the far end)\n\
              >  esc          back to the element\n\
              \n\
+             # where the centre label sits *label-place*\n\
+             \n\
+             The centre label sits half way along its line. Where that puts it on\n\
+             another line, another label or a shape, it sits at the nearest clear\n\
+             place along its own line. Where several lines run along one path, each\n\
+             label goes on the part only its own line runs along, if there is one.\n\
+             \n\
+             >  c, LABEL AT   a per cent keeps the label there; auto places it again\n\
+             >  T             drag the label; it stays where it is put; 0 puts it back\n\
+             \n\
+             # lines that join *junction*\n\
+             \n\
+             Two lines of one kind that go to the same shape and run along one path\n\
+             are drawn as one line there. A dot marks each place one of them turns\n\
+             off. A line that crosses another has no dot.\n\
+             \n\
+             To run several lines into one shape along a rail, give each a bend on the\n\
+             rail (b on the line adds one): the dots appear where the lines part.\n\
+             \n\
              # a link's look\n\
              \n\
              c on any relation opens its configuration: its kind, then its look — the\n\
@@ -822,8 +841,8 @@ fn build_pages() -> Vec<Page> {
              >  y  p         copy the element; paste it beside the cursor\n\
              >  u  ^r        undo, redo — every edit is one step\n\
              \n\
-             A box around things — a |schema|, a |network|, a |location|, an |account|,\n\
-             a |system|, a |role|, an |object_type_group|, a plain |grouping| — moves with\n\
+             A box around things — a |schema|, a |network|, a |datacenter|, a |location|,\n\
+             an |account|, a |system|, a |role|, an |object_type_group|, a plain |grouping| — moves with\n\
              everything drawn inside it. What is\n\
              inside is decided by position: dragging an element into a box puts it in\n\
              the grouping, and no member list is stored. In visual mode g wraps\n\
@@ -835,7 +854,8 @@ fn build_pages() -> Vec<Page> {
              \n\
              A shape drawn wholly inside a box says something of the box, by the two\n\
              kinds: a network inside an |account| is provisioned in it, inside a\n\
-             |location| is located in it, a node inside a |network| is on it. Drag the\n\
+             |datacenter| is hosted in it, inside a |location| is located in it, and a\n\
+             node inside a |network| is on it. Drag the\n\
              shape in to say it; drag it out to unsay it. Nothing is added to the file.\n\
              \n\
              A box drawn partly over another spans it, where the two kinds allow: a\n\
@@ -891,7 +911,7 @@ fn build_pages() -> Vec<Page> {
              longer axis, across, and in, turning where ELBOW on the arrange tab says;\n\
              curved), line, width, either end, END SIZE, colour and opacity;\n\
              text — its three labels, their font, size, bold, italic, colour and band,\n\
-             and LABEL AT, per cent along the line for the centre one; arrange — the\n\
+             and LABEL AT for the centre one — auto, or per cent along the line; arrange — the\n\
              port at each end, REVERSE, which\n\
              swaps the ends for a line drawn the wrong way round, and the same drawing\n\
              order, layer and lock. Each field left is one undo step, and the diagram\n\

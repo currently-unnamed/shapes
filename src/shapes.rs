@@ -878,6 +878,28 @@ pub fn route_from(p1: Point, p2: Point, route: crate::ontology::Route, elbow: Op
     }
 }
 
+/// Whether the segment from `a` to `b` passes through the rectangle `(left, top, right,
+/// bottom)` — clipped to it, something is left. A segment lying along an edge does not.
+pub fn segment_meets_rect(a: Point, b: Point, (l, t, r, bt): (f64, f64, f64, f64)) -> bool {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    for (p, q) in [(-dx, a.0 - l), (dx, r - a.0), (-dy, a.1 - t), (dy, bt - a.1)] {
+        if p == 0.0 {
+            if q <= 0.0 {
+                return false;
+            }
+        } else {
+            let at = q / p;
+            if p < 0.0 {
+                t0 = t0.max(at);
+            } else {
+                t1 = t1.min(at);
+            }
+        }
+    }
+    t0 < t1
+}
+
 /// The point `t` of the way along a route, by length as the eye sees it — where a label
 /// or a node mark sits on a line that is not straight.
 pub fn along(pts: &[Point], t: f64) -> Point {

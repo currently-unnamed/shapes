@@ -132,8 +132,8 @@ impl Default for Workspace {
 
 /// The file format. Bumped when a saved file would no longer open the way it was saved.
 ///
-/// 3 (amended): a shape may be a `location` or an `account` — boxes of the infrastructure
-///    layer. Every file written before opens as it did, and nothing new is kept: what a
+/// 3 (amended): a shape may be a `datacenter`, a `location` or an `account` — boxes of the
+///    infrastructure layer. Every file written before opens as it did, and nothing new is kept: what a
 ///    shape is inside is read off where it is drawn. No bump: a file with neither in it is
 ///    what it was, and an older build refuses one that has, by the name it does not know.
 /// 3 (amended): a shape may be a `monolith` or a `serverless` — kinds of the application
@@ -1596,6 +1596,18 @@ pub struct Problem {
     pub why: &'static str,
 }
 
+/// How far along its line each relation's centre label sits, where that is not half way —
+/// what [`Document::label_spots`] works out, once for a whole diagram.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LabelSpots(std::collections::HashMap<RelationId, f64>);
+
+impl LabelSpots {
+    /// The place of `r`'s centre label, from 0 at its tail to 1 at its head.
+    pub fn at(&self, r: &Relation) -> f64 {
+        self.0.get(&r.id).copied().unwrap_or(0.5)
+    }
+}
+
 /// One thing a shape's position says: that it is in a box, or lies across one — and what
 /// that means for the two kinds, or why it means nothing true. See [`Document::held`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1624,16 +1636,173 @@ impl Document {
     /// Place an element of `kind` at `(x, y)`, at the kind's own default size.
     /// Where a relation node's label sits: its place along the line, plus wherever it has
     /// been dragged to. Shared by the screen and every export.
+    ///
+    /// This works out every centre label's place to find one ([`Document::label_spots`]);
+    /// a surface that draws them all asks for the spots once and uses
+    /// [`Document::label_point_in`].
     pub fn label_point(&self, r: &Relation, node: Node) -> Option<(f64, f64)> {
+        self.label_point_in(&self.label_spots(), r, node)
+    }
+
+    /// [`Document::label_point`], with the centre labels' places already worked out.
+    pub fn label_point_in(&self, spots: &LabelSpots, r: &Relation, node: Node) -> Option<(f64, f64)> {
         let pts = self.route(r)?;
         let t = match node {
             Node::Tail => 0.18,
-            Node::Centre => r.label_at.map_or(0.5, |p| p as f64 / 100.0),
+            Node::Centre => spots.at(r),
             Node::Head => 0.82,
         };
         let (x, y) = crate::shapes::along(&pts, t);
         let (dx, dy) = r.offset_at(node);
         Some((x + dx, y + dy))
+    }
+
+    /// How far along its line each relation's centre label sits. The one place that is
+    /// decided, for the screen and every picture.
+    ///
+    /// A label put somewhere by hand stays there: one with a `label at`, or one that has
+    /// been dragged, is half way or where it was told, whatever is under it. Every other
+    /// label starts half way and, if that puts it on another line, another label or a
+    /// shape, slides along its own line to the nearest place that is clearer. A stretch of
+    /// the line that no other line runs along counts as clear, so where several lines share
+    /// a run — five links into one gateway — each is labelled on the part that is its own.
+    ///
+    /// Half way was the whole rule once, and on a diagram with a shared run every label
+    /// landed on the run, one over another, and on whatever crossed it.
+    ///
+    /// The labels are placed in file order, each avoiding those before it, so the same
+    /// file gives the same picture. The two shapes a line joins are not in its way: a
+    /// label between two shapes that stand close is half way, over both.
+    pub fn label_spots(&self) -> LabelSpots {
+        /// The cells kept clear beside a label, each side.
+        const MARGIN: f64 = 1.0;
+        /// How far a label may slide from half way, and by how much a step: a label at the
+        /// very end of a line reads as the end's.
+        const REACH: usize = 20;
+        const STEP: f64 = 0.02;
+        type Rect = (f64, f64, f64, f64);
+        let meet = |a: Rect, b: Rect| a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3;
+        // Where the words go, on the screen — a row above the line — and on paper, on it.
+        let rect = |p: (f64, f64), w: f64| -> Rect { (p.0 - w / 2.0 - MARGIN, p.1 - 1.6, p.0 + w / 2.0 + MARGIN, p.1 + 1.0) };
+        let routes: Vec<(RelationId, Vec<(f64, f64)>)> = self.relations.iter().filter_map(|r| Some((r.id, self.route(r)?))).collect();
+        let route_of = |id: RelationId| routes.iter().find(|(i, _)| *i == id).map(|(_, pts)| pts);
+        let words = |r: &Relation| self.caption(r, Node::Centre).map(|t| (t.chars().count() as f64).min(40.0));
+        let by_hand = |r: &Relation| r.label_at.is_some() || r.offset_at(Node::Centre) != (0.0, 0.0);
+        // A box around things is in the way where its name is written and along its four
+        // edges, not across its whole: a label inside it is on nothing.
+        let shapes: Vec<(ElementId, Rect)> = self
+            .elements
+            .iter()
+            .flat_map(|e| match e.kind.is_composite() {
+                true => vec![
+                    (e.id, (e.x, e.y - 0.5, e.x + 4.0 + e.label.chars().count().max(e.kind.short().chars().count()) as f64, e.y + 2.0)),
+                    (e.id, (e.x, e.y - 0.5, e.right(), e.y + 0.5)),
+                    (e.id, (e.x, e.bottom() - 0.5, e.right(), e.bottom() + 0.5)),
+                    (e.id, (e.x - 0.5, e.y, e.x + 0.5, e.bottom())),
+                    (e.id, (e.right() - 0.5, e.y, e.right() + 0.5, e.bottom())),
+                ],
+                false => vec![(e.id, (e.x, e.y, e.right(), e.bottom() + 0.5))],
+            })
+            .collect();
+        // A junction's dot is what says two lines join there; words over it would hide that.
+        let joins: Vec<Rect> = self.junctions().into_iter().map(|(x, y)| (x - 1.5, y - 1.0, x + 1.5, y + 1.0)).collect();
+        let mut placed: Vec<Rect> = Vec::new();
+        let mut spots = LabelSpots::default();
+        // Those placed by hand first: they are where they are, and the rest go round them.
+        for r in self.relations.iter().filter(|r| by_hand(r)) {
+            let t = r.label_at.map_or(0.5, |p| p as f64 / 100.0);
+            spots.0.insert(r.id, t);
+            if let (Some(pts), Some(w)) = (route_of(r.id), words(r)) {
+                let (x, y) = crate::shapes::along(pts, t);
+                let (dx, dy) = r.offset_at(Node::Centre);
+                placed.push(rect((x + dx, y + dy), w));
+            }
+        }
+        for r in self.relations.iter().filter(|r| !by_hand(r)) {
+            let (Some(pts), Some(w)) = (route_of(r.id), words(r)) else { continue };
+            let cost = |t: f64| -> f64 {
+                let at = rect(crate::shapes::along(pts, t), w);
+                let lines = routes.iter().filter(|(id, other)| *id != r.id && other.windows(2).any(|s| crate::shapes::segment_meets_rect(s[0], s[1], at))).count();
+                let boxes = shapes.iter().filter(|(id, b)| *id != r.from && *id != r.to && meet(at, *b)).count();
+                let labels = placed.iter().chain(&joins).filter(|b| meet(at, **b)).count();
+                (lines * 3 + (boxes + labels) * 6) as f64 + (t - 0.5).abs()
+            };
+            let mut best = (0.5, cost(0.5));
+            // Nothing in the way half way: that is where it goes, and nothing else is asked.
+            if best.1 > 0.0 {
+                for k in 1..=REACH {
+                    for t in [0.5 - k as f64 * STEP, 0.5 + k as f64 * STEP] {
+                        let c = cost(t);
+                        if c < best.1 {
+                            best = (t, c);
+                        }
+                    }
+                }
+            }
+            if best.0 != 0.5 {
+                spots.0.insert(r.id, best.0);
+            }
+            placed.push(rect(crate::shapes::along(pts, best.0), w));
+        }
+        spots
+    }
+
+    /// Where lines join: each place two lines of one kind that share a shape stop running
+    /// together — one turns off, or the other arrives. Drawn as a dot, by every surface, so
+    /// that a line turning off a shared run can be told from one that crosses it: a
+    /// crossing has no dot.
+    ///
+    /// Only lines of one kind with a shape in common join. Two lines to different shapes
+    /// that happen to lie on one another are not a junction — they are a diagram to tidy —
+    /// and a dot there would say they were connected. Only level and upright runs are
+    /// read: that is what a shared run is made of, and two slanted lines lie on one
+    /// another only by accident.
+    ///
+    /// The end of a shared run that is on the shape both lines go to is not a junction: it
+    /// is the shape. And where both lines turn a corner together the run goes on.
+    pub fn junctions(&self) -> Vec<(f64, f64)> {
+        /// A run shorter than this is two lines touching, not running together.
+        const RUN: f64 = 0.5;
+        const NEAR: f64 = 0.01;
+        let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < NEAR && (a.1 - b.1).abs() < NEAR;
+        let routes: Vec<(&Relation, Vec<(f64, f64)>)> = self.relations.iter().filter_map(|r| Some((r, self.route(r)?))).collect();
+        let mut out: Vec<(f64, f64)> = Vec::new();
+        for (i, (a, pa)) in routes.iter().enumerate() {
+            for (b, pb) in &routes[i + 1..] {
+                let share = a.from == b.from || a.from == b.to || a.to == b.from || a.to == b.to;
+                if a.kind != b.kind || !share {
+                    continue;
+                }
+                // Each stretch the two run along together, by its two ends.
+                let mut ends: Vec<(f64, f64)> = Vec::new();
+                for s in pa.windows(2) {
+                    for t in pb.windows(2) {
+                        let level = |p: (f64, f64), q: (f64, f64)| (p.1 - q.1).abs() < NEAR;
+                        let upright = |p: (f64, f64), q: (f64, f64)| (p.0 - q.0).abs() < NEAR;
+                        if level(s[0], s[1]) && level(t[0], t[1]) && level(s[0], t[0]) {
+                            let (lo, hi) = (s[0].0.min(s[1].0).max(t[0].0.min(t[1].0)), s[0].0.max(s[1].0).min(t[0].0.max(t[1].0)));
+                            if hi - lo > RUN {
+                                ends.extend([(lo, s[0].1), (hi, s[0].1)]);
+                            }
+                        } else if upright(s[0], s[1]) && upright(t[0], t[1]) && upright(s[0], t[0]) {
+                            let (lo, hi) = (s[0].1.min(s[1].1).max(t[0].1.min(t[1].1)), s[0].1.max(s[1].1).min(t[0].1.max(t[1].1)));
+                            if hi - lo > RUN {
+                                ends.extend([(s[0].0, lo), (s[0].0, hi)]);
+                            }
+                        }
+                    }
+                }
+                let terminal = |p: (f64, f64), pts: &[(f64, f64)]| pts.first().is_some_and(|e| near(*e, p)) || pts.last().is_some_and(|e| near(*e, p));
+                for (k, p) in ends.iter().enumerate() {
+                    // Met twice, it is a corner both turn: the run goes on round it.
+                    let goes_on = ends.iter().enumerate().any(|(j, q)| j != k && near(*p, *q));
+                    if !goes_on && !terminal(*p, pa) && !terminal(*p, pb) && !out.iter().any(|q| near(*p, *q)) {
+                        out.push(*p);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Where a relation's three nodes are marked while it is focused: on the line itself,
@@ -2469,6 +2638,74 @@ mod tests {
         doc.element_mut(outside).unwrap().x = 4.0;
         assert_eq!(doc.members(g).len(), 2, "moving in is joining");
         assert!(doc.members(inside).is_empty(), "only a composite has members");
+    }
+
+    /// A gateway with three networks above it, each linked to it along one rail: down from
+    /// the gateway's top, along, and up into the network — and a fourth line that crosses
+    /// the rail on its way somewhere else.
+    fn rail() -> (Document, [RelationId; 4]) {
+        let mut doc = Document::on(View::Infrastructure);
+        let gw = doc.add(ShapeKind::Gateway, "gw", 100.0, 20.0);
+        let nets: Vec<ElementId> = [10.0, 40.0, 70.0].into_iter().map(|x| doc.add(ShapeKind::Node, "n", x, 0.0)).collect();
+        let mut lines = Vec::new();
+        for (n, x) in nets.iter().zip([18.0, 48.0, 78.0]) {
+            let id = doc.connect(RelationKind::NetworkLink, gw, *n).unwrap();
+            let r = doc.relation_mut(id).unwrap();
+            r.bends = vec![(108.0, 12.0), (x, 12.0)];
+            r.facts.insert("medium".into(), "service insertion".into());
+            lines.push(id);
+        }
+        let (above, below) = (doc.add(ShapeKind::Node, "above", 55.0, 0.0), doc.add(ShapeKind::Node, "below", 55.0, 30.0));
+        let across = doc.connect(RelationKind::NetworkLink, above, below).unwrap();
+        doc.relation_mut(across).unwrap().bends = vec![(63.0, 15.0)];
+        (doc, [lines[0], lines[1], lines[2], across])
+    }
+
+    #[test]
+    fn lines_that_run_together_into_one_shape_are_dotted_where_one_turns_off_and_a_crossing_is_not() {
+        let (doc, _) = rail();
+        let mut dots = doc.junctions();
+        dots.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Where the second and the third line leave the rail. Not where the first turns —
+        // that is its own corner — not at the gateway, where all three end, not at the
+        // corner all three turn together, and not where the fourth line crosses.
+        assert_eq!(dots, vec![(48.0, 12.0), (78.0, 12.0)]);
+        // Two lines of one kind with no shape in common do not join, wherever they lie.
+        let mut apart = Document::on(View::Infrastructure);
+        let ids: Vec<ElementId> = [(0.0, 0.0), (60.0, 0.0), (0.0, 20.0), (60.0, 20.0)].into_iter().map(|(x, y)| apart.add(ShapeKind::Node, "n", x, y)).collect();
+        for (a, b, x) in [(ids[0], ids[1], 20.0), (ids[2], ids[3], 40.0)] {
+            let id = apart.connect(RelationKind::NetworkLink, a, b).unwrap();
+            apart.relation_mut(id).unwrap().bends = vec![(x, 12.0), (x + 20.0, 12.0)];
+        }
+        assert!(apart.junctions().is_empty(), "{:?}", apart.junctions());
+    }
+
+    #[test]
+    fn a_label_slides_along_its_own_line_off_other_lines_and_labels_and_one_placed_by_hand_stays() {
+        let (mut doc, [first, second, third, across]) = rail();
+        let spots = doc.label_spots();
+        let at = |doc: &Document, spots: &LabelSpots, id: RelationId| doc.label_point_in(spots, doc.relation(id).unwrap(), super::Node::Centre).unwrap();
+        // No two of the three labels in one place, though half way along each is on the rail.
+        let places = [at(&doc, &spots, first), at(&doc, &spots, second), at(&doc, &spots, third)];
+        for (i, p) in places.iter().enumerate() {
+            for q in &places[i + 1..] {
+                assert!((p.0 - q.0).abs() > 17.0 || (p.1 - q.1).abs() > 1.0, "two labels on one another: {places:?}");
+            }
+            assert!(doc.junctions().iter().all(|j| (j.0 - p.0).abs() > 8.0 || (j.1 - p.1).abs() > 1.0), "a label over a junction: {p:?}");
+        }
+        // The first line is the only one on the far stretch of the rail: its label is there.
+        assert!(places[0].0 < 48.0 && places[0].1 == 12.0, "{places:?}");
+        // A line with nothing in its way is labelled half way, as it always was.
+        let mut alone = Document::on(View::Infrastructure);
+        let (a, b) = (alone.add(ShapeKind::Node, "a", 0.0, 0.0), alone.add(ShapeKind::Node, "b", 60.0, 0.0));
+        let id = alone.connect(RelationKind::NetworkLink, a, b).unwrap();
+        alone.relation_mut(id).unwrap().facts.insert("medium".into(), "fibre".into());
+        assert_eq!(alone.label_spots(), LabelSpots::default());
+        // Placed by hand, a label is where it was put, whatever is under it.
+        doc.relation_mut(second).unwrap().label_at = Some(50);
+        let spots = doc.label_spots();
+        assert_eq!(spots.at(doc.relation(second).unwrap()), 0.5);
+        let _ = across;
     }
 
     /// An account holding two regions, a core network lying across both, a VPC in one region

@@ -264,6 +264,15 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
     }
 
     let refused: Vec<_> = doc.lint().into_iter().map(|p| p.relation).collect();
+    let spots = doc.label_spots();
+    // Where lines join: a filled dot.
+    for (x, y) in doc.junctions() {
+        let (cx, cy, rad) = (px(x), py(y), 4.0 * s);
+        let pts = (0..12).map(|k| k as f64 * std::f64::consts::TAU / 12.0).map(|a| (cx + rad * a.cos(), cy + rad * a.sin())).collect();
+        items.push(Item::Polygon { pts, fill: rgb(theme::t().structure, light), stroke: None });
+    }
+    // The words on the lines, after every line: see `clean::picture`.
+    let mut captions: Vec<Item> = Vec::new();
     for r in &doc.relations {
         let Some(pts) = doc.route(r) else { continue };
         let n = r.notation();
@@ -277,15 +286,16 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
             items.push(Item::Dot { p: (px(p.0), py(p.1)), color });
         }
         for node in Node::ALL {
-            if let (Some(text), Some((cx, cy))) = (doc.caption(r, node), doc.label_point(r, node)) {
+            if let (Some(text), Some((cx, cy))) = (doc.caption(r, node), doc.label_point_in(&spots, r, node)) {
                 let w = text.chars().count() as f64;
                 let t = &r.text;
                 let color = t.color.map(|c| c.on(light)).unwrap_or(color);
                 let band = t.band.then_some(if light { [230, 220, 190] } else { [60, 56, 54] });
-                items.push(Item::Text { x: px(cx - w / 2.0), y: py(cy), text: text.to_string(), color, font: t.font.clone(), size: t.size.map_or(16.0 * s, |n| n as f64 * s * 0.8), bold: t.bold, italic: t.italic, underline: false, band });
+                captions.push(Item::Text { x: px(cx - w / 2.0), y: py(cy), text: text.to_string(), color, font: t.font.clone(), size: t.size.map_or(16.0 * s, |n| n as f64 * s * 0.8), bold: t.bold, italic: t.italic, underline: false, band });
             }
         }
     }
+    items.extend(captions);
 
     let page = &doc.metadata.page;
     let ground_rgb = page.background.map(|c| c.on(light)).unwrap_or(if light { [251, 241, 199] } else { rgb(theme::t().panel, false) });

@@ -635,6 +635,11 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
 
     // Relations: a line, dashed by its style, and the ends as real arrowheads.
     let refused: Vec<_> = doc.lint().into_iter().map(|p| p.relation).collect();
+    let spots = doc.label_spots();
+    // Every line's words, kept back until every line is drawn. Written as each line was,
+    // a label was struck through by whichever lines came after it in the file — and where
+    // five lines share a run, that is every label on the run but the last.
+    let mut captions: Vec<Item> = Vec::new();
     for r in &doc.relations {
         let Some(route) = doc.route(r) else { continue };
         let n = r.notation();
@@ -704,15 +709,23 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
         end(&mut items, b, head_way, n.head, color, width, behind(b, head_way), es);
         end(&mut items, a, tail_way, n.tail, color, width, behind(a, tail_way), es);
         for node in Node::ALL {
-            if let (Some(text), Some((cx, cy))) = (doc.caption(r, node), doc.label_point(r, node)) {
+            if let (Some(text), Some((cx, cy))) = (doc.caption(r, node), doc.label_point_in(&spots, r, node)) {
                 let (cx, cy) = (px(cx), py(cy));
                 let t = &r.text;
                 let size = t.size.map_or(CAPTION * s, |n| n as f64 * s * 0.8);
                 let w = measure(&text, size);
-                items.push(Item::Text { x: cx - w / 2.0, y: in_row(cy - CELL_H * s / 2.0, size, s), text: text.to_string(), color: t.color.map(|c| c.on(!dark)).unwrap_or(color), font: t.font.clone(), size, bold: t.bold, italic: t.italic, underline: false, band: Some(ground_at(&washes, (cx, cy), ground)) });
+                captions.push(Item::Text { x: cx - w / 2.0, y: in_row(cy - CELL_H * s / 2.0, size, s), text: text.to_string(), color: t.color.map(|c| c.on(!dark)).unwrap_or(color), font: t.font.clone(), size, bold: t.bold, italic: t.italic, underline: false, band: Some(ground_at(&washes, (cx, cy), ground)) });
             }
         }
     }
+
+    // Where lines join: a filled dot, over the lines and under no label.
+    for (x, y) in doc.junctions() {
+        let (cx, cy, rad) = (px(x), py(y), STROKE * s * 2.5);
+        let pts = (0..16).map(|k| k as f64 * std::f64::consts::TAU / 16.0).map(|a| (cx + rad * a.cos(), cy + rad * a.sin())).collect();
+        items.push(Item::Polygon { pts, fill: ink, stroke: None });
+    }
+    items.extend(captions);
 
     items.extend(titles);
     Picture { width, height, ground: if o.transparent { None } else { Some(ground) }, items }

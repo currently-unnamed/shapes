@@ -335,8 +335,11 @@ pub enum ShapeKind {
     Transform,
     /// A network of your own — a subnet, a VLAN, a VPC: a box around what is on it.
     Network,
-    /// A place — a cloud region, an availability zone, a data centre, a site: a box around
-    /// what is located there.
+    /// A building that houses infrastructure — a datacenter, a colocation hall, a server
+    /// room: a box around what is hosted in it.
+    Datacenter,
+    /// A place — a city, a cloud region, an availability zone: a box around what is
+    /// located there.
     Location,
     /// What a provider bills and administers as one — an account, a subscription, a project:
     /// a box around what is provisioned in it.
@@ -439,9 +442,9 @@ use ShapeKind::*;
 impl ShapeKind {
     /// Palette order: layer by layer, and within a layer the thing the layer is named for
     /// first and the box around things last.
-    pub const ALL: [ShapeKind; 65] = [
+    pub const ALL: [ShapeKind; 66] = [
         Entity, Schema,
-        Node, Database, Storage, Gateway, External, Transform, Network, Location, Account,
+        Node, Database, Storage, Gateway, External, Transform, Network, Datacenter, Location, Account,
         ObjectType, Interface, ActionType, Function, SharedProperty, ValueType, ObjectTypeGroup,
         Service, Microservice, Monolith, Serverless, MicroUi, Api, Topic, ExternalSystem, System,
         Process, Task, Event, Decision, Role,
@@ -461,6 +464,7 @@ impl ShapeKind {
             Transform => "Transform",
             External => "External Network",
             Network => "Network",
+            Datacenter => "Datacenter",
             Location => "Location",
             Account => "Account",
             ObjectType => "Object Type",
@@ -533,6 +537,7 @@ impl ShapeKind {
             Transform => "transform",
             External => "external",
             Network => "network",
+            Datacenter => "datacenter",
             Location => "location",
             Account => "account",
             ObjectType => "object",
@@ -604,6 +609,7 @@ impl ShapeKind {
             Transform => "transform",
             External => "external",
             Network => "network",
+            Datacenter => "datacenter",
             Location => "location",
             Account => "account",
             ObjectType => "object_type",
@@ -688,7 +694,7 @@ impl ShapeKind {
     pub fn layer(self) -> Layer {
         match self {
             Entity | Schema => Layer::Data,
-            Node | Database | Storage | Gateway | External | Transform | Network | Location | Account => Layer::Infrastructure,
+            Node | Database | Storage | Gateway | External | Transform | Network | Datacenter | Location | Account => Layer::Infrastructure,
             ObjectType | Interface | ActionType | Function | SharedProperty | ValueType | ObjectTypeGroup => Layer::Ontology,
             Service | Microservice | Monolith | Serverless | MicroUi | Api | Topic | ExternalSystem | System => Layer::Application,
             Process | Task | Event | Decision | Role => Layer::Business,
@@ -703,7 +709,7 @@ impl ShapeKind {
             Node | Gateway | External | Service | Microservice | Monolith | Serverless | MicroUi | ExternalSystem => Category::Active,
             ActionType | Function | Transform | Process | Task | Event | Decision => Category::Behaviour,
             Entity | Database | Storage | ObjectType | Interface | SharedProperty | ValueType | Api | Topic => Category::Passive,
-            Schema | Network | Location | Account | ObjectTypeGroup | System | Role | Grouping => Category::Composite,
+            Schema | Network | Datacenter | Location | Account | ObjectTypeGroup | System | Role | Grouping => Category::Composite,
             Box | RoundedBox | Circle | Diamond | Cylinder | Cloud | Parallelogram | Hexagon | Text => Category::Shape,
             Square | Ellipse | Triangle | PredefinedProcess | Document | InternalStorage | Cube | Step | Trapezoid | Tape | Note | Card | Callout | StickFigure | DataStorage | Delay | Display | ManualInput | OffPage | BlockArrow | DoubleArrow | And | Or => Category::Shape,
         }
@@ -754,7 +760,7 @@ impl ShapeKind {
             Event => Shape::Ellipse,
             Decision => Shape::Diamond,
             // Every box around things is dashed and open, on every layer.
-            Schema | Network | Location | Account | ObjectTypeGroup | System | Role | Grouping => Shape::Dashed,
+            Schema | Network | Datacenter | Location | Account | ObjectTypeGroup | System | Role | Grouping => Shape::Dashed,
             // The plain shapes are their own outline, and nothing else.
             Box => Shape::Rectangle,
             RoundedBox => Shape::RoundedRectangle,
@@ -799,7 +805,7 @@ impl ShapeKind {
     pub fn default_size(self) -> (f64, f64) {
         match self {
             Grouping => (30.0, 12.0),
-            Schema | Network | Location | Account | ObjectTypeGroup | System => (36.0, 14.0),
+            Schema | Network | Datacenter | Location | Account | ObjectTypeGroup | System => (36.0, 14.0),
             Role => (60.0, 10.0),
             SharedProperty | ValueType => (16.0, 4.0),
             Database | Storage => (14.0, 5.0),
@@ -871,7 +877,8 @@ impl ShapeKind {
             Transform => "code that builds data from data — a transform, a step of a pipeline",
             External => "a network that is not yours — the internet, a partner, a provider",
             Network => "a network of your own — a subnet, a VLAN, a VPC — a box around what is on it",
-            Location => "a place — a region, a zone, a data centre, a site — a box around what is there",
+            Datacenter => "a building that houses infrastructure — a datacenter, a colo hall — a box around it",
+            Location => "a place — a city, a region, an availability zone — a box around what is there",
             Account => "an account, a subscription, a project — a box around what is provisioned in it",
             ObjectType => "the schema of an entity or event — an Airport, an Order — with its properties",
             Interface => "the shape object types share — abstract, implemented, extended",
@@ -943,7 +950,8 @@ impl ShapeKind {
             Transform => "Code that builds data from data: Foundry's transform, the step a pipeline is made of. It is on the infrastructure layer. Its inputs come to it along input lines, from the database or storage that keeps the raw data or from the transform before it; the dataset it writes is the entity it outputs, on the data layer beneath; and the object type it builds refers to it, on the ontology layer above — the transform constructs the object type. An object type that is only ever edited has a transform and no dataset: draw the transform, and let it output nothing.",
             External => "A network you do not run: the public internet, a partner's network, a cloud provider's backbone. Drawn as a cloud; what is inside it is not drawn. It is where routes from outside begin and where routes to third parties end.",
             Network => "A network of your own — a subnet, a VLAN, a VPC, a site's LAN. A dashed box: what is drawn inside it is on that network and moves with it, and a network drawn inside it is part of it. A network drawn partly over a location or an account spans it. Network links between two networks say how they are joined and how much the join can carry.",
-            Location => "A place: a cloud region, an availability zone, a data centre, a site. A dashed box — what is drawn inside it is located there and moves with it, and a location drawn inside it is part of it. Drawn inside an account, it is a location the account uses. It takes no lines of its own: link the networks and gateways inside it.",
+            Datacenter => "A building that houses infrastructure: a datacenter of your own, a colocation hall, a server room. A dashed box — what is drawn inside it is hosted in it and moves with it, and a datacenter drawn inside it is part of it. Draw it inside the location it stands in, and outside any account. A network drawn partly over it spans it. It takes no lines of its own: link the networks and gateways inside it.",
+            Location => "A place: a city, a cloud region, an availability zone. A dashed box — what is drawn inside it is located there and moves with it, and a location drawn inside it is part of it. A datacenter is drawn inside the location it stands in. Drawn inside an account, it is a location the account uses. It takes no lines of its own: link the networks and gateways inside it.",
             Account => "What a provider bills and administers as one: an AWS account, an Azure subscription, a Google Cloud project — or the organization that holds several. A dashed box — what is drawn inside it is provisioned in it and moves with it. Drawn partly over a location, it spans that location. It takes no lines of its own: link the networks and gateways inside it.",
             ObjectType => "The schema definition of a real-world entity or event; an object is one instance, an object set many. Carries its properties — one the primary key, one the title — its API name and status. Joined to other object types by link types, implements interfaces, is edited by action types. It refers to the entity on the data layer that backs it.",
             Interface => "An Ontology type that describes the shape of an object type and its capabilities. Abstract: never backed by data, never instantiated directly. Object types implement it, mapping their properties to its; a child interface extends it. An action may act on everything that implements it.",
@@ -2121,12 +2129,12 @@ fn allowed_data(src: ShapeKind, dst: ShapeKind) -> Result<(), &'static str> {
 /// an input — from where the data is kept, or from the transform before it.
 fn allowed_infrastructure(rel: RelationKind, src: ShapeKind, dst: ShapeKind) -> Result<(), &'static str> {
     const NOT_NETWORKED: &str = "a transform is not on the network — it is code that runs when its inputs change; what it reads comes to it as an input, from the database or storage that keeps it or from the transform before it";
-    // A location and an account are where things are, and whose: neither is on the network,
-    // so neither end of a link or a route can be one. A network is the one boundary that is
-    // also a thing.
-    const NOT_A_THING: &str = "a location or an account is a box around what is in it, not a thing on the network — draw the line to the network or the gateway inside it";
+    // A datacenter, a location and an account are where things are, and whose: none is on
+    // the network, so neither end of a link or a route can be one. A network is the one
+    // boundary that is also a thing.
+    const NOT_A_THING: &str = "a datacenter, a location or an account is a box around what is in it, not a thing on the network — draw the line to the network or the gateway inside it";
     match rel {
-        _ if matches!(src, Location | Account) || matches!(dst, Location | Account) => Err(NOT_A_THING),
+        _ if matches!(src, Datacenter | Location | Account) || matches!(dst, Datacenter | Location | Account) => Err(NOT_A_THING),
         NetworkLink | Routes if src == Transform || dst == Transform => Err(NOT_NETWORKED),
         NetworkLink => Ok(()),
         Routes => match src {
@@ -2350,7 +2358,7 @@ pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static s
 pub fn holds(boundary: ShapeKind, inside: ShapeKind) -> Result<&'static str, &'static str> {
     const NOT_YOURS: &str = "a network that is not yours is drawn outside your own boxes — join it to what is inside them with a network link or a route";
     if !boundary.is_composite() {
-        return Err("only a box around things has anything inside it — a schema, a network, a location, an account, a group, a system or a role");
+        return Err("only a box around things has anything inside it — a schema, a network, a datacenter, a location, an account, a group, a system or a role");
     }
     if boundary.is_sketch() || inside.is_sketch() {
         return Err("a plain grouping or a plain shape has no kind, so being inside says nothing — give both a kind from this layer");
@@ -2360,13 +2368,16 @@ pub fn holds(boundary: ShapeKind, inside: ShapeKind) -> Result<&'static str, &'s
     }
     match (boundary, inside) {
         (Schema, Entity) => Ok("belongs to"),
-        (Schema | Network | Location | Account | System | Role, k) if k == boundary => Ok("is part of"),
+        (Schema | Network | Datacenter | Location | Account | System | Role, k) if k == boundary => Ok("is part of"),
         (_, External) => Err(NOT_YOURS),
         (Network, Node | Database | Storage | Gateway) => Ok("is on"),
         (Network, Transform) => Err("a transform is not on the network — it is code that runs when its inputs change; draw it inside the location or the account, and outside the network"),
-        (Network, _) => Err("a network is in a location and in an account, not around one — draw the network inside it, or partly over it where it spans it"),
-        (Location, Account) => Err("an account is not in one place — draw the location inside the account, or the account partly over each location it spans"),
+        (Network, _) => Err("a network is in a datacenter, a location and an account, not around one — draw the network inside it, or partly over it where it spans it"),
+        (Datacenter, Location) => Err("a datacenter stands in a location, not around one — draw the datacenter inside the location"),
+        (Datacenter | Location, Account) => Err("an account is not in one place — draw the location inside the account, or the account partly over each location it spans"),
+        (Datacenter, _) => Ok("is hosted in"),
         (Location, _) => Ok("is located in"),
+        (Account, Datacenter) => Err("a datacenter is a building, not something a provider provisions — draw it inside its location, outside the account"),
         (Account, Location) => Ok("is used by"),
         (Account, _) => Ok("is provisioned in"),
         (ObjectTypeGroup, ObjectTypeGroup) => Err("a type group holds types, not other groups — draw the two groups side by side"),
@@ -2387,7 +2398,7 @@ pub fn holds(boundary: ShapeKind, inside: ShapeKind) -> Result<&'static str, &'s
 /// it is drawn over.
 pub fn spans(over: ShapeKind, under: ShapeKind) -> Option<&'static str> {
     match (over, under) {
-        (Network, Location | Account) | (Account, Location) => Some("spans"),
+        (Network, Datacenter | Location | Account) | (Account, Location) => Some("spans"),
         _ => None,
     }
 }
@@ -2790,10 +2801,11 @@ pub static RULES: &[&str] = &[
      role's lane, an object type group: each layer has its own, and what is drawn inside it \
      belongs to it. It takes no lines — the things inside it do. Group what belongs together, \
      not what is the same kind.",
-    "WHERE A THING IS DRAWN SAYS WHERE IT IS. The infrastructure layer has three boxes: a \
-     network, a location and an account. A shape drawn wholly inside one says so by the two \
-     kinds — a network is provisioned in an account, is located in a location, a node is on \
-     a network — and a network drawn partly over two locations spans both. Nothing is \
+    "WHERE A THING IS DRAWN SAYS WHERE IT IS. The infrastructure layer has four boxes: a \
+     network, a datacenter, a location and an account. A shape drawn wholly inside one says \
+     so by the two kinds — a network is provisioned in an account, is hosted in a \
+     datacenter, is located in a location, a node is on a network — and a network drawn \
+     partly over two locations spans both. Nothing is \
      stored for it and no line is drawn for it: move the shape and the statement moves. \
      Give a box the kind of the thing it is; a network labelled as an account is a network.",
     "A PLAIN SHAPE IS A PICTURE, AND THAT IS ALLOWED. A freeform diagram is a whiteboard — \

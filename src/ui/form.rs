@@ -599,7 +599,7 @@ fn relation_fields(r: &Relation) -> Vec<Field> {
         f(Text, "italic", Unit::YesNo, yes_no(r.text.italic)),
         f(Text, "text colour", Unit::Colour, r.text.color.map(Colour::name).unwrap_or_default()),
         f(Text, "label band", Unit::YesNo, yes_no(r.text.band)),
-        f(Text, "label at", Unit::Percent, r.label_at.map_or("50".into(), |p| p.to_string())),
+        f(Text, "label at", Unit::Percent, r.label_at.map_or("auto".into(), |p| p.to_string())),
         f(Arrange, "from port", Unit::Port, port_name(r.from_port)),
         f(Arrange, "to port", Unit::Port, port_name(r.to_port)),
         f(Arrange, "elbow", Unit::Cells, r.elbow.map(|e| e.to_string()).unwrap_or_default()),
@@ -874,11 +874,18 @@ pub fn apply(doc: &mut Document, target: Target, name: &str, value: &str) -> Res
                     return Ok(());
                 }
                 "label at" => {
-                    let n: u8 = value.trim_end_matches('%').trim().parse().map_err(|_| format!("label at is per cent along the line, not {value:?}"))?;
+                    // Blank or `auto` leaves the place to `Document::label_spots`: half way,
+                    // or the nearest clear stretch. A number is the place, 50 included —
+                    // that is how a label is kept half way over whatever is under it.
+                    if matches!(value.trim(), "" | "auto") {
+                        r.label_at = None;
+                        return Ok(());
+                    }
+                    let n: u8 = value.trim_end_matches('%').trim().parse().map_err(|_| format!("label at is auto, or per cent along the line, not {value:?}"))?;
                     if !(5..=95).contains(&n) {
                         return Err("label at runs from 5 to 95 % — the ends have labels of their own".into());
                     }
-                    r.label_at = if n == 50 { None } else { Some(n) };
+                    r.label_at = Some(n);
                     return Ok(());
                 }
                 other => return Err(format!("no field {other:?}")),
@@ -1246,7 +1253,9 @@ mod tests {
         assert_eq!(rel.label_at, Some(25));
         assert!(apply(&mut doc, Target::Relation(r, Node::Centre), "label at", "2").unwrap_err().contains("5 to 95"));
         apply(&mut doc, Target::Relation(r, Node::Centre), "label at", "50").unwrap();
-        assert_eq!(doc.relation(r).unwrap().label_at, None, "half way is the default, and stays out of the file");
+        assert_eq!(doc.relation(r).unwrap().label_at, Some(50), "half way by hand is kept: the label stays there");
+        apply(&mut doc, Target::Relation(r, Node::Centre), "label at", "auto").unwrap();
+        assert_eq!(doc.relation(r).unwrap().label_at, None, "auto is the default, and stays out of the file");
         let json = serde_json::to_string(&doc).unwrap();
         assert!(json.contains("\"bold\":true") && json.contains("\"wrap\":false") && !json.contains("label_at"), "{json}");
         assert_eq!(serde_json::from_str::<Document>(&json).unwrap(), doc);

@@ -1218,6 +1218,12 @@ pub fn paint(scene: &Scene, area: Rect, buf: &mut Buffer) {
             draw_end(&mut g, n.tail, cells[0], tail_dir, colour);
         }
     }
+    // Where lines join: a dot in the cell, over the tee the two lines made there — a tee
+    // and a crossing are one glyph apart, and a dot is not mistaken for either.
+    for at in doc.junctions() {
+        let (x, y) = cell(at);
+        g.fixed(x, y, '●', theme::t().structure);
+    }
     // The relation in hand: where the mouse is pulling it — the line that would be made,
     // corner for corner — or else from the held element to the cursor.
     if let Some(pts) = scene.pulled {

@@ -386,6 +386,11 @@ impl Scene<'_> {
             let Some(pts) = self.doc.route(r) else { continue };
             paint_relation(ctx, &pts, &n, colour, flip);
         }
+        // Where lines join: a dot, so that a line turning off a shared run is not read as
+        // one crossing it.
+        for at in self.doc.junctions() {
+            paint_mark(ctx, at, Mark::Joined(theme::t().structure), flip);
+        }
         // The relation in hand: where the mouse is pulling it, or else from the held element
         // to wherever the cursor is.
         let hand = crate::ontology::Notation { line: LineStyle::Dashed, tail: End::None, head: End::Arrow, width: 1, color: None, route: crate::ontology::Route::Straight, end_size: crate::ontology::EndSize::Normal, opacity: 100 };
@@ -621,6 +626,7 @@ impl Scene<'_> {
 
         // A relation's three nodes: a label may sit at either end and at the centre, the
         // focused node wears a ◆, and a refusal wears a ⚠ at the centre.
+        let spots = self.doc.label_spots();
         for r in self.doc.relations_in_order() {
             if !self.doc.relation_visible(r.id) {
                 continue;
@@ -628,7 +634,7 @@ impl Scene<'_> {
             let focused = self.focus_rel == Some(r.id);
             let refused = self.refused.contains(&r.id);
             for node in Node::ALL {
-                let Some((px, py)) = self.doc.label_point(r, node) else { continue };
+                let Some((px, py)) = self.doc.label_point_in(&spots, r, node) else { continue };
                 // Whole while it is being typed; cut short otherwise, on the screen — a
                 // sentence written across the diagram hides what it is written over. The
                 // picture a render or an export makes has every word.
@@ -786,6 +792,8 @@ enum Mark {
     Patched(Color),
     /// A filled diamond in a ring — the one the cursor is on.
     Focused(Color),
+    /// A small filled dot — two lines join here.
+    Joined(Color),
 }
 
 /// Paint a mark at `(cx, cy)`, in braille. Sizes are in cells, the aspect corrected so a
@@ -806,6 +814,13 @@ fn paint_mark(ctx: &mut Context, (cx, cy): Point, mark: Mark, flip: impl Fn(f64)
                 paint_primitive(ctx, CurvePrimitive::Lines(diamond(rx * k, ry * k)), c, flip);
             }
             paint_primitive(ctx, ring(rx + 0.9, ry + 0.45), c, flip);
+        }
+        // Filled, and small: it sits on a line, where a diamond would read as a node.
+        Mark::Joined(c) => {
+            for k in [1.0, 0.5] {
+                paint_primitive(ctx, ring(0.9 * k, 0.45 * k), c, flip);
+            }
+            paint_primitive(ctx, CurvePrimitive::Points(vec![(cx, cy)]), c, flip);
         }
     }
 }

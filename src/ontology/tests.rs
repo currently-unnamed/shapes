@@ -57,7 +57,7 @@ fn slugs_are_unique_and_resolve_back_to_their_kind() {
 
 #[test]
 fn every_kind_lists_itself_exactly_once() {
-    assert_eq!(ShapeKind::ALL.len(), 65);
+    assert_eq!(ShapeKind::ALL.len(), 66);
     for (i, k) in ShapeKind::ALL.iter().enumerate() {
         assert!(!ShapeKind::ALL[i + 1..].contains(k), "{} appears twice", k.name());
     }
@@ -79,14 +79,17 @@ fn the_palette_is_limited_to_a_handful_of_kinds_a_layer() {
     // until the application layer took the monolith and the serverless function.)
     for l in Layer::FIVE {
         let n = ShapeKind::ALL.iter().filter(|k| k.layer() == l).count();
-        assert!((2..=9).contains(&n), "{} has {n} kinds", l.name());
+        // Nine, until the infrastructure took the datacenter: its boxes are four, because
+        // what a shape is inside is said by the box's kind, and it has six things beside.
+        assert!((2..=10).contains(&n), "{} has {n} kinds", l.name());
         let lines = RelationKind::ALL.iter().filter(|r| r.layer() == Some(l)).count();
         assert!(lines >= 2, "{} has {lines} kinds of line — a layer is its lines", l.name());
-        // One box a layer, until the infrastructure took the location and the account: what
-        // a shape says by being inside a box comes from the box's kind (`holds`), and a
-        // network, a place and an account are three things to be inside.
+        // One box a layer, until the infrastructure took the datacenter, the location and
+        // the account: what a shape says by being inside a box comes from the box's kind
+        // (`holds`), and a network, a building, a place and an account are four things to
+        // be inside.
         let boxes = ShapeKind::ALL.iter().filter(|k| k.layer() == l && k.is_composite()).count();
-        assert_eq!(boxes, if l == Layer::Infrastructure { 3 } else { 1 }, "{} has its box to draw around things", l.name());
+        assert_eq!(boxes, if l == Layer::Infrastructure { 4 } else { 1 }, "{} has its box to draw around things", l.name());
         assert_eq!(View::of(l).grouping().layer(), l, "and wrapping a selection makes that one");
     }
 }
@@ -387,9 +390,16 @@ fn what_is_drawn_inside_a_box_says_what_the_two_kinds_mean_and_a_label_says_noth
     assert!(holds(Location, Account).is_err() && holds(Network, Account).is_err() && holds(Network, Location).is_err());
     assert!(holds(Network, Transform).is_err(), "a transform is not on the network");
     assert_eq!(holds(Account, Transform), Ok("is provisioned in"));
-    for b in [Network, Location, Account] {
+    for b in [Network, Datacenter, Location, Account] {
         assert!(holds(b, External).is_err(), "somebody else's network is outside a {}", b.name());
     }
+    // A datacenter is a building: things are hosted in it, it stands in a location, and it
+    // is not provisioned in anybody's account.
+    assert_eq!(holds(Datacenter, Network), Ok("is hosted in"));
+    assert_eq!(holds(Datacenter, Node), Ok("is hosted in"));
+    assert_eq!(holds(Location, Datacenter), Ok("is located in"));
+    assert!(holds(Account, Datacenter).is_err() && holds(Datacenter, Location).is_err() && holds(Datacenter, Account).is_err() && holds(Network, Datacenter).is_err());
+    assert_eq!(spans(Network, Datacenter), Some("spans"));
     // Every other layer's one box.
     assert_eq!(holds(Schema, Entity), Ok("belongs to"));
     assert_eq!(holds(ObjectTypeGroup, ObjectType), Ok("is grouped in"));
@@ -432,7 +442,7 @@ fn a_box_spans_what_it_is_drawn_partly_over_only_in_the_pairs_named() {
 
 #[test]
 fn a_location_and_an_account_take_no_lines() {
-    for b in [Location, Account] {
+    for b in [Datacenter, Location, Account] {
         for r in [NetworkLink, Routes, Input] {
             no(r, b, Node);
             no(r, Gateway, b);
