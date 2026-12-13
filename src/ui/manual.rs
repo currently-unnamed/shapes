@@ -1207,6 +1207,8 @@ fn build_pages() -> Vec<Page> {
              white paper, a ruled grid, solid outlines, filled\n\
              arrowheads, sans-serif labels. A grouping is filled with a tint of its\n\
              layer's colour, and a grouping inside it with the paper, turn about.\n\
+             Where two groupings overlap and neither is inside the other, the\n\
+             overlap is hatched; where a third crosses either, it is cross-hatched.\n\
              Set a grouping's FILL to none to leave it open. Nothing is asked: the diagram sets the size,\n\
              each shape its own font and size.\n\
              \n\

@@ -74,6 +74,80 @@ fn wash_at(washes: &[Wash], p: Point) -> Option<&Wash> {
     washes.iter().rev().find(|w| p.0 >= w.rect.0 && p.0 <= w.rect.2 && p.1 >= w.rect.1 && p.1 <= w.rect.3)
 }
 
+/// How far apart a hatch's lines are, in pixels at scale one: wide enough that a name set
+/// over them still reads, close enough that a small overlap gets several.
+const HATCH_GAP: f64 = 14.0;
+
+/// Where groupings cross — overlap with neither holding the other — and how many deep:
+/// rectangles that do not overlap one another, each with one less than the number of
+/// groupings over it that cross another over it — one where two cross, two where a third
+/// crosses either. `rects` runs from the largest grouping to the smallest, as the washes
+/// do, so the one on top is the last that covers a place, and a place is counted only if
+/// the one on top is among those crossing.
+///
+/// Nesting is not crossing: a grouping wholly inside another is already told from it by
+/// its ground, and one wholly inside a crossing lays its own ground over the hatch. What
+/// the grounds cannot say is a partial overlap — the two halves of a grouping that
+/// straddles another's edge are one colour, and two washes that cross are one wash.
+fn crossings(rects: &[(f64, f64, f64, f64)]) -> Vec<((f64, f64, f64, f64), usize)> {
+    const EPS: f64 = 1e-6;
+    let holds = |a: &(f64, f64, f64, f64), b: &(f64, f64, f64, f64)| a.0 <= b.0 + EPS && a.1 <= b.1 + EPS && a.2 >= b.2 - EPS && a.3 >= b.3 - EPS;
+    let cross = |a: &(f64, f64, f64, f64), b: &(f64, f64, f64, f64)| {
+        a.0.max(b.0) < a.2.min(b.2) - EPS && a.1.max(b.1) < a.3.min(b.3) - EPS && !holds(a, b) && !holds(b, a)
+    };
+    if !rects.iter().enumerate().any(|(i, a)| rects[i + 1..].iter().any(|b| cross(a, b))) {
+        return Vec::new();
+    }
+    // Every edge of every grouping cuts the picture; within one cell of that cutting the
+    // same groupings cover every point, so the cell is asked once, at its middle.
+    let cuts = |f: fn(&(f64, f64, f64, f64)) -> [f64; 2]| {
+        let mut v: Vec<f64> = rects.iter().flat_map(f).collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        v.dedup_by(|a, b| (*a - *b).abs() < EPS);
+        v
+    };
+    let (xs, ys) = (cuts(|r| [r.0, r.2]), cuts(|r| [r.1, r.3]));
+    let mut out: Vec<((f64, f64, f64, f64), usize)> = Vec::new();
+    for y in ys.windows(2) {
+        // A run of cells along the row with the same depth is one rectangle.
+        let mut run: Option<((f64, f64, f64, f64), usize)> = None;
+        for x in xs.windows(2) {
+            let mid = ((x[0] + x[1]) / 2.0, (y[0] + y[1]) / 2.0);
+            let over: Vec<&(f64, f64, f64, f64)> = rects.iter().filter(|r| mid.0 > r.0 && mid.0 < r.2 && mid.1 > r.1 && mid.1 < r.3).collect();
+            let crossing: Vec<bool> = over.iter().map(|r| over.iter().any(|o| cross(r, o))).collect();
+            let depth = if crossing.last() == Some(&true) { crossing.iter().filter(|c| **c).count() - 1 } else { 0 };
+            match &mut run {
+                Some((r, d)) if *d == depth => r.2 = x[1],
+                _ => {
+                    out.extend(run.take().filter(|(_, d)| *d > 0));
+                    run = Some(((x[0], y[0], x[1], y[1]), depth));
+                }
+            }
+        }
+        out.extend(run.filter(|(_, d)| *d > 0));
+    }
+    out
+}
+
+/// The lines of a hatch over a rectangle: diagonals `gap` apart, rising to the right, or
+/// falling when `fall`. They are placed on the picture and not on the rectangle, so the
+/// hatch of two rectangles side by side runs through from one to the other.
+fn hatch(r: (f64, f64, f64, f64), gap: f64, fall: bool) -> Vec<(Point, Point)> {
+    // Rising, a line is x + y = c; falling, x - y = c. Either way it is walked by x.
+    let (lo, hi) = if fall { (r.0 - r.3, r.2 - r.1) } else { (r.0 + r.1, r.2 + r.3) };
+    let mut lines = Vec::new();
+    let mut k = (lo / gap).floor() + 1.0;
+    while k * gap < hi {
+        let c = k * gap;
+        let (xa, xb) = if fall { (r.0.max(c + r.1), r.2.min(c + r.3)) } else { (r.0.max(c - r.3), r.2.min(c - r.1)) };
+        if xb - xa > 0.5 {
+            lines.push(if fall { ((xa, xa - c), (xb, xb - c)) } else { ((xa, c - xa), (xb, c - xb)) });
+        }
+        k += 1.0;
+    }
+    lines
+}
+
 /// How wide a text is when set: measured in the face it will be drawn in, so that centring
 /// is centring. Counting characters (the screen's way, where every glyph is a cell) puts a
 /// proportional face left of centre, more the longer the name.
@@ -137,6 +211,34 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
         let color = mix(color, below, 1.0 - g.drawn_opacity() as f64 / 100.0);
         items.push(Item::Polygon { pts: vec![(rect.0, rect.1), (rect.2, rect.1), (rect.2, rect.3), (rect.0, rect.3)], fill: color, stroke: None });
         washes.push(Wash { rect, color, tinted });
+    }
+
+    // Where groupings cross, the ground is hatched: the two grounds say how deep a thing is
+    // held, and they say nothing of an overlap — a grouping that straddles another's edge
+    // is one colour on both sides of it, and two washes that cross are one wash. One set
+    // of diagonals where two cross, the second set across them where a third crosses
+    // either, and both at half the gap past that: the darker the ground, the more is
+    // stacked there. Thin, and in the outline's colour held well back toward the ground,
+    // so a name set over it still reads. (At a 10px gap and nearer the outline's colour it
+    // was the heaviest mark in the picture.) Every grouping counts, an open one too — its
+    // outline crosses the same.
+    let all: Vec<&Element> = {
+        let mut v: Vec<&Element> = doc.elements.iter().filter(|e| e.kind.is_composite()).collect();
+        v.sort_by(|a, b| (b.w * b.h).partial_cmp(&(a.w * a.h)).unwrap_or(std::cmp::Ordering::Equal));
+        v
+    };
+    let rects: Vec<(f64, f64, f64, f64)> = all.iter().map(|g| (px(g.x), py(g.y), px(g.right()), py(g.bottom()))).collect();
+    for (r, depth) in crossings(&rects) {
+        let mid = ((r.0 + r.2) / 2.0, (r.1 + r.3) / 2.0);
+        let Some(top) = rects.iter().rposition(|g| mid.0 > g.0 && mid.0 < g.2 && mid.1 > g.1 && mid.1 < g.3) else { continue };
+        let (tint, _) = sheet(all[top], dark);
+        let color = if dark { mix(tint, paper, 0.7) } else { mix(tint, ink, 0.2) };
+        let gap = HATCH_GAP * s / if depth > 2 { 2.0 } else { 1.0 };
+        for fall in [false, true].into_iter().take(if depth > 1 { 2 } else { 1 }) {
+            for (a, b) in hatch(r, gap, fall) {
+                items.push(Item::Polyline { pts: vec![a, b], color, width: s, dash: None });
+            }
+        }
     }
 
     // The grid, at the diagram's own density: ruled, a line every quarter of a grid step
@@ -831,7 +933,18 @@ fn stroke(img: &mut RgbaImage, a: Point, b: Point, w: f64, color: [u8; 3]) {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let len2 = dx * dx + dy * dy;
     for y in y0..=y1 {
-        for x in x0..=x1 {
+        // Only the pixels of this row the line can reach: the stretch of it that passes
+        // within the stroke of the row, and the stroke either side. The whole bounding box
+        // was walked once, which for a long diagonal is its square — and a hatch lays
+        // hundreds of diagonals over one grouping.
+        let (xa, xb) = if dy.abs() > 1e-9 {
+            let at = |py: f64| a.0 + dx * ((py - a.1) / dy).clamp(0.0, 1.0);
+            let (p, q) = (at(y as f64 - r - 1.0), at(y as f64 + r + 2.0));
+            (((p.min(q) - r - 1.0).floor() as i32).max(x0), ((p.max(q) + r + 1.0).ceil() as i32).min(x1))
+        } else {
+            (x0, x1)
+        };
+        for x in xa..=xb {
             let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
             let t = if len2 > 0.0 { ((px - a.0) * dx + (py - a.1) * dy) / len2 } else { 0.0 }.clamp(0.0, 1.0);
             let (cx, cy) = (a.0 + dx * t, a.1 + dy * t);
@@ -1051,6 +1164,64 @@ mod tests {
         d.element_mut(mid).unwrap().fill = Fill::None;
         let fills: Vec<[u8; 3]> = picture(&d, &o).items.iter().filter_map(|i| match i { Item::Polygon { fill, .. } => Some(*fill), _ => None }).collect();
         assert_eq!(fills[..2], [wash, PAPER], "the outer's wash, then the innermost as the page on it: {fills:?}");
+    }
+
+    #[test]
+    fn where_groupings_cross_the_ground_is_hatched_and_deeper_where_more_cross() {
+        let o = Options { style: crate::export::Style::Clean, appearance: Appearance::Light, ..Options::default() };
+        let hatches = |d: &Document| -> Vec<(Point, Point)> {
+            picture(d, &o).items.iter().filter_map(|i| match i { Item::Polyline { pts, dash: None, .. } if pts.len() == 2 => Some((pts[0], pts[1])), _ => None }).collect()
+        };
+        let sized = |d: &mut Document, name: &str, x: f64, y: f64, w: f64, h: f64| {
+            let id = d.add(ShapeKind::Network, name, x, y);
+            let e = d.element_mut(id).unwrap();
+            (e.w, e.h) = (w, h);
+            id
+        };
+        // Nested, and apart: nothing crosses, and nothing is hatched.
+        let mut d = Document::default();
+        sized(&mut d, "region", 0.0, 0.0, 60.0, 30.0);
+        sized(&mut d, "vpc", 10.0, 5.0, 20.0, 10.0);
+        sized(&mut d, "elsewhere", 80.0, 0.0, 20.0, 10.0);
+        assert!(hatches(&d).is_empty(), "a grouping inside another is told by its ground alone");
+        // One straddles the region's edge: the part of it inside the region is hatched, one
+        // way, and the part that sticks out is not.
+        sized(&mut d, "segment", 40.0, 12.0, 40.0, 10.0);
+        let one = hatches(&d);
+        assert!(!one.is_empty(), "a crossing is hatched");
+        let rising = |l: &(Point, Point)| (l.1 .0 - l.0 .0) * (l.1 .1 - l.0 .1) < 0.0;
+        assert!(one.iter().all(rising), "one crossing, one set of diagonals");
+        let (frame_x, _, _, _) = crate::export::frame_of(&d, o.border);
+        let edge = (60.0 - frame_x) * CELL_W * o.scale();
+        assert!(one.iter().all(|(a, b)| a.0 <= edge + 0.01 && b.0 <= edge + 0.01), "only where the two overlap, not where the segment stands clear of the region");
+        // A grouping wholly inside the crossing lays its own ground over the hatch.
+        let inner = sized(&mut d, "subnet", 44.0, 14.0, 10.0, 5.0);
+        let (_, frame_y, _, _) = crate::export::frame_of(&d, o.border);
+        let (l, t, r, b) = ((44.0 - frame_x) * CELL_W * o.scale(), (14.0 - frame_y) * CELL_H * o.scale(), (54.0 - frame_x) * CELL_W * o.scale(), (19.0 - frame_y) * CELL_H * o.scale());
+        let through = hatches(&d).into_iter().filter(|(p, q)| { let m = ((p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0); m.0 > l && m.0 < r && m.1 > t && m.1 < b }).count();
+        assert_eq!(through, 0, "no hatch through the subnet");
+        d.remove_element(inner);
+        // A third across both: where all three meet, the diagonals go both ways.
+        sized(&mut d, "zone", 50.0, 8.0, 8.0, 30.0);
+        let two = hatches(&d);
+        assert!(two.iter().any(rising) && two.iter().any(|l| !rising(l)), "cross-hatched where two are crossed");
+        assert!(two.len() > one.len());
+    }
+
+    #[test]
+    fn a_hatch_stays_inside_its_rectangle_and_runs_through_from_one_to_the_next() {
+        let (left, right) = ((0.0, 0.0, 33.0, 40.0), (33.0, 0.0, 90.0, 40.0));
+        for fall in [false, true] {
+            for r in [left, right] {
+                let lines = hatch(r, 10.0, fall);
+                assert!(!lines.is_empty());
+                assert!(lines.iter().all(|(a, b)| [a, b].iter().all(|p| p.0 >= r.0 - 1e-9 && p.0 <= r.2 + 1e-9 && p.1 >= r.1 - 1e-9 && p.1 <= r.3 + 1e-9)), "clipped to the rectangle");
+            }
+            // A line that leaves the left one at the shared edge is taken up by the right one.
+            let leaves: Vec<f64> = hatch(left, 10.0, fall).iter().filter(|(_, b)| (b.0 - 33.0).abs() < 1e-9).map(|(_, b)| b.1).collect();
+            let enters: Vec<f64> = hatch(right, 10.0, fall).iter().filter(|(a, _)| (a.0 - 33.0).abs() < 1e-9).map(|(a, _)| a.1).collect();
+            assert!(!leaves.is_empty() && leaves.iter().all(|y| enters.iter().any(|e| (e - y).abs() < 1e-9)), "{leaves:?} {enters:?}");
+        }
     }
 
     #[test]
