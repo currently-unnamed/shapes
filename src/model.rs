@@ -1032,6 +1032,15 @@ fn is_solid(l: &LineStyle) -> bool {
     *l == LineStyle::Solid
 }
 
+/// Where to in the drawing order ([`Document::reorder`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Order {
+    Front,
+    Back,
+    Forward,
+    Backward,
+}
+
 /// What a shape is filled with. Written as one string — `auto`, `none`, a colour — so the
 /// file reads the way the sheet does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -1764,9 +1773,25 @@ impl Document {
     /// Carry the bends of every relation whose two ends both moved by `(dx, dy)` along with
     /// them. A bend is a place on the page, so a line whose whole length moves has to take
     /// its bends with it; one with an end left behind keeps them, and stretches.
-    pub fn shift_bends(&mut self, moved: &[ElementId], dx: f64, dy: f64) {
-        for r in self.relations.iter_mut().filter(|r| moved.contains(&r.from) && moved.contains(&r.to)) {
-            for b in &mut r.bends {
+    ///
+    /// `led` is a picked set being moved: there a line with one end in the set takes the
+    /// bends on that end's half of it — the first of them from a tail that moved, the last
+    /// from a head, the middle one of an odd number with them — and leaves the rest by the
+    /// end that stayed. By their order along the line and not by how near they are, so that
+    /// which bends go is the same at every step of a drag. (Left where they were, the bends
+    /// beside a set that had moved away led the line back to where the set had been, and
+    /// each line had to be straightened by hand.)
+    pub fn shift_bends(&mut self, moved: &[ElementId], dx: f64, dy: f64, led: bool) {
+        for r in &mut self.relations {
+            let (tail, head) = (moved.contains(&r.from), moved.contains(&r.to));
+            let n = r.bends.len();
+            let go = match (tail, head) {
+                (true, true) => 0..n,
+                (true, false) if led => 0..n.div_ceil(2),
+                (false, true) if led => n / 2..n,
+                _ => 0..0,
+            };
+            for b in &mut r.bends[go] {
                 *b = (b.0 + dx, b.1 + dy);
             }
         }
@@ -1957,13 +1982,27 @@ impl Document {
             true => crate::shapes::facing_point(e.x, e.y, e.w, e.h, toward),
             false => crate::shapes::edge_point(e.x, e.y, e.w, e.h, toward),
         };
+        // That is a place on the shape's box, and the line ends on the shape: from there it
+        // is carried in to the outline — straight in off a side, so a right-angled line stays
+        // level with its bend; toward the middle from anywhere else, along the way it came.
+        let land = |e: &Element, toward: (f64, f64)| {
+            let p = leave(e, toward);
+            let (cx, cy) = e.center();
+            let (side, level) = (p.0 == e.x || p.0 == e.right(), p.1 == e.y || p.1 == e.bottom());
+            let inward = match (square, side, level) {
+                (true, true, false) => (cx, p.1),
+                (true, false, true) => (p.0, cy),
+                _ => (cx, cy),
+            };
+            crate::shapes::landing(&self.metadata.page, e, p, inward)
+        };
         let p1 = match r.from_port {
             Some(p) => a.port_point(p),
-            None => leave(a, r.bends.first().copied().unwrap_or_else(|| b.center())),
+            None => land(a, r.bends.first().copied().unwrap_or_else(|| b.center())),
         };
         let p2 = match r.to_port {
             Some(p) => b.port_point(p),
-            None => leave(b, r.bends.last().copied().unwrap_or_else(|| a.center())),
+            None => land(b, r.bends.last().copied().unwrap_or_else(|| a.center())),
         };
         Some((p1, p2))
     }
@@ -2136,6 +2175,43 @@ impl Document {
         if j >= 0 && (j as usize) < self.layers.len() {
             self.layers.swap(i, j as usize);
         }
+    }
+
+    /// Change where shapes stand in the drawing order: `elements` is that order, the first
+    /// drawn first and so furthest back, and a click takes the one drawn last. All the way
+    /// is to the front or the back of everything; a step is past the next shape on the same
+    /// drawing layer — the one a step could show a difference with — and the shapes moved
+    /// keep their order among themselves. Whether anything moved.
+    pub fn reorder(&mut self, ids: &[ElementId], to: Order) -> bool {
+        let before: Vec<ElementId> = self.elements.iter().map(|e| e.id).collect();
+        match to {
+            Order::Front | Order::Back => {
+                let (moved, rest): (Vec<Element>, Vec<Element>) = std::mem::take(&mut self.elements).into_iter().partition(|e| ids.contains(&e.id));
+                self.elements = match to {
+                    Order::Front => rest.into_iter().chain(moved).collect(),
+                    _ => moved.into_iter().chain(rest).collect(),
+                };
+            }
+            Order::Forward | Order::Backward => {
+                // Each from the far side first, so that two picked together do not step
+                // over one another.
+                let n = self.elements.len();
+                let walk: Vec<usize> = if to == Order::Forward { (0..n).rev().collect() } else { (0..n).collect() };
+                for i in walk {
+                    if !ids.contains(&self.elements[i].id) {
+                        continue;
+                    }
+                    let layer = self.elements[i].layer;
+                    let next = |j: &usize| self.elements[*j].layer == layer;
+                    let to_j = if to == Order::Forward { (i + 1..n).find(next) } else { (0..i).rev().find(next) };
+                    if let Some(j) = to_j.filter(|j| !ids.contains(&self.elements[*j].id)) {
+                        let e = self.elements.remove(i);
+                        self.elements.insert(j, e);
+                    }
+                }
+            }
+        }
+        before != self.elements.iter().map(|e| e.id).collect::<Vec<_>>()
     }
 
     /// How many things sit on a layer.

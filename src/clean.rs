@@ -10,7 +10,7 @@
 use image::{Rgba, RgbaImage};
 
 use crate::export::{Appearance, Item, Options, Picture, CELL_H, CELL_W};
-use crate::model::{Document, Node};
+use crate::model::{Document, Element, Fill, Node};
 use crate::ontology::{mix, Colour, End, LineStyle, Paint, Shape};
 use crate::shapes::{self, inside_polygon, CurvePrimitive, Point};
 use crate::ui::canvas;
@@ -34,6 +34,45 @@ const CAPTION: f64 = 10.0 * DRAWIO;
 const CORNER_PAD: f64 = 5.0;
 /// An outline or a line, one unit wide.
 const STROKE: f64 = 2.0;
+
+/// How far a grouping's wash is from the page toward its tint, on paper: under half of the
+/// pastel its layer's things are filled with, so a thing stays the most solid mark on the
+/// page and what holds it stays behind it.
+const SHEET: f64 = 0.45;
+/// The same on a dark ground, where the tint is the layer's accent and a little is a lot.
+const SHEET_DARK: f64 = 0.12;
+/// The pastel stood in for on a layer whose things are plain paper (the application's, a
+/// sketch's): a white wash on white is no wash, and a grey one lets a white box inside it
+/// read as a card.
+const PLAIN_TINT: [u8; 3] = [222, 222, 222];
+
+/// What a grouping is washed with, and how strongly: its layer's own colour domain, the
+/// pastel on paper and the accent on a dark ground.
+fn sheet(e: &Element, dark: bool) -> ([u8; 3], f64) {
+    let layer = e.kind.layer();
+    if dark {
+        return (crate::ui::theme::layer_rgb(layer, false), SHEET_DARK);
+    }
+    (layer.pastel().filter(|c| *c != PAPER).unwrap_or(PLAIN_TINT), SHEET)
+}
+
+/// The ground at a point of the picture: the wash of the smallest grouping it lies in, or
+/// the page. `washes` runs from the largest grouping to the smallest.
+fn ground_at(washes: &[Wash], p: Point, page: [u8; 3]) -> [u8; 3] {
+    wash_at(washes, p).map_or(page, |w| w.color)
+}
+
+/// A grouping's ground as it was laid: where, in what colour, and whether that is a tint —
+/// which is what the grouping inside it is asked, to be the other.
+struct Wash {
+    rect: (f64, f64, f64, f64),
+    color: [u8; 3],
+    tinted: bool,
+}
+
+fn wash_at(washes: &[Wash], p: Point) -> Option<&Wash> {
+    washes.iter().rev().find(|w| p.0 >= w.rect.0 && p.0 <= w.rect.2 && p.1 >= w.rect.1 && p.1 <= w.rect.3)
+}
 
 /// How wide a text is when set: measured in the face it will be drawn in, so that centring
 /// is centring. Counting characters (the screen's way, where every glyph is a cell) puts a
@@ -69,6 +108,36 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
     let page = &doc.metadata.page;
     let ground = page.background.map(|c| c.on(!dark)).unwrap_or(paper);
     let mut items = Vec::new();
+
+    // The groupings, before anything: each is ground — a place, not a thing — under the
+    // grid and every shape and line, and what is inside it is drawn on it. Largest first, a
+    // grouping on the page is a wash of its layer's colour and one inside a wash is the page
+    // again, turn about: two grounds, and wherever one grouping holds another the two are
+    // different, so how deep a thing is held is read off what it stands on without a border
+    // being counted. `none` lays nothing; a colour is that colour, and counts as a wash.
+    //
+    // (A grouping was an outline and nothing else once, in the same ink and weight as the
+    // things it held: three nested were three dashed boxes to count. A wash laid over the
+    // wash beneath, deeper each level, was tried next: the third step was too slight to see
+    // and the first too pale to matter.)
+    let mut groupings: Vec<&Element> = doc.elements.iter().filter(|e| e.kind.is_composite()).collect();
+    groupings.sort_by(|a, b| (b.w * b.h).partial_cmp(&(a.w * a.h)).unwrap_or(std::cmp::Ordering::Equal));
+    let mut washes: Vec<Wash> = Vec::new();
+    for g in groupings {
+        let rect = (px(g.x), py(g.y), px(g.right()), py(g.bottom()));
+        let under = wash_at(&washes, ((rect.0 + rect.2) / 2.0, (rect.1 + rect.3) / 2.0));
+        let (below, on_tint) = under.map_or((ground, false), |w| (w.color, w.tinted));
+        let (tint, much) = sheet(g, dark);
+        let (color, tinted) = match g.fill {
+            Fill::None => continue,
+            Fill::Auto if on_tint => (ground, false),
+            Fill::Auto => (mix(ground, tint, much), true),
+            Fill::Colour(c) => (c.on(!dark), true),
+        };
+        let color = mix(color, below, 1.0 - g.drawn_opacity() as f64 / 100.0);
+        items.push(Item::Polygon { pts: vec![(rect.0, rect.1), (rect.2, rect.1), (rect.2, rect.3), (rect.0, rect.3)], fill: color, stroke: None });
+        washes.push(Wash { rect, color, tinted });
+    }
 
     // The grid, at the diagram's own density: ruled, a line every quarter of a grid step
     // and a heavier one at the step, the way graph paper is; or a dot at each step, the way
@@ -116,6 +185,7 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
     }
 
     // Shapes: filled with the paper so the grid stops at their edge, outlined in ink.
+    let mut titles: Vec<Item> = Vec::new();
     for e in &doc.elements {
         // Opacity: every colour of the shape moved toward the ground by how see-through it
         // is — on a flat ground, what a real alpha would show.
@@ -123,8 +193,16 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
         let color = through(e.color.map(|c| paint_rgb(c, !dark)).unwrap_or(ink));
         let width = STROKE * s * e.stroke.max(1) as f64;
         let composite = e.kind.is_composite();
+        // A grouping's outline is its wash's own colour, most of the way to ink: a boundary
+        // is read after the things it bounds, and black is theirs. A colour it was given is
+        // kept.
+        let color = if composite && e.color.is_none() {
+            let (tint, _) = sheet(e, dark);
+            through(if dark { mix(tint, paper, 0.35) } else { mix(tint, ink, 0.55) })
+        } else {
+            color
+        };
         // The fill: `auto` is the layer's pastel — what architects read — on paper, and the
-        // paper itself on a dark ground, where a pastel would glare; a plain shape is paper.
         // The fill: `auto` is the layer's pastel — its colour domain, what says at a glance
         // which layer a shape is on — on paper, and the paper itself on a dark ground, where a
         // pastel would glare; a plain shape is paper.
@@ -153,8 +231,8 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
             }
         }
         // The fill: the outline's own outer boundary — or, where its pieces do not close up,
-        // the convex hull of its points, which is the shape itself for everything convex. Not for a grouping — it is a boundary, and
-        // the things inside it must stay visible — nor for a figure or bare text.
+        // the convex hull of its points, which is the shape itself for everything convex. Not for a grouping — its wash is
+        // already down, under everything — nor for a figure or bare text.
         let filled = !composite && !matches!(e.kind.shape(), Shape::Text | Shape::StickFigure | Shape::Dashed) && fill.is_some();
         let paper = fill.unwrap_or(paper);
         // The shadow: the shape's own fill again, in shade, a few pixels down and right,
@@ -259,8 +337,14 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
         let size = e.text.size.map(|n| n as f64 * s * 0.8).unwrap_or(NAME * s);
         if composite {
             items.push(Item::Text { x: px(e.x + 2.0), y: py(e.y) + 2.0 * s, text: doc.kind_tag(e), color: ink, font: None, size: CORNER * s, bold: false, italic: false, underline: false, band: None });
+            // The name is set last, over the lines, on a band of the grouping's own ground:
+            // a line led across a grouping's corner passes behind its name, not through it.
             if !e.label.is_empty() {
-                items.push(Item::Text { x: px(e.x + 2.0), y: py(e.y + 1.0) + 2.0 * s, text: e.label.clone(), color: ink, font: e.text.font.clone(), size, bold: true, italic: false, underline: false, band: None });
+                let (x, y) = (px(e.x + 2.0), py(e.y + 1.0) + 2.0 * s);
+                // Its own wash; one left open has none, and its name is on whatever is there.
+                let own = (px(e.x), py(e.y), px(e.right()), py(e.bottom()));
+                let band = washes.iter().find(|w| w.rect == own).map_or_else(|| ground_at(&washes, (x, y), ground), |w| w.color);
+                titles.push(Item::Text { x, y, text: e.label.clone(), color: ink, font: e.text.font.clone(), size, bold: true, italic: false, underline: false, band: Some(band) });
             }
             continue;
         }
@@ -513,19 +597,22 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
             tail_way = nrm;
         }
         items.push(Item::Polyline { pts, color, width, dash: dash_of(n.line, width) });
-        end(&mut items, b, head_way, n.head, color, width, paper, es);
-        end(&mut items, a, tail_way, n.tail, color, width, paper, es);
+        // A hollow end is filled with what it lies on, a little back from its tip.
+        let behind = |tip: Point, u: (f64, f64)| ground_at(&washes, (tip.0 - u.0 * 8.0 * es, tip.1 - u.1 * 8.0 * es), ground);
+        end(&mut items, b, head_way, n.head, color, width, behind(b, head_way), es);
+        end(&mut items, a, tail_way, n.tail, color, width, behind(a, tail_way), es);
         for node in Node::ALL {
             if let (Some(text), Some((cx, cy))) = (doc.caption(r, node), doc.label_point(r, node)) {
                 let (cx, cy) = (px(cx), py(cy));
                 let t = &r.text;
                 let size = t.size.map_or(CAPTION * s, |n| n as f64 * s * 0.8);
                 let w = measure(&text, size);
-                items.push(Item::Text { x: cx - w / 2.0, y: in_row(cy - CELL_H * s / 2.0, size, s), text: text.to_string(), color: t.color.map(|c| c.on(!dark)).unwrap_or(color), font: t.font.clone(), size, bold: t.bold, italic: t.italic, underline: false, band: Some(paper) });
+                items.push(Item::Text { x: cx - w / 2.0, y: in_row(cy - CELL_H * s / 2.0, size, s), text: text.to_string(), color: t.color.map(|c| c.on(!dark)).unwrap_or(color), font: t.font.clone(), size, bold: t.bold, italic: t.italic, underline: false, band: Some(ground_at(&washes, (cx, cy), ground)) });
             }
         }
     }
 
+    items.extend(titles);
     Picture { width, height, ground: if o.transparent { None } else { Some(ground) }, items }
 }
 
@@ -930,6 +1017,40 @@ mod tests {
         let b = d.add(ShapeKind::Box, "test", 40.0, 2.0);
         d.connect(RelationKind::Link, a, b).unwrap();
         d
+    }
+
+    #[test]
+    fn a_grouping_is_ground_a_wash_on_the_page_and_the_page_again_inside_a_wash() {
+        let o = Options { style: crate::export::Style::Clean, appearance: Appearance::Light, ..Options::default() };
+        let mut d = Document::default();
+        let node = d.add(ShapeKind::Node, "host", 12.0, 12.0);
+        let (outer, mid, inner) = (d.add(ShapeKind::Network, "core", 2.0, 2.0), d.add(ShapeKind::Network, "segment", 6.0, 6.0), d.add(ShapeKind::Network, "vpc", 10.0, 10.0));
+        for (id, w, h) in [(outer, 80.0, 40.0), (mid, 60.0, 30.0), (inner, 40.0, 20.0)] {
+            let e = d.element_mut(id).unwrap();
+            (e.w, e.h) = (w, h);
+        }
+        let other = d.add(ShapeKind::Node, "peer", 120.0, 12.0);
+        d.connect(RelationKind::Link, node, other).unwrap();
+        d.relations[0].label = Some("joined".into());
+        let p = picture(&d, &o);
+        let wash = mix(PAPER, [213, 232, 212], SHEET);
+        let fills: Vec<[u8; 3]> = p.items.iter().filter_map(|i| match i { Item::Polygon { fill, .. } => Some(*fill), _ => None }).collect();
+        assert_eq!(fills[..3], [wash, PAPER, wash], "largest first, under everything else: a wash, the page, a wash — {fills:?}");
+        assert_eq!(fills[3], [213, 232, 212], "and the thing drawn on them is its layer's whole pastel");
+        let dashes: Vec<[u8; 3]> = p.items.iter().filter_map(|i| match i { Item::Polyline { color, dash: Some(_), .. } => Some(*color), _ => None }).collect();
+        assert!(dashes.len() == 3 && dashes.iter().all(|c| *c != INK && *c == dashes[0]), "a grouping's outline is its tint toward ink, not ink: {dashes:?}");
+        // A line's label is banded with what it lies on, so the band is not a patch.
+        let (cx, cy) = d.label_point(&d.relations[0], Node::ALL.into_iter().find(|n| d.caption(&d.relations[0], *n).is_some()).unwrap()).unwrap();
+        let on = [(outer, wash), (mid, PAPER), (inner, wash)].into_iter().filter(|(id, _)| d.element(*id).unwrap().contains((cx, cy))).last().map_or(PAPER, |(_, c)| c);
+        assert!(p.items.iter().any(|i| matches!(i, Item::Text { text, band: Some(b), .. } if text == "joined" && *b == on)), "the caption's band is the ground under it");
+        // A grouping's name is over the lines, on its own ground.
+        let line = p.items.iter().rposition(|i| matches!(i, Item::Polyline { dash: None, .. })).unwrap();
+        let name = p.items.iter().position(|i| matches!(i, Item::Text { text, band: Some(b), .. } if text == "segment" && *b == PAPER)).expect("the segment's name, banded with the page it is washed with");
+        assert!(name > line, "set after the last line is drawn");
+        // `none` lays nothing, and what is inside it stands on what is under it.
+        d.element_mut(mid).unwrap().fill = Fill::None;
+        let fills: Vec<[u8; 3]> = picture(&d, &o).items.iter().filter_map(|i| match i { Item::Polygon { fill, .. } => Some(*fill), _ => None }).collect();
+        assert_eq!(fills[..2], [wash, PAPER], "the outer's wash, then the innermost as the page on it: {fills:?}");
     }
 
     #[test]

@@ -256,6 +256,9 @@ impl Scene<'_> {
         let n = r.notation();
         if self.focus_rel == Some(r.id) {
             theme::t().bright
+        } else if self.picked.contains(&r.from) && self.picked.contains(&r.to) {
+            // A line between two picked shapes is the set's: it moves whole when they do.
+            theme::t().green
         } else if self.refused.contains(&r.id) {
             theme::t().red
         } else {
@@ -264,9 +267,14 @@ impl Scene<'_> {
     }
 
     pub(crate) fn colour_of(&self, id: ElementId, layer: Layer) -> Color {
-        if self.cursor == Some(id) && self.focus_rel.is_none() {
+        // A picked shape is green whether or not the cursor is on it: the cursor is said by
+        // the yellow inside it, and what is picked by its outline, so that neither hides
+        // the other on the one shape that is both.
+        if self.picked.contains(&id) {
+            theme::t().green
+        } else if self.cursor == Some(id) && self.focus_rel.is_none() {
             theme::t().yellow
-        } else if self.holding == Some(id) || self.picked.contains(&id) {
+        } else if self.holding == Some(id) {
             theme::t().green
         } else if self.cursor == Some(id) {
             theme::t().bright
@@ -421,11 +429,29 @@ impl Scene<'_> {
                     }
                 }
             }
-            let plain = !typing && !on;
+            // A picked shape is marked as the cursor's is, in the picking's green: its inside
+            // tinted and its name reversed — each as it is picked, so the set can be read off
+            // the diagram and not only counted in the footer. (An outline in green alone was
+            // the whole of it once, and was as hard to find as the cursor's had been.) The
+            // cursor's own marks go over these, on the shape that is both.
+            let picked = self.picked.contains(&e.id);
+            let picked_tint = theme::fade(theme::t().green, 28, self.ground());
+            if picked && !composite && !(on && self.focus_rel.is_none()) {
+                for wy in (e.y as i64 + 1)..(e.bottom() as i64) {
+                    for wx in (e.x as i64 + 1)..(e.right() as i64) {
+                        if let (Some(x), Some(y)) = (col(wx as f64), row(wy as f64)) {
+                            buf[(x, y)].set_bg(picked_tint);
+                        }
+                    }
+                }
+            }
+            let plain = !typing && !on && !picked;
             let label_style = if typing {
                 Style::new().fg(theme::t().inverse).bg(theme::t().green).bold()
             } else if on && self.focus_rel.is_none() {
                 Style::new().fg(theme::t().inverse).bg(theme::t().yellow).bold()
+            } else if picked {
+                Style::new().fg(theme::t().inverse).bg(theme::t().green).bold()
             } else if on {
                 Style::new().fg(theme::t().bright).bold()
             } else {
@@ -434,6 +460,8 @@ impl Scene<'_> {
             let label_style = dress(label_style, &e.text, plain, self.ground());
             let tag_style = if on && self.focus_rel.is_none() {
                 Style::new().fg(theme::t().ink).bg(theme::t().hilite).bold()
+            } else if picked {
+                Style::new().fg(theme::t().ink).bg(picked_tint).bold()
             } else {
                 Style::new().fg(theme::t().dim)
             };

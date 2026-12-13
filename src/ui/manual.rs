@@ -543,14 +543,21 @@ fn build_pages() -> Vec<Page> {
              >                 Not a corner: a corner resizes\n\
              >  double click   type the shape's label, as t does; on a line, the label\n\
              >                 of the node nearest the pointer — its tail, middle or head\n\
-             >  drag a shape   by its inside: move it, and whatever is drawn inside it\n\
+             >  click a line   stand on it — inside a grouping too, where the line is\n\
+             >                 over the grouping\n\
+             >  drag a shape   by its inside: move it\n\
+             >  drag a grouping  by its name or its top edge: move it, and whatever is\n\
+             >                 drawn inside it. A drag anywhere else inside it moves\n\
+             >                 the view, as on the empty canvas; a click there stands\n\
+             >                 on the grouping — on the smallest, where they nest\n\
              >  drag a corner  resize it: the corner follows the pointer, and the\n\
              >                 opposite corner stays where it is\n\
              >  ctrl+click     on a shape: pick it, or put it back — as v and space do\n\
              >                 (see |editing|). The first one starts picking, and the\n\
              >                 shape the cursor is on is picked with it\n\
-             >  ctrl+drag      on the empty canvas: a box. Let go, and every shape\n\
-             >                 wholly inside it is picked, added to what is picked\n\
+             >  ctrl+drag      on the empty canvas, or inside a grouping: a box. Let go,\n\
+             >                 and every shape wholly inside it is picked, added to\n\
+             >                 what is picked\n\
              >  while picking  click a shape to stand on it; drag a picked shape to\n\
              >                 move the picked set; drag the empty canvas to move the\n\
              >                 view; click the empty canvas to stop picking\n\
@@ -578,8 +585,10 @@ fn build_pages() -> Vec<Page> {
              >                 button is on the legend, under the layers\n\
              >  drag the canvas  move the view: press on the empty canvas and pull, and\n\
              >                 the diagram comes with the pointer\n\
-             >  the wheel      nothing on the diagram — drag the empty canvas to move\n\
-             >                 the view. In a list it moves the list, three rows a\n\
+             >  the wheel      on the diagram, two fingers on a trackpad: move the view,\n\
+             >                 a row a notch up or down and two columns across. Hold\n\
+             >                 shift to turn an up-and-down wheel across. Not while the\n\
+             >                 button is down. In a list it moves the list, three rows a\n\
              >                 notch, and leaves the selection on its row: a click, or\n\
              >                 a key, picks another\n\
              \n\
@@ -908,8 +917,11 @@ fn build_pages() -> Vec<Page> {
              \n\
              v starts picking; space picks the element under the cursor (or puts it\n\
              back); hjkl moves between elements as usual. Then H J K L move the picked\n\
-             set together (^H ^J ^K ^L four cells; a relation to a shape left behind\n\
-             follows its moved end), - = and _ + STRETCH it narrower / wider and\n\
+             set together (^H ^J ^K ^L four cells). A line between two picked shapes\n\
+             moves whole, bends and all. A line to a shape left behind follows its\n\
+             moved end and takes the bends on that end's half of it. A picked shape\n\
+             is green: its outline, a tint inside it and its name; so is a line\n\
+             between two of them. - = and _ + STRETCH the set narrower / wider and\n\
              shorter / taller — places and sizes scale together —\n\
              y copies it with the relations among it, and dd\n\
              deletes it — d asks, and a second d is the yes. c opens the properties of the\n\
@@ -945,7 +957,26 @@ fn build_pages() -> Vec<Page> {
              >  n         a new layer, named, on top, and current\n\
              >  r         rename it          J / K     move it down / up the stack\n\
              >  d         delete it — what was on it goes to the layer beneath\n\
+             >  ] [       the cursor's shape forward / backward one; g] g[ to the front / back\n\
              >  esc       close\n\
+             \n\
+             Under the layer the browser is on is what is on it: its shapes in the\n\
+             order they are drawn, the front one first, then its lines. The cursor's\n\
+             shape and the picked ones are marked ←.\n\
+             \n\
+             # the drawing order\n\
+             \n\
+             On one drawing layer the shapes are drawn in order, and where two overlap\n\
+             the front one is drawn over the other and is the one a click takes.\n\
+             \n\
+             >  ]         bring the cursor's shape, or the picked set, forward one\n\
+             >  [         send it backward one\n\
+             >  g]        bring the cursor's shape to the front\n\
+             >  g[        send it to the back\n\
+             \n\
+             The same four are on a shape's right-click menu. A line has no place in\n\
+             the order: a click on a line stands on the line, whatever is under it\n\
+             but a shape that is not a grouping.\n\
              \n\
              A hidden layer's shapes are not drawn and cannot be stood on, and a relation\n\
              to a hidden shape is hidden with it. A locked layer's shapes and relations\n\
@@ -1164,7 +1195,9 @@ fn build_pages() -> Vec<Page> {
              V renders the tab to a PNG in a scratch file and opens it with whatever\n\
              opens pictures on this machine. It is the CLEAN picture:\n\
              white paper, a ruled grid, solid outlines, filled\n\
-             arrowheads, sans-serif labels. Nothing is asked: the diagram sets the size,\n\
+             arrowheads, sans-serif labels. A grouping is filled with a tint of its\n\
+             layer's colour, and a grouping inside it with the paper, turn about.\n\
+             Set a grouping's FILL to none to leave it open. Nothing is asked: the diagram sets the size,\n\
              each shape its own font and size.\n\
              \n\
              # :export — the dialog\n\

@@ -322,6 +322,7 @@ impl Cmd {
 const ONLY_NORMAL: &str = "only in the diagram — esc first";
 const EMPTY: &str = "the diagram is empty — :add puts the first element down";
 const ON_RELATION: &str = "put the cursor on a relation — tab walks them";
+const ORDER: &str = "put the cursor on a shape — a line has no place in the drawing order";
 const ON_BODY: &str = "on a relation — esc back to the element";
 
 #[rustfmt::skip]
@@ -905,6 +906,52 @@ pub static COMMANDS: &[Cmd] = &[
             _ => need(w.normal() && w.on_body() && !w.holding, ON_BODY),
         },
         run: &[],
+    },
+    Cmd {
+        keys: "]",
+        short: "",
+        what: |_| "bring this shape, or the picked set, forward one — over the next shape on its drawing layer; :stack lists the order",
+        section: Section::Edit,
+        on: &[Stroke::k(']')],
+        prefix: None,
+        avail: |w| match w.mode {
+            Mode::Visual => need(w.picked > 0, "nothing picked yet — space"),
+            _ => need(w.normal() && w.on_body() && !w.holding, ORDER),
+        },
+        run: &[Stroke::k(']')],
+    },
+    Cmd {
+        keys: "[",
+        short: "",
+        what: |_| "send this shape, or the picked set, backward one — under the next shape on its drawing layer; :stack lists the order",
+        section: Section::Edit,
+        on: &[Stroke::k('[')],
+        prefix: None,
+        avail: |w| match w.mode {
+            Mode::Visual => need(w.picked > 0, "nothing picked yet — space"),
+            _ => need(w.normal() && w.on_body() && !w.holding, ORDER),
+        },
+        run: &[Stroke::k('[')],
+    },
+    Cmd {
+        keys: "g]",
+        short: "",
+        what: |_| "bring this shape to the front — drawn last, over every other shape, and the one a click takes",
+        section: Section::Edit,
+        on: &[Stroke::k(']')],
+        prefix: Some(Prefix::G),
+        avail: |w| need(w.normal() && w.on_body() && !w.holding, ORDER),
+        run: &[Stroke::k('g'), Stroke::k(']')],
+    },
+    Cmd {
+        keys: "g[",
+        short: "",
+        what: |_| "send this shape to the back — drawn first, under every other shape",
+        section: Section::Edit,
+        on: &[Stroke::k('[')],
+        prefix: Some(Prefix::G),
+        avail: |w| need(w.normal() && w.on_body() && !w.holding, ORDER),
+        run: &[Stroke::k('g'), Stroke::k('[')],
     },
     Cmd {
         keys: "- = _ +",

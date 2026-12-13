@@ -53,7 +53,7 @@ use ratatui::widgets::Paragraph;
 
 use crate::foundry_import::{Edge, Via};
 use crate::layout;
-use crate::model::{Ref, Referred, Document, Element, ElementId, Node, Port, Relation, RelationId, Tab, Workspace};
+use crate::model::{Ref, Referred, Document, Element, ElementId, Node, Order, Port, Relation, RelationId, Tab, Workspace};
 use crate::ontology::{idiom, Colour, Layer, RelationKind, ShapeKind, View};
 use crate::persistence;
 
@@ -192,6 +192,10 @@ const HANDLE_DIR: [(f64, f64); 8] = [(-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (1.
 /// How far a handle moves per keypress with a modifier held.
 const BIG_STEP: f64 = 4.0;
 /// How far one pan step moves the view: a few cells, square-ish on the screen.
+/// How far one notch of the wheel moves the view, across and down: the same distance to
+/// the eye, a cell being half as wide as it is tall — and one row, the least there is, since
+/// a trackpad sends a notch for every little of a two-finger movement.
+const WHEEL: (f64, f64) = (2.0, 1.0);
 const PAN_X: f64 = 8.0;
 const PAN_Y: f64 = 4.0;
 /// How near a line or a bend the pointer has to be to take hold of it, in cells: a line is
@@ -235,7 +239,10 @@ enum Drag {
     /// The empty canvas, by the screen cell the pointer was last at: dragging it moves the
     /// view, the diagram staying under the pointer as if the page itself were held. Let go
     /// without having moved, it was a click, and a click on the canvas deselects.
-    Canvas { last: (u16, u16), moved: bool },
+    ///
+    /// `over` is the inside of a grouping, which is dragged as the canvas is: the grouping
+    /// was stood on by the press, and a click there leaves the cursor on it.
+    Canvas { last: (u16, u16), moved: bool, over: bool },
     /// A box pulled out over the empty canvas with ctrl held, from the place on the diagram
     /// it was pressed to the place the pointer is: let go, every shape wholly inside it is
     /// picked, as `v` and `space` pick them one at a time. Wholly inside, and not merely
@@ -3290,7 +3297,7 @@ impl App {
         self.shift(&ids, dx, dy);
     }
 
-    /// Move these shapes, and the bends of the lines that lie wholly among them. No
+    /// Move these shapes, and the bends that go with them ([`Document::shift_bends`]). No
     /// checkpoint: the caller decides what one undo step is — a keypress, or a whole drag.
     fn shift(&mut self, ids: &[ElementId], dx: f64, dy: f64) {
         for id in ids {
@@ -3299,8 +3306,9 @@ impl App {
                 e.y += dy;
             }
         }
-        // A line whose two ends both moved takes its bends with it.
-        self.doc.shift_bends(ids, dx, dy);
+        // A line whose two ends both moved takes its bends with it; a picked set takes the
+        // near bends of the lines that leave it, too.
+        self.doc.shift_bends(ids, dx, dy, self.visual);
     }
 
     fn resize(&mut self, dw: f64, dh: f64) {
@@ -3348,6 +3356,40 @@ impl App {
                 e.h = (e.h * fy).round().max(2.0);
             }
         }
+    }
+
+    /// `]` `[` `g]` `g[`: the cursor's shape, or the picked set, forward or backward in the
+    /// drawing order. One undo step, and none when it was there already.
+    fn order(&mut self, to: Order) {
+        let ids: Vec<ElementId> = if self.visual { self.selection.clone() } else { self.cursor.into_iter().collect() };
+        let ids: Vec<ElementId> = ids.into_iter().filter(|id| !self.doc.element_locked(*id)).collect();
+        if ids.is_empty() {
+            if self.cursor.is_some_and(|id| self.doc.element_locked(id)) {
+                self.say(form::LOCKED, Tone::Bad);
+            }
+            return;
+        }
+        let mut after = self.doc.clone();
+        if !after.reorder(&ids, to) {
+            return self.say(
+                match to {
+                    Order::Front | Order::Forward => "at the front of its drawing layer already",
+                    Order::Back | Order::Backward => "at the back of its drawing layer already",
+                },
+                Tone::Note,
+            );
+        }
+        self.checkpoint();
+        self.doc = after;
+        self.say(
+            match to {
+                Order::Front => "brought to the front",
+                Order::Back => "sent to the back",
+                Order::Forward => "brought forward one",
+                Order::Backward => "sent backward one",
+            },
+            Tone::Note,
+        );
     }
 
     /// `<` / `>` lean the cursor's shape a cell to the left or the right; `{` / `}` a cell
@@ -4746,12 +4788,35 @@ impl App {
     }
 
     /// The shape under a place on the diagram: the one drawn last, and a shape before the
-    /// box around it — clicking a service inside a system means the service.
+    /// box around it — clicking a service inside a system means the service. Of the boxes
+    /// there, the smallest: one grouping inside another is the one meant, whichever of the
+    /// two was drawn first.
     fn element_at(&self, (x, y): (f64, f64)) -> Option<ElementId> {
         let mut under: Vec<&Element> =
             self.doc.elements_in_order().into_iter().filter(|e| self.doc.element_visible(e.id) && x >= e.x && x <= e.right() && y >= e.y && y <= e.bottom()).collect();
         under.reverse();
-        under.iter().find(|e| !e.kind.is_composite()).or(under.first()).map(|e| e.id)
+        under.iter().find(|e| !e.kind.is_composite()).or(under.iter().min_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))).map(|e| e.id)
+    }
+
+    /// The grouping whose inside a place is: under it, with no shape of its own there, and
+    /// below the two rows its kind and its name are written on — which, with its top edge,
+    /// are what a grouping is taken hold of by. A grouping is mostly empty and holds most
+    /// of a diagram: moved by a drag anywhere in it, it went — and everything in it — on
+    /// any drag that missed a shape, and the canvas inside it could not be dragged at all.
+    fn ground_at(&self, at: (f64, f64)) -> Option<ElementId> {
+        let id = self.element_at(at)?;
+        let e = self.doc.element(id)?;
+        (e.kind.is_composite() && at.1 > e.y + 1.0).then_some(id)
+    }
+
+    /// The shape a press on the diagram means: the one under it — but not a grouping where
+    /// a line runs, which is the line's. A grouping is the ground its things and their
+    /// lines are drawn on, and every line inside one is over it its whole length: asked
+    /// for the shape first, a line in a network could not be clicked at all.
+    fn shape_at(&self, at: (f64, f64)) -> Option<ElementId> {
+        let id = self.element_at(at)?;
+        let ground = self.doc.element(id).is_some_and(|e| e.kind.is_composite());
+        (!(ground && self.relation_at(at).is_some())).then_some(id)
     }
 
     /// The arrows a hovered shape wears, one off the middle of each side: which handle
@@ -5039,7 +5104,7 @@ impl App {
             // The canvas, pressed and let go without moving: a click on nothing. The
             // cursor comes off everything, and every shape is its own colour again; where
             // it was is kept for the keyboard to come back to.
-            Some(Drag::Canvas { moved: false, .. }) => {
+            Some(Drag::Canvas { moved: false, over: false, .. }) => {
                 // While picking, a click on nothing also stops the picking — `esc`, by that
                 // key's path — so that nothing is left picked with no cursor to say so.
                 if self.visual {
@@ -5052,6 +5117,13 @@ impl App {
                 return;
             }
             Some(Drag::Band { from, to, moved: true }) => return self.pick_within(from, to),
+            // A box that was never pulled out, begun inside a grouping: ctrl+click on it.
+            Some(Drag::Band { from, moved: false, .. }) => {
+                if let Some(id) = self.ground_at(from) {
+                    self.pick_by_click(id);
+                }
+                return;
+            }
             _ => return,
         };
         // Pressed and let go on the outline: a click on the shape, which the press already
@@ -5127,7 +5199,7 @@ impl App {
                     let rows = e.rows_word();
                     v.push((format!("{}{}…", rows[..1].to_uppercase(), &rows[1..]), "P"));
                 }
-                v.extend([("Handles: resize, connect".into(), "i"), ("Copy".into(), "y"), ("Delete".into(), "d")]);
+                v.extend([("Bring to front".into(), "g]"), ("Bring forward".into(), "]"), ("Send backward".into(), "["), ("Send to back".into(), "g["), ("Handles: resize, connect".into(), "i"), ("Copy".into(), "y"), ("Delete".into(), "d")]);
                 (e.display(), theme::layer_color(e.kind.layer()), v)
             }
             (None, None) => return,
@@ -5136,8 +5208,11 @@ impl App {
             .into_iter()
             .filter_map(|(label, keys)| {
                 // A key can be several commands, one for each place it means something: the
-                // one that is allowed here, or failing that the first, for its reason.
-                let mut named = keymap::COMMANDS.iter().filter(|c| c.keys == keys && c.prefix.is_none());
+                // one that is allowed here, or failing that the first, for its reason. By
+                // its keys as the table writes them, prefix and all — `gf` is one command.
+                // (Only those with no prefix were looked among once, and a `g` command
+                // listed above was never on the menu.)
+                let mut named = keymap::COMMANDS.iter().filter(|c| c.keys == keys);
                 let first = named.next()?;
                 let cmd = std::iter::once(first).chain(named).find(|c| (c.avail)(&w).ok()).unwrap_or(first);
                 Some(ctxmenu::Entry { label, act: ctxmenu::Act::Table(cmd), avail: (cmd.avail)(&w) })
@@ -5687,11 +5762,15 @@ impl App {
     fn pulled_to(&mut self, m: &MouseEvent) {
         // The canvas is dragged in screen cells: the place under the pointer is
         // the one thing that does not change while the view moves.
-        if let Some(Drag::Canvas { last, .. }) = self.drag {
+        if let Some(Drag::Canvas { last, moved, over }) = self.drag {
             let (dx, dy) = (m.column as f64 - last.0 as f64, m.row as f64 - last.1 as f64);
             if dx != 0.0 || dy != 0.0 {
                 self.pan(-dx, -dy);
-                self.drag = Some(Drag::Canvas { last: (m.column, m.row), moved: true });
+                self.drag = Some(Drag::Canvas { last: (m.column, m.row), moved: true, over });
+                // Said once, as the drag begins: where to take hold of the grouping instead.
+                if over && !moved {
+                    self.say("the view moves — drag a grouping by its name or its top edge; ctrl+drag boxes what is inside", Tone::Note);
+                }
             }
         } else if let Some(to) = self.world_at(m.column, m.row) {
             self.dragged(to);
@@ -5712,6 +5791,9 @@ impl App {
                 self.drag = None;
                 let Some(at) = self.world_at(m.column, m.row) else { return };
                 match self.element_at(at) {
+                    // Ctrl inside a grouping: a box begun there — or, let go where it was
+                    // pressed, the grouping picked ([`App::released`]).
+                    Some(_) if ctrl && self.ground_at(at).is_some() => self.drag = Some(Drag::Band { from: at, to: at, moved: false }),
                     Some(id) if ctrl => self.pick_by_click(id),
                     Some(id) => {
                         self.set_cursor(id);
@@ -5720,7 +5802,7 @@ impl App {
                         }
                     }
                     None if ctrl => self.drag = Some(Drag::Band { from: at, to: at, moved: false }),
-                    None => self.drag = Some(Drag::Canvas { last: (m.column, m.row), moved: false }),
+                    None => self.drag = Some(Drag::Canvas { last: (m.column, m.row), moved: false, over: false }),
                 }
             }
             _ => {}
@@ -5744,7 +5826,7 @@ impl App {
     /// On the diagram a left click stands on the shape under it and a double click types
     /// its label (`t`); ctrl+click picks it and ctrl+drag on the empty canvas boxes some
     /// (`v` and `space`); a right click adds a shape there — it is `a`, with the place chosen —
-    /// and the wheel does nothing: dragging the empty canvas moves the view. While a label is being typed, a click anywhere off that shape
+    /// and the wheel moves the view a row a notch, as dragging the empty canvas moves it. While a label is being typed, a click anywhere off that shape
     /// finishes the typing, as `esc` does — so a shape just added can be left unnamed by
     /// clicking away. In the palette the wheel moves through the list, a click picks a row
     /// and a double click adds it, as `enter` does. In the start dialog a click picks a
@@ -6225,10 +6307,30 @@ impl App {
                 let at = self.world_at(m.column, m.row);
                 self.hovered(at);
             }
-            // The wheel does nothing on the diagram, on purpose. A trackpad sends it for two
-            // fingers resting or brushing past, and the view slid about under the hand. The
-            // view is moved by dragging the empty canvas, or by the keys; in a list or a
-            // dialog the wheel still walks the rows.
+            // The wheel moves the view — two fingers on a trackpad: a row a notch up or down,
+            // two columns across (a cell is half as wide as it is tall), and with shift the
+            // up-and-down wheel goes across, for a mouse that has only the one. Not while
+            // the button is down: a shape or a line in hand stays under the pointer.
+            //
+            // (It did nothing here for a while, on purpose: a trackpad sends it for two
+            // fingers resting or brushing past, and the view slid about under the hand.
+            // It was asked for back, as what two fingers are expected to do; a step is
+            // kept this small so that a brush moves the view a row and not a screen.)
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
+                if self.drag.is_some() || self.world_at(m.column, m.row).is_none() {
+                    return;
+                }
+                let shift = m.modifiers.contains(KeyModifiers::SHIFT);
+                let (dx, dy) = match (m.kind, shift) {
+                    (MouseEventKind::ScrollDown, false) => (0.0, WHEEL.1),
+                    (MouseEventKind::ScrollUp, false) => (0.0, -WHEEL.1),
+                    (MouseEventKind::ScrollRight, _) | (MouseEventKind::ScrollDown, true) => (WHEEL.0, 0.0),
+                    _ => (-WHEEL.0, 0.0),
+                };
+                self.pan(dx, dy);
+                // What is under the pointer has changed without the pointer moving.
+                self.hover = None;
+            }
             MouseEventKind::Drag(MouseButton::Left) => self.pulled_to(&m),
             MouseEventKind::Down(MouseButton::Left) => {
                 self.drag = None;
@@ -6246,6 +6348,12 @@ impl App {
                 // start picking. Asked before anything else a press on a shape could mean.
                 let ctrl = m.modifiers.contains(KeyModifiers::CONTROL);
                 if ctrl && let Some(id) = self.element_at(at) {
+                    // Inside a grouping it may be a box begun, to pick what the grouping
+                    // holds: held as one, and a click if it is let go where it was pressed.
+                    if self.ground_at(at).is_some() {
+                        self.drag = Some(Drag::Band { from: at, to: at, moved: false });
+                        return;
+                    }
                     return self.pick_by_click(id);
                 }
                 // An end of the line the cursor is on, where it meets its shape: held, to be
@@ -6324,7 +6432,7 @@ impl App {
                     }
                     return;
                 }
-                let Some(id) = self.element_at(at) else {
+                let Some(id) = self.shape_at(at) else {
                     // Not a shape: a line, perhaps — stood on, and held by where it was
                     // pressed, to be dragged.
                     if let Some((rel, leg)) = self.relation_at(at) {
@@ -6354,7 +6462,7 @@ impl App {
                         // The empty canvas: held, to be dragged about — or, let go where
                         // it was pressed, clicked. With ctrl it is a box pulled out, to pick
                         // what is inside it.
-                        self.drag = Some(if ctrl { Drag::Band { from: at, to: at, moved: false } } else { Drag::Canvas { last: (m.column, m.row), moved: false } });
+                        self.drag = Some(if ctrl { Drag::Band { from: at, to: at, moved: false } } else { Drag::Canvas { last: (m.column, m.row), moved: false, over: false } });
                     }
                     return;
                 };
@@ -6367,6 +6475,9 @@ impl App {
                 if !double {
                     self.drag = Some(match self.corner_at(id, at) {
                         Some(handle) => Drag::Corner { handle, last: at, moved: false },
+                        // The inside of a grouping is ground: dragged, it is the view that
+                        // moves. The grouping is taken hold of by its name.
+                        None if self.ground_at(at) == Some(id) => Drag::Canvas { last: (m.column, m.row), moved: false, over: true },
                         None => Drag::Shape { last: at, moved: false },
                     });
                 }
@@ -6380,7 +6491,7 @@ impl App {
                 let Some(at) = self.world_at(m.column, m.row) else { return };
                 // On a shape, or on a line: stand on it, and the menu of what can be done
                 // to it. On the empty canvas there is nothing to act on, so it adds.
-                if let Some(id) = self.element_at(at) {
+                if let Some(id) = self.shape_at(at) {
                     if self.cursor != Some(id) || self.focus != 0 {
                         self.push_jump();
                         self.set_cursor(id);
@@ -6724,6 +6835,10 @@ impl App {
                 }
             }
             (Some(Prefix::G), KeyCode::Char('u')) => self.dissolve_group(),
+            (Some(Prefix::G), KeyCode::Char(']')) => self.order(Order::Front),
+            (Some(Prefix::G), KeyCode::Char('[')) => self.order(Order::Back),
+            (_, KeyCode::Char(']')) => self.order(Order::Forward),
+            (_, KeyCode::Char('[')) => self.order(Order::Backward),
             (_, KeyCode::Char('g')) if self.visual => self.group_picked(),
             // A bare `g` outside visual mode is the prefix: gg, gd, gp, gu, gt, gT.
             (None, KeyCode::Char('g')) => {
@@ -7217,6 +7332,18 @@ impl App {
                     }
                 }
                 self.say("moved", Tone::Note);
+            }
+            // The drawing order of the cursor's shape, as in the diagram: ] [ a step, and
+            // after g all the way.
+            KeyCode::Char('g') => st.g = !st.g,
+            KeyCode::Char(c @ (']' | '[')) => {
+                let all = std::mem::take(&mut st.g);
+                self.order(match (c, all) {
+                    (']', true) => Order::Front,
+                    (']', false) => Order::Forward,
+                    (_, true) => Order::Back,
+                    (_, false) => Order::Backward,
+                });
             }
             KeyCode::Char('n') => st.editing = Some((layers::Naming::New, String::new())),
             KeyCode::Char('r') | KeyCode::Char('i') => {
@@ -8890,7 +9017,7 @@ impl App {
             let area = chrome::centered(body, tabpick::WIDTH, tabpick::HEIGHT);
             f.render_widget(tabpick::Picker { state: p }, area);
         }
-        let layers_h = self.layers.as_ref().map_or(0, |_| (self.doc.layers.len() as u16 + 6).min(full.height));
+        let layers_h = self.layers.as_ref().map_or(0, |st| layers::height(st, &self.doc).min(full.height));
         let props_h = self.props.as_ref().map_or(0, |p| props::height(self.doc.element(p.target).map_or(0, |e| e.properties.len()), full.height.saturating_sub(layers_h)));
 
         if let Some(st) = &self.layers {
@@ -8904,7 +9031,7 @@ impl App {
             } else {
                 chrome::centered(body, layers::WIDTH.max(48), layers_h)
             };
-            f.render_widget(layers::Browser { state: st, doc: &self.doc, cursor_layer }, area);
+            f.render_widget(layers::Browser { state: st, doc: &self.doc, cursor_layer, cursor: self.cursor.filter(|_| self.focused_relation().is_none()), picked: &self.selection }, area);
             self.dialog_area = Some(area);
         }
         if let Some(st) = &self.props {
@@ -9909,6 +10036,68 @@ mod tests {
         assert_eq!(a.doc.elements.len(), 1);
         assert!(a.doc.relations.is_empty());
         assert_eq!(a.cursor, Some(y), "the cursor lands somewhere real");
+    }
+
+    #[test]
+    fn a_picked_set_takes_the_near_bends_of_a_line_that_leaves_it_and_one_shape_moved_alone_takes_none() {
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        let z = a.doc.add(Service, "Billing", 2.0, 30.0);
+        let (among, leaving) = (a.doc.connect(RelationKind::Request, x, y).unwrap(), a.doc.connect(RelationKind::Request, y, z).unwrap());
+        a.doc.relation_mut(among).unwrap().bends = vec![(20.0, 10.0)];
+        a.doc.relation_mut(leaving).unwrap().bends = vec![(40.0, 12.0), (40.0, 20.0), (10.0, 26.0)];
+        // Not picking: the one shape moves, and a bend is a place on the page.
+        a.set_cursor(y);
+        press(&mut a, "J");
+        assert_eq!(a.doc.relation(leaving).unwrap().bends, [(40.0, 12.0), (40.0, 20.0), (10.0, 26.0)]);
+        press(&mut a, "K");
+        // Picked, x and y: the line between them goes whole; the one that leaves for z takes
+        // the two bends on y's half — the middle of three with them — and leaves z's.
+        a.set_cursor(x);
+        press(&mut a, "v");
+        a.set_cursor(y);
+        press(&mut a, " LL");
+        assert_eq!(a.selection, vec![x, y]);
+        assert_eq!(a.doc.relation(among).unwrap().bends, [(22.0, 10.0)]);
+        assert_eq!(a.doc.relation(leaving).unwrap().bends, [(42.0, 12.0), (42.0, 20.0), (10.0, 26.0)], "the tail's half, by their order along the line");
+        // And from the other end: z alone picked takes the last of them.
+        key(&mut a, KeyCode::Esc);
+        a.set_cursor(z);
+        press(&mut a, "vJ");
+        assert_eq!(a.doc.relation(leaving).unwrap().bends, [(42.0, 12.0), (42.0, 21.0), (10.0, 27.0)], "the head's half, the middle one with it");
+        press(&mut a, "u");
+        assert_eq!(a.doc.relation(leaving).unwrap().bends[2], (10.0, 26.0), "one undo step with the move");
+    }
+
+    #[test]
+    fn each_picked_shape_is_tinted_and_named_in_reverse_and_a_line_between_two_is_the_set_s() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        let z = a.doc.add(Service, "Billing", 60.0, 2.0);
+        a.doc.connect(RelationKind::Request, x, y).unwrap();
+        a.camera = (0.0, 0.0);
+        press(&mut a, "v");
+        a.set_cursor(y);
+        press(&mut a, " ");
+        assert_eq!(a.selection, vec![x, y]);
+        let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        // Where the diagram starts on the screen: found by the first shape's own name.
+        let cells: Vec<(u16, u16)> = (0..buf.area.height).flat_map(|r| (0..buf.area.width).map(move |c| (c, r))).collect();
+        let inside = |id: ElementId| {
+            let e = a.doc.element(id).unwrap();
+            let name: Vec<char> = e.label.chars().collect();
+            let at = cells.iter().copied().find(|&(c, r)| name.iter().enumerate().all(|(i, ch)| c + (i as u16) < buf.area.width && buf[(c + i as u16, r)].symbol() == ch.to_string())).expect("the name is on the screen");
+            (buf[at].fg, buf[at].bg, buf[(at.0, at.1 + 1)].bg)
+        };
+        let tint = theme::fade(theme::t().green, 28, theme::t().ground);
+        assert_eq!(inside(x), (theme::t().inverse, theme::t().green, tint), "picked: its name reversed on green, its inside tinted");
+        assert_eq!(inside(y).0, theme::t().inverse, "the cursor's is still the cursor's");
+        assert_eq!(inside(y).1, theme::t().yellow);
+        assert_ne!(inside(z).2, tint, "one not picked is as it was");
+        assert!(cells.iter().any(|&at| buf[at].fg == theme::t().green && matches!(buf[at].symbol().chars().next(), Some(c) if ('\u{2800}'..='\u{28ff}').contains(&c) || "─│╌╎┄┆".contains(c))), "the line between the two picked is green");
     }
 
     #[test]
@@ -12716,7 +12905,7 @@ mod tests {
     }
 
     #[test]
-    fn a_left_click_stands_on_the_shape_under_it_and_the_wheel_leaves_the_view_alone() {
+    fn a_left_click_stands_on_the_shape_under_it_and_the_wheel_moves_the_view() {
         let mut a = app();
         let (x, y) = two(&mut a);
         // `y` is at (30, 2), sixteen by five; the view starts a row below the header.
@@ -12742,13 +12931,25 @@ mod tests {
         press(&mut a, "");
         a.on_key(Stroke::ctrl('o').event());
         assert_eq!(a.cursor, Some(x), "a click is a jump, so ^o goes back");
-        // The wheel — two fingers on a trackpad — does not move the view: a drag of the
-        // empty canvas does.
+        // The wheel — two fingers on a trackpad — moves the view: a row a notch, two
+        // columns across, and with shift the up-and-down wheel goes across.
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 24, 6);
         let before = a.camera;
-        for kind in [MouseEventKind::ScrollDown, MouseEventKind::ScrollUp, MouseEventKind::ScrollLeft, MouseEventKind::ScrollRight] {
+        for (kind, by) in [(MouseEventKind::ScrollDown, (0.0, 1.0)), (MouseEventKind::ScrollUp, (0.0, -1.0)), (MouseEventKind::ScrollLeft, (-2.0, 0.0)), (MouseEventKind::ScrollRight, (2.0, 0.0))] {
+            a.camera = before;
             mouse(&mut a, kind, 10, 10);
-            assert_eq!(a.camera, before, "{kind:?}");
+            assert_eq!(a.camera, (before.0 + by.0, before.1 + by.1), "{kind:?}");
         }
+        a.camera = before;
+        a.on_mouse(MouseEvent { kind: MouseEventKind::ScrollDown, column: 10, row: 10, modifiers: KeyModifiers::SHIFT });
+        assert_eq!(a.camera, (before.0 + 2.0, before.1), "shift: across");
+        // With the button down the view stays: what is in hand stays under the pointer.
+        a.camera = before;
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 6, 6);
+        mouse(&mut a, MouseEventKind::ScrollDown, 10, 10);
+        assert_eq!(a.camera, before);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 6, 6);
+        a.set_cursor(x);
         // While something else has the keyboard, the mouse is not the diagram's either.
         a.run_excmd("add".into());
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 36, 6);
@@ -13203,6 +13404,160 @@ mod tests {
         mouse(a, MouseEventKind::Drag(MouseButton::Left), c, r);
         mouse(a, MouseEventKind::Up(MouseButton::Left), c, r);
         a.last_click = None;
+    }
+
+    /// Two services with a line between them, in a network that is in a larger network.
+    fn nested(a: &mut App) -> (ElementId, ElementId, ElementId, ElementId, RelationId) {
+        let (x, y) = (a.doc.add(Node, "web", 20.0, 12.0), a.doc.add(Node, "db", 60.0, 12.0));
+        let r = a.doc.connect(RelationKind::Link, x, y).unwrap();
+        // The inner one first, so that the outer is drawn after it and over it.
+        let (inner, outer) = (a.doc.add(Network, "subnet", 14.0, 8.0), a.doc.add(Network, "vpc", 6.0, 4.0));
+        for (id, w, h) in [(inner, 70.0, 14.0), (outer, 100.0, 30.0)] {
+            let e = a.doc.element_mut(id).unwrap();
+            (e.w, e.h) = (w, h);
+        }
+        a.camera = (0.0, 0.0);
+        a.set_cursor(x);
+        (x, y, inner, outer, r)
+    }
+
+    #[test]
+    fn a_click_on_a_line_inside_a_grouping_is_on_the_line_and_of_two_groupings_the_inner_is_meant() {
+        let mut a = app();
+        let (x, y, inner, outer, r) = nested(&mut a);
+        let route = a.doc.route(a.doc.relation(r).unwrap()).unwrap();
+        let on_line = ((route[0].0 + route[route.len() - 1].0) / 2.0, route[0].1);
+        assert_eq!(a.element_at(on_line), Some(inner), "the grouping is under the line there");
+        let (c, row) = cell(&a, on_line);
+        click(&mut a, c, row);
+        assert_eq!(a.focused_relation(), Some(r), "and the click is the line's");
+        // The same with the right button: the line's menu, not the network's.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), c, row);
+        assert_eq!(a.ctx.as_ref().expect("a menu").title, RelationKind::Link.name());
+        key(&mut a, KeyCode::Esc);
+        // Off the line, inside both: the smaller, though the larger was drawn after it.
+        let (c, row) = cell(&a, (40.0, 19.0));
+        click(&mut a, c, row);
+        assert_eq!((a.cursor, a.focused_relation()), (Some(inner), None));
+        let (c, row) = cell(&a, (9.0, 12.0));
+        click(&mut a, c, row);
+        assert_eq!(a.cursor, Some(outer));
+        let _ = (x, y);
+    }
+
+    #[test]
+    fn a_grouping_is_dragged_by_its_name_and_a_drag_inside_it_moves_the_view() {
+        let mut a = app();
+        let (x, _, inner, outer, _) = nested(&mut a);
+        let was = a.doc.clone();
+        // Inside the outer one, on nothing: the view goes, the diagram stays as it is.
+        drag(&mut a, (9.0, 12.0), (11.0, 14.0));
+        assert_eq!(a.doc, was, "nothing moved");
+        assert_eq!(a.camera, (-2.0, -2.0), "the view did, by as far as the pointer went");
+        assert_eq!(a.cursor, Some(outer), "and the grouping pressed on is stood on");
+        assert!(matches!(&a.status, Some((m, _)) if m.contains("by its name")), "{:?}", a.status);
+        assert!(a.undo.is_empty());
+        // A click there is a click on the grouping: the cursor stays on it.
+        a.camera = (0.0, 0.0);
+        let (c, row) = cell(&a, (9.0, 12.0));
+        click(&mut a, c, row);
+        assert_eq!(a.cursor, Some(outer));
+        // By its name, it moves, and what is inside it with it.
+        drag(&mut a, (10.0, 5.0), (13.0, 7.0));
+        assert_eq!((a.doc.element(outer).unwrap().x, a.doc.element(outer).unwrap().y), (9.0, 6.0));
+        assert_eq!((a.doc.element(inner).unwrap().x, a.doc.element(x).unwrap().x), (17.0, 23.0));
+        assert_eq!(a.undo.len(), 1);
+    }
+
+    #[test]
+    fn ctrl_drag_inside_a_grouping_boxes_what_it_holds_and_ctrl_click_there_picks_the_grouping() {
+        let mut a = app();
+        let (x, y, inner, outer, _) = nested(&mut a);
+        let ctrl = |a: &mut App, kind, at: (f64, f64)| {
+            let (column, row) = cell(a, at);
+            a.on_mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::CONTROL });
+        };
+        // A box pulled round the first service, begun and ended inside the inner network.
+        let e = a.doc.element(x).unwrap().clone();
+        ctrl(&mut a, MouseEventKind::Down(MouseButton::Left), (e.x - 2.0, e.y - 1.0));
+        ctrl(&mut a, MouseEventKind::Drag(MouseButton::Left), (e.right() + 2.0, e.bottom() + 1.0));
+        ctrl(&mut a, MouseEventKind::Up(MouseButton::Left), (e.right() + 2.0, e.bottom() + 1.0));
+        assert_eq!(a.selection, vec![x], "the shape in the box, and not the grouping the box was pulled in");
+        // Pressed and let go in one place: the grouping there is picked.
+        ctrl(&mut a, MouseEventKind::Down(MouseButton::Left), (9.0, 12.0));
+        ctrl(&mut a, MouseEventKind::Up(MouseButton::Left), (9.0, 12.0));
+        assert_eq!(a.selection, vec![x, outer]);
+        let _ = (y, inner);
+    }
+
+    #[test]
+    fn brackets_step_a_shape_through_the_drawing_order_and_g_takes_it_all_the_way() {
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        let z = a.doc.add(Service, "Billing", 60.0, 2.0);
+        let order = |a: &App| a.doc.elements.iter().map(|e| e.id).collect::<Vec<_>>();
+        a.set_cursor(x);
+        press(&mut a, "]");
+        assert_eq!(order(&a), [y, x, z], "forward one");
+        press(&mut a, "g]");
+        assert_eq!(order(&a), [y, z, x], "to the front");
+        let depth = a.undo.len();
+        press(&mut a, "]");
+        assert_eq!((order(&a), a.undo.len()), (vec![y, z, x], depth), "at the front already: nothing to undo");
+        assert!(matches!(&a.status, Some((m, _)) if m.contains("at the front")), "{:?}", a.status);
+        press(&mut a, "g[");
+        assert_eq!(order(&a), [x, y, z], "to the back");
+        // The front one is what a click takes where two overlap.
+        a.doc.element_mut(y).unwrap().x = 4.0;
+        a.camera = (0.0, 0.0);
+        let over = (8.0, 4.0);
+        assert_eq!(a.element_at(over), Some(y));
+        press(&mut a, "g]");
+        assert_eq!(a.element_at(over), Some(x));
+        // A picked set steps together and keeps its own order; a step stays on its drawing layer.
+        press(&mut a, "g[v");
+        a.set_cursor(y);
+        press(&mut a, " ]");
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(order(&a), [z, x, y]);
+        let notes = a.doc.add_layer("notes");
+        a.doc.element_mut(y).unwrap().layer = notes;
+        a.set_cursor(z);
+        press(&mut a, "]]");
+        assert_eq!(order(&a), [x, z, y], "past x, and not past y, which is on another drawing layer");
+        // On a line there is no order to change, and the table says so.
+        a.doc.connect(RelationKind::Request, x, z).unwrap();
+        a.set_cursor(x);
+        key(&mut a, KeyCode::Tab);
+        let w = a.whereami();
+        let cmd = keymap::COMMANDS.iter().find(|c| c.keys == "]").unwrap();
+        assert!(!(cmd.avail)(&w).ok());
+    }
+
+    #[test]
+    fn the_stack_lists_what_is_on_the_layer_front_first_and_orders_the_cursor_s_shape() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        a.doc.connect(RelationKind::Request, x, y).unwrap();
+        a.set_cursor(x);
+        a.run_excmd("stack".into());
+        let rows = |a: &mut App| {
+            let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..buf.area.height).map(|r| (0..buf.area.width).map(|c| buf[(c, r)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>()
+        };
+        let at = |rows: &[String], what: &str| rows.iter().position(|l| l.contains(what)).unwrap_or_else(|| panic!("{what:?} is not listed: {rows:#?}"));
+        let shown = rows(&mut a);
+        assert!(at(&shown, "Contacts API") < at(&shown, "CRM ←"), "the front shape first, the cursor's marked");
+        assert!(at(&shown, "CRM → Contacts API") > at(&shown, "CRM ←"), "and the layer's lines after its shapes");
+        // ] in the panel is ] in the diagram, on the cursor's shape.
+        press(&mut a, "]");
+        let shown = rows(&mut a);
+        assert!(at(&shown, "CRM ←") < at(&shown, "api      Contacts API"), "{shown:#?}");
+        press(&mut a, "g[");
+        assert_eq!(a.doc.elements[0].id, x, "g then [ sends it to the back");
     }
 
     /// Whether every leg of a line runs straight across or straight up and down.
@@ -13881,7 +14236,7 @@ mod tests {
         let menu = a.ctx.as_ref().expect("the context menu");
         assert_eq!(menu.title, "Contacts API");
         let labels: Vec<&str> = menu.entries.iter().map(|e| e.label.as_str()).collect();
-        assert_eq!(labels, ["Properties…", "Edit label", "New connected shape…", "Refers to…", "Handles: resize, connect", "Copy", "Delete"]);
+        assert_eq!(labels, ["Properties…", "Edit label", "New connected shape…", "Refers to…", "Frame of this shape", "Bring to front", "Bring forward", "Send backward", "Send to back", "Handles: resize, connect", "Copy", "Delete"]);
         assert!(menu.entries.iter().all(|e| e.avail.ok()), "all of them possible here");
         assert_eq!(a.whereami().mode, Mode::Normal);
         // Drawn at the pointer; a click on an entry does it. Properties, first.

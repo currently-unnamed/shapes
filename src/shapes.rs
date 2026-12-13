@@ -312,6 +312,52 @@ fn cloud_bumps(x: f64, y: f64, w: f64, h: f64) -> Vec<Vec<Point>> {
         .collect()
 }
 
+/// Where a line that meets a shape's box at `p` meets the shape itself: the first of its
+/// outline on the way from `p` in to `toward`, a place inside it. On a box that is `p`. On
+/// anything whose outline stands in from its box — a hexagon's slanted sides, an ellipse, a
+/// cloud — it is further in, and a line that stopped at the box stopped in the air, short
+/// of the shape by as much as the side slants.
+///
+/// `p` when nothing is crossed, and for a figure or bare text, which have no outline to
+/// stand a line on.
+pub fn landing(page: &Page, e: &Element, p: Point, toward: Point) -> Point {
+    let shape = page.shape(e.kind);
+    if matches!(shape, Shape::Text | Shape::StickFigure | Shape::Dashed) {
+        return p;
+    }
+    let (dx, dy) = (toward.0 - p.0, toward.1 - p.1);
+    // How far along `p → toward` a segment of the outline is crossed, if it is.
+    let cross = |a: Point, b: Point| -> Option<f64> {
+        let (ex, ey) = (b.0 - a.0, b.1 - a.1);
+        let det = dx * ey - dy * ex;
+        if det.abs() < 1e-12 {
+            return None;
+        }
+        let t = ((a.0 - p.0) * ey - (a.1 - p.1) * ex) / det;
+        let u = ((a.0 - p.0) * dy - (a.1 - p.1) * dx) / det;
+        ((0.0..=1.0).contains(&t) && (-1e-9..=1.0 + 1e-9).contains(&u)).then_some(t)
+    };
+    let mut first: Option<f64> = None;
+    let mut ask = |a: Point, b: Point| {
+        if let Some(t) = cross(a, b) {
+            first = Some(first.map_or(t, |f| f.min(t)));
+        }
+    };
+    for prim in sheared(outline(shape, e.x, e.y, e.w, e.h), (e.skew, e.skew_y), (e.x, e.y, e.w, e.h)) {
+        match prim {
+            CurvePrimitive::Lines(ls) => ls.iter().for_each(|(a, b)| ask(*a, *b)),
+            // Neighbours only, as the rim reads a sampled curve: two far apart are a gap.
+            CurvePrimitive::Points(ps) => ps.windows(2).filter(|w| (w[1].0 - w[0].0).abs() <= 3.0 && (w[1].1 - w[0].1).abs() <= 3.0).for_each(|w| ask(w[0], w[1])),
+        }
+    }
+    // Under half a cell in — the chord of a rounded corner — is left where it was: a line's
+    // legs are placed by whole cells from its end, and an end moved by a fraction no surface
+    // can show moved every leg off them. (A leg dragged nine cells came to rest a seventh of
+    // a cell from where it was let go.)
+    let far = |t: f64| ((dx * t).powi(2) + (dy * t * ASPECT).powi(2)).sqrt() >= 0.5;
+    first.filter(|t| far(*t)).map_or(p, |t| (p.0 + dx * t, p.1 + dy * t))
+}
+
 /// Where a straight line from the centre of a box toward `toward` leaves the box — so a
 /// relation starts at the edge of a shape rather than in the middle of its label.
 pub fn edge_point(x: f64, y: f64, w: f64, h: f64, toward: Point) -> Point {
@@ -347,6 +393,25 @@ pub fn facing_point(x: f64, y: f64, w: f64, h: f64, toward: Point) -> Point {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_lands_on_the_shape_s_outline_not_on_the_box_around_it() {
+        use crate::model::Document;
+        use crate::ontology::ShapeKind;
+        let mut d = Document::default();
+        let (g, n) = (d.add(ShapeKind::Gateway, "gw", 10.0, 10.0), d.add(ShapeKind::Node, "host", 60.0, 30.0));
+        let e = d.element_mut(g).unwrap();
+        (e.w, e.h) = (14.0, 40.0);
+        let (e, page) = (d.element(g).unwrap().clone(), d.metadata.page.clone());
+        // A tall gateway's sides slant in from its box toward the top: a line level with a
+        // place near the top meets the side well inside the box, and at the same height.
+        let at = landing(&page, &e, (24.0, 12.0), (17.0, 12.0));
+        assert!(at.1 == 12.0 && at.0 < 23.5 && at.0 > 17.0, "in from the box's side, level: {at:?}");
+        assert!(rim(&page, &e).iter().any(|q| (q.0 - at.0).abs() < 0.5 && (q.1 - at.1).abs() < 0.5), "and on the outline");
+        // A box's outline is its box.
+        let e = d.element(n).unwrap();
+        assert_eq!(landing(&page, e, (e.x, e.y + 1.0), e.center()), (e.x, e.y + 1.0));
+    }
 
     #[test]
     fn a_right_angled_line_leaves_a_box_level_with_the_bend_it_goes_to() {
