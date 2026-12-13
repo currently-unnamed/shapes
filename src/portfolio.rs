@@ -62,8 +62,10 @@ pub fn name(folder: &Path) -> String {
 }
 
 /// Export every sheet of every diagram under `folder` into `<into>/<the folder's name>`,
-/// with the dialog's options. `workbench` is what the sheets' WORKBENCH cell says.
-pub fn export(folder: &Path, into: &Path, o: &Options, workbench: &str) -> Result<Written, String> {
+/// with the dialog's options. `workbench` is what the sheets' WORKBENCH cell says, and
+/// `sheet` is told each sheet as it is started — which, of how many — for whoever is
+/// waiting to show.
+pub fn export(folder: &Path, into: &Path, o: &Options, workbench: &str, sheet: &dyn Fn(usize, usize)) -> Result<Written, String> {
     if !matches!(o.format, Format::Png | Format::Svg | Format::Pdf | Format::Html) {
         return Err("a portfolio is pictures — choose png, svg, pdf or html".into());
     }
@@ -99,6 +101,7 @@ pub fn export(folder: &Path, into: &Path, o: &Options, workbench: &str) -> Resul
     let digits = sheets.len().to_string().len();
     let mut from: Vec<usize> = Vec::new();
     for (n, &(f, t, l)) in sheets.iter().enumerate() {
+        sheet(n + 1, sheets.len());
         let (path, ws) = &read[f];
         let tab = &ws.tabs[t];
         let doc = &tab.layers[l];
@@ -173,7 +176,7 @@ mod tests {
         std::fs::write(audit.join("c-broken.json"), "{ not a diagram").unwrap();
 
         let o = Options { format: Format::Svg, ..Options::blueprint() };
-        let done = export(&audit, &root.join("out"), &o, "bench").unwrap();
+        let done = export(&audit, &root.join("out"), &o, "bench", &|_, _| {}).unwrap();
         assert_eq!(done, Written { folder: root.join("out").join("audit"), sheets: 3, diagrams: 2, unread: vec!["c-broken.json".into()] });
         let mut names: Vec<String> = std::fs::read_dir(&done.folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
         names.sort();
@@ -195,18 +198,18 @@ mod tests {
     #[ignore]
     fn eyeball_a_portfolio() {
         let (Ok(from), Ok(out)) = (std::env::var("SHAPES_EYEBALL"), std::env::var("SHAPES_OUT")) else { return };
-        println!("{:?}", export(Path::new(&from), Path::new(&out), &Options::blueprint(), &name(Path::new(&from))));
+        println!("{:?}", export(Path::new(&from), Path::new(&out), &Options::blueprint(), &name(Path::new(&from)), &|_, _| {}));
     }
 
     #[test]
     fn a_portfolio_with_nothing_to_show_writes_nothing_and_says_why() {
         let root = folder("none");
         let o = Options { format: Format::Png, ..Options::blueprint() };
-        assert!(export(&root.join("audit"), &root.join("out"), &o, "").unwrap_err().contains("no diagrams under"));
+        assert!(export(&root.join("audit"), &root.join("out"), &o, "", &|_, _| {}).unwrap_err().contains("no diagrams under"));
         save(&root.join("audit").join("empty.json"), vec![Tab::new("nothing", View::Data)]);
-        assert!(export(&root.join("audit"), &root.join("out"), &o, "").unwrap_err().contains("nothing is drawn"));
+        assert!(export(&root.join("audit"), &root.join("out"), &o, "", &|_, _| {}).unwrap_err().contains("nothing is drawn"));
         let xml = Options { format: Format::Xml, ..Options::blueprint() };
-        assert!(export(&root.join("audit"), &root.join("out"), &xml, "").unwrap_err().contains("choose png, svg, pdf or html"));
+        assert!(export(&root.join("audit"), &root.join("out"), &xml, "", &|_, _| {}).unwrap_err().contains("choose png, svg, pdf or html"));
         assert!(!root.join("out").exists(), "no folder is made for nothing");
         std::fs::remove_dir_all(&root).ok();
     }
@@ -218,7 +221,7 @@ mod tests {
             save(&root.join("audit").join(format!("d{i:02}.json")), vec![Tab::holding("t", on(View::Freeform, "x"))]);
         }
         let o = Options { format: Format::Svg, ..Options::blueprint() };
-        let done = export(&root.join("audit"), &root.join("out"), &o, "").unwrap();
+        let done = export(&root.join("audit"), &root.join("out"), &o, "", &|_, _| {}).unwrap();
         assert!(done.folder.join("01-d00.svg").is_file() && done.folder.join("11-d10.svg").is_file());
         std::fs::remove_dir_all(&root).ok();
     }

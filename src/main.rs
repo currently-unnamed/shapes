@@ -22,6 +22,7 @@ mod render;
 mod shapes;
 mod tree;
 mod ui;
+mod watch;
 mod workbench;
 
 use std::io::{self, Stdout};
@@ -331,6 +332,7 @@ fn main() -> io::Result<()> {
     let mut app = App::new();
     app.enhanced_keys = ENHANCED.load(Ordering::Relaxed);
     app.drafts = draft::folder();
+    app.watch_every = Some(watch::EVERY);
     app.remember_workbenches(config.workbenches);
     app.config_file = config::path();
     app.remember_bench_width(config.workbench_width);
@@ -358,11 +360,18 @@ fn main() -> io::Result<()> {
     // checked like any file when it is read back, which is the worst a draft can be.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut terminal, &mut app)));
     let kept = !matches!(result, Ok(Ok(()))) && app.keep_draft();
+    // A picture still being written when the app was quit: waited for below, once the
+    // terminal is the shell's again. A file cut short opens as nothing.
+    let job = app.take_job();
     // The lock on the draft goes with the app: the next start is free to offer it.
     drop(app);
     let result = match result {
         Ok(result) => {
             restore_terminal()?;
+            if let Some(job) = job {
+                eprintln!("{} — shapes closes when it is written", job.what());
+                eprintln!("{}", job.wait().0);
+            }
             result
         }
         Err(panic) => {
@@ -397,6 +406,12 @@ fn stale(event: &Event, another_waiting: bool) -> bool {
 fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::Result<()> {
     let mut pointer = ui::Pointer::Plain;
     loop {
+        // Before the draw, so that a job found ended is said on this frame. While one
+        // runs the loop wakes a tick at a time, to draw how far it has got.
+        let tick = app.job_tick();
+        // The same for the workbench's folder: what was found changed on disk is taken
+        // before the draw.
+        app.watch_tick();
         terminal.draw(|frame| app.draw(frame))?;
         // After the draw, which is what says where the workbench's edge is.
         let wanted = app.pointer_shape();
@@ -410,11 +425,22 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
         // A draft is written in a pause, not on a clock of its own: the loop waits for a
         // key only as long as the draft can wait, and writes it if none came. With nothing
         // to write it waits as it always did, for as long as it takes.
-        if let Some(wait) = app.draft_wait(std::time::Instant::now())
-            && !event::poll(wait)?
-        {
-            app.write_draft();
-            continue;
+        let draft = app.draft_wait(std::time::Instant::now());
+        let wait = match (draft, tick) {
+            (Some(draft), Some(tick)) => Some(draft.min(tick)),
+            (draft, tick) => draft.or(tick),
+        };
+        match waited(app, wait)? {
+            Waited::Event => {}
+            // Something to take: the next turn takes it, and draws it.
+            Waited::Found => continue,
+            Waited::Out => {
+                // Whichever was waited for: the draft if it was the draft that ran out.
+                if draft.is_some_and(|due| wait.is_some_and(|wait| due <= wait)) {
+                    app.write_draft();
+                }
+                continue;
+            }
         }
         // Wait for one event, then take whatever else has arrived meanwhile before drawing
         // again: one frame for a burst, not a frame an event with the rest queued behind.
@@ -440,6 +466,42 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
             app.persist_workbench_session();
             app.end_draft();
             return Ok(());
+        }
+    }
+}
+
+/// How a wait for an event ended.
+enum Waited {
+    /// One is there to be read.
+    Event,
+    /// The time ran out with none.
+    Out,
+    /// The watch on the workbench's folder has found something changed.
+    Found,
+}
+
+/// Wait for an event: as long as `wait`, or with none as long as it takes. While a
+/// workbench's folder is watched the wait is a glance at a time, asking the watch between
+/// glances whether it has anything — which is a look at a queue, not a turn of the loop:
+/// an app left idle on a shared folder draws nothing and serializes nothing until there
+/// is something to show.
+fn waited(app: &App, wait: Option<std::time::Duration>) -> io::Result<Waited> {
+    let until = wait.map(|w| std::time::Instant::now() + w);
+    loop {
+        let left = until.map(|u| u.saturating_duration_since(std::time::Instant::now()));
+        let glance = match (app.watch_waiting(), left) {
+            // Nothing watched: one wait, for all of it.
+            (None, None) => return Ok(Waited::Event),
+            (None, Some(left)) => return Ok(if event::poll(left)? { Waited::Event } else { Waited::Out }),
+            (Some(true), _) => return Ok(Waited::Found),
+            (Some(false), None) => watch::GLANCE,
+            (Some(false), Some(left)) => left.min(watch::GLANCE),
+        };
+        if event::poll(glance)? {
+            return Ok(Waited::Event);
+        }
+        if left.is_some_and(|left| left <= glance) {
+            return Ok(Waited::Out);
         }
     }
 }
@@ -501,6 +563,12 @@ fn restore_terminal() -> io::Result<()> {
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // A job's thread panicking is the job not finishing, which the app says when it
+        // finds it ended; the app itself is still running, on a terminal it still needs.
+        // The same for the thread that watches the workbench's folder: the watching ends.
+        if matches!(std::thread::current().name(), Some(ui::job::THREAD | watch::THREAD)) {
+            return;
+        }
         let _ = restore_terminal();
         default_hook(info);
     }));

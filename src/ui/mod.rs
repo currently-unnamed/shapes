@@ -24,6 +24,7 @@ pub mod form;
 pub mod grep;
 pub mod help;
 pub mod importdlg;
+pub mod job;
 pub mod keymap;
 pub mod layers;
 pub mod legend;
@@ -60,6 +61,11 @@ use crate::ontology::{idiom, Colour, Layer, RelationKind, ShapeKind, View};
 use crate::persistence;
 
 /// A tab's name as a scratch file's stem.
+/// A path's last part, for saying: the file, without the folders it is in.
+fn file_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string())
+}
+
 fn exportdlg_slug(name: &str) -> String {
     name.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect()
 }
@@ -158,7 +164,7 @@ impl Pending {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Tone {
+pub enum Tone {
     Good,
     Bad,
     Note,
@@ -533,6 +539,14 @@ pub struct App {
     planesdlg: Option<planesdlg::State>,
     confirm: Option<Confirm>,
     status: Option<(String, Tone)>,
+    /// A picture being written on a thread of its own (see [`job`]): one at a time.
+    job: Option<job::Job>,
+    /// How often the workbench's folder is looked at for what was changed on disk by
+    /// someone else (see [`crate::watch`]). `None` watches nothing: `main` sets it, so an
+    /// `App` made by a test starts no thread and reads the folder only when it is told to.
+    pub watch_every: Option<Duration>,
+    /// The watch on the session's workbench, started by [`App::watch_tick`].
+    watch: Option<crate::watch::Watch>,
     /// World coordinates of the top-left cell of the view.
     camera: (f64, f64),
     /// The body's size at the last draw, for the camera to keep the cursor inside.
@@ -734,6 +748,9 @@ impl App {
             titleblock: None,
             confirm: None,
             status: None,
+            job: None,
+            watch_every: None,
+            watch: None,
             camera: (0.0, 0.0),
             view_size: (80, 22),
             legend_open: true,
@@ -1198,6 +1215,9 @@ impl App {
     /// PNG that is opened. The one place it is done: `:planes`, `gV` and the exporter's
     /// two buttons all come here, so the look and the file are the same picture.
     fn planes_render(&mut self, keep: &[Layer], out: Option<PathBuf>) -> bool {
+        if self.busy() {
+            return false;
+        }
         let Some(p) = self.planes_picture_of(keep) else {
             self.say("a freeform tab has no layers to stand over one another — V previews it as it is", Tone::Bad);
             return false;
@@ -1208,38 +1228,30 @@ impl App {
         let layer = if named.is_empty() { "all five".to_string() } else { named.join(", ") };
         let stamp = crate::blueprint::Stamp { layer, sheet: "1 of 1".into(), ..self.stamp(out.is_none()) };
         let p = crate::blueprint::sheet(p, &stamp, crate::export::Options::preview().scale(), false);
+        let title = self.tab_name().to_string();
+        // The picture is made here, of the layers as they are; setting it in pixels and
+        // writing it is the slow half, and the job's.
         if let Some(path) = out {
-            return match self.ready_for_render(&path).and_then(|()| crate::export::write_picture(&p, self.tab_name(), &path)) {
-                Ok(said) => {
-                    self.say(format!("planes {said}"), Tone::Good);
-                    true
-                }
-                Err(e) => {
-                    self.say(e, Tone::Bad);
-                    false
-                }
-            };
+            if let Err(e) = self.ready_for_render(&path) {
+                self.say(e, Tone::Bad);
+                return false;
+            }
+            return self.start_job(format!("exporting {}", file_name(&path)), move |_| match crate::export::write_picture(&p, &title, &path) {
+                Ok(said) => (format!("planes {said}"), Tone::Good),
+                Err(e) => (e, Tone::Bad),
+            });
         }
         let mut path = std::env::temp_dir();
         // Named after what is in it, so one of some layers does not replace one of all.
         let which: String = Layer::FIVE.into_iter().filter(|l| keep.contains(l)).map(|l| format!("-{}", l.name())).collect();
         path.push(format!("shapes-planes-{}{which}.png", exportdlg_slug(self.tab_name())));
-        match crate::export::write_picture(&p, self.tab_name(), &path) {
+        self.start_job("rendering the planes".into(), move |_| match crate::export::write_picture(&p, &title, &path) {
             Ok(said) => match crate::export::open_with_system(&path) {
-                Ok(()) => {
-                    self.say(format!("planes {said}"), Tone::Good);
-                    true
-                }
-                Err(e) => {
-                    self.say(format!("rendered {said} — but {e}"), Tone::Bad);
-                    false
-                }
+                Ok(()) => (format!("planes {said}"), Tone::Good),
+                Err(e) => (format!("rendered {said} — but {e}"), Tone::Bad),
             },
-            Err(e) => {
-                self.say(e, Tone::Bad);
-                false
-            }
-        }
+            Err(e) => (e, Tone::Bad),
+        })
     }
 
     /// `gx`, and the legend's button: the planes exporter, on this tab's layers.
@@ -2666,6 +2678,65 @@ impl App {
 
     fn say(&mut self, msg: impl Into<String>, tone: Tone) {
         self.status = Some((msg.into(), tone));
+    }
+
+    // ─── work off the loop's thread ─────────────────────────────────────────
+
+    /// Whether a job is running — and if one is, say so: a second is refused until the
+    /// first is written. Asked before anything is closed or made ready for a rendering,
+    /// so that a refusal leaves the dialog that asked still up.
+    fn busy(&mut self) -> bool {
+        let Some(running) = self.job.as_ref().map(|j| j.what().to_string()) else { return false };
+        self.say(format!("{running} — wait for it to finish"), Tone::Bad);
+        true
+    }
+
+    /// Start `work` as the app's job: `what` is how the footer names it while it runs,
+    /// and what it returns is the status line it ends with. A job of several sheets says
+    /// which it is on, of how many, as it starts each. Everything it needs it is given by value — it outlives this call, and the
+    /// diagram goes on being edited under it. The one place a job is started.
+    fn start_job(&mut self, what: String, work: impl FnOnce(&dyn Fn(usize, usize)) -> (String, Tone) + Send + 'static) -> bool {
+        if self.busy() {
+            return false;
+        }
+        match job::Job::start(what, work) {
+            Ok(job) => {
+                self.job = Some(job);
+                true
+            }
+            Err(e) => {
+                self.say(e, Tone::Bad);
+                false
+            }
+        }
+    }
+
+    /// Hear from the job, once a turn of the loop in `main.rs` and before the draw: one
+    /// that has ended says what it wrote, on the status line. `Some` is how long the loop
+    /// may wait for a key before drawing again, while one is still running.
+    pub fn job_tick(&mut self) -> Option<Duration> {
+        if let Some((said, tone)) = self.job.as_mut()?.poll() {
+            self.job = None;
+            self.say(said, tone);
+            return None;
+        }
+        Some(job::TICK)
+    }
+
+    /// The job, handed over: a quit takes it to wait for, once the terminal is the
+    /// shell's again.
+    pub fn take_job(&mut self) -> Option<job::Job> {
+        self.job.take()
+    }
+
+    /// Wait for the job to end and say what it wrote — what the loop does over many
+    /// turns, for a test that has no loop.
+    #[cfg(test)]
+    fn settle(&mut self) {
+        if let Some(job) = self.job.take() {
+            let (said, tone) = job.wait();
+            self.say(said, tone);
+        }
     }
 
     // ─── where the cursor is ────────────────────────────────────────────────
@@ -4395,6 +4466,10 @@ impl App {
     /// with the panel hidden, and an element just deleted from the last diagram that drew it
     /// has to stop being offered at once, not the next time the panel happens to be raised.
     fn rescan_workbench(&mut self) {
+        // Said before the reading: one the watch began earlier is older than this.
+        if let Some(watch) = &self.watch {
+            watch.read_here();
+        }
         if let Some(st) = &mut self.workbench {
             st.rescan();
         }
@@ -4402,6 +4477,37 @@ impl App {
         if let Some(st) = &mut self.workbench {
             st.keep_in_range(self.registry.as_ref());
         }
+    }
+
+    /// Take what the watch has found changed in the workbench's folder, once a turn of
+    /// the loop in `main.rs` and before the draw: the panel's listing, if the panel is up
+    /// (hidden, it reads when it comes back), and the registry either way, as
+    /// [`Self::rescan_workbench`] has it — but read already, on the watch's thread, so
+    /// that a slow shared folder holds no key. The cursor stays on its row. Nothing is
+    /// said: nothing was asked. Also where the watch is started, and moved when the
+    /// session goes to another workbench — the one place, so it is always of the folder
+    /// the session is in.
+    pub fn watch_tick(&mut self) {
+        let Some(every) = self.watch_every else { return };
+        if self.watch.as_ref().map(|w| w.root()) != self.workbench_root.as_deref() {
+            self.watch = self.workbench_root.clone().and_then(|root| crate::watch::Watch::start(root, every));
+        }
+        if let Some(found) = self.watch.as_ref().and_then(|w| w.take()) {
+            let was = self.workbench.as_ref().and_then(|st| st.selected(self.registry.as_ref()));
+            if let Some(st) = self.workbench.as_mut().filter(|st| st.root == self.workbench_root) {
+                st.nodes = found.nodes;
+            }
+            self.take_registry(found.registry);
+            if let Some(st) = &mut self.workbench {
+                st.stay_on(was.as_ref(), self.registry.as_ref());
+            }
+        }
+    }
+
+    /// Whether the watch has something for [`Self::watch_tick`] to take — `None` with no
+    /// folder watched. The loop asks while it waits for a key, and turns when it has.
+    pub fn watch_waiting(&self) -> Option<bool> {
+        self.watch.as_ref().map(|w| w.waiting())
     }
 
     /// Where `:newdiagram` puts a file: the workbench's folder, so that it is a row there —
@@ -8968,10 +9074,11 @@ impl App {
                 let px: f32 = words.next().and_then(|p| p.parse().ok()).unwrap_or(20.0);
                 let font = words.next();
                 let o = crate::export::Options { grid: self.doc.metadata.page.grid, font: font.map(str::to_string), block: Some(self.stamp(false)), ..crate::export::Options::default() };
-                match crate::render::to_png(&self.doc, &o, px, std::path::Path::new(out)) {
-                    Ok((cw, ch, w, h)) => self.say(format!("rendered {cw}x{ch} cells → {w}x{h} px → {out}"), Tone::Good),
-                    Err(e) => self.say(e, Tone::Bad),
-                }
+                let (doc, out) = (self.doc.clone(), PathBuf::from(out));
+                self.start_job(format!("rendering {}", file_name(&out)), move |_| match crate::render::to_png(&doc, &o, px, &out) {
+                    Ok((cw, ch, w, h)) => (format!("rendered {cw}x{ch} cells → {w}x{h} px → {}", out.display()), Tone::Good),
+                    Err(e) => (e, Tone::Bad),
+                });
             }
             excmd::Op::Props => match self.props.take() {
                 Some(_) => {}
@@ -9088,6 +9195,9 @@ impl App {
 
     fn export_now(&mut self, o: &crate::export::Options, path: &std::path::Path) {
         use crate::export::Format;
+        if self.busy() {
+            return;
+        }
         // A blueprint is a set of sheets, one a layer: every layer of the tab with
         // anything drawn is written, each to a file named after it. The formats that are
         // not pictures — a draw.io file, the ontology's pages — are of the layer on
@@ -9097,7 +9207,11 @@ impl App {
         let sheets = self.sheets();
         let which: Vec<usize> = if picture && sheets.contains(&on) && self.tabs[self.tab].layers.len() > 1 { sheets } else { vec![on] };
         let by_layer = picture && self.tabs[self.tab].layers.len() > 1;
-        let mut written: Vec<Result<(PathBuf, String), String>> = Vec::new();
+        // Each sheet as it is now — the layer, its title, where it goes and what it is
+        // told — put together here and handed to the job whole: the layers go on being
+        // edited while it writes.
+        let mut wanted: Vec<(Document, String, crate::export::Options, PathBuf)> = Vec::new();
+        let mut refused: Option<String> = None;
         {
             let docs = self.layer_docs();
             for &i in &which {
@@ -9114,36 +9228,58 @@ impl App {
                 let title = stamp.title.clone();
                 // An export is of one layer; what it refers to is on the others, so it is told.
                 let o = crate::export::Options { referred: doc.referred(&docs), block: Some(stamp), ..o.clone() };
-                written.push(self.ready_for_render(&to).and_then(|()| crate::export::write(doc, &title, &o, &to)).map(|said| (to, said)));
+                if let Err(e) = self.ready_for_render(&to) {
+                    refused.get_or_insert(e);
+                }
+                wanted.push((doc.clone(), title, o, to));
             }
         }
-        if let Some(Err(e)) = written.iter().find(|w| w.is_err()) {
-            return self.say(e.clone(), Tone::Bad);
+        if let Some(e) = refused {
+            return self.say(e, Tone::Bad);
         }
-        let done: Vec<(PathBuf, String)> = written.into_iter().flatten().collect();
-        match done.as_slice() {
-            [(_, said)] => self.say(format!("exported {said}"), Tone::Good),
-            many => {
-                let names: Vec<String> = many.iter().filter_map(|(p, _)| p.file_name().map(|n| n.to_string_lossy().to_string())).collect();
-                let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| format!(" → {}", p.display())).unwrap_or_default();
-                self.say(format!("exported {} sheets: {}{folder}", many.len(), names.join(", ")), Tone::Good)
+        let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| format!(" → {}", p.display())).unwrap_or_default();
+        self.start_job(format!("exporting {}", file_name(path)), move |sheet| {
+            let mut done: Vec<(PathBuf, String)> = Vec::new();
+            let mut failed: Option<String> = None;
+            let of = wanted.len();
+            // Every sheet is tried: one that cannot be written does not keep the rest back.
+            for (n, (doc, title, o, to)) in wanted.into_iter().enumerate() {
+                sheet(n + 1, of);
+                match crate::export::write(&doc, &title, &o, &to) {
+                    Ok(said) => done.push((to, said)),
+                    Err(e) => drop(failed.get_or_insert(e)),
+                }
             }
-        }
+            if let Some(e) = failed {
+                return (e, Tone::Bad);
+            }
+            match done.as_slice() {
+                [(_, said)] => (format!("exported {said}"), Tone::Good),
+                many => {
+                    let names: Vec<String> = many.iter().map(|(p, _)| file_name(p)).collect();
+                    (format!("exported {} sheets: {}{folder}", many.len(), names.join(", ")), Tone::Good)
+                }
+            }
+        });
     }
 
     /// `V`: the tab as a PNG, in a scratch file, opened with whatever opens pictures here.
     /// The diagram sets the size, each shape its font; nothing is asked.
     fn preview(&mut self) {
+        if self.busy() {
+            return;
+        }
         let mut path = std::env::temp_dir();
         path.push(format!("shapes-preview-{}.png", exportdlg_slug(self.tab_name())));
         let o = crate::export::Options { referred: self.referred(), block: Some(self.stamp(true)), ..crate::export::Options::preview() };
-        match crate::export::write(&self.doc, self.tab_name(), &o, &path) {
+        let (doc, title) = (self.doc.clone(), self.tab_name().to_string());
+        self.start_job("rendering a preview".into(), move |_| match crate::export::write(&doc, &title, &o, &path) {
             Ok(said) => match crate::export::open_with_system(&path) {
-                Ok(()) => self.say(format!("preview {said}"), Tone::Good),
-                Err(e) => self.say(format!("rendered {said} — but {e}"), Tone::Bad),
+                Ok(()) => (format!("preview {said}"), Tone::Good),
+                Err(e) => (format!("rendered {said} — but {e}"), Tone::Bad),
             },
-            Err(e) => self.say(e, Tone::Bad),
-        }
+            Err(e) => (e, Tone::Bad),
+        });
     }
 
     /// The export dialog, for a portfolio: every diagram under `folder`. It asks what an
@@ -9164,24 +9300,32 @@ impl App {
 
     /// Write the portfolio the dialog asked for, and say what was written.
     fn portfolio_now(&mut self, o: &crate::export::Options, folder: &Path, into: &Path) {
+        if self.busy() {
+            return;
+        }
         // A folder typed in the dialog went through no shell: its `~` is home here.
         let base = std::env::current_dir().unwrap_or_default();
         let into = crate::workbench::typed_folder(&into.display().to_string(), &base, self.user_home.clone());
         let bench = self.workbench_root.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        match crate::portfolio::export(folder, &into, o, &bench) {
+        // What is exported is what is on disk — as this session stands when it is asked for.
+        let unsaved = self.dirty();
+        let (o, folder) = (o.clone(), folder.to_path_buf());
+        let called = crate::portfolio::name(&folder);
+        // How many sheets there are is not known until the files are read, which is the
+        // job's to do: the footer counts them from the first one on.
+        self.start_job(format!("exporting portfolio {called}"), move |sheet| match crate::portfolio::export(&folder, &into, &o, &bench, sheet) {
             Ok(done) => {
-                let mut said = format!("exported portfolio {}: {} sheets of {} diagrams → {}", crate::portfolio::name(folder), done.sheets, done.diagrams, done.folder.display());
+                let mut said = format!("exported portfolio {called}: {} sheets of {} diagrams → {}", done.sheets, done.diagrams, done.folder.display());
                 if !done.unread.is_empty() {
                     said.push_str(&format!(" — not read: {}", done.unread.join(", ")));
                 }
-                // What is exported is what is on disk.
-                if self.dirty() {
+                if unsaved {
                     said.push_str(" — unsaved work is not in it; :wall saves it");
                 }
-                self.say(said, if done.unread.is_empty() { Tone::Good } else { Tone::Note });
+                (said, if done.unread.is_empty() { Tone::Good } else { Tone::Note })
             }
-            Err(e) => self.say(e, Tone::Bad),
-        }
+            Err(e) => (e, Tone::Bad),
+        });
     }
 
     /// The tab's sheets: its layers that have anything drawn, by their place in the tab.
@@ -9362,6 +9506,10 @@ impl App {
             KeyCode::Char('l') | KeyCode::Right => d.cycle(1),
             KeyCode::Enter => {
                 let (o, path, portfolio) = (d.options.clone(), d.file.clone(), d.portfolio.clone());
+                // Refused with the dialog still up, and what was set in it kept.
+                if self.busy() {
+                    return;
+                }
                 self.export = None;
                 match portfolio {
                     Some((folder, _)) => self.portfolio_now(&o, &folder, &path),
@@ -10192,6 +10340,14 @@ impl App {
             Line::styled(format!(" {hints} "), Style::new().fg(theme::t().dim))
         };
         f.render_widget(Paragraph::new(line), foot);
+        // A job that is running, at the right-hand end and over whatever else the footer
+        // says: the status line goes at the next key and the hints change with the mode,
+        // and this is there until the last sheet is written. Never more than half the row.
+        if let Some(job) = &self.job {
+            let said: String = format!(" {} ", job.label(Instant::now())).chars().take(foot.width as usize / 2).collect();
+            let wide = said.chars().count() as u16;
+            f.buffer_mut().set_string(foot.right() - wide, foot.y, said, Style::new().fg(theme::t().inverse).bg(theme::t().aqua).bold());
+        }
     }
 }
 
@@ -10398,6 +10554,7 @@ mod tests {
         press(&mut a, &path.display().to_string());
         key(&mut a, KeyCode::Enter);
         key(&mut a, KeyCode::Enter);
+        a.settle();
         assert!(a.export.is_none());
         assert!(matches!(a.status, Some((ref m, Tone::Good)) if m.starts_with("exported")), "{:?}", a.status);
         // A tab of layers writes a sheet a layer, each named for its layer.
@@ -10408,6 +10565,7 @@ mod tests {
         let mut p2 = std::env::temp_dir();
         p2.push(format!("shapes-dlg-{}.html", std::process::id()));
         a.run_excmd(format!("export {}", p2.display()));
+        a.settle();
         let p2 = sheet_file(&a, &p2);
         assert!(std::fs::read_to_string(&p2).unwrap().starts_with("<!doctype html>"));
         std::fs::remove_file(&p2).ok();
@@ -10453,6 +10611,7 @@ mod tests {
         let mut named = std::env::temp_dir();
         named.push(format!("shapes-sheet-{}.svg", std::process::id()));
         a.run_excmd(format!("export {}", named.display()));
+        a.settle();
         let path = sheet_file(&a, &named);
         let svg = std::fs::read_to_string(&path).unwrap();
         assert!(svg.contains(">FINAL<") && svg.contains(">distributable<") && svg.contains(">Cloud<"), "the block is on the picture");
@@ -10476,6 +10635,7 @@ mod tests {
         press(&mut a, &named.display().to_string());
         key(&mut a, KeyCode::Enter);
         key(&mut a, KeyCode::Enter);
+        a.settle();
         let svg = std::fs::read_to_string(&path).unwrap();
         assert!(svg.contains(">DRAFT<") && svg.contains(r#"opacity="0.13""#), "a draft says so in the block and across the drawing");
         std::fs::remove_file(&path).ok();
@@ -10495,6 +10655,7 @@ mod tests {
         let mut named = std::env::temp_dir();
         named.push(format!("shapes-set-{}.svg", std::process::id()));
         a.run_excmd(format!("export {}", named.display()));
+        a.settle();
         assert!(matches!(&a.status, Some((m, Tone::Good)) if m.starts_with("exported 2 sheets")), "{:?}", a.status);
         let file = |v: View| named.with_file_name(format!("shapes-set-{}-{}.svg", std::process::id(), v.name()));
         let (one, two) = (std::fs::read_to_string(file(first)).unwrap(), std::fs::read_to_string(file(other)).unwrap());
@@ -10512,6 +10673,7 @@ mod tests {
         // A draw.io file is of the layer on screen, under the name given.
         let drawio = named.with_extension("drawio");
         a.run_excmd(format!("export {}", drawio.display()));
+        a.settle();
         assert!(drawio.is_file());
         for p in [file(first), file(other), drawio] {
             std::fs::remove_file(p).ok();
@@ -11395,6 +11557,7 @@ mod tests {
         let mut path = std::env::temp_dir();
         path.push(format!("shapes-render-{}.png", std::process::id()));
         a.run_excmd(format!("render {} 12", path.display()));
+        a.settle();
         match &a.status {
             Some((m, Tone::Good)) => {
                 assert!(m.starts_with("rendered"), "{m}");
@@ -13469,6 +13632,48 @@ mod tests {
         a.on_mouse(MouseEvent { kind, column: col, row, modifiers: KeyModifiers::NONE });
     }
 
+    /// An export held the loop until its last file was written: nothing drawn, no key
+    /// answered. It is a job now, and this is what that has to mean at the keys.
+    #[test]
+    fn an_export_is_written_while_the_keys_still_work_and_the_footer_says_how_far_it_is() {
+        let mut a = app();
+        let (x, _) = two(&mut a);
+        let named = std::env::temp_dir().join(format!("shapes-job-{}.svg", std::process::id()));
+        a.run_excmd(format!("export {}", named.display()));
+        // Asked for, and the key that asked is done: nothing is said to be written yet.
+        assert!(a.job.is_some() && a.status.is_none(), "{:?}", a.status);
+        let foot = |a: &mut App| drawn(a).chars().collect::<Vec<_>>().chunks(140).last().unwrap().iter().collect::<String>();
+        let said = foot(&mut a);
+        assert!(said.trim_end().ends_with(" s") && said.contains(&format!("exporting shapes-job-{}.svg", std::process::id())), "{said}");
+        // The diagram is still the keys': a shape is moved under the export, and the
+        // footer goes on saying it through whatever else it has to say.
+        press(&mut a, "L");
+        assert!(a.doc.element(x).unwrap().x > 2.0, "moved while it writes");
+        a.say("something else", Tone::Note);
+        let said = foot(&mut a);
+        assert!(said.contains("something else") && said.contains("exporting shapes-job"), "{said}");
+        // A second is refused until the first is written — with the dialog that asked
+        // for it still up.
+        a.run_excmd("export".into());
+        key(&mut a, KeyCode::Enter);
+        assert!(a.export.is_some(), "the dialog stays, what was set in it kept");
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.starts_with("exporting shapes-job") && m.ends_with("wait for it to finish")), "{:?}", a.status);
+        key(&mut a, KeyCode::Esc);
+        press(&mut a, "V");
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.ends_with("wait for it to finish")), "{:?}", a.status);
+        // The loop asks after it a turn at a time, and the turn it has ended says so.
+        while a.job_tick().is_some() {
+            std::thread::yield_now();
+        }
+        assert!(a.job.is_none() && matches!(&a.status, Some((m, Tone::Good)) if m.starts_with("exported")), "{:?}", a.status);
+        assert!(!foot(&mut a).contains("exporting"), "nothing running, nothing said to be");
+        // What was written is the diagram as it was when it was asked for.
+        let written = sheet_file(&a, &named);
+        let svg = std::fs::read_to_string(&written).unwrap();
+        std::fs::remove_file(&written).ok();
+        assert!(svg.contains(">CRM<"));
+    }
+
     #[test]
     fn the_export_dialog_is_worked_with_the_mouse_alone() {
         let mut a = app();
@@ -13512,6 +13717,7 @@ mod tests {
         // The button is enter: the sheet is written and the dialog goes.
         let r = at(&a, exportdlg::Hit::Go);
         click(&mut a, r);
+        a.settle();
         assert!(a.export.is_none());
         let written = sheet_file(&a, &named);
         assert!(std::fs::read_to_string(&written).unwrap().contains(">DRAFT<"), "{:?}", a.status);
@@ -13652,6 +13858,7 @@ mod tests {
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), x, y);
         assert!(a.planesdlg.as_ref().is_some_and(|d| d.pressed.is_some()), "held: pushed in, and not done yet");
         mouse(&mut a, MouseEventKind::Up(MouseButton::Left), x, y);
+        a.settle();
         assert!(a.planesdlg.is_none(), "written: {:?}", a.status);
         let name = format!("{}-planes.svg", exportdlg_slug(a.tab_name()));
         let svg = std::fs::read_to_string(renders.join("pictures").join(&name)).expect("in the folder picked");
@@ -13758,6 +13965,7 @@ mod tests {
         let mut named = std::env::temp_dir();
         named.push(format!("shapes-frame-{}.svg", std::process::id()));
         a.run_excmd(format!("export {}", named.display()));
+        a.settle();
         // One file, under the name given: a frame has no layers to be a file each.
         let svg = std::fs::read_to_string(&named).unwrap_or_else(|_| panic!("{:?}", a.status));
         std::fs::remove_file(&named).ok();
@@ -13977,10 +14185,12 @@ mod tests {
         assert_eq!(file.parent(), Some(renders.as_path()), "{file:?}");
         assert!(!renders.exists(), "nothing is made by asking");
         key(&mut a, KeyCode::Enter);
+        a.settle();
         assert!(matches!(&a.status, Some((m, Tone::Good)) if m.starts_with("exported")), "{:?}", a.status);
         assert!(sheet_file(&a, &file).is_file(), "written where it said, the layer in its name");
         // A path that is typed is where it goes, and no folder is made for it.
         a.run_excmd(format!("export {}", wb.root.join("nowhere").join("x.svg").display()));
+        a.settle();
         assert!(matches!(&a.status, Some((_, Tone::Bad))) && !wb.root.join("nowhere").exists(), "{:?}", a.status);
         // With no workbench it is ~/shapes itself; with no home, beside the work as before.
         assert_eq!(App::renders_under(Some("/home/me".into()), None), Some("/home/me/shapes".into()));
@@ -14006,6 +14216,7 @@ mod tests {
         // ending asks for, and not opened.
         let out = std::env::temp_dir().join(format!("shapes-some-planes-{}.svg", std::process::id()));
         a.run_excmd(format!("planes onto data {}", out.display()));
+        a.settle();
         let svg = std::fs::read_to_string(&out).expect("written where it was asked for");
         assert!(svg.contains("linked through infrastructure") && svg.contains("<svg"), "the two planes and what joins them, as an svg");
         std::fs::remove_file(&out).ok();
@@ -16446,9 +16657,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("shapes-ontology-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         a.run_excmd(format!("export {}", dir.join("o.md").display()));
+        a.settle();
         let md = std::fs::read_to_string(dir.join("o.md")).unwrap();
         assert!(md.contains("### Airport *(deprecated)*") && md.contains("| `code` | string | ⚿ |"), "{md}");
         a.run_excmd(format!("export {}", dir.join("o.json").display()));
+        a.settle();
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("o.json")).unwrap()).unwrap();
         assert_eq!(v["objectTypes"][0]["primaryKey"], "code");
         assert_eq!(v["interfaces"][0]["status"], "experimental");
@@ -16649,6 +16862,74 @@ mod tests {
             doc.add(ObjectType, *name, i as f64 * 20.0, 0.0);
         }
         persistence::save(&Workspace::single("as saved".into(), doc), path).unwrap();
+    }
+
+    /// The folder was read when the app changed it and when the panel was raised, and at
+    /// no other time: a teammate's diagram in home was not a row, nor its shapes offered,
+    /// until `W` had been pressed twice.
+    #[test]
+    fn a_diagram_someone_else_saves_into_the_workbench_becomes_a_row_with_no_key_pressed_and_the_cursor_stays_on_its_row() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "watched");
+        diagram_of(&wb.root.join("mine.json"), &["Mine"]);
+        a.rescan_workbench();
+        press(&mut a, "W");
+        walk_to(&mut a, "mine.json");
+        // An app made by a test watches nothing until it is told how often to look.
+        a.watch_tick();
+        assert!(a.watch.is_none() && a.watch_waiting().is_none());
+        a.watch_every = Some(Duration::from_millis(10));
+        a.watch_tick();
+        assert!(a.watch.as_ref().is_some_and(|w| w.root() == a.workbench_root.as_deref().unwrap()));
+        assert_eq!(a.watch_waiting(), Some(false), "nothing has changed yet");
+        // Someone else: a folder and a file that sort above the row the cursor is on, and
+        // a file gone. Only the loop's turns from here on — no key.
+        let theirs = crate::workbench::new_folder(&wb.root, "audit").unwrap();
+        diagram_of(&theirs.join("orders.json"), &["Theirs"]);
+        diagram_of(&wb.root.join("aaa.json"), &["Also theirs"]);
+        let names = |a: &App| a.workbench.as_ref().unwrap().rows(a.registry.as_ref()).into_iter().map(|r| r.name).collect::<Vec<_>>();
+        let known = |a: &App, name: &str| a.registry.as_ref().is_some_and(|r| r.entries.values().any(|e| e.name == name));
+        for _ in 0..2000 {
+            a.watch_tick();
+            if names(&a).iter().any(|n| n == "aaa.json") && known(&a, "Theirs") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let rows = names(&a);
+        assert!(rows.iter().any(|n| n == "audit") && rows.iter().any(|n| n == "aaa.json"), "{rows:?}");
+        assert!(known(&a, "Theirs") && known(&a, "Also theirs") && known(&a, "Mine"), "what they drew is the workbench's, as what was here is");
+        let on = a.workbench.as_ref().unwrap().selected(a.registry.as_ref()).map(|r| r.name);
+        assert_eq!(on.as_deref(), Some("mine.json"), "two rows came in above it and the cursor is still on it");
+        assert!(a.status.as_ref().is_none_or(|(m, _)| !m.contains("aaa")), "nothing was asked, so nothing is said: {:?}", a.status);
+        // With the panel hidden the registry still follows: `e` reads it there.
+        press(&mut a, "W");
+        assert!(a.workbench.is_none());
+        std::fs::remove_file(wb.root.join("aaa.json")).unwrap();
+        for _ in 0..2000 {
+            a.watch_tick();
+            if !known(&a, "Also theirs") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!known(&a, "Also theirs") && known(&a, "Theirs"));
+        // The app's own change is read by the app, at once, and the watch's older
+        // reading does not put back what was there before it.
+        press(&mut a, "W");
+        std::fs::remove_file(wb.root.join("mine.json")).unwrap();
+        a.rescan_workbench();
+        for _ in 0..20 {
+            a.watch_tick();
+            assert!(!names(&a).iter().any(|n| n == "mine.json"));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Another workbench: the watch goes with the session.
+        let other = wb.root.join("audit");
+        a.run_excmd(format!("workbench {}", other.display()));
+        a.watch_tick();
+        assert_eq!(a.watch.as_ref().map(|w| w.root().to_path_buf()), a.workbench_root);
+        assert!(a.workbench_root.as_ref().is_some_and(|r| r.ends_with("audit")));
     }
 
     /// `j` until the workbench's cursor is on the row of this name.
@@ -17526,6 +17807,7 @@ mod tests {
         press(&mut a, "l");
         assert_eq!(a.export.as_ref().unwrap().options.format, crate::export::Format::Svg);
         key(&mut a, KeyCode::Enter);
+        a.settle();
         assert!(a.export.is_none());
         assert!(matches!(&a.status, Some((m, Tone::Good)) if m.starts_with("exported portfolio audit: 2 sheets of 2 diagrams")), "{:?}", a.status);
         // A folder of its name, every sheet in it numbered, and nothing from outside it.
@@ -17551,6 +17833,7 @@ mod tests {
         press(&mut a, &wb.root.join("handover").display().to_string());
         key(&mut a, KeyCode::Enter);
         key(&mut a, KeyCode::Enter);
+        a.settle();
         assert!(wb.root.join("handover").join("audit").join("1-billing-ontology.png").is_file(), "{:?}", a.status);
         // A folder with no diagrams in it is no portfolio, and no dialog is raised for it.
         a.run_excmd("portfolio handover".into());

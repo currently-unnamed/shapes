@@ -222,6 +222,23 @@ impl State {
         self.off_the_gap(1, registry);
     }
 
+    /// The cursor put back on the row it was on — `was` — after the list has changed
+    /// under it without a key being pressed: a row found added above it by the watch
+    /// would otherwise move the cursor to its neighbour, under a hand about to press
+    /// `d`. A row that is no longer there leaves the cursor where it is, in range.
+    pub fn stay_on(&mut self, was: Option<&Row>, registry: Option<&Registry>) {
+        let same = |row: &Row, was: &Row| match (&row.kind, &was.kind) {
+            (RowKind::Folder { .. }, RowKind::Folder { .. }) | (RowKind::Diagram, RowKind::Diagram) => row.path == was.path,
+            (RowKind::Group { id: a, .. }, RowKind::Group { id: b, .. }) => a == b,
+            (RowKind::Element { key: a, .. }, RowKind::Element { key: b, .. }) => a == b && row.depth == was.depth,
+            _ => false,
+        };
+        if let Some(at) = was.and_then(|was| self.rows(registry).iter().position(|row| same(row, was))) {
+            self.sel = at;
+        }
+        self.keep_in_range(registry);
+    }
+
     /// The gap between the files and the elements is in the list — a row is a line, and the
     /// draw and a click count on that — but it is nothing to stand on: a move that lands
     /// there goes one further the way it was going. There is always a row either side of it.

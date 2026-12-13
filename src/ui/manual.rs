@@ -1343,6 +1343,22 @@ fn build_pages() -> Vec<Page> {
              The formats xml (a draw.io file, to edit on), md and json write the\n\
              layer on screen, in one file, with no sheet.\n\
              \n\
+             # While a picture is written\n\
+             \n\
+             :export, :portfolio, :render, V, gV and the planes exporter write in\n\
+             the background. Keep working: what is written is the diagram as it\n\
+             was when you started the export.\n\
+             \n\
+             The right-hand end of the footer shows what is being written, the\n\
+             sheet it is on where there are several, and the seconds so far:\n\
+             \n\
+             >  exporting claims.png — sheet 2 of 3 · 4 s\n\
+             \n\
+             When the last file is written the status line says what was written\n\
+             and where. One picture is written at a time: start the next when the\n\
+             first is done. Quit while one is being written and shapes closes\n\
+             when the file is complete.\n\
+             \n\
              # :portfolio — a folder of diagrams\n\
              \n\
              A folder of diagrams is a portfolio. :portfolio exports every sheet of\n\
@@ -1531,8 +1547,12 @@ fn build_pages() -> Vec<Page> {
              — or a folder typed on the start dialog's workbench side; a path may start\n\
              from ~ in either —\n\
              makes the folder if it is not there yet, remembers it, and docks a live tree\n\
-             of it down the LEFT. The folder is read again after every change, and\n\
-             every folder in it is shown, an empty one included.\n\
+             of it down the LEFT. The folder is read again after every change you\n\
+             make, and every two seconds for changes made outside shapes — a file a\n\
+             teammate saved, renamed or deleted, a folder added. The rows and the\n\
+             shapes e offers follow; the cursor stays on its row. A diagram already\n\
+             open in a tab is not reloaded: close the tab and open the row again.\n\
+             Every folder in it is shown, an empty one included.\n\
              A .json file is a row; anything else is not listed. :workbench\n\
              on a file is refused: name the folder. shapes <folder> at the shell is\n\
              the same: the app starts in that workbench, the panel showing.\n\
