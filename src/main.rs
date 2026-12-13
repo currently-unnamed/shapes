@@ -14,6 +14,7 @@ mod mock;
 mod model;
 mod ontology;
 mod persistence;
+mod portfolio;
 mod planes;
 mod registry;
 mod render;

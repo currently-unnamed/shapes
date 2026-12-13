@@ -1329,6 +1329,29 @@ fn build_pages() -> Vec<Page> {
              The formats xml (a draw.io file, to edit on), md and json write the\n\
              layer on screen, in one file, with no sheet.\n\
              \n\
+             # :portfolio — a folder of diagrams\n\
+             \n\
+             A folder of diagrams is a portfolio. :portfolio exports every sheet of\n\
+             every diagram under it — the folders in it included — into a new\n\
+             folder named after it.\n\
+             \n\
+             >  :portfolio            the folder of the file on screen\n\
+             >  :portfolio <folder>   a folder, by its path or its name in the workbench\n\
+             >  E                     in the workbench: the folder the cursor is in\n\
+             \n\
+             The export dialog opens with FOLDER where FILE is: the folder to make\n\
+             the portfolio's folder in. Blank is ~/shapes, so a portfolio of audit\n\
+             is written to ~/shapes/audit. The other rows are the export's.\n\
+             \n\
+             Each sheet is numbered as evidence. Its title block shows PORTFOLIO,\n\
+             the folder's name, and EVIDENCE, 3 of 12; its file is named\n\
+             03-<diagram>-<layer>. The order is the workbench's: a folder's own\n\
+             diagrams by name, then the folders in it.\n\
+             \n\
+             The diagrams are read from disk: save first (:wall). A diagram with\n\
+             nothing drawn has no sheet. A file that does not open is named in the\n\
+             status line and left out. Files already in the folder stay.\n\
+             \n\
              :render <out.png> writes the terminal's own picture of the layer on\n\
              screen — its cells, dark — on the same sheet.\n\
              \n\
@@ -1517,6 +1540,7 @@ fn build_pages() -> Vec<Page> {
              \n\
              >  :home        switch to the home workbench (Home, on the Workbench menu)\n\
              >  :personal    switch to the personal one (Personal, on the same menu)\n\
+             >  E            EXPORT the folder the cursor is in as a portfolio — see |render|\n\
              >  U            on a row of the personal workbench: PROMOTE it into home —\n\
              >               the diagram, or the folder and all in it, moved to the same\n\
              >               place under home's folder. A tab open on it follows it.\n\

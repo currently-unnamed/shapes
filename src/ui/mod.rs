@@ -4642,9 +4642,9 @@ impl App {
                 name,
                 [("Open", "enter", enter), ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), (if deprecated { "Unmark deprecated" } else { "Mark deprecated" }, "D", ch('D')), ("Delete…", "d", ch('d'))].into_iter().chain(promote).chain(new).collect(),
             ),
-            Some((K::Folder { .. }, name)) => (name, new.into_iter().chain([("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), ("Delete…", "d", ch('d'))]).chain(promote).collect()),
+            Some((K::Folder { .. }, name)) => (name, new.into_iter().chain([("Export portfolio…", "E", ch('E')), ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), ("Delete…", "d", ch('d'))]).chain(promote).collect()),
             Some((K::Element { .. }, name)) => (name, vec![("Open in a tab of its own", "enter", enter), ("Put in the diagram open", "i", ch('i'))]),
-            _ => ("workbench".into(), new.to_vec()),
+            _ => ("workbench".into(), new.into_iter().chain([("Export portfolio…", "E", ch('E'))]).collect()),
         };
         let entries = wanted.into_iter().map(|(label, keys, key)| ctxmenu::Entry { label: label.into(), act: ctxmenu::Act::Bench { keys, key }, avail: Avail::Yes }).collect();
         self.ctx = Some(ctxmenu::State::new(title, theme::t().aqua, at, entries));
@@ -4801,6 +4801,11 @@ impl App {
                 _ => {}
             },
             KeyCode::Char('n' | 'N' | 'F' | 'r' | 'm' | 'd' | 'U') if among_elements => self.say(NOT_A_FILE, Tone::Bad),
+            // The folder the cursor is in, as a portfolio: its export dialog, over the panel.
+            KeyCode::Char('E') => match dir {
+                Some(dir) => self.open_portfolio(dir),
+                None => self.say("no folder to export — open a workbench", Tone::Bad),
+            },
             KeyCode::Char('U') => match on_disk {
                 Some(entry) => self.workbench_promote(entry),
                 None => self.say("nothing here to promote — stand on a diagram or a folder", Tone::Bad),
@@ -7035,6 +7040,15 @@ impl App {
             self.grep_key(k);
             return;
         }
+        // Over the workbench when it is raised from there (`E`, a portfolio), and so before it.
+        if self.export.is_some() {
+            self.export_key(k);
+            return;
+        }
+        if self.titleblock.is_some() {
+            self.titleblock_key(k);
+            return;
+        }
         if self.bench_focused() {
             // `d` on a row raises its question while the panel stays up: answer it
             // here, since this branch is reached before the one that would.
@@ -7052,14 +7066,6 @@ impl App {
         if self.sheet.as_ref().is_some_and(|s| s.focused) {
             self.sheet_key(k);
             self.follow_camera();
-            return;
-        }
-        if self.export.is_some() {
-            self.export_key(k);
-            return;
-        }
-        if self.titleblock.is_some() {
-            self.titleblock_key(k);
             return;
         }
         if let Some(d) = &mut self.planesdlg {
@@ -8875,6 +8881,18 @@ impl App {
                 let o = crate::export::Options { format, grid: self.doc.metadata.page.grid, ..crate::export::Options::blueprint() };
                 self.export_now(&o, &path);
             }
+            excmd::Op::Portfolio => {
+                // The folder named; or the one the tab on screen was opened from; or the workbench.
+                let base = self.workbench_root.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                let folder = match arg.trim() {
+                    "" => self.tabs[self.tab].source.as_deref().and_then(Path::parent).map(Path::to_path_buf).or(self.workbench_root.clone()),
+                    named => Some(crate::workbench::typed_folder(named, &base, self.user_home.clone())),
+                };
+                match folder {
+                    Some(folder) => self.open_portfolio(folder),
+                    None => self.say("which folder? :portfolio <folder> — or open a workbench, and E on a folder there", Tone::Bad),
+                }
+            }
             excmd::Op::TitleBlock => self.titleblock = Some(blockdlg::State::new(self.tabs[self.tab].block.clone())),
             excmd::Op::TabNew => {
                 let (kind, name) = match arg.split_once(char::is_whitespace) {
@@ -9128,21 +9146,48 @@ impl App {
         }
     }
 
+    /// The export dialog, for a portfolio: every diagram under `folder`. It asks what an
+    /// export asks, and a folder to make the portfolio's own in — `~/shapes` unless
+    /// another is typed — where an export asks for a file.
+    fn open_portfolio(&mut self, folder: PathBuf) {
+        if !folder.is_dir() {
+            return self.say(format!("{} is not a folder — a portfolio is a folder of diagrams", folder.display()), Tone::Bad);
+        }
+        let diagrams = crate::portfolio::diagrams(&folder).len();
+        if diagrams == 0 {
+            return self.say(format!("no diagrams under {} — a portfolio is a folder with diagram files in it", folder.display()), Tone::Bad);
+        }
+        let into = Self::renders_under(self.user_home.clone(), None).unwrap_or_else(|| self.renders_folder());
+        self.hover = None;
+        self.export = Some(exportdlg::State::portfolio(folder, diagrams, into));
+    }
+
+    /// Write the portfolio the dialog asked for, and say what was written.
+    fn portfolio_now(&mut self, o: &crate::export::Options, folder: &Path, into: &Path) {
+        // A folder typed in the dialog went through no shell: its `~` is home here.
+        let base = std::env::current_dir().unwrap_or_default();
+        let into = crate::workbench::typed_folder(&into.display().to_string(), &base, self.user_home.clone());
+        let bench = self.workbench_root.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        match crate::portfolio::export(folder, &into, o, &bench) {
+            Ok(done) => {
+                let mut said = format!("exported portfolio {}: {} sheets of {} diagrams → {}", crate::portfolio::name(folder), done.sheets, done.diagrams, done.folder.display());
+                if !done.unread.is_empty() {
+                    said.push_str(&format!(" — not read: {}", done.unread.join(", ")));
+                }
+                // What is exported is what is on disk.
+                if self.dirty() {
+                    said.push_str(" — unsaved work is not in it; :wall saves it");
+                }
+                self.say(said, if done.unread.is_empty() { Tone::Good } else { Tone::Note });
+            }
+            Err(e) => self.say(e, Tone::Bad),
+        }
+    }
+
     /// The tab's sheets: its layers that have anything drawn, by their place in the tab.
     /// A blueprint is one sheet a layer, and a layer with nothing on it is not a sheet.
     fn sheets(&self) -> Vec<usize> {
         self.layer_docs().iter().enumerate().filter(|(_, d)| !d.elements.is_empty()).map(|(i, _)| i).collect()
-    }
-
-    /// What a sheet's LAYER cell says of a diagram: the layer it is — or, of a frame,
-    /// which is of no one layer, the layers its shapes are of, the business first as the
-    /// legend has them.
-    fn layers_on(doc: &Document) -> String {
-        if !doc.metadata.view.is_frame() {
-            return doc.metadata.view.name().to_string();
-        }
-        let on: Vec<&str> = Layer::FIVE.into_iter().rev().filter(|l| doc.elements.iter().any(|e| e.kind.layer() == *l)).map(|l| l.name()).collect();
-        if on.is_empty() { "frame".to_string() } else { format!("frame: {}", on.join(", ")) }
     }
 
     /// What a picture's title block says, for a rendering made now of the layer on
@@ -9167,7 +9212,7 @@ impl App {
         crate::blueprint::Stamp {
             workbench: self.workbench_root.as_deref().map(name).unwrap_or_default(),
             file: tab.source.as_deref().or(self.path.as_deref()).map(name).unwrap_or_default(),
-            layer: Self::layers_on(doc),
+            layer: crate::blueprint::layers_on(doc),
             sheet,
             ..crate::blueprint::Stamp::of(&tab.block, &title, draft)
         }
@@ -9316,9 +9361,12 @@ impl App {
             KeyCode::Char('h') | KeyCode::Left => d.cycle(-1),
             KeyCode::Char('l') | KeyCode::Right => d.cycle(1),
             KeyCode::Enter => {
-                let (o, path) = (d.options.clone(), d.file.clone());
+                let (o, path, portfolio) = (d.options.clone(), d.file.clone(), d.portfolio.clone());
                 self.export = None;
-                self.export_now(&o, &path);
+                match portfolio {
+                    Some((folder, _)) => self.portfolio_now(&o, &folder, &path),
+                    None => self.export_now(&o, &path),
+                }
             }
             _ => {}
         }
@@ -17451,6 +17499,63 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_of_the_workbench_is_exported_as_a_portfolio_from_its_row_or_by_its_name() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "portfolio");
+        let audit = crate::workbench::new_folder(&wb.root, "audit").unwrap();
+        diagram_of(&audit.join("orders.json"), &["Order"]);
+        diagram_of(&audit.join("billing.json"), &["Invoice", "Payment"]);
+        diagram_of(&wb.root.join("elsewhere.json"), &["Other"]);
+        a.rescan_workbench();
+        a.user_home = Some(wb.root.join("home"));
+        press(&mut a, "W");
+        // E on the folder's row: the export dialog, for the folder, over the panel.
+        let row = bench_row(&mut a, "audit");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), row.x + 4, row.y);
+        press(&mut a, "E");
+        let d = a.export.as_ref().expect("the dialog");
+        assert_eq!(d.portfolio, Some((audit.clone(), 2)));
+        assert_eq!(d.file, wb.root.join("home").join("shapes"), "into ~/shapes unless another folder is typed");
+        let out = drawn(&mut a);
+        assert!(out.contains("export portfolio — audit: 2 diagrams") && out.contains("folder") && out.contains("each sheet's own"), "{out}");
+        // The keys are the dialog's while it is up, not the panel's under it.
+        press(&mut a, "l");
+        assert_eq!(a.export.as_ref().unwrap().options.format, crate::export::Format::Svg);
+        key(&mut a, KeyCode::Enter);
+        assert!(a.export.is_none());
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.starts_with("exported portfolio audit: 2 sheets of 2 diagrams")), "{:?}", a.status);
+        // A folder of its name, every sheet in it numbered, and nothing from outside it.
+        let made = wb.root.join("home").join("shapes").join("audit");
+        let mut names: Vec<String> = std::fs::read_dir(&made).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        names.sort();
+        assert_eq!(names, ["1-billing-ontology.svg", "2-orders-ontology.svg"]);
+        let second = std::fs::read_to_string(made.join("2-orders-ontology.svg")).unwrap();
+        assert!(second.contains(">EVIDENCE<") && second.contains(">2 of 2<") && second.contains(">audit<") && second.contains(">Order<"));
+        // By name, into a folder that is typed; left blank, the usual one again.
+        key(&mut a, KeyCode::Esc);
+        a.run_excmd("portfolio audit".into());
+        press(&mut a, "ji");
+        for _ in 0..a.export.as_ref().unwrap().file.display().to_string().chars().count() {
+            key(&mut a, KeyCode::Backspace);
+        }
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.export.as_ref().unwrap().file, wb.root.join("home").join("shapes"), "blank is the usual place");
+        press(&mut a, "i");
+        for _ in 0..a.export.as_ref().unwrap().file.display().to_string().chars().count() {
+            key(&mut a, KeyCode::Backspace);
+        }
+        press(&mut a, &wb.root.join("handover").display().to_string());
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Enter);
+        assert!(wb.root.join("handover").join("audit").join("1-billing-ontology.png").is_file(), "{:?}", a.status);
+        // A folder with no diagrams in it is no portfolio, and no dialog is raised for it.
+        a.run_excmd("portfolio handover".into());
+        assert!(a.export.is_none() && matches!(&a.status, Some((m, Tone::Bad)) if m.contains("no diagrams under")), "{:?}", a.status);
+        a.run_excmd("portfolio nowhere".into());
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("is not a folder")), "{:?}", a.status);
+    }
+
+    #[test]
     fn a_double_click_on_a_shape_in_the_workbench_puts_it_in_the_diagram_joined_to_what_it_belongs_with() {
         let mut a = app();
         let _wb = in_bench(&mut a, "bringin");
@@ -17548,7 +17653,7 @@ mod tests {
         // On a folder: what goes in it, and what can be done to it.
         let folder = bench_row(&mut a, "Billing");
         mouse(&mut a, MouseEventKind::Down(MouseButton::Right), folder.x + 4, folder.y);
-        assert_eq!(labels(&a), ["New diagram here… [n]", "New frame here… [F]", "New folder here… [N]", "Rename… [r]", "Move: then p on a folder [m]", "Delete… [d]"]);
+        assert_eq!(labels(&a), ["New diagram here… [n]", "New frame here… [F]", "New folder here… [N]", "Export portfolio… [E]", "Rename… [r]", "Move: then p on a folder [m]", "Delete… [d]"]);
         // New folder: the panel's own N, so the name is typed where it always is.
         press(&mut a, "jj");
         key(&mut a, KeyCode::Enter);

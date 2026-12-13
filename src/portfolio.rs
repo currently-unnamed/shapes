@@ -1,0 +1,225 @@
+//! A portfolio: every diagram under a folder, exported together.
+//!
+//! A folder of a workbench is a body of work — the landing zone, a system's audit pack —
+//! and is handed on whole. Exporting it writes every sheet of every diagram under the
+//! folder into one new folder named after it, each numbered as evidence: `3 of 12`, on the
+//! sheet and at the front of its file's name, so that the files sort in the order they
+//! are counted and a sheet lifted out of the set still says which it was and of how many.
+//!
+//! What is exported is what is on disk. A sheet is a layer with anything drawn, as it is
+//! for one tab's export (`App::export_now`); a diagram with nothing drawn is no evidence
+//! and is left out, and so is a file that does not open — it is counted, and said.
+
+use std::path::{Path, PathBuf};
+
+use crate::blueprint::{self, Stamp};
+use crate::export::{self, Format, Options};
+use crate::model::Workspace;
+use crate::workbench::{self, Node};
+
+/// What was written, to say.
+#[derive(Debug, PartialEq)]
+pub struct Written {
+    /// The folder the sheets are in.
+    pub folder: PathBuf,
+    pub sheets: usize,
+    /// How many diagram files they came from.
+    pub diagrams: usize,
+    /// Files under the folder that would not open, by name.
+    pub unread: Vec<String>,
+}
+
+/// Every diagram file under `folder`, in the workbench's own order: at each level its
+/// folders first, then its files, both by name.
+pub fn diagrams(folder: &Path) -> Vec<PathBuf> {
+    fn walk(nodes: &[Node], out: &mut Vec<PathBuf>) {
+        // A folder's own diagrams before those of the folders in it: the order they are read in.
+        for n in nodes {
+            if let Node::Diagram { path, .. } = n {
+                out.push(path.clone());
+            }
+        }
+        for n in nodes {
+            if let Node::Folder { children, .. } = n {
+                walk(children, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&workbench::scan(folder), &mut out);
+    out
+}
+
+/// A name as part of a file's: lower-case, and nothing a shell would mind.
+fn slug(name: &str) -> String {
+    let s: String = name.trim().chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '-' }).collect();
+    s.trim_matches('-').to_string()
+}
+
+/// What a portfolio is called: its folder's name.
+pub fn name(folder: &Path) -> String {
+    folder.file_name().map(|n| n.to_string_lossy().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "portfolio".into())
+}
+
+/// Export every sheet of every diagram under `folder` into `<into>/<the folder's name>`,
+/// with the dialog's options. `workbench` is what the sheets' WORKBENCH cell says.
+pub fn export(folder: &Path, into: &Path, o: &Options, workbench: &str) -> Result<Written, String> {
+    if !matches!(o.format, Format::Png | Format::Svg | Format::Pdf | Format::Html) {
+        return Err("a portfolio is pictures — choose png, svg, pdf or html".into());
+    }
+    let files = diagrams(folder);
+    if files.is_empty() {
+        return Err(format!("no diagrams under {} — a portfolio is a folder with diagram files in it", folder.display()));
+    }
+    let mut unread: Vec<String> = Vec::new();
+    let mut read: Vec<(PathBuf, Workspace)> = Vec::new();
+    for path in files {
+        match crate::persistence::load(&path) {
+            Ok(ws) => read.push((path, ws)),
+            Err(_) => unread.push(path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
+        }
+    }
+    // Every sheet there is to write, counted before any is written: each says "of n".
+    let mut sheets: Vec<(usize, usize, usize)> = Vec::new();
+    for (f, (_, ws)) in read.iter().enumerate() {
+        for (t, tab) in ws.tabs.iter().enumerate() {
+            for (l, doc) in tab.layers.iter().enumerate() {
+                if !doc.elements.is_empty() {
+                    sheets.push((f, t, l));
+                }
+            }
+        }
+    }
+    if sheets.is_empty() {
+        return Err(format!("nothing is drawn in the diagrams under {}", folder.display()));
+    }
+    let called = name(folder);
+    let out = into.join(&called);
+    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let digits = sheets.len().to_string().len();
+    let mut from: Vec<usize> = Vec::new();
+    for (n, &(f, t, l)) in sheets.iter().enumerate() {
+        let (path, ws) = &read[f];
+        let tab = &ws.tabs[t];
+        let doc = &tab.layers[l];
+        let docs: Vec<&crate::model::Document> = tab.layers.iter().collect();
+        // Its number among its own tab's sheets, as a tab's export has it.
+        let drawn: Vec<usize> = (0..tab.layers.len()).filter(|&i| !tab.layers[i].elements.is_empty()).collect();
+        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let stamp = Stamp {
+            workbench: workbench.to_string(),
+            file: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            layer: blueprint::layers_on(doc),
+            sheet: format!("{} of {}", drawn.iter().position(|&i| i == l).map_or(1, |p| p + 1), drawn.len()),
+            portfolio: called.clone(),
+            evidence: format!("{} of {}", n + 1, sheets.len()),
+            ..Stamp::of(&tab.block, doc.metadata.title.as_deref().unwrap_or(&tab.name), o.draft)
+        };
+        // The file: its evidence number, the diagram's file, the tab where a file has
+        // several, and the layer where a tab has several.
+        let mut parts = vec![format!("{:0digits$}", n + 1), slug(&stem)];
+        if ws.tabs.len() > 1 {
+            parts.push(slug(&tab.name));
+        }
+        if tab.layers.len() > 1 {
+            parts.push(doc.metadata.view.name().to_string());
+        }
+        let to = out.join(format!("{}.{}", parts.join("-"), o.format.extension()));
+        let title = stamp.title.clone();
+        let o = Options { referred: doc.referred(&docs), block: Some(stamp), ..o.clone() };
+        export::write(doc, &title, &o, &to)?;
+        if !from.contains(&f) {
+            from.push(f);
+        }
+    }
+    Ok(Written { folder: out, sheets: sheets.len(), diagrams: from.len(), unread })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Document, Tab};
+    use crate::ontology::{ShapeKind, View};
+
+    fn folder(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("shapes-portfolio-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("audit").join("network")).unwrap();
+        root
+    }
+
+    fn save(path: &Path, tabs: Vec<Tab>) {
+        let ws = Workspace { tabs, ..Workspace::new() };
+        std::fs::write(path, serde_json::to_string(&ws).unwrap()).unwrap();
+    }
+
+    fn on(view: View, label: &str) -> Document {
+        let mut d = Document::on(view);
+        d.add(ShapeKind::Box, label, 2.0, 2.0);
+        d
+    }
+
+    #[test]
+    fn a_portfolio_is_every_sheet_under_a_folder_numbered_as_evidence_in_a_folder_of_its_name() {
+        let root = folder("all");
+        let audit = root.join("audit");
+        // Two layers drawn in one file; a freeform tab in another, a folder down; a file
+        // with nothing drawn; and one that is not a diagram at all.
+        let mut two = Tab::holding("zone", on(View::Data, "accounts"));
+        two.layers[View::FIVE.iter().position(|v| *v == View::Infrastructure).unwrap()] = on(View::Infrastructure, "vpc");
+        save(&audit.join("b-zone.json"), vec![two]);
+        save(&audit.join("network").join("edge.json"), vec![Tab::holding("edge", on(View::Freeform, "router"))]);
+        save(&audit.join("a-empty.json"), vec![Tab::new("nothing", View::Data)]);
+        std::fs::write(audit.join("c-broken.json"), "{ not a diagram").unwrap();
+
+        let o = Options { format: Format::Svg, ..Options::blueprint() };
+        let done = export(&audit, &root.join("out"), &o, "bench").unwrap();
+        assert_eq!(done, Written { folder: root.join("out").join("audit"), sheets: 3, diagrams: 2, unread: vec!["c-broken.json".into()] });
+        let mut names: Vec<String> = std::fs::read_dir(&done.folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        names.sort();
+        // The folder's own diagrams first, then the folders in it; a layer where a tab has several.
+        assert_eq!(names, ["1-b-zone-data.svg", "2-b-zone-infrastructure.svg", "3-edge.svg"]);
+        let read = |n: &str| std::fs::read_to_string(done.folder.join(n)).unwrap();
+        let (first, last) = (read("1-b-zone-data.svg"), read("3-edge.svg"));
+        for said in [">PORTFOLIO<", ">EVIDENCE<", ">audit<", ">1 of 3<", ">accounts<", ">bench<", ">b-zone.json<", ">1 of 2<", ">FINAL<"] {
+            assert!(first.contains(said), "the first sheet does not say {said}");
+        }
+        assert!(last.contains(">3 of 3<") && last.contains(">router<") && last.contains(">1 of 1<"));
+        assert!(read("2-b-zone-infrastructure.svg").contains(">2 of 3<"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// `SHAPES_EYEBALL=<folder> SHAPES_OUT=<dir> cargo test eyeball_a_portfolio -- --ignored`:
+    /// a real folder, exported as the app would, to look at.
+    #[test]
+    #[ignore]
+    fn eyeball_a_portfolio() {
+        let (Ok(from), Ok(out)) = (std::env::var("SHAPES_EYEBALL"), std::env::var("SHAPES_OUT")) else { return };
+        println!("{:?}", export(Path::new(&from), Path::new(&out), &Options::blueprint(), &name(Path::new(&from))));
+    }
+
+    #[test]
+    fn a_portfolio_with_nothing_to_show_writes_nothing_and_says_why() {
+        let root = folder("none");
+        let o = Options { format: Format::Png, ..Options::blueprint() };
+        assert!(export(&root.join("audit"), &root.join("out"), &o, "").unwrap_err().contains("no diagrams under"));
+        save(&root.join("audit").join("empty.json"), vec![Tab::new("nothing", View::Data)]);
+        assert!(export(&root.join("audit"), &root.join("out"), &o, "").unwrap_err().contains("nothing is drawn"));
+        let xml = Options { format: Format::Xml, ..Options::blueprint() };
+        assert!(export(&root.join("audit"), &root.join("out"), &xml, "").unwrap_err().contains("choose png, svg, pdf or html"));
+        assert!(!root.join("out").exists(), "no folder is made for nothing");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn evidence_numbers_are_as_wide_as_the_last_so_the_files_sort_as_they_are_counted() {
+        let root = folder("wide");
+        for i in 0..11 {
+            save(&root.join("audit").join(format!("d{i:02}.json")), vec![Tab::holding("t", on(View::Freeform, "x"))]);
+        }
+        let o = Options { format: Format::Svg, ..Options::blueprint() };
+        let done = export(&root.join("audit"), &root.join("out"), &o, "").unwrap();
+        assert!(done.folder.join("01-d00.svg").is_file() && done.folder.join("11-d10.svg").is_file());
+        std::fs::remove_dir_all(&root).ok();
+    }
+}

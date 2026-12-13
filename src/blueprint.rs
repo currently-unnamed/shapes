@@ -35,6 +35,11 @@ pub struct Stamp {
     pub layer: String,
     /// Which sheet of the tab's this is: `2 of 3`. A tab's layers are a set of sheets.
     pub sheet: String,
+    /// The portfolio this sheet was exported in, and which piece of evidence it is of
+    /// how many: `3 of 12`. Both empty for a sheet exported on its own, and then the
+    /// block has no cells for them.
+    pub portfolio: String,
+    pub evidence: String,
 }
 
 impl Stamp {
@@ -59,6 +64,18 @@ impl Stamp {
     pub fn status(&self) -> (&'static str, &'static str) {
         if self.draft { ("DRAFT", "preview") } else { ("FINAL", "distributable") }
     }
+}
+
+/// What a sheet's LAYER cell says of a diagram: the layer it is — or, of a frame, which
+/// is of no one layer, the layers its shapes are of, the business first as the legend
+/// has them.
+pub fn layers_on(doc: &crate::model::Document) -> String {
+    use crate::ontology::Layer;
+    if !doc.metadata.view.is_frame() {
+        return doc.metadata.view.name().to_string();
+    }
+    let on: Vec<&str> = Layer::FIVE.into_iter().rev().filter(|l| doc.elements.iter().any(|e| e.kind.layer() == *l)).map(|l| l.name()).collect();
+    if on.is_empty() { "frame".to_string() } else { format!("frame: {}", on.join(", ")) }
 }
 
 /// Today, as `YYYY-MM-DD`, by the clock on the wall. The standard library knows the time
@@ -125,7 +142,7 @@ const SHRINK: [f64; 4] = [1.0, 0.85, 0.7, 0.58];
 /// A row is this many times its type's size — the writers' own figure (`CELL_H / 16`).
 const ROW: f64 = 1.25;
 /// The side block's rows, top to bottom: what each is called and how tall it is.
-const SIDE_ROWS: [(&str, f64); 11] = [
+const SIDE_ROWS: [(&str, f64); 13] = [
     ("title", 13.0),
     ("description", 22.0),
     ("project", 7.5),
@@ -134,6 +151,8 @@ const SIDE_ROWS: [(&str, f64); 11] = [
     ("drawn by", 7.5),
     ("workbench", 7.5),
     ("file", 7.5),
+    ("portfolio", 7.5),
+    ("evidence", 7.5),
     ("layer", 7.5),
     ("sheet", 7.5),
     ("status", 15.0),
@@ -226,7 +245,10 @@ pub fn layout(width: u32, height: u32, s: &Stamp, scale: f64, dark: bool, mono: 
     // The drawing's room: the picture and its padding, or more where the block needs it —
     // and then the picture sits in the middle of it.
     let block = if side { BLOCK_SIDE * u } else { BLOCK_BOTTOM * u };
-    let rows: f64 = SIDE_ROWS.iter().map(|r| r.1).sum::<f64>() * u;
+    // A sheet of a portfolio has two cells more: which portfolio, and which evidence.
+    let filed = !s.evidence.is_empty();
+    let side_rows: Vec<(&str, f64)> = SIDE_ROWS.into_iter().filter(|(name, _)| filed || !matches!(*name, "portfolio" | "evidence")).collect();
+    let rows: f64 = side_rows.iter().map(|r| r.1).sum::<f64>() * u;
     let room_w = (pw + 2.0 * PAD * u).max(if side { 0.0 } else { MIN_ACROSS * u });
     let room_h = (ph + 2.0 * PAD * u).max(if side { rows - STRIP * u } else { 0.0 });
     let inner_w = room_w + if side { block } else { 0.0 };
@@ -297,6 +319,8 @@ pub fn layout(width: u32, height: u32, s: &Stamp, scale: f64, dark: bool, mono: 
             "workbench" => &s.workbench,
             "file" => &s.file,
             "layer" => &s.layer,
+            "portfolio" => &s.portfolio,
+            "evidence" => &s.evidence,
             _ => &s.sheet,
         }
     };
@@ -306,7 +330,7 @@ pub fn layout(width: u32, height: u32, s: &Stamp, scale: f64, dark: bool, mono: 
         let x = x0 + room_w;
         rule(&mut items, (x, y0), (x, y0 + inner_h));
         let mut y = y0 + inner_h - rows;
-        for (name, tall) in SIDE_ROWS {
+        for (name, tall) in side_rows {
             let ch = tall * u;
             match name {
                 "status" => status(&mut items, x, y, block, ch),
@@ -319,7 +343,10 @@ pub fn layout(width: u32, height: u32, s: &Stamp, scale: f64, dark: bool, mono: 
     } else {
         // Along the bottom: the words, then the facts two to a column, then the status.
         let y = y0 + STRIP * u + room_h;
-        let columns: [(f64, &str, &str); 5] = [(0.30, "title", "description"), (0.14, "project", "revision"), (0.12, "date rendered", "drawn by"), (0.18, "workbench", "file"), (0.12, "layer", "sheet")];
+        let columns: Vec<(f64, &str, &str)> = match filed {
+            false => vec![(0.30, "title", "description"), (0.14, "project", "revision"), (0.12, "date rendered", "drawn by"), (0.18, "workbench", "file"), (0.12, "layer", "sheet")],
+            true => vec![(0.25, "title", "description"), (0.12, "project", "revision"), (0.11, "date rendered", "drawn by"), (0.15, "workbench", "file"), (0.13, "portfolio", "evidence"), (0.11, "layer", "sheet")],
+        };
         let mut x = x0;
         for (share, upper, lower) in columns {
             let cw = inner_w * share;
@@ -432,6 +459,8 @@ mod tests {
             file: "claims.json".into(),
             layer: "application".into(),
             sheet: "2 of 3".into(),
+            portfolio: String::new(),
+            evidence: String::new(),
         }
     }
 
@@ -536,6 +565,19 @@ mod tests {
         let said: String = lines.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(" ");
         assert_eq!(said, long.layer, "all of it, across its lines");
         assert!(lines.iter().all(|(_, size)| *size < VALUE * CELL_W), "in smaller type than a cell's own");
+    }
+
+    #[test]
+    fn a_sheet_of_a_portfolio_says_which_and_which_evidence_it_is_and_no_other_sheet_has_the_cells() {
+        for place in [Place::Bottom, Place::Side] {
+            let alone = texts(&sheet(picture(), &stamp(false, place), 1.0, false).items);
+            assert!(!alone.iter().any(|t| t == "PORTFOLIO" || t == "EVIDENCE"), "{place:?}");
+            let filed = Stamp { portfolio: "audit".into(), evidence: "3 of 12".into(), ..stamp(false, place) };
+            let said = texts(&sheet(picture(), &filed, 1.0, false).items);
+            for want in ["PORTFOLIO", "audit", "EVIDENCE", "3 of 12", "SHEET", "2 of 3"] {
+                assert!(said.iter().any(|t| t == want), "{place:?}: {want:?} is not on the sheet");
+            }
+        }
     }
 
     #[test]

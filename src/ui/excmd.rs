@@ -35,6 +35,7 @@ pub enum Op {
     Title,
     TitleBlock,
     Export,
+    Portfolio,
     Help,
     TabNew,
     TabRename,
@@ -92,7 +93,7 @@ impl Op {
     /// finished. Every command has an answer: a new one will not compile without.
     pub fn menu(self) -> (Menu, bool) {
         match self {
-            Op::Write | Op::Wq | Op::WriteAll | Op::WqAll | Op::New | Op::Quit | Op::Import | Op::Export | Op::Preferences | Op::Recover => (Menu::File, true),
+            Op::Write | Op::Wq | Op::WriteAll | Op::WqAll | Op::New | Op::Quit | Op::Import | Op::Export | Op::Portfolio | Op::Preferences | Op::Recover => (Menu::File, true),
             Op::TitleBlock => (Menu::Tabs, true),
             Op::Open | Op::NewDiagram | Op::Render => (Menu::File, false),
             Op::TabNew | Op::TabClose | Op::Tabs => (Menu::Tabs, true),
@@ -127,6 +128,7 @@ impl Op {
             Op::NewDiagram => "New diagram",
             Op::Quit => "Quit",
             Op::Export => "Export blueprint",
+            Op::Portfolio => "Export portfolio",
             Op::Render => "Terminal PNG",
             Op::TabNew => "New",
             Op::TabRename => "Rename",
@@ -228,6 +230,7 @@ pub static COMMANDS: &[ExCmd] = &[
     ExCmd { name: "planes", aliases: &[], op: Op::Planes, arg: Arg::Text, what: "the tab's layers stood one over another as planes, with what crosses between them — rendered to a PNG and opened (gV). :planes data ontology business draws only the layers named, and what is joined by way of one left out says linked through it; a file name after them (out.svg, .png, .pdf, .html) writes it there" },
     ExCmd { name: "legend", aliases: &[], op: Op::Legend, arg: Arg::None, what: "fold the legend of the architecture's layers, bottom right, to one chip — or open it again (gk)" },
     ExCmd { name: "title", aliases: &["t"], op: Op::Title, arg: Arg::Text, what: "name the diagram" },
+    ExCmd { name: "portfolio", aliases: &[], op: Op::Portfolio, arg: Arg::Path, what: "export a folder of diagrams as a portfolio — every sheet of every diagram under it, written to a new folder named after it and numbered as evidence, 3 of 12; bare, the folder of the file on screen; :portfolio <folder> names one; the dialog asks the format and the folder to make it in, ~/shapes unless another is typed" },
     ExCmd { name: "export", aliases: &["E"], op: Op::Export, arg: Arg::Path, what: "export the tab as blueprints — the clean picture on its sheet, one file a layer that has anything drawn, named <file>-<layer>; bare opens the dialog (png, svg, pdf, html, light or dark, final or draft); :export <file.ext> writes them outright; .drawio, .md and .json write the layer on screen" },
     ExCmd { name: "help", aliases: &["h"], op: Op::Help, arg: Arg::Topic, what: "the manual — :help <topic> jumps to a page" },
     ExCmd { name: "tabnew", aliases: &["tn"], op: Op::TabNew, arg: Arg::Verb(&["architecture", "frame", "freeform"]), what: "a new tab — architecture, frame or freeform, then a name (^t asks)" },

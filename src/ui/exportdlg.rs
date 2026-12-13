@@ -98,6 +98,11 @@ pub struct State {
     pub editing: Option<String>,
     /// Where each row and button was drawn, written by the draw and read by a click.
     pub drawn: std::cell::RefCell<Vec<(Rect, Hit)>>,
+    /// Exporting a portfolio: the folder of diagrams and how many it holds. Then `file`
+    /// is the folder its own folder is made in, and a sheet's size is each sheet's own.
+    pub portfolio: Option<(PathBuf, usize)>,
+    /// Where a portfolio goes when the folder row is left blank.
+    fallback: PathBuf,
 }
 
 impl State {
@@ -106,9 +111,15 @@ impl State {
     pub fn new(tab_name: &str, grid: bool, folder: &std::path::Path) -> State {
         // The blueprint, as `V` shows it, final: on paper until dark is asked for.
         let options = Options { grid, ..Options::blueprint() };
-        let mut s = State { options, file: PathBuf::new(), sel: 0, editing: None, drawn: Default::default() };
+        let mut s = State { options, file: PathBuf::new(), sel: 0, editing: None, drawn: Default::default(), portfolio: None, fallback: PathBuf::new() };
         s.file = folder.join(format!("{}.{}", slug(tab_name), s.options.format.extension()));
         s
+    }
+
+    /// Opened for a portfolio: `folder`'s `diagrams`, to be written into a folder of its
+    /// name made in `into`.
+    pub fn portfolio(folder: PathBuf, diagrams: usize, into: PathBuf) -> State {
+        State { options: Options::blueprint(), file: into.clone(), sel: 0, editing: None, drawn: Default::default(), portfolio: Some((folder, diagrams)), fallback: into }
     }
 
     /// What is under the pointer that a click would take, and where it is.
@@ -129,6 +140,7 @@ impl State {
     pub fn value(&self, f: Field, doc: &Document) -> String {
         let (w, h) = self.options.size_px(doc);
         match f {
+            Field::Width | Field::Height if self.portfolio.is_some() => "each sheet's own".into(),
             Field::Format => self.options.format.name().into(),
             Field::File => self.file.display().to_string(),
             Field::Zoom => format!("{}", self.options.zoom),
@@ -181,7 +193,8 @@ impl State {
     }
 
     pub fn step_in(&mut self, doc: &Document) {
-        if self.field().typed() {
+        let sized = matches!(self.field(), Field::Width | Field::Height);
+        if self.field().typed() && !(sized && self.portfolio.is_some()) {
             self.editing = Some(self.value(self.field(), doc));
         }
     }
@@ -197,6 +210,8 @@ impl State {
             Ok(n)
         };
         match self.field() {
+            // A portfolio's folder: blank is the usual place, and its name picks no format.
+            Field::File if self.portfolio.is_some() => self.file = if text.is_empty() { self.fallback.clone() } else { PathBuf::from(text) },
             Field::File => {
                 if text.is_empty() {
                     return Err("a file name is needed".into());
@@ -251,7 +266,11 @@ pub struct Dialog<'a> {
 impl Widget for Dialog<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let s = self.state;
-        let inner = chrome::panel(buf, area, &format!("export — {}", s.options.format.tagline()), theme::t().green);
+        let title = match &s.portfolio {
+            Some((folder, n)) => format!("export portfolio — {}: {n} diagram{}", crate::portfolio::name(folder), if *n == 1 { "" } else { "s" }),
+            None => format!("export — {}", s.options.format.tagline()),
+        };
+        let inner = chrome::panel(buf, area, &title, theme::t().green);
         let hint = match s.editing.is_some() {
             true => " type, then esc or enter to leave the field",
             false => " click a row to change it   j/k field   i type   h/l cycle   enter export   esc",
@@ -264,7 +283,12 @@ impl Widget for Dialog<'_> {
                 drawn.push((Rect { x: body.x, y: body.y + 1 + i as u16, width: body.width, height: 1 }, Hit::Row(i)));
             }
             let on = i == s.sel;
-            let name = format!("{}{:<12}", chrome::marker(on), f.name());
+            // A portfolio is written into a folder, where a tab is written to a file.
+            let (label, unit) = match (*f, s.portfolio.is_some()) {
+                (Field::File, true) => ("folder", "blank: ~/shapes"),
+                _ => (f.name(), f.unit()),
+            };
+            let name = format!("{}{:<12}", chrome::marker(on), label);
             let (value, vs) = match (&s.editing, on) {
                 (Some(t), true) => (format!("{t}█"), Style::new().fg(theme::t().green).bold()),
                 _ => (s.value(*f, self.doc), if on { Style::new().fg(theme::t().ink).bold() } else { Style::new().fg(theme::t().muted) }),
@@ -278,7 +302,7 @@ impl Widget for Dialog<'_> {
                 Span::raw("  "),
                 Span::styled(value, vs),
                 Span::raw(" ".repeat(pad)),
-                Span::styled(format!("  {}", f.unit()), Style::new().fg(theme::t().dim)),
+                Span::styled(format!("  {unit}"), Style::new().fg(theme::t().dim)),
             ]));
         }
         // The buttons, under the rows: what `enter` and `esc` do, for a hand on the mouse.
