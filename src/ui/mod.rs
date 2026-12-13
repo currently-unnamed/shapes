@@ -2541,6 +2541,10 @@ impl App {
                 }
             }
             Some(Target::Relation(id, node)) => {
+                // A label the app placed is taken in hand where it stands, not half way.
+                if node == crate::model::Node::Centre {
+                    self.doc.hold_label(id);
+                }
                 if let Some(r) = self.doc.relation_mut(id) {
                     let o = r.offset_mut(node);
                     *o = (o.0 + dx, o.1 + dy);
@@ -13402,6 +13406,41 @@ mod tests {
         click(&mut a, c, row);
         click(&mut a, c, row);
         assert_eq!(a.insert.as_ref().map(|i| i.buf.as_str()), Some(LinkNode::Centre.name()));
+    }
+
+    #[test]
+    fn a_label_the_app_placed_is_dragged_from_where_it_stands_and_not_from_half_way() {
+        // Three links into one gateway along a rail: half way along each is on the rail,
+        // so the app slides each label to a stretch of its own.
+        let mut a = app();
+        a.run_excmd("tabnew architecture".into());
+        key(&mut a, KeyCode::Esc);
+        a.run_excmd("view infrastructure".into());
+        let gw = a.doc.add(Gateway, "gw", 100.0, 20.0);
+        let mut lines = Vec::new();
+        for (x, bend) in [(10.0, 18.0), (40.0, 48.0), (70.0, 78.0)] {
+            let n = a.doc.add(Node, "n", x, 0.0);
+            let id = a.doc.connect(RelationKind::NetworkLink, gw, n).unwrap();
+            let r = a.doc.relation_mut(id).unwrap();
+            r.bends = vec![(108.0, 12.0), (bend, 12.0)];
+            r.facts.insert("medium".into(), "service insertion".into());
+            lines.push(id);
+        }
+        let r = lines[0];
+        let was = a.doc.label_point(a.doc.relation(r).unwrap(), LinkNode::Centre).unwrap();
+        let half_way = crate::shapes::along(&a.doc.route(a.doc.relation(r).unwrap()).unwrap(), 0.5);
+        assert_ne!(was, half_way, "the app moved it off the rail's shared stretch");
+        let words = canvas::line_label_at(was, 17.0);
+        let from = ((words.0 + 8.0).round(), words.1.round());
+        drag(&mut a, from, (from.0 + 3.0, from.1 - 2.0));
+        assert_eq!(a.target(), Some(Target::Relation(r, LinkNode::Centre)));
+        let now = a.doc.label_point(a.doc.relation(r).unwrap(), LinkNode::Centre).unwrap();
+        assert!((now.0 - (was.0 + 3.0)).abs() < 1e-9 && (now.1 - (was.1 - 2.0)).abs() < 1e-9, "it went with the pointer from where it stood: {was:?} → {now:?}");
+        // And it is the user's now: the app does not place it again.
+        assert!(a.doc.relation(r).unwrap().label_at.is_some());
+        press(&mut a, "u");
+        assert_eq!(a.doc.label_point(a.doc.relation(r).unwrap(), LinkNode::Centre).unwrap(), was, "the drag is one undo step");
+        assert_eq!(a.doc.relation(r).unwrap().label_at, None);
     }
 
     #[test]

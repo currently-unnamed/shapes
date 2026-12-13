@@ -1747,6 +1747,33 @@ impl Document {
         spots
     }
 
+    /// Take a relation's centre label in hand where it stands: if the app placed it, keep
+    /// that place as its `label at`, so that it is now placed by hand and is where it was.
+    /// Asked before a label is first moved.
+    ///
+    /// Without this the first cell of a drag sent the label somewhere else. A label with an
+    /// offset is placed by hand, and one placed by hand starts from half way — so a label
+    /// the app had slid along its line to a clear stretch jumped back to the middle the
+    /// moment it was nudged, and was dragged from there. `label at` is whole per cent, so
+    /// what the rounding loses is made up in the offset: the label does not move at all.
+    pub fn hold_label(&mut self, id: RelationId) {
+        let Some(r) = self.relation(id) else { return };
+        if r.label_at.is_some() || r.offset_at(Node::Centre) != (0.0, 0.0) {
+            return;
+        }
+        let t = self.label_spots().at(r);
+        if t == 0.5 {
+            return;
+        }
+        let Some(pts) = self.route(r) else { return };
+        let pct = (t * 100.0).round().clamp(5.0, 95.0);
+        let (was, now) = (crate::shapes::along(&pts, t), crate::shapes::along(&pts, pct / 100.0));
+        if let Some(r) = self.relation_mut(id) {
+            r.label_at = Some(pct as u8);
+            *r.offset_mut(Node::Centre) = (was.0 - now.0, was.1 - now.1);
+        }
+    }
+
     /// Where lines join: each place two lines of one kind that share a shape stop running
     /// together — one turns off, or the other arrives. Drawn as a dot, by every surface, so
     /// that a line turning off a shared run can be told from one that crosses it: a
