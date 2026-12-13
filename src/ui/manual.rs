@@ -1274,6 +1274,20 @@ fn build_pages() -> Vec<Page> {
              Set a grouping's FILL to none to leave it open. Nothing is asked: the diagram sets the size,\n\
              each shape its own font and size.\n\
              \n\
+             # lettering\n\
+             \n\
+             The words of a blueprint are drawn in Shapes' own lettering: Shapes\n\
+             Sans for names, titles and values, Shapes Condensed for a kind's tag, a\n\
+             line's caption and the title block's captions. No font is read from\n\
+             the machine, so a PNG, an SVG and a PDF of one diagram are the same\n\
+             drawing on every machine. In an SVG, an HTML page and a PDF the words\n\
+             are also there as text that is not seen: search finds them and they\n\
+             can be selected.\n\
+             \n\
+             A shape or a line given a FONT of its own is set in that font, from\n\
+             the machine. :render — the terminal's picture — is set in a monospace\n\
+             font from the machine; its sheet is lettered.\n\
+             \n\
              # the sheet — border, title, title block\n\
              \n\
              Every picture is set on a sheet: a border, the tab's title above the\n\

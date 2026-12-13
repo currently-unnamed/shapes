@@ -10460,6 +10460,10 @@ mod tests {
         assert!(svg.contains(&format!(">{}<", a.tab_name())), "titled by the tab when nothing else names it");
         assert!(svg.contains(">1 of 1<") && !svg.contains("DRAFT"));
         assert!(svg.contains("<polygon") && svg.contains("sans-serif"), "the clean picture, not the terminal's cells");
+        // Its words are lettered — outlines, with no font named to draw them — and are there
+        // unseen as well, to be found: what is seen does not depend on the reader's fonts.
+        assert!(svg.contains(r#"fill-opacity="0">FINAL<"#) && svg.matches("<polygon").count() > 200, "{}", svg.matches("<polygon").count());
+        assert!(!svg.contains(r#"font-weight="bold""#), "no text is left to be drawn in a font");
         // The dialog's last row is the status; from the top, k goes round to it.
         a.run_excmd("export".into());
         press(&mut a, "l");
@@ -10473,7 +10477,7 @@ mod tests {
         key(&mut a, KeyCode::Enter);
         key(&mut a, KeyCode::Enter);
         let svg = std::fs::read_to_string(&path).unwrap();
-        assert!(svg.contains(">DRAFT<") && svg.contains("rotate(") && svg.contains("fill-opacity"), "a draft says so in the block and across the drawing");
+        assert!(svg.contains(">DRAFT<") && svg.contains(r#"opacity="0.13""#), "a draft says so in the block and across the drawing");
         std::fs::remove_file(&path).ok();
         // What V shows is a draft; the layer and the block's place are this tab's.
         let s = a.stamp(true);

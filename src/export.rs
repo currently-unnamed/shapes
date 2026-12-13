@@ -429,6 +429,39 @@ pub fn svg(p: &Picture) -> String {
                 };
                 let _ = writeln!(s, r#"  <polygon points="{}" fill="{}"{st}/>"#, d.join(" "), hex(*fill));
             }
+            // Lettered: the letters as the outlines they are, and the same words set unseen
+            // over them — a reader can find and select what is written, in whatever font
+            // it has, and what is seen is the same on every machine.
+            Item::Text { x, y, text, color, font, size, bold, underline, band, .. } if !p.mono && crate::lettering::style_for(font.as_deref(), *bold).is_some() => {
+                let Some(style) = crate::lettering::style_for(font.as_deref(), *bold) else { continue };
+                let width = crate::lettering::width(text, *size, style);
+                let base = crate::lettering::baseline(*y, *size);
+                if let Some(b) = band {
+                    let _ = writeln!(s, r#"  <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="{}"/>"#, x - 2.0, base - size * 0.9, width + 4.0, size * 1.2, hex(*b));
+                }
+                let _ = write!(s, r#"  <g fill="{}">"#, hex(*color));
+                for outline in crate::lettering::outlines(text, *x, *y, *size, style) {
+                    let d: Vec<String> = outline.iter().map(|(x, y)| format!("{x:.1},{y:.1}")).collect();
+                    let _ = write!(s, r#"<polygon points="{}"/>"#, d.join(" "));
+                }
+                let _ = writeln!(s, "</g>");
+                if *underline {
+                    let _ = writeln!(s, r#"  <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="{}"/>"#, x, base + size * 0.08, width, (size / 14.0).max(1.0), hex(*color));
+                }
+                if !text.trim().is_empty() {
+                    let _ = writeln!(s, r#"  <text x="{:.1}" y="{:.1}" font-family="Helvetica, Arial, sans-serif" font-size="{:.1}" textLength="{:.1}" lengthAdjust="spacingAndGlyphs" fill-opacity="0">{}</text>"#, x, base, size, width.max(1.0), xml_escape(text));
+                }
+            }
+            // A draft's mark, lettered, as one layer seen through: a letter's strokes
+            // overlap, and each seen through on its own would be darker where they do.
+            Item::Mark { text, centre, size, angle, color, opacity } if !p.mono => {
+                let _ = write!(s, r#"  <g fill="{}" opacity="{opacity:.2}">"#, hex(*color));
+                for outline in crate::lettering::mark(text, *centre, *size, *angle) {
+                    let d: Vec<String> = outline.iter().map(|(x, y)| format!("{x:.1},{y:.1}")).collect();
+                    let _ = write!(s, r#"<polygon points="{}"/>"#, d.join(" "));
+                }
+                let _ = writeln!(s, "</g>");
+            }
             Item::Text { x, y, text, color, font, size, bold, italic, underline, band } => {
                 let mono = p.mono;
                 // The band: a box the text's rough width, a little taller than the type.
@@ -529,6 +562,38 @@ pub fn pdf(p: &Picture) -> Vec<u8> {
                     }
                 }
             }
+            // Lettered: filled outlines, and the words again in a mode that paints nothing,
+            // for a reader to find and select.
+            Item::Text { x, y, text, color, font, size, bold, underline, band, .. } if clean && crate::lettering::style_for(font.as_deref(), *bold).is_some() => {
+                let Some(style) = crate::lettering::style_for(font.as_deref(), *bold) else { continue };
+                let width = crate::lettering::width(text, *size, style);
+                let base = flip(crate::lettering::baseline(*y, *size));
+                if let Some(b) = band {
+                    let _ = writeln!(c, "{} rg {:.1} {:.1} {:.1} {:.1} re f", col(*b), x - 2.0, base - size * 0.3, width + 4.0, size * 1.2);
+                }
+                let _ = writeln!(c, "{} rg", col(*color));
+                for outline in crate::lettering::outlines(text, *x, *y, *size, style) {
+                    let Some(first) = outline.first() else { continue };
+                    let _ = write!(c, "{:.1} {:.1} m", first.0, flip(first.1));
+                    for q in &outline[1..] {
+                        let _ = write!(c, " {:.1} {:.1} l", q.0, flip(q.1));
+                    }
+                    let _ = writeln!(c, " h f");
+                }
+                if *underline {
+                    let _ = writeln!(c, "{:.1} {:.1} {:.1} {:.1} re f", x, base - size * 0.15, width, (size / 14.0).max(1.0));
+                }
+                let latin: String = text.chars().map(|ch| if (ch as u32) < 256 { ch } else { '?' }).collect();
+                if !latin.trim().is_empty() {
+                    let esc = latin.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)");
+                    let _ = writeln!(c, "BT 3 Tr /F1 {:.1} Tf {:.1} {:.1} Td ({esc}) Tj 0 Tr ET", size, x, base);
+                }
+            }
+            // A draft's mark, lettered: drawn once, apart, and laid on the page as one
+            // layer seen through (the form below) — not here, stroke by stroke.
+            Item::Mark { .. } if clean => {
+                let _ = writeln!(c, "q /GS1 gs /Fm1 Do Q");
+            }
             Item::Text { x, y, text, color, size, bold, italic, underline, band, .. } => {
                 // Courier is the one font every reader has and no file has to carry; what it
                 // cannot show — a glyph outside Latin-1 — becomes a question mark rather than
@@ -571,10 +636,29 @@ pub fn pdf(p: &Picture) -> Vec<u8> {
     // How much of a mark shows is the page's one graphics state: a sheet has one mark.
     let faint = p.items.iter().find_map(|i| match i { Item::Mark { opacity, .. } => Some(*opacity), _ => None });
     let states = faint.map(|a| format!(" /ExtGState << /GS1 << /Type /ExtGState /ca {a:.2} >> >>")).unwrap_or_default();
-    let objects: Vec<String> = vec![
+    // A lettered mark is a form of its own, drawn as a group: its strokes are laid on one
+    // another whole, and the group is what is seen through. Drawn straight onto the page,
+    // each stroke would be seen through alone, and the mark darker where two overlap.
+    let form = p.items.iter().find_map(|i| match i {
+        Item::Mark { text, centre, size, angle, color, .. } if clean => {
+            let mut f = format!("{} rg\n", col(*color));
+            for outline in crate::lettering::mark(text, *centre, *size, *angle) {
+                let Some(first) = outline.first() else { continue };
+                let _ = write!(f, "{:.1} {:.1} m", first.0, flip(first.1));
+                for q in &outline[1..] {
+                    let _ = write!(f, " {:.1} {:.1} l", q.0, flip(q.1));
+                }
+                let _ = writeln!(f, " h f");
+            }
+            Some(f)
+        }
+        _ => None,
+    });
+    let forms = if form.is_some() { " /XObject << /Fm1 9 0 R >>" } else { "" };
+    let mut objects: Vec<String> = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
-        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w:.1} {h:.1}] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R >>{states} >> >>"),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w:.1} {h:.1}] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R >>{states}{forms} >> >>"),
         format!("<< /Length {} >>\nstream\n{c}endstream", c.len()),
         // Courier for the terminal picture, Helvetica for the clean one: every reader has both,
         // in all four faces.
@@ -583,6 +667,9 @@ pub fn pdf(p: &Picture) -> Vec<u8> {
         format!("<< /Type /Font /Subtype /Type1 /BaseFont /{} /Encoding /WinAnsiEncoding >>", if clean { "Helvetica-Oblique" } else { "Courier-Oblique" }),
         format!("<< /Type /Font /Subtype /Type1 /BaseFont /{} /Encoding /WinAnsiEncoding >>", if clean { "Helvetica-BoldOblique" } else { "Courier-BoldOblique" }),
     ];
+    if let Some(f) = form {
+        objects.push(format!("<< /Type /XObject /Subtype /Form /BBox [0 0 {w:.1} {h:.1}] /Group << /S /Transparency >> /Length {} >>\nstream\n{f}endstream", f.len()));
+    }
     for (i, obj) in objects.iter().enumerate() {
         offsets.push(out.len());
         out.extend_from_slice(format!("{} 0 obj\n{obj}\nendobj\n", i + 1).as_bytes());

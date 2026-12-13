@@ -146,15 +146,22 @@ fn hatch(r: (f64, f64, f64, f64), gap: f64, fall: bool) -> Vec<(Point, Point)> {
     lines
 }
 
-/// How wide a text is when set: measured in the face it will be drawn in, so that centring
-/// is centring. Counting characters (the screen's way, where every glyph is a cell) puts a
+/// How wide a text is when set: measured in the lettering it will be drawn in, so that
+/// centring is centring. Counting characters (the screen's way, where every glyph is a cell) puts a
 /// proportional face left of centre, more the longer the name.
 pub(crate) fn measure(text: &str, size: f64) -> f64 {
-    static SANS_FACE: std::sync::OnceLock<Option<fontdue::Font>> = std::sync::OnceLock::new();
-    match SANS_FACE.get_or_init(|| SANS.iter().find_map(|f| load(f))) {
-        Some(f) => text.chars().map(|ch| f.metrics(ch, size as f32).advance_width as f64).sum(),
-        None => text.chars().count() as f64 * size * 0.55,
-    }
+    crate::lettering::width(text, size, crate::lettering::Style::new(crate::lettering::Cut::Sans, crate::lettering::Weight::Regular))
+}
+
+/// The same for the picture's small type — a kind's tag, a line's caption, what a shape
+/// refers to — which is set in the condensed cut.
+fn measure_small(text: &str, size: f64) -> f64 {
+    crate::lettering::width(text, size, crate::lettering::Style::new(crate::lettering::Cut::Condensed, crate::lettering::Weight::Regular))
+}
+
+/// The font the small type names: the lettering's condensed cut.
+fn small() -> Option<String> {
+    Some(crate::lettering::CONDENSED.to_string())
 }
 
 /// The `y` to give a text so that it sits centred on the cell row whose top is `top`: the
@@ -432,7 +439,7 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
         // Labels: sans-serif, centred as on screen, the kind's tag small in the corner.
         let size = e.text.size.map(|n| n as f64 * s * 0.8).unwrap_or(NAME * s);
         if composite {
-            items.push(Item::Text { x: px(e.x + 2.0), y: py(e.y) + 2.0 * s, text: doc.kind_tag(e), color: ink, font: None, size: CORNER * s, bold: false, italic: false, underline: false, band: None });
+            items.push(Item::Text { x: px(e.x + 2.0), y: py(e.y) + 2.0 * s, text: doc.kind_tag(e), color: ink, font: small(), size: CORNER * s, bold: false, italic: false, underline: false, band: None });
             // The name is set last, over the lines, on a band of the grouping's own ground:
             // a line led across a grouping's corner passes behind its name, not through it.
             if !e.label.is_empty() {
@@ -472,7 +479,7 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
             let tag = doc.kind_tag(e);
             let tag = tag.as_str();
             let mark = e.status.mark(true);
-            let tag_w = measure(tag, size) + mark.map_or(0.0, |m| size * 0.4 + measure(m, size));
+            let tag_w = measure_small(tag, size) + mark.map_or(0.0, |m| size * 0.4 + measure(m, size));
             // A text set at `y` has its ink from a little under `y` to a little over a size below.
             let fit = |y: f64, w: f64| inside_span(&within, y + size * 0.1, y + size * 1.15).filter(|(l, r)| r - l >= w + 2.0 * pad);
             // From its corner, a step at a time toward the middle, to the first height the
@@ -495,10 +502,10 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
                 }
             };
             let (x, y) = seat(py(e.y) + (CORNER_PAD - 2.0) * s, 1.0, tag_w);
-            items.push(Item::Text { x, y, text: tag.into(), color: ink, font: None, size, bold: false, italic: false, underline: false, band: None });
+            items.push(Item::Text { x, y, text: tag.into(), color: ink, font: small(), size, bold: false, italic: false, underline: false, band: None });
             // Paper's mark is a letter, since a sans face may have no ✗ — red all the same.
             if let Some(m) = mark {
-                let x = x + measure(tag, size) + size * 0.4;
+                let x = x + measure_small(tag, size) + size * 0.4;
                 items.push(Item::Text { x, y, text: m.into(), color: paint_rgb(Paint::Red.into(), !dark), font: None, size, bold: true, italic: false, underline: false, band: None });
             }
             // The references, each in the ink of the layer it points at: what this is stored
@@ -527,7 +534,7 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
                 let foot = py(e.y + e.h) - pitch - (CORNER_PAD - 2.0) * s;
                 // The lowest line sits where the shape is wide enough for the longest name —
                 // its foot, unless it comes to a point there.
-                let widest = refs.iter().map(|(t, _)| measure(t, size)).fold(0.0, f64::max);
+                let widest = refs.iter().map(|(t, _)| measure_small(t, size)).fold(0.0, f64::max);
                 let (_, base) = seat(foot, -1.0, widest);
                 // The room at a line's height: from where the text may start, and how wide.
                 let room = |y: f64| inside_span(&within, y + size * 0.1, y + size * 1.15).map_or((px(e.x) + pad, 0.0), |(l, r)| (l + pad, (r - l - 2.0 * pad).max(0.0)));
@@ -543,7 +550,7 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
                     let mut at = 0;
                     while at < refs.len() && row < n {
                         let (_, w) = room(base - (n - 1 - row) as f64 * pitch);
-                        let piece = measure(&refs[at].0, size) + if rows[row].is_empty() { 0.0 } else { measure(", ", size) };
+                        let piece = measure_small(&refs[at].0, size) + if rows[row].is_empty() { 0.0 } else { measure_small(", ", size) };
                         // A name wider than a whole line still goes on one, alone: better
                         // out of the side once than never said.
                         if used + piece <= w || rows[row].is_empty() {
@@ -562,9 +569,9 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
                 let more = |left: usize| format!(" +{left}");
                 if left > 0 {
                     let (_, w) = room(base);
-                    let width = |row: &[usize]| row.iter().enumerate().map(|(i, r)| measure(&refs[*r].0, size) + if i == 0 { 0.0 } else { measure(", ", size) }).sum::<f64>();
+                    let width = |row: &[usize]| row.iter().enumerate().map(|(i, r)| measure_small(&refs[*r].0, size) + if i == 0 { 0.0 } else { measure_small(", ", size) }).sum::<f64>();
                     while let Some(last) = rows.last_mut() {
-                        if last.len() <= 1 || width(last) + measure(&more(left), size) <= w {
+                        if last.len() <= 1 || width(last) + measure_small(&more(left), size) <= w {
                             break;
                         }
                         last.pop();
@@ -578,12 +585,12 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
                     for (k, r) in row.iter().enumerate() {
                         let (name, color) = &refs[*r];
                         let text = if k == 0 { name.clone() } else { format!(", {name}") };
-                        let w = measure(&text, size);
-                        items.push(Item::Text { x, y: line_y, text, color: *color, font: None, size, bold: false, italic: false, underline: false, band: None });
+                        let w = measure_small(&text, size);
+                        items.push(Item::Text { x, y: line_y, text, color: *color, font: small(), size, bold: false, italic: false, underline: false, band: None });
                         x += w;
                     }
                     if left > 0 && i + 1 == n {
-                        items.push(Item::Text { x, y: line_y, text: more(left), color: mix(ink, paper, 0.45), font: None, size, bold: false, italic: false, underline: false, band: None });
+                        items.push(Item::Text { x, y: line_y, text: more(left), color: mix(ink, paper, 0.45), font: small(), size, bold: false, italic: false, underline: false, band: None });
                     }
                 }
                 // The name, if the references' lines have come up into it: to the middle of
@@ -707,8 +714,9 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
                 let (cx, cy) = (px(cx), py(cy));
                 let t = &r.text;
                 let size = t.size.map_or(CAPTION * s, |n| n as f64 * s * 0.8);
-                let w = measure(&text, size);
-                captions.push(Item::Text { x: cx - w / 2.0, y: in_row(cy - CELL_H * s / 2.0, size, s), text: text.to_string(), color: t.color.map(|c| c.on(!dark)).unwrap_or(color), font: t.font.clone(), size, bold: t.bold, italic: t.italic, underline: false, band: Some(ground_at(&washes, (cx, cy), ground)) });
+                // A caption is the small type, unless the line was given a font of its own.
+                let w = if t.font.is_none() { measure_small(&text, size) } else { measure(&text, size) };
+                captions.push(Item::Text { x: cx - w / 2.0, y: in_row(cy - CELL_H * s / 2.0, size, s), text: text.to_string(), color: t.color.map(|c| c.on(!dark)).unwrap_or(color), font: t.font.clone().or_else(small), size, bold: t.bold, italic: t.italic, underline: false, band: Some(ground_at(&washes, (cx, cy), ground)) });
             }
         }
     }
@@ -995,6 +1003,12 @@ fn polyline(img: &mut RgbaImage, pts: &[Point], w: f64, color: [u8; 3], dash: Op
 }
 
 /// A filled polygon by scanline, with the edge antialiased by sub-sampling each row.
+///
+/// Filled by winding — inside is wherever the outline goes round a net once or more — as
+/// SVG and PDF fill by default, so the three agree about a polygon that crosses itself. (It
+/// was by parity once, which is the same answer for every polygon that does not; the
+/// lettering's outlines do, where a letter's skeleton crosses itself, and parity made the
+/// crossing a hole in the PNG and ink in the SVG.)
 fn polygon(img: &mut RgbaImage, pts: &[Point], fill: [u8; 3]) {
     if pts.len() < 3 {
         return;
@@ -1007,19 +1021,25 @@ fn polygon(img: &mut RgbaImage, pts: &[Point], fill: [u8; 3]) {
         let mut cov: std::collections::BTreeMap<i32, f64> = std::collections::BTreeMap::new();
         for sy in 0..SUB {
             let yy = y as f64 + (sy as f64 + 0.5) / SUB as f64;
-            let mut xs: Vec<f64> = Vec::new();
+            // Where the outline crosses this line, and which way it was going.
+            let mut xs: Vec<(f64, i32)> = Vec::new();
             for i in 0..pts.len() {
                 let (p, q) = (pts[i], pts[(i + 1) % pts.len()]);
                 if (p.1 <= yy && q.1 > yy) || (q.1 <= yy && p.1 > yy) {
-                    xs.push(p.0 + (yy - p.1) / (q.1 - p.1) * (q.0 - p.0));
+                    xs.push((p.0 + (yy - p.1) / (q.1 - p.1) * (q.0 - p.0), if q.1 > p.1 { 1 } else { -1 }));
                 }
             }
-            xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            for pair in xs.chunks(2) {
-                if pair.len() < 2 {
-                    break;
+            xs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            let (mut winding, mut from) = (0, 0.0);
+            for (x, way) in xs {
+                if winding == 0 {
+                    from = x;
                 }
-                let (xa, xb) = (pair[0], pair[1]);
+                winding += way;
+                if winding != 0 {
+                    continue;
+                }
+                let (xa, xb) = (from, x);
                 let (ia, ib) = (xa.floor() as i32, xb.ceil() as i32);
                 for x in ia..ib {
                     let l = (x as f64).max(xa);
@@ -1141,8 +1161,48 @@ pub fn raster(p: &Picture) -> RgbaImage {
                     polyline(&mut img, &closed, *w, *c, None);
                 }
             }
+            // Lettered: the picture's own letters, drawn as the outlines they are. No font
+            // is read for them, so this is the same picture on every machine.
+            Item::Text { x, y, text, color, font, size, bold, underline, band, .. } if !p.mono && crate::lettering::style_for(font.as_deref(), *bold).is_some() => {
+                let Some(style) = crate::lettering::style_for(font.as_deref(), *bold) else { continue };
+                let width = crate::lettering::width(text, *size, style);
+                let base = crate::lettering::baseline(*y, *size);
+                if let Some(b) = band {
+                    let (x0, y0) = (*x - 2.0, base - size * 0.9);
+                    polygon(&mut img, &[(x0, y0), (x0 + width + 4.0, y0), (x0 + width + 4.0, y0 + size * 1.2), (x0, y0 + size * 1.2)], *b);
+                }
+                for outline in crate::lettering::outlines(text, *x, *y, *size, style) {
+                    polygon(&mut img, &outline, *color);
+                }
+                if *underline {
+                    let uy = base + size * 0.12;
+                    stroke(&mut img, (*x, uy), (*x + width, uy), (size / 14.0).max(1.0), *color);
+                }
+            }
+            // A draft's mark, lettered: its outlines laid into a layer of their own first,
+            // so that where two strokes of a letter overlap the mark is no darker, and the
+            // layer then laid over the picture, seen through.
+            Item::Mark { text, centre, size, angle, color, opacity } if !p.mono => {
+                let outlines = crate::lettering::mark(text, *centre, *size, *angle);
+                let (x0, y0, x1, y1) = outlines.iter().flatten().fold((f64::MAX, f64::MAX, f64::MIN, f64::MIN), |(a, b, c, d), q| (a.min(q.0), b.min(q.1), c.max(q.0), d.max(q.1)));
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                let (ox, oy) = (x0.floor() - 1.0, y0.floor() - 1.0);
+                let mut layer = RgbaImage::from_pixel((x1 - ox).ceil() as u32 + 2, (y1 - oy).ceil() as u32 + 2, Rgba([0, 0, 0, 0]));
+                for outline in &outlines {
+                    let moved: Vec<Point> = outline.iter().map(|q| (q.0 - ox, q.1 - oy)).collect();
+                    polygon(&mut layer, &moved, *color);
+                }
+                for (lx, ly, px) in layer.enumerate_pixels() {
+                    if px.0[3] > 0 {
+                        blend(&mut img, lx as i32 + ox as i32, ly as i32 + oy as i32, *color, px.0[3] as f64 / 255.0 * opacity);
+                    }
+                }
+            }
             Item::Text { x, y, text, color, font, size, bold, italic, underline, band } => {
-                // The family's own face for the look, cached by file; the sans stands in
+                // A font somebody chose for a shape, or a terminal picture's type: the
+                // machine's. The family's own face for the look, cached by file; the sans stands in
                 // for a family this machine lacks, and then bold and italic are faked.
                 let key = font.as_deref().map(|name| (name.to_string(), *bold, *italic));
                 let own = key.as_ref().and_then(|k| {
@@ -1432,7 +1492,7 @@ mod tests {
                     continue;
                 };
                 // The ink of the text: its four corners, all of them inside the shape.
-                let (w, top, bottom) = (measure(want, size), y + size * 0.15, y + size * 1.1);
+                let (w, top, bottom) = (measure_small(want, size), y + size * 0.15, y + size * 1.1);
                 let out = [(x, top), (x + w, top), (x, bottom), (x + w, bottom)].into_iter().filter(|q| !inside_polygon(*q, &outline)).count();
                 if out > 0 {
                     bad.push(format!("{} ({:?}): {want:?} has {out} corner{} outside", k.name(), k.shape(), if out == 1 { "" } else { "s" }));
@@ -1465,7 +1525,7 @@ mod tests {
             .collect();
         let outline = boundary(&pieces, 0.75).expect("a storage's outline closes");
         let (x, y, size) = p.items.iter().find_map(|i| match i { Item::Text { text, x, y, size, .. } if text == "assets" => Some((*x, *y, *size)), _ => None }).unwrap();
-        let (w, top, bottom) = (measure("assets", size), y + size * 0.15, y + size * 1.1);
+        let (w, top, bottom) = (measure_small("assets", size), y + size * 0.15, y + size * 1.1);
         for q in [(x, top), (x + w, top), (x, bottom), (x + w, bottom)] {
             assert!(inside_polygon(q, &outline), "the name's corner at {q:?} is outside the storage");
         }
@@ -1512,7 +1572,7 @@ mod tests {
             let first = refs.iter().filter(|r| r.2.round() as i64 == *h).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).unwrap();
             assert!(!first.0.starts_with(','), "a line begins with a comma: {refs:?}");
         }
-        assert!(refs.iter().all(|(t, x, _, size)| x + measure(t, *size) <= right), "{refs:?}");
+        assert!(refs.iter().all(|(t, x, _, size)| x + measure_small(t, *size) <= right), "{refs:?}");
         // The name is above the references, and above the middle it would otherwise sit on.
         let name = texts.iter().find(|(t, ..)| t == "Orders service").unwrap();
         assert!(name.2 + name.3 <= heights[0] as f64, "the name is clear of the first line of them");

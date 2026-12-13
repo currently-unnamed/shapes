@@ -178,23 +178,14 @@ pub struct Sheet {
     pub mark: Option<Item>,
 }
 
-/// How wide `text` sets at `size`, near enough to wrap and to fit by. The writers set a
-/// sheet in whatever sans the reader has, so this is Helvetica's widths in round figures;
-/// a terminal picture's type is one width a character.
+/// How wide `text` sets at `size`, to wrap and to fit by.
 fn wide(text: &str, size: f64, bold: bool, mono: bool) -> f64 {
-    let em: f64 = text
-        .chars()
-        .map(|c| match c {
-            _ if mono => 0.6,
-            ' ' | '.' | ',' | ':' | ';' | 'i' | 'j' | 'l' | '\'' | '|' | '!' => 0.28,
-            'f' | 't' | 'r' | '-' | '(' | ')' | '/' => 0.34,
-            'm' | 'w' | 'M' | 'W' => 0.86,
-            '—' => 1.0,
-            c if c.is_uppercase() => 0.68,
-            _ => 0.52,
-        })
-        .sum();
-    em * size * if bold && !mono { 1.06 } else { 1.0 }
+    // A sheet is lettered, and a word is as wide as the pen makes it; a terminal picture's
+    // sheet is set in the terminal's own type, one width a character.
+    if mono {
+        return text.chars().count() as f64 * size * 0.6;
+    }
+    crate::lettering::width(text, size, crate::lettering::style_for(None, bold).unwrap_or(crate::lettering::Style::new(crate::lettering::Cut::Sans, crate::lettering::Weight::Regular)))
 }
 
 /// `text` cut to `width`, with three dots where it was cut. (Not an ellipsis: the PDF's
@@ -260,8 +251,10 @@ pub fn layout(width: u32, height: u32, s: &Stamp, scale: f64, dark: bool, mono: 
 
     let mut items: Vec<Item> = Vec::new();
     let rule = |items: &mut Vec<Item>, a: (f64, f64), b: (f64, f64)| items.push(Item::Polyline { pts: vec![a, b], color: ink, width: RULE * u, dash: None });
+    // A cell's caption is the small type, and is set condensed; the rest is the sans.
     let say = |items: &mut Vec<Item>, x: f64, y: f64, text: String, color: [u8; 3], size: f64, bold: bool| {
-        items.push(Item::Text { x, y, text, color, font: None, size, bold, italic: false, underline: false, band: None })
+        let font = (size <= CAPTION * u + 1e-9 && !mono).then(|| crate::lettering::CONDENSED.to_string());
+        items.push(Item::Text { x, y, text, color, font, size, bold, italic: false, underline: false, band: None })
     };
 
     // The border: one heavy line, its middle half its weight in from the margin.

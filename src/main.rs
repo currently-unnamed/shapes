@@ -8,6 +8,7 @@ mod export;
 mod fonts;
 mod foundry_import;
 mod gallery;
+mod lettering;
 mod layout;
 mod legacy;
 mod mock;
