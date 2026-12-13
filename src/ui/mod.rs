@@ -13823,6 +13823,31 @@ mod tests {
     }
 
     #[test]
+    fn a_cloud_is_moved_by_its_inside_and_a_line_is_pulled_only_from_the_outline_that_shows() {
+        let mut a = app();
+        on_layer(&mut a, View::Infrastructure);
+        let c = a.doc.add(External, "", 20.0, 4.0);
+        let e = a.doc.element_mut(c).unwrap();
+        (e.w, e.h) = (22.0, 6.0);
+        let e = e.clone();
+        // Away from the name, a third of the way along and half way down: inside the cloud.
+        let from = (e.x + 7.0, e.y + 3.0);
+        assert_eq!(a.pull_at(from), None, "no outline shows here");
+        let (c0, r0) = cell(&a, from);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), c0, r0);
+        assert_eq!(a.drag, Some(Drag::Shape { last: from, moved: false }));
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), c0 + 6, r0 + 2);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), c0 + 6, r0 + 2);
+        let moved = a.doc.element(c).unwrap();
+        assert_eq!((moved.x, moved.y), (e.x + 6.0, e.y + 2.0));
+        assert!(a.holding.is_none() && a.relpick.is_none(), "and no line was pulled out of it");
+        // The outline that shows still takes a line: somewhere along its top.
+        let e = moved.clone();
+        let top = (0..e.w as i64).map(|i| (e.x + i as f64, e.y)).chain((0..e.w as i64).map(|i| (e.x + i as f64, e.y + 1.0))).find(|at| a.pull_at(*at).is_some());
+        assert!(top.is_some(), "nowhere along the top of the cloud takes a line");
+    }
+
+    #[test]
     fn dragging_the_empty_canvas_moves_the_view_and_the_diagram_stays_under_the_pointer() {
         let mut a = app();
         let (x, _) = two(&mut a);

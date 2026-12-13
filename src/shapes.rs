@@ -80,17 +80,32 @@ const RIM_STEP: f64 = 0.25;
 /// edge" is asked of. The outline as it is fitted and leaned, never as it is sketched: a
 /// wobble is how a line is drawn, not where the shape ends. A shape with no outline — a
 /// label on its own — has its box's.
+///
+/// A cloud's is what shows of it: its bumps are whole closed curves that overlap, and the
+/// arcs that run under a neighbour are inside the cloud, not on its edge. They were
+/// counted once, and on a cloud of an ordinary size they pass through nearly every cell of
+/// it — so a press anywhere but on the name pulled a line out, and the cloud could not be
+/// moved by its inside.
 pub fn rim(page: &Page, e: &Element) -> Vec<Point> {
-    let mut prims = sheared(outline(page.shape(e.kind), e.x, e.y, e.w, e.h), (e.skew, e.skew_y), (e.x, e.y, e.w, e.h));
+    let shape = page.shape(e.kind);
+    let mut prims = sheared(outline(shape, e.x, e.y, e.w, e.h), (e.skew, e.skew_y), (e.x, e.y, e.w, e.h));
     if prims.is_empty() {
         prims = vec![CurvePrimitive::Lines(rectangle_lines(e.x, e.y, e.w, e.h))];
     }
-    let mut out = Vec::new();
-    let mut walk = |a: Point, b: Point| {
-        let n = (((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt() / RIM_STEP).ceil().max(1.0) as usize;
-        out.extend((0..=n).map(|i| (a.0 + (b.0 - a.0) * i as f64 / n as f64, a.1 + (b.1 - a.1) * i as f64 / n as f64)));
+    // The bumps of a cloud, each as the closed curve it is, to ask what lies under one.
+    // Each with which it is: a bump's own places are on it, and are asked of the others.
+    let bumps: Vec<(usize, &Vec<Point>)> = match shape {
+        Shape::Cloud => prims.iter().enumerate().filter_map(|(i, p)| if let CurvePrimitive::Points(ps) = p { Some((i, ps)) } else { None }).collect(),
+        _ => Vec::new(),
     };
-    for prim in &prims {
+    let mut out = Vec::new();
+    let mut walk = |of: usize, a: Point, b: Point| {
+        let n = (((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt() / RIM_STEP).ceil().max(1.0) as usize;
+        let along = (0..=n).map(|i| (a.0 + (b.0 - a.0) * i as f64 / n as f64, a.1 + (b.1 - a.1) * i as f64 / n as f64));
+        out.extend(along.filter(|q| !bumps.iter().any(|(i, o)| *i != of && inside_polygon(*q, o))));
+    };
+    for (of, prim) in prims.iter().enumerate() {
+        let mut walk = |a: Point, b: Point| walk(of, a, b);
         match prim {
             CurvePrimitive::Lines(ls) => ls.iter().for_each(|(a, b)| walk(*a, *b)),
             // A curve is sampled already, but by angle: on a large shape its points are
@@ -110,6 +125,23 @@ pub fn rim(page: &Page, e: &Element) -> Vec<Point> {
         }
     }
     out
+}
+
+/// Whether a point lies strictly inside a polygon — the even-odd rule. A point on the
+/// polygon's own edge is as good as outside: a bump's own places are not under it.
+pub fn inside_polygon(q: Point, poly: &[Point]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    for i in 0..n {
+        let (a, b) = (poly[i], poly[(i + 1) % n]);
+        if (a.1 > q.1) != (b.1 > q.1) {
+            let x = a.0 + (q.1 - a.1) / (b.1 - a.1) * (b.0 - a.0);
+            if q.0 < x {
+                inside = !inside;
+            }
+        }
+    }
+    inside
 }
 
 /// The outline of `shape` fitted to the box `(x, y, w, h)`, y growing downward.
@@ -350,6 +382,25 @@ mod tests {
             let (first, last) = (*cols.first().unwrap(), *cols.last().unwrap());
             assert_eq!(cols.len() as i64, last - first + 1, "{kind:?}: a column is skipped");
         }
+    }
+
+    #[test]
+    fn a_clouds_rim_is_what_shows_of_it_and_leaves_its_inside_to_be_moved_by() {
+        use crate::ontology::ShapeKind;
+        let mut doc = crate::model::Document::default();
+        let id = doc.add(ShapeKind::External, "", 35.0, -130.0);
+        let e = doc.element_mut(id).unwrap();
+        (e.w, e.h) = (22.0, 6.0);
+        let e = e.clone();
+        let rim = rim(&doc.metadata.page, &e);
+        let on = |x: f64, y: f64| rim.iter().any(|p| p.0.floor() == x && p.1.floor() == y);
+        // The row through the middle: its two ends are the outline, and nothing between.
+        let row = e.y + 3.0;
+        let across: Vec<f64> = (0..e.w as i64).map(|i| e.x + i as f64).filter(|x| on(*x, row)).collect();
+        assert!(across.iter().all(|x| *x < e.x + 3.0 || *x > e.right() - 4.0), "the outline crosses the middle of the cloud: {across:?}");
+        // And it is still an outline all the way round: every column has a place.
+        let cols: std::collections::BTreeSet<i64> = rim.iter().map(|p| p.0.floor() as i64).collect();
+        assert_eq!(cols.len() as i64, cols.last().unwrap() - cols.first().unwrap() + 1, "a column is skipped");
     }
 
     const ALL: [Shape; 30] = [

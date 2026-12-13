@@ -12,7 +12,7 @@ use image::{Rgba, RgbaImage};
 use crate::export::{Appearance, Item, Options, Picture, CELL_H, CELL_W};
 use crate::model::{Document, Node};
 use crate::ontology::{mix, Colour, End, LineStyle, Paint, Shape};
-use crate::shapes::{self, CurvePrimitive, Point};
+use crate::shapes::{self, inside_polygon, CurvePrimitive, Point};
 use crate::ui::canvas;
 
 const INK: [u8; 3] = [0, 0, 0];
@@ -718,21 +718,6 @@ fn convex_hull(mut pts: Vec<Point>) -> Vec<Point> {
     lower
 }
 
-/// Whether a point lies strictly inside a polygon — the even-odd rule.
-fn inside_polygon(q: Point, poly: &[Point]) -> bool {
-    let mut inside = false;
-    let n = poly.len();
-    for i in 0..n {
-        let (a, b) = (poly[i], poly[(i + 1) % n]);
-        if (a.1 > q.1) != (b.1 > q.1) {
-            let x = a.0 + (q.1 - a.1) / (b.1 - a.1) * (b.0 - a.0);
-            if q.0 < x {
-                inside = !inside;
-            }
-        }
-    }
-    inside
-}
 
 // ─── a small vector rasteriser ───────────────────────────────────────────
 
