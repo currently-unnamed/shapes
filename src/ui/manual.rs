@@ -486,6 +486,10 @@ fn build_pages() -> Vec<Page> {
              >  zz          centre the view on the cursor\n\
              >  zh zj zk zl pan the view a step; zH zJ zK zL half a screen; shift+arrows too\n\
              >  zv          pan freely: hjkl move the view, esc comes back — the cursor stays\n\
+             >  zo zi       zoom out / in a step: 100%, 50%, 25%. Zoomed out, a shape is\n\
+             >              drawn smaller with its name only, and the labels of lines\n\
+             >              are left out. Every key does what it does at 100%. Typing\n\
+             >              a label, i and b go back to 100% with the shape in view\n\
              \n\
              The view follows the cursor, moving as little as it can. A diagram can be\n\
              bigger than the terminal.\n\
@@ -585,6 +589,12 @@ fn build_pages() -> Vec<Page> {
              >                 button is on the legend, under the layers\n\
              >  drag the canvas  move the view: press on the empty canvas and pull, and\n\
              >                 the diagram comes with the pointer\n\
+             >  ctrl+wheel     zoom, a step a notch, about the pointer: down is out, up\n\
+             >                 is in — zo and zi. A terminal keeps a pinch for itself\n\
+             >                 and does not send it; hold ctrl and move two fingers\n\
+             >  zoomed out     click a shape or a line to stand on it; drag anywhere to\n\
+             >                 move the view; double click for 100% at that place. Move,\n\
+             >                 resize and connect shapes with the mouse at 100%\n\
              >  the wheel      on the diagram, two fingers on a trackpad: move the view,\n\
              >                 a row a notch up or down and two columns across. Hold\n\
              >                 shift to turn an up-and-down wheel across. Not while the\n\

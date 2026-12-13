@@ -39,6 +39,9 @@ pub struct Scene<'a> {
     pub pulled: Option<&'a [Point]>,
     pub picked: &'a [ElementId],
     pub camera: (f64, f64),
+    /// How many cells of the diagram one cell of the screen shows, across and down: 1 at
+    /// full size, and 2 or 4 looked at from further off ([`Scene::overview`]).
+    pub zoom: f64,
     /// `f` is pending: every element wears its letter.
     pub letters: Option<&'a [(ElementId, char)]>,
     /// A label being typed, and what it reads so far.
@@ -163,6 +166,9 @@ impl Widget for Scene<'_> {
         if area.width == 0 || area.height == 0 {
             return;
         }
+        if self.zoom > 1.0 {
+            return self.overview(area, buf);
+        }
         let (cx, cy) = self.camera;
         let (w, h) = (area.width as f64, area.height as f64);
         let flip = move |y: f64| 2.0 * cy + h - y;
@@ -246,6 +252,86 @@ impl Widget for Scene<'_> {
 }
 
 impl Scene<'_> {
+    /// The diagram from further off: `zoom` cells of it to each cell of the screen. The
+    /// outlines and the lines are the same geometry drawn into a wider window, in braille
+    /// whatever the ink — line art is a glyph a cell and has nothing smaller to draw with.
+    /// Of the words only a shape's name is written, cut to what its shape is wide enough
+    /// for at this size; its kind, its references and the labels on lines are left out, as
+    /// too small to set. The cursor's shape and the picked ones are marked as at full size.
+    fn overview(&self, area: Rect, buf: &mut Buffer) {
+        let z = self.zoom;
+        let (cx, cy) = self.camera;
+        let (w, h) = (area.width as f64 * z, area.height as f64 * z);
+        let flip = move |y: f64| 2.0 * cy + h - y;
+        if let Some(bg) = self.doc.metadata.page.background {
+            let ground = Style::new().bg(theme::colour(bg));
+            for y in area.top()..area.bottom() {
+                for x in area.left()..area.right() {
+                    buf[(x, y)].set_style(ground);
+                }
+            }
+        }
+        let mut scratch = Buffer::empty(area);
+        Canvas::default().marker(Marker::Braille).x_bounds([cx, cx + w]).y_bounds([cy, cy + h]).paint(|ctx| self.paint(ctx, flip)).render(area, &mut scratch);
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                let cell = &scratch[(x, y)];
+                if cell.symbol() != " " {
+                    buf[(x, y)].set_symbol(cell.symbol());
+                    buf[(x, y)].set_fg(cell.fg);
+                }
+            }
+        }
+        // The screen cell a place of the diagram falls in, from the area's corner.
+        let col = |wx: f64| ((wx - cx) / z).floor() as i64;
+        let row = |wy: f64| ((wy - cy) / z).floor() as i64;
+        let within = |x: i64, y: i64| x >= 0 && y >= 0 && x < area.width as i64 && y < area.height as i64;
+        let picked_tint = theme::fade(theme::t().green, 28, self.ground());
+        for e in self.doc.elements_in_order() {
+            if !self.doc.element_visible(e.id) {
+                continue;
+            }
+            let (x0, x1, y0, y1) = (col(e.x), col(e.right()), row(e.y), row(e.bottom()));
+            let composite = e.kind.is_composite();
+            let on = self.cursor == Some(e.id) && self.focus_rel.is_none();
+            let picked = self.picked.contains(&e.id);
+            if (on || picked) && !composite {
+                let tint = if on { theme::t().hilite } else { picked_tint };
+                for y in (y0 + 1)..y1 {
+                    for x in (x0 + 1)..x1 {
+                        if within(x, y) {
+                            buf[(area.x + x as u16, area.y + y as u16)].set_bg(tint);
+                        }
+                    }
+                }
+            }
+            let room = (x1 - x0 - 1).max(0) as usize;
+            if e.label.is_empty() || room < 2 {
+                continue;
+            }
+            let name: String = match e.label.chars().count() > room {
+                true => e.label.chars().take(room - 1).chain(['…']).collect(),
+                false => e.label.clone(),
+            };
+            // A grouping's name on its top edge, at the left; a shape's in its middle.
+            let (x, y) = match composite {
+                true => (x0 + 1, y0),
+                false => (x0 + 1 + (room - name.chars().count()) as i64 / 2, (y0 + y1) / 2),
+            };
+            let style = match (on, picked) {
+                (true, _) => Style::new().fg(theme::t().inverse).bg(theme::t().yellow).bold(),
+                (_, true) => Style::new().fg(theme::t().inverse).bg(theme::t().green).bold(),
+                _ if composite => Style::new().fg(theme::t().muted),
+                _ => Style::new().fg(theme::t().ink),
+            };
+            for (i, ch) in name.chars().enumerate() {
+                if within(x + i as i64, y) {
+                    buf[(area.x + (x + i as i64) as u16, area.y + y as u16)].set_symbol(&ch.to_string()).set_style(style);
+                }
+            }
+        }
+    }
+
     /// The terminal's ground under this diagram: its own colour, or the theme's.
     fn ground(&self) -> Color {
         self.doc.metadata.page.background.map(theme::colour).unwrap_or(theme::t().ground)
@@ -746,7 +832,7 @@ mod page_tests {
         let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
         term.draw(|f| {
             f.render_widget(
-                Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None },
+                Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None },
                 f.area(),
             )
         })
@@ -802,7 +888,7 @@ mod page_tests {
             let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
             term.draw(|f| {
                 f.render_widget(
-                    Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None },
+                    Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None },
                     f.area(),
                 )
             })
@@ -879,7 +965,7 @@ mod tests {
             focus_node: Node::Centre,
             holding: None, pulled: None,
             picked: &[],
-            camera: (0.0, 0.0),
+            zoom: 1.0, camera: (0.0, 0.0),
             letters: None,
             insert: None,
             refused: &[],
@@ -1030,7 +1116,7 @@ mod tests {
                 focus_node: Node::Centre,
                 holding: None, pulled: None,
                 picked: &[],
-                camera: (0.0, 0.0),
+                zoom: 1.0, camera: (0.0, 0.0),
                 letters: None,
                 insert: None,
                 refused: &[],
@@ -1065,7 +1151,7 @@ mod tests {
             focus_node: Node::Centre,
             holding: None, pulled: None,
             picked: &[],
-            camera: (0.0, 0.0),
+            zoom: 1.0, camera: (0.0, 0.0),
             letters: None,
             insert: None,
             refused: &[],
@@ -1113,7 +1199,7 @@ mod tests {
                 focus_node: Node::Centre,
                 holding: None, pulled: None,
                 picked: &[],
-                camera: (0.0, 0.0),
+                zoom: 1.0, camera: (0.0, 0.0),
                 letters: None,
                 insert: None,
                 refused: &[],
@@ -1177,6 +1263,7 @@ mod tests {
             holding: None, pulled: None,
             picked: &[],
             camera,
+            zoom: 1.0,
             letters: None,
             insert,
             refused: &[],

@@ -618,6 +618,9 @@ pub struct App {
     placing: bool,
     /// Panning (`zv`): hjkl move the view, the cursor stays.
     viewing: bool,
+    /// How many cells of the diagram one cell of the screen shows: 1, or 2 or 4 zoomed out
+    /// ([`App::zoom_by`]). The view's and not the diagram's: it is not saved.
+    zoom: u8,
     /// The view has been panned away from the cursor on purpose, and stays there until the
     /// cursor moves again.
     panned: bool,
@@ -706,6 +709,7 @@ impl App {
             enhanced_keys: false,
             placing: false,
             viewing: false,
+            zoom: 1,
             panned: false,
             planesdlg: None,
             export: None,
@@ -1332,7 +1336,8 @@ impl App {
             }
             Target::Diagram | Target::Picked => return None,
         };
-        let (left, top) = (x - self.camera.0 + body.x as f64, y - self.camera.1 + body.y as f64);
+        let z = self.z();
+        let (left, top, w, h) = ((x - self.camera.0) / z + body.x as f64, (y - self.camera.1) / z + body.y as f64, (w / z).max(1.0), (h / z).max(1.0));
         let (l, t) = (left.max(body.x as f64), top.max(body.y as f64));
         let (r, b) = ((left + w).min(body.right() as f64), (top + h).min(body.bottom() as f64));
         (r > l && b > t).then_some(Rect { x: l as u16, y: t as u16, width: (r - l) as u16, height: (b - t) as u16 })
@@ -2926,7 +2931,7 @@ impl App {
             return;
         }
         let Some(e) = self.cursor_element() else { return };
-        let (w, h) = (self.view_size.0 as f64, self.view_size.1 as f64);
+        let (w, h) = (self.view_size.0 as f64 * self.z(), self.view_size.1 as f64 * self.z());
         let margin = 2.0;
         let (ex, ey, er, eb) = (e.x - margin, e.y - margin, e.right() + margin, e.bottom() + margin);
         let (mut cx, mut cy) = self.camera;
@@ -2949,8 +2954,96 @@ impl App {
         self.panned = false;
         let Some(e) = self.cursor_element() else { return };
         let (cx, cy) = e.center();
-        let (w, h) = (self.view_size.0 as f64, self.view_size.1 as f64);
+        let (w, h) = (self.view_size.0 as f64 * self.z(), self.view_size.1 as f64 * self.z());
         self.camera = ((cx - w / 2.0).round(), (cy - h / 2.0).round());
+    }
+
+    /// The zoom, as a number to multiply by.
+    fn z(&self) -> f64 {
+        self.zoom as f64
+    }
+
+    /// `zo` / `zi`, and ctrl+scroll: a step out or in through 100%, 50% and 25%. About a
+    /// screen cell — the pointer's, which stays over the same place of the diagram — or
+    /// about the middle of the view.
+    ///
+    /// Zoomed out, the diagram is looked at and walked: every key does what it does, a
+    /// click stands on a shape or a line, a drag moves the view. What the mouse does to a
+    /// shape — moving it, resizing it, pulling a line from its outline — it does at 100%,
+    /// where a cell of the screen is a cell of the diagram and a place can be pointed at.
+    fn zoom_by(&mut self, out: bool, about: Option<(u16, u16)>) {
+        let to = match (self.zoom, out) {
+            (1, true) => 2,
+            (2, true) => 4,
+            (4, false) => 2,
+            (2, false) => 1,
+            (_, true) => return self.say("25% — zoomed out all the way; zi, or ctrl+scroll up, zooms in", Tone::Note),
+            (_, false) => return self.say("100% — zoomed in all the way; zo, or ctrl+scroll down, zooms out", Tone::Note),
+        };
+        self.zoom_to(to, about);
+    }
+
+    fn zoom_to(&mut self, to: u8, about: Option<(u16, u16)>) {
+        let (ox, oy) = self.view_origin;
+        let (col, row) = about.map_or((self.view_size.0 as f64 / 2.0, self.view_size.1 as f64 / 2.0), |(c, r)| (c.saturating_sub(ox) as f64, r.saturating_sub(oy) as f64));
+        // The place of the diagram under that cell is under it afterwards.
+        let at = (self.camera.0 + col * self.z(), self.camera.1 + row * self.z());
+        self.zoom = to;
+        self.camera = ((at.0 - col * self.z()).round(), (at.1 - row * self.z()).round());
+        self.hover = None;
+        self.say(
+            match to {
+                1 => "100%",
+                2 => "50% — click stands on a shape, drag moves the view, double click is 100% there; shapes are edited at 100%",
+                _ => "25% — click stands on a shape, drag moves the view, double click is 100% there; shapes are edited at 100%",
+            },
+            Tone::Note,
+        );
+    }
+
+    /// Back to 100% when something has begun that is drawn and done a cell at a time —
+    /// a label typed, a shape stepped into, a bend in hand — with the cursor's shape kept
+    /// in view. Asked after every key and every press.
+    fn settle_zoom(&mut self) {
+        if self.zoom > 1 && !matches!(self.mode(), Mode::Normal | Mode::Visual | Mode::View | Mode::Sheet | Mode::Manual) {
+            self.zoom = 1;
+            self.center_camera();
+        }
+    }
+
+    /// The left button and the pointer on the diagram while it is zoomed out: a press
+    /// stands on the shape or the line under it and takes hold of the view, to be dragged;
+    /// the second press of a double is 100%, there. Whether the event was the diagram's
+    /// to take — the wheel and the right button are left to do what they do at any size.
+    fn zoomed_mouse(&mut self, m: &MouseEvent, double: bool) -> bool {
+        match m.kind {
+            MouseEventKind::Moved => self.hover = None,
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.drag = None;
+                let Some(at) = self.world_at(m.column, m.row) else { return true };
+                if double {
+                    self.zoom_to(1, Some((m.column, m.row)));
+                    return true;
+                }
+                let on = match (self.shape_at(at), self.relation_at(at)) {
+                    (Some(id), _) => {
+                        if self.cursor != Some(id) || self.focus != 0 {
+                            self.push_jump();
+                            self.set_cursor(id);
+                        }
+                        true
+                    }
+                    (None, Some((rel, leg))) => {
+                        self.grab_line(rel, leg, at);
+                        true
+                    }
+                    (None, None) => false,
+                };
+                self.drag = Some(Drag::Canvas { last: (m.column, m.row), moved: false, over: on });
+            }
+            _ => return false,
+        }
+        true
     }
 
     // ─── editing ────────────────────────────────────────────────────────────
@@ -4784,7 +4877,7 @@ impl App {
     fn world_at(&self, col: u16, row: u16) -> Option<(f64, f64)> {
         let (ox, oy) = self.view_origin;
         let (w, h) = self.view_size;
-        (col >= ox && col < ox + w && row >= oy && row < oy + h).then(|| (self.camera.0 + (col - ox) as f64, self.camera.1 + (row - oy) as f64))
+        (col >= ox && col < ox + w && row >= oy && row < oy + h).then(|| (self.camera.0 + (col - ox) as f64 * self.z(), self.camera.1 + (row - oy) as f64 * self.z()))
     }
 
     /// The shape under a place on the diagram: the one drawn last, and a shape before the
@@ -5489,6 +5582,10 @@ impl App {
     /// the cursor is on it, and gone when either moves off — a look, not a dialog.
     fn draw_peek(&self, f: &mut Frame, body: Rect) {
         const WIDTH: usize = 48;
+        // Zoomed out no label of a line is written, so there is none to show the whole of.
+        if self.zoom > 1 {
+            return;
+        }
         let Some(((x, y), text)) = self.peeked_label() else { return };
         let lines = chrome::wrap(&text, WIDTH.min((body.width as usize).saturating_sub(2)).max(8));
         let (w, h) = (lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as u16 + 2, lines.len() as u16);
@@ -5765,10 +5862,10 @@ impl App {
         if let Some(Drag::Canvas { last, moved, over }) = self.drag {
             let (dx, dy) = (m.column as f64 - last.0 as f64, m.row as f64 - last.1 as f64);
             if dx != 0.0 || dy != 0.0 {
-                self.pan(-dx, -dy);
+                self.pan(-dx * self.z(), -dy * self.z());
                 self.drag = Some(Drag::Canvas { last: (m.column, m.row), moved: true, over });
                 // Said once, as the drag begins: where to take hold of the grouping instead.
-                if over && !moved {
+                if over && !moved && self.zoom == 1 {
                     self.say("the view moves — drag a grouping by its name or its top edge; ctrl+drag boxes what is inside", Tone::Note);
                 }
             }
@@ -5840,6 +5937,11 @@ impl App {
 
 
     pub fn on_mouse(&mut self, m: MouseEvent) {
+        self.mouse_event(m);
+        self.settle_zoom();
+    }
+
+    fn mouse_event(&mut self, m: MouseEvent) {
         self.pointer = Some((m.column, m.row));
         let left = m.kind == MouseEventKind::Down(MouseButton::Left);
         let double = left && self.double_click(&m);
@@ -6302,6 +6404,9 @@ impl App {
             self.tabpick = Some(tabpick::State::making(tabpick::Makes::File, View::default()));
             return;
         }
+        if self.zoom > 1 && self.zoomed_mouse(&m, double) {
+            return;
+        }
         match m.kind {
             MouseEventKind::Moved => {
                 let at = self.world_at(m.column, m.row);
@@ -6320,14 +6425,31 @@ impl App {
                 if self.drag.is_some() || self.world_at(m.column, m.row).is_none() {
                     return;
                 }
+                // With ctrl it is the zoom, a step a notch about the pointer — the nearest a
+                // terminal has to a pinch, which it keeps for itself. It is `zo` and `zi`,
+                // gated by the table as they are.
+                if m.modifiers.contains(KeyModifiers::CONTROL) {
+                    let out = match m.kind {
+                        MouseEventKind::ScrollDown => true,
+                        MouseEventKind::ScrollUp => false,
+                        _ => return,
+                    };
+                    let w = self.whereami();
+                    return match keymap::COMMANDS.iter().find(|c| c.keys == if out { "zo" } else { "zi" }).map(|c| (c.avail)(&w)) {
+                        Some(Avail::No(why)) => self.say(why, Tone::Bad),
+                        _ => self.zoom_by(out, Some((m.column, m.row))),
+                    };
+                }
                 let shift = m.modifiers.contains(KeyModifiers::SHIFT);
+                let z = self.z();
                 let (dx, dy) = match (m.kind, shift) {
                     (MouseEventKind::ScrollDown, false) => (0.0, WHEEL.1),
                     (MouseEventKind::ScrollUp, false) => (0.0, -WHEEL.1),
                     (MouseEventKind::ScrollRight, _) | (MouseEventKind::ScrollDown, true) => (WHEEL.0, 0.0),
                     _ => (-WHEEL.0, 0.0),
                 };
-                self.pan(dx, dy);
+                // As far on the screen at any zoom.
+                self.pan(dx * z, dy * z);
                 // What is under the pointer has changed without the pointer moving.
                 self.hover = None;
             }
@@ -6514,6 +6636,11 @@ impl App {
     }
 
     pub fn on_key(&mut self, k: KeyEvent) {
+        self.key_pressed(k);
+        self.settle_zoom();
+    }
+
+    fn key_pressed(&mut self, k: KeyEvent) {
         // A key is the keyboard taking over: the arrows the pointer left on a shape go.
         self.hover = None;
         // And if a click on the canvas took the cursor off everything, the keyboard has to
@@ -6889,6 +7016,8 @@ impl App {
             (Some(Prefix::Z), KeyCode::Char('Z')) => self.run_excmd("wq".into()),
             (Some(Prefix::Z), KeyCode::Char('Q')) => self.run_excmd("q!".into()),
             (Some(Prefix::Zz), KeyCode::Char('z')) => self.center_camera(),
+            (Some(Prefix::Zz), KeyCode::Char('o')) => self.zoom_by(true, None),
+            (Some(Prefix::Zz), KeyCode::Char('i')) => self.zoom_by(false, None),
             (Some(Prefix::Zz), KeyCode::Char('v')) => self.viewing = true,
             (Some(Prefix::Zz), KeyCode::Char(c @ ('h' | 'j' | 'k' | 'l' | 'H' | 'J' | 'K' | 'L'))) => {
                 if let Some((dx, dy)) = self.pan_step(c, c.is_ascii_uppercase(), count) {
@@ -8823,6 +8952,7 @@ impl App {
                     pulled: None,
                     picked: &[],
                     camera: self.camera,
+                    zoom: self.z(),
                     letters: None,
                     insert: None,
                     refused: &refused,
@@ -8904,6 +9034,7 @@ impl App {
                 pulled: pulled.as_deref(),
                 picked: &self.selection,
                 camera: self.camera,
+                zoom: self.z(),
                 letters: letters.as_deref(),
                 insert,
                 refused: &refused,
@@ -8957,7 +9088,7 @@ impl App {
                 .and_then(|at| self.pull_at(at))
                 .and_then(|(id, port)| Some(self.doc.element(id)?.port_point(port))),
         };
-        if let Some(at) = attach {
+        if let Some(at) = attach.filter(|_| self.zoom == 1) {
             let at = Self::cell_of(at);
             let (col, row) = (at.0 - self.camera.0 + body.x as f64, at.1 - self.camera.1 + body.y as f64);
             if col >= body.x as f64 && row >= body.y as f64 && col < body.right() as f64 && row < body.bottom() as f64 {
@@ -8968,7 +9099,7 @@ impl App {
         // there goes to what it names, and until now nothing on the diagram said so — the
         // words looked like a caption. The tint is the one a dialog's row wears; the
         // underline is what says "this goes somewhere" on a ground that is not a panel's.
-        if let Some(((x, y), len)) = self.pointed_words() {
+        if let Some(((x, y), len)) = self.pointed_words().filter(|_| self.zoom == 1) {
             let (col, row) = (x - self.camera.0 + body.x as f64, y - self.camera.1 + body.y as f64);
             if row >= body.y as f64 && row < body.bottom() as f64 {
                 for i in 0..len {
@@ -8985,7 +9116,7 @@ impl App {
         if let Some(r) = self.focused_relation().and_then(|id| self.doc.relation(id)) {
             let in_hand = self.bend_in_hand().map(|(_, at)| at);
             for (i, b) in r.bends.iter().enumerate() {
-                let (col, row) = (b.0 - self.camera.0 + body.x as f64, b.1 - self.camera.1 + body.y as f64);
+                let (col, row) = (((b.0 - self.camera.0) / self.z()).floor() + body.x as f64, ((b.1 - self.camera.1) / self.z()).floor() + body.y as f64);
                 if col < body.x as f64 || row < body.y as f64 || col >= body.right() as f64 || row >= body.bottom() as f64 {
                     continue;
                 }
@@ -9240,7 +9371,7 @@ impl App {
             ("file", self.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "—".into())),
             ("dirty", format!("{}  undo {}  redo {}", self.dirty(), self.undo.len(), self.redo.len())),
             ("jumps", format!("back {}  fwd {}", self.back.len(), self.forward.len())),
-            ("camera", format!("({}, {})  view {}x{}", self.camera.0, self.camera.1, self.view_size.0, self.view_size.1)),
+            ("camera", format!("({}, {})  view {}x{}  zoom 1:{}", self.camera.0, self.camera.1, self.view_size.0, self.view_size.1, self.zoom)),
             ("", String::new()),
             ("diagram", format!("{} shapes  {} relations  {} refused  view {}", self.doc.elements.len(), self.doc.relations.len(), self.doc.lint().len(), self.doc.metadata.view.name())),
             ("ids", format!("next shape {}  next relation {}", self.doc.next_element_id, self.doc.next_relation_id)),
@@ -9478,6 +9609,8 @@ impl App {
             }
         } else if self.pending_prefix == Some(Prefix::F) {
             strip(" jump: press an element's letter ".into(), theme::t().yellow)
+        } else if self.zoom > 1 && !self.visual && self.holding.is_none() {
+            strip(format!(" {}%   click stand on a shape   drag move the view   double click 100% there   ctrl+scroll, zi zo zoom ", 100 / self.zoom as u16), theme::t().aqua)
         } else if self.visual {
             strip(format!(" PICKING  {} picked   space pick   H J K L move   c sheet   y copy   dd delete   esc ", self.selection.len()), theme::t().green)
         } else if let Some(from) = self.holding {
@@ -13443,6 +13576,93 @@ mod tests {
         click(&mut a, c, row);
         assert_eq!(a.cursor, Some(outer));
         let _ = (x, y);
+    }
+
+    #[test]
+    fn the_diagram_zooms_out_in_steps_about_the_pointer_and_is_walked_not_edited_there() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = app();
+        let (x, y, inner, _, r) = nested(&mut a);
+        let ctrl_wheel = |a: &mut App, kind, at: (u16, u16)| a.on_mouse(MouseEvent { kind, column: at.0, row: at.1, modifiers: KeyModifiers::CONTROL });
+        // Ctrl+scroll down, the pointer over the first service: out a step, and the place
+        // under the pointer is still under it.
+        let over = a.doc.element(x).unwrap().center();
+        let at = cell(&a, over);
+        ctrl_wheel(&mut a, MouseEventKind::ScrollDown, at);
+        assert_eq!(a.zoom, 2);
+        let under = a.world_at(at.0, at.1).unwrap();
+        assert!((under.0 - over.0).abs() <= 2.0 && (under.1 - over.1).abs() <= 2.0, "{under:?} is where {over:?} was");
+        assert!(matches!(&a.status, Some((m, _)) if m.starts_with("50%")), "{:?}", a.status);
+        ctrl_wheel(&mut a, MouseEventKind::ScrollDown, at);
+        ctrl_wheel(&mut a, MouseEventKind::ScrollDown, at);
+        assert_eq!(a.zoom, 4, "25% is as far out as it goes");
+        // Drawn smaller: the names are there, the kinds and the line's label are not.
+        a.doc.relation_mut(r).unwrap().label = Some("replicates".into());
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let screen: String = (0..buf.area.height).map(|r| (0..buf.area.width).map(|c| buf[(c, r)].symbol().to_string()).collect::<String>() + "\n").collect();
+        assert!(screen.contains("web") && screen.contains("subnet"), "{screen}");
+        assert!(!screen.contains("replicates") && !screen.contains(" node "), "{screen}");
+        assert!(screen.contains("25%"), "the footer says the size and what the mouse does at it: {screen}");
+        // A click stands on what is under it; a drag on a shape moves the view, not the shape.
+        let was = a.doc.clone();
+        let on_y = a.doc.element(y).unwrap().center();
+        let (c, row) = ((((on_y.0 - a.camera.0) / 4.0) as u16) + a.view_origin.0, (((on_y.1 - a.camera.1) / 4.0) as u16) + a.view_origin.1);
+        click(&mut a, c, row);
+        a.last_click = None;
+        assert_eq!(a.cursor, Some(y));
+        let camera = a.camera;
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), c, row);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), c + 3, row + 1);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), c + 3, row + 1);
+        a.last_click = None;
+        assert_eq!(a.doc, was, "nothing of the diagram moved");
+        assert_eq!(a.camera, (camera.0 - 12.0, camera.1 - 4.0), "the view did: four cells of the diagram to one of the screen");
+        // The keys still do what they do, in the diagram's own cells.
+        press(&mut a, "L");
+        assert_eq!(a.doc.element(y).unwrap().x, on_y.0 - a.doc.element(y).unwrap().w / 2.0 + 1.0);
+        press(&mut a, "u");
+        // zi comes in a step; typing a label is done at 100%, with the shape in view.
+        press(&mut a, "zi");
+        assert_eq!(a.zoom, 2);
+        press(&mut a, "t");
+        assert_eq!((a.zoom, a.whereami().mode), (1, Mode::Insert));
+        let e = a.doc.element(y).unwrap();
+        assert!(a.camera.0 <= e.x && a.camera.1 <= e.y, "the shape being typed on is in view: {:?}", a.camera);
+        key(&mut a, KeyCode::Esc);
+        // A double click, zoomed out, is 100% there.
+        press(&mut a, "zo");
+        let at = cell(&a, (a.camera.0 + 20.0, a.camera.1 + 8.0));
+        let there = a.world_at(10 + a.view_origin.0, 4 + a.view_origin.1).unwrap();
+        let _ = at;
+        let (c, row) = (10 + a.view_origin.0, 4 + a.view_origin.1);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), c, row);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), c, row);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), c, row);
+        assert_eq!(a.zoom, 1);
+        assert_eq!(a.world_at(c, row), Some(there), "and the place clicked is still under the pointer");
+        press(&mut a, "zi");
+        assert!(matches!(&a.status, Some((m, _)) if m.starts_with("100%")), "{:?}", a.status);
+        let _ = inner;
+    }
+
+    /// `cargo test eyeball_the_zoom -- --ignored --nocapture`: a diagram at 50% and 25%.
+    #[test]
+    #[ignore]
+    fn eyeball_the_zoom() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = app();
+        nested(&mut a);
+        for _ in 0..2 {
+            press(&mut a, "zo");
+            let mut term = Terminal::new(TestBackend::new(110, 26)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            let buf = term.backend().buffer().clone();
+            for r in 0..buf.area.height {
+                println!("{}", (0..buf.area.width).map(|c| buf[(c, r)].symbol().to_string()).collect::<String>().trim_end());
+            }
+        }
     }
 
     #[test]

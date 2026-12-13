@@ -323,6 +323,7 @@ const ONLY_NORMAL: &str = "only in the diagram — esc first";
 const EMPTY: &str = "the diagram is empty — :add puts the first element down";
 const ON_RELATION: &str = "put the cursor on a relation — tab walks them";
 const ORDER: &str = "put the cursor on a shape — a line has no place in the drawing order";
+const ZOOM: &str = "finish what is in hand first — esc — and then zoom";
 const ON_BODY: &str = "on a relation — esc back to the element";
 
 #[rustfmt::skip]
@@ -552,6 +553,26 @@ pub static COMMANDS: &[Cmd] = &[
         prefix: Some(Prefix::Zz),
         avail: |w| need(w.normal() && w.on.is_some(), EMPTY),
         run: &[Stroke::k('z'), Stroke::k('z')],
+    },
+    Cmd {
+        keys: "zo",
+        short: "",
+        what: |_| "zoom out a step — 100%, 50%, 25%: more of the diagram, drawn smaller, names only (ctrl+scroll does the same at the pointer)",
+        section: Section::Move,
+        on: &[Stroke::k('o')],
+        prefix: Some(Prefix::Zz),
+        avail: |w| need(w.normal() || w.mode == Mode::Visual, ZOOM),
+        run: &[Stroke::k('z'), Stroke::k('o')],
+    },
+    Cmd {
+        keys: "zi",
+        short: "",
+        what: |_| "zoom in a step — back toward 100%, where shapes are edited",
+        section: Section::Move,
+        on: &[Stroke::k('i')],
+        prefix: Some(Prefix::Zz),
+        avail: |w| need(w.normal() || w.mode == Mode::Visual, ZOOM),
+        run: &[Stroke::k('z'), Stroke::k('i')],
     },
     Cmd {
         keys: "zh zj zk zl",
