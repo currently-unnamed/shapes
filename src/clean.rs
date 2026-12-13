@@ -10,7 +10,7 @@
 use image::{Rgba, RgbaImage};
 
 use crate::export::{Appearance, Item, Options, Picture, CELL_H, CELL_W};
-use crate::model::{Document, Element, Fill, Node};
+use crate::model::{Document, Element, Ground, Node};
 use crate::ontology::{mix, Colour, End, LineStyle, Paint, Shape};
 use crate::shapes::{self, inside_polygon, CurvePrimitive, Point};
 use crate::ui::canvas;
@@ -62,12 +62,10 @@ fn ground_at(washes: &[Wash], p: Point, page: [u8; 3]) -> [u8; 3] {
     wash_at(washes, p).map_or(page, |w| w.color)
 }
 
-/// A grouping's ground as it was laid: where, in what colour, and whether that is a tint —
-/// which is what the grouping inside it is asked, to be the other.
+/// A grouping's ground as it was laid: where, and in what colour.
 struct Wash {
     rect: (f64, f64, f64, f64),
     color: [u8; 3],
-    tinted: bool,
 }
 
 fn wash_at(washes: &[Wash], p: Point) -> Option<&Wash> {
@@ -89,7 +87,7 @@ const HATCH_GAP: f64 = 14.0;
 /// its ground, and one wholly inside a crossing lays its own ground over the hatch. What
 /// the grounds cannot say is a partial overlap — the two halves of a grouping that
 /// straddles another's edge are one colour, and two washes that cross are one wash.
-fn crossings(rects: &[(f64, f64, f64, f64)]) -> Vec<((f64, f64, f64, f64), usize)> {
+pub(crate) fn crossings(rects: &[(f64, f64, f64, f64)]) -> Vec<((f64, f64, f64, f64), usize)> {
     const EPS: f64 = 1e-6;
     let holds = |a: &(f64, f64, f64, f64), b: &(f64, f64, f64, f64)| a.0 <= b.0 + EPS && a.1 <= b.1 + EPS && a.2 >= b.2 - EPS && a.3 >= b.3 - EPS;
     let cross = |a: &(f64, f64, f64, f64), b: &(f64, f64, f64, f64)| {
@@ -194,23 +192,19 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
     // things it held: three nested were three dashed boxes to count. A wash laid over the
     // wash beneath, deeper each level, was tried next: the third step was too slight to see
     // and the first too pale to matter.)
-    let mut groupings: Vec<&Element> = doc.elements.iter().filter(|e| e.kind.is_composite()).collect();
-    groupings.sort_by(|a, b| (b.w * b.h).partial_cmp(&(a.w * a.h)).unwrap_or(std::cmp::Ordering::Equal));
     let mut washes: Vec<Wash> = Vec::new();
-    for g in groupings {
+    for (g, laid) in doc.grounds(|_| true) {
         let rect = (px(g.x), py(g.y), px(g.right()), py(g.bottom()));
-        let under = wash_at(&washes, ((rect.0 + rect.2) / 2.0, (rect.1 + rect.3) / 2.0));
-        let (below, on_tint) = under.map_or((ground, false), |w| (w.color, w.tinted));
+        let below = ground_at(&washes, ((rect.0 + rect.2) / 2.0, (rect.1 + rect.3) / 2.0), ground);
         let (tint, much) = sheet(g, dark);
-        let (color, tinted) = match g.fill {
-            Fill::None => continue,
-            Fill::Auto if on_tint => (ground, false),
-            Fill::Auto => (mix(ground, tint, much), true),
-            Fill::Colour(c) => (c.on(!dark), true),
+        let color = match laid {
+            Ground::Page => ground,
+            Ground::Tint => mix(ground, tint, much),
+            Ground::Own(c) => c.on(!dark),
         };
         let color = mix(color, below, 1.0 - g.drawn_opacity() as f64 / 100.0);
         items.push(Item::Polygon { pts: vec![(rect.0, rect.1), (rect.2, rect.1), (rect.2, rect.3), (rect.0, rect.3)], fill: color, stroke: None });
-        washes.push(Wash { rect, color, tinted });
+        washes.push(Wash { rect, color });
     }
 
     // Where groupings cross, the ground is hatched: the two grounds say how deep a thing is
@@ -1174,7 +1168,7 @@ mod tests {
         let name = p.items.iter().position(|i| matches!(i, Item::Text { text, band: Some(b), .. } if text == "segment" && *b == PAPER)).expect("the segment's name, banded with the page it is washed with");
         assert!(name > line, "set after the last line is drawn");
         // `none` lays nothing, and what is inside it stands on what is under it.
-        d.element_mut(mid).unwrap().fill = Fill::None;
+        d.element_mut(mid).unwrap().fill = crate::model::Fill::None;
         let fills: Vec<[u8; 3]> = picture(&d, &o).items.iter().filter_map(|i| match i { Item::Polygon { fill, .. } => Some(*fill), _ => None }).collect();
         assert_eq!(fills[..2], [wash, PAPER], "the outer's wash, then the innermost as the page on it: {fills:?}");
     }

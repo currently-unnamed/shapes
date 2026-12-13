@@ -66,6 +66,11 @@ pub struct Scene<'a> {
     pub refs: &'a [Chip],
     /// The shape whose schema is open in its dialog, if one is: its marker points down.
     pub open_schema: Option<ElementId>,
+    /// Whether a fill of `auto` is laid: a grouping's wash, a thing's own ground, the hatch
+    /// where groupings cross. The screen lays them; the cells a picture is rasterised from
+    /// do not — they are drawn in the screen's colours and set on the picture's own ground,
+    /// light or dark, and a wash mixed for one is a patch on the other.
+    pub fills: bool,
 }
 
 /// A reference, as it is written under the shape that makes it: an arrow leaving the layer,
@@ -161,6 +166,34 @@ pub fn chip_rows(e: &Element, chips: &[&Chip]) -> usize {
 /// still reads as the box it is, and the wobble shows in the braille.
 const SKETCH: f64 = 0.35;
 
+/// How far a grouping's wash is from the ground toward its layer's colour: enough to tell
+/// it from the ground beside it, and little enough that the dimmest words set on it — a
+/// kind's tag — still read.
+const WASH: f64 = 0.16;
+/// The same for a thing's own ground, where its fill is `auto`: well past the wash, so a
+/// thing is the most solid mark on the screen and what holds it stays behind it.
+const CARD: f64 = 0.22;
+/// The same for a fill that was given a colour: a third, so the label reads over it.
+const OWN: f64 = 0.35;
+/// How solid a grouping's outline is beside a thing's, once its wash says where it ends: a
+/// boundary is read after the things it bounds. As the clean picture has it.
+const BOUNDARY: u32 = 65;
+/// A ground moved `much` of the way toward a layer's colour — by the same step whatever
+/// the colour. The fractions above were set against infrastructure's green; a brighter
+/// accent at the same fraction is a lighter ground (application's is the ink itself, and
+/// a kind's tag on it fell well under the contrast a test holds it to), so an accent
+/// further from the ground than [`STEP`] is mixed that much less.
+fn toward(below: [u8; 3], accent: [u8; 3], much: f64) -> [u8; 3] {
+    let far = (0..3).map(|i| (accent[i] as f64 - below[i] as f64).abs()).fold(0.0, f64::max);
+    crate::ontology::mix(below, accent, much * (STEP / far.max(STEP)))
+}
+/// How far the furthest channel of the accent the fractions were set against is from the
+/// dark ground: green's, 192 over 40.
+const STEP: f64 = 152.0;
+/// How many cells apart a hatch's lines are along a row, and when three groupings or more
+/// are stacked.
+const HATCH: (i64, i64) = (4, 2);
+
 impl Widget for Scene<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         if area.width == 0 || area.height == 0 {
@@ -183,6 +216,7 @@ impl Widget for Scene<'_> {
                 }
             }
         }
+        self.lay(area, buf);
         if self.grid {
             let dot = Style::new().fg(page.grid_color.map(theme::colour).unwrap_or(theme::t().grid));
             let (grid_x, grid_y) = page.grid_step();
@@ -227,6 +261,7 @@ impl Widget for Scene<'_> {
             }
         }
 
+        self.hatch(area, buf);
         if self.ink == super::wire::Ink::Lines {
             super::wire::paint(&self, area, buf);
         } else {
@@ -271,6 +306,8 @@ impl Scene<'_> {
                 }
             }
         }
+        self.lay(area, buf);
+        self.hatch(area, buf);
         let mut scratch = Buffer::empty(area);
         Canvas::default().marker(Marker::Braille).x_bounds([cx, cx + w]).y_bounds([cy, cy + h]).paint(|ctx| self.paint(ctx, flip)).render(area, &mut scratch);
         for y in area.top()..area.bottom() {
@@ -332,6 +369,154 @@ impl Scene<'_> {
         }
     }
 
+    /// The grounds, under everything: each grouping's wash, the hatch where groupings cross,
+    /// and each thing's own fill — background colours, so the outlines, the lines and the
+    /// words are drawn on them and none is hidden. At any zoom: a cell is a cell.
+    ///
+    /// A wash reaches the cell its outline is drawn in. The outline runs through the middle
+    /// of that cell, so the colour stands half a cell past it: a cell has one background,
+    /// and stopping a cell short would leave a rim of the ground inside every box.
+    fn lay(&self, area: Rect, buf: &mut Buffer) {
+        let z = self.zoom.max(1.0);
+        let (cx, cy) = self.camera;
+        // The screen cell a place of the diagram is in, as the words and the overview have
+        // it, and so unclipped: a wash runs off the screen, and is cut to it below.
+        let cell = |w: f64, c: f64| if z > 1.0 { ((w - c) / z).floor() as i64 } else { (w - c).round() as i64 };
+        let cols = |a: f64, b: f64| cell(a, cx).max(0)..(cell(b, cx) + 1).min(area.width as i64);
+        let rows = |a: f64, b: f64| cell(a, cy).max(0)..(cell(b, cy) + 1).min(area.height as i64);
+        let at = |x: i64, y: i64| (area.x + x as u16, area.y + y as u16);
+        let rgb = |c: Color| match c {
+            Color::Rgb(r, g, b) => [r, g, b],
+            _ => [0, 0, 0],
+        };
+        let ground = rgb(self.ground());
+        let light = theme::mode() == theme::Mode::Light;
+        let seen = |e: &Element| self.doc.element_visible(e.id);
+        let solid = |e: &Element| e.drawn_opacity() as f64 / 100.0;
+        // What a thing or a grouping is coloured by: its own colour, or its layer's.
+        let accent = |e: &Element| rgb(e.color.map(theme::colour).unwrap_or_else(|| theme::layer_color(e.kind.layer())));
+
+        if self.fills {
+            let mut washes: Vec<(&Element, [u8; 3])> = Vec::new();
+            for (g, laid) in self.doc.grounds(seen) {
+                let below = washes.iter().rev().find(|(o, _)| o.contains(g.center())).map_or(ground, |(_, c)| *c);
+                let colour = match laid {
+                    crate::model::Ground::Page => ground,
+                    crate::model::Ground::Tint => toward(ground, accent(g), WASH),
+                    crate::model::Ground::Own(c) => crate::ontology::mix(ground, c.on(light), OWN),
+                };
+                let colour = crate::ontology::mix(below, colour, solid(g));
+                for y in rows(g.y, g.bottom()) {
+                    for x in cols(g.x, g.right()) {
+                        buf[at(x, y)].set_bg(Color::Rgb(colour[0], colour[1], colour[2]));
+                    }
+                }
+                washes.push((g, colour));
+            }
+        }
+
+        // The things, in their order: each a ground of its own, over whatever it stands on —
+        // its layer's colour where its fill is `auto`, the colour it was given at a third.
+        // Row by row between the outermost places of its outline, so an ellipse is filled
+        // as an ellipse and not as the box around it.
+        for e in self.doc.elements_in_order() {
+            if !seen(e) || e.kind.is_composite() || matches!(e.kind.shape(), crate::ontology::Shape::Text | crate::ontology::Shape::Dashed | crate::ontology::Shape::StickFigure) {
+                continue;
+            }
+            let (colour, much, own) = match e.fill {
+                crate::model::Fill::None => continue,
+                crate::model::Fill::Auto if !self.fills => continue,
+                crate::model::Fill::Auto => (accent(e), CARD, false),
+                crate::model::Fill::Colour(c) => (c.on(light), OWN, true),
+            };
+            let mut spans: std::collections::BTreeMap<i64, (i64, i64)> = std::collections::BTreeMap::new();
+            for p in shapes::rim(&self.doc.metadata.page, e) {
+                let (x, y) = (cell(p.0, cx), cell(p.1, cy));
+                let s = spans.entry(y).or_insert((x, x));
+                *s = (s.0.min(x), s.1.max(x));
+            }
+            for (y, (x0, x1)) in spans {
+                if y < 0 || y >= area.height as i64 {
+                    continue;
+                }
+                for x in x0.max(0)..(x1 + 1).min(area.width as i64) {
+                    let c = &mut buf[at(x, y)];
+                    let below = match c.bg {
+                        Color::Rgb(r, g, b) => [r, g, b],
+                        _ => ground,
+                    };
+                    // A colour that was given is mixed as given; the layer's by the step.
+                    let t = if own { crate::ontology::mix(below, colour, much * solid(e)) } else { toward(below, colour, much * solid(e)) };
+                    c.set_bg(Color::Rgb(t[0], t[1], t[2]));
+                }
+            }
+        }
+    }
+
+    /// Where groupings cross, a hatch, as the clean picture has it and by its count
+    /// (`clean::crossings`): one set of diagonals where two cross, the second across them
+    /// where a third crosses either, and closer past that. In the grouping's colour, held
+    /// back, and a glyph in a cell — whatever is drawn there later, an outline, a line or a
+    /// word, takes the cell from it. Laid after the grid, which would take its cells: a
+    /// hatch four cells apart and a grid four cells apart meet on every fourth row.
+    fn hatch(&self, area: Rect, buf: &mut Buffer) {
+        if !self.fills {
+            return;
+        }
+        let z = self.zoom.max(1.0);
+        let (cx, cy) = self.camera;
+        let cell = |w: f64, c: f64| if z > 1.0 { ((w - c) / z).floor() as i64 } else { (w - c).round() as i64 };
+        let cols = |a: f64, b: f64| cell(a, cx).max(0)..(cell(b, cx) + 1).min(area.width as i64);
+        let rows = |a: f64, b: f64| cell(a, cy).max(0)..(cell(b, cy) + 1).min(area.height as i64);
+        let rgb = |c: Color| match c {
+            Color::Rgb(r, g, b) => [r, g, b],
+            _ => [0, 0, 0],
+        };
+        let seen = |e: &Element| self.doc.element_visible(e.id);
+        let all: Vec<&Element> = {
+            let mut v: Vec<&Element> = self.doc.elements.iter().filter(|e| e.kind.is_composite() && seen(e)).collect();
+            v.sort_by(|a, b| (b.w * b.h).partial_cmp(&(a.w * a.h)).unwrap_or(std::cmp::Ordering::Equal));
+            v
+        };
+        let rects: Vec<(f64, f64, f64, f64)> = all.iter().map(|g| (g.x, g.y, g.right(), g.bottom())).collect();
+        for (r, depth) in crate::clean::crossings(&rects) {
+            let mid = ((r.0 + r.2) / 2.0, (r.1 + r.3) / 2.0);
+            let Some(top) = all.iter().rposition(|g| mid.0 > g.x && mid.0 < g.right() && mid.1 > g.y && mid.1 < g.bottom()) else { continue };
+            let gap = if depth > 2 { HATCH.1 } else { HATCH.0 };
+            for y in rows(r.1, r.3) {
+                for x in cols(r.0, r.2) {
+                    // By the diagram's cells and not the screen's, so the hatch moves
+                    // with what it is on.
+                    let (wx, wy) = (x + (cx / z).floor() as i64, y + (cy / z).floor() as i64);
+                    let rise = (wx + wy).rem_euclid(gap) == 0;
+                    let fall = depth > 1 && (wx - wy).rem_euclid(gap) == 0;
+                    let mark = match (rise, fall) {
+                        (true, true) => "╳",
+                        (true, false) => "╱",
+                        (false, true) => "╲",
+                        (false, false) => continue,
+                    };
+                    let c = &mut buf[(area.x + x as u16, area.y + y as u16)];
+                    let under = rgb(match c.bg { bg @ Color::Rgb(..) => bg, _ => self.ground() });
+                    let own = all[top].color.map(theme::colour).unwrap_or_else(|| theme::layer_color(all[top].kind.layer()));
+                    let ink = crate::ontology::mix(under, rgb(own), 0.4);
+                    c.set_symbol(mark);
+                    c.set_fg(Color::Rgb(ink[0], ink[1], ink[2]));
+                }
+            }
+        }
+    }
+
+    /// The ground a place on the screen was given — a wash, a thing's fill — or the
+    /// diagram's own where nothing was laid: what a label's band and a faded colour are
+    /// mixed toward, so that neither is a patch of the page on a wash.
+    fn ground_under(&self, buf: &Buffer, at: Option<(u16, u16)>) -> Color {
+        match at.map(|p| buf[p].bg) {
+            Some(c @ Color::Rgb(..)) => c,
+            _ => self.ground(),
+        }
+    }
+
     /// The terminal's ground under this diagram: its own colour, or the theme's.
     fn ground(&self) -> Color {
         self.doc.metadata.page.background.map(theme::colour).unwrap_or(theme::t().ground)
@@ -367,7 +552,11 @@ impl Scene<'_> {
         } else {
             let e = self.doc.element(id);
             let own = e.and_then(|e| e.color).map(theme::colour).unwrap_or_else(|| theme::layer_color(layer));
-            theme::fade(own, e.map_or(100, |e| e.drawn_opacity()), self.ground())
+            // A grouping's outline is held back where its wash is laid: the wash says where
+            // it ends, and the solid outlines are the things'. A colour it was given is kept.
+            let boundary = self.fills && e.is_some_and(|e| e.kind.is_composite() && e.color.is_none());
+            let solid = e.map_or(100, |e| e.drawn_opacity()) as u32 * if boundary { BOUNDARY } else { 100 } / 100;
+            theme::fade(own, solid as u8, self.ground())
         }
     }
 
@@ -495,20 +684,6 @@ impl Scene<'_> {
                 Some((Target::Element(id), s)) if id == e.id => format!("{s}█"),
                 _ => e.label.clone(),
             };
-            // A fill of its own tints the inside: the colour laid over the ground at a third
-            // of its opacity, so the label and the grid's absence both read.
-            if let (Some(c), false, false) = (e.fill.colour(), composite, matches!(e.kind.shape(), crate::ontology::Shape::Text | crate::ontology::Shape::Dashed)) {
-                let Color::Rgb(gr, gg, gb) = self.ground() else { unreachable!("the ground is always rgb") };
-                let t = crate::ontology::mix(c.on(theme::mode() == theme::Mode::Light), [gr, gg, gb], 1.0 - 0.35 * e.drawn_opacity() as f64 / 100.0);
-                let tint = Color::Rgb(t[0], t[1], t[2]);
-                for wy in (e.y as i64 + 1)..(e.bottom() as i64) {
-                    for wx in (e.x as i64 + 1)..(e.right() as i64) {
-                        if let (Some(x), Some(y)) = (col(wx as f64), row(wy as f64)) {
-                            buf[(x, y)].set_bg(tint);
-                        }
-                    }
-                }
-            }
             // The cursor's shape is INVERSE: its inside tinted, its label black on yellow. An
             // outline in a different colour was too subtle to find on a busy diagram.
             if on && !composite && self.focus_rel.is_none() {
@@ -548,13 +723,17 @@ impl Scene<'_> {
             } else {
                 Style::new().fg(theme::t().ink)
             };
-            let label_style = dress(label_style, &e.text, plain, self.ground());
+            let label_style = dress(label_style, &e.text, plain, self.ground_under(buf, col(e.x + 1.0).zip(row(e.y + 1.0))));
             let tag_style = if on && self.focus_rel.is_none() {
                 Style::new().fg(theme::t().ink).bg(theme::t().hilite).bold()
             } else if picked {
                 Style::new().fg(theme::t().ink).bg(picked_tint).bold()
             } else {
-                Style::new().fg(theme::t().dim)
+                // On a ground that was laid — a wash, a thing's fill — the dimmest ink is
+                // too near it to read, and the kind is written a step brighter.
+                let at = if composite { (e.x + 3.0, e.y) } else { (e.x + e.w / 2.0, e.y + 1.0) };
+                let laid = self.ground_under(buf, col(at.0).zip(row(at.1))) != self.ground();
+                Style::new().fg(if laid { theme::t().muted } else { theme::t().dim })
             };
             if composite {
                 put(buf, e.x + 2.0, e.y, &format!(" {} ", e.kind.short()), tag_style);
@@ -668,8 +847,10 @@ impl Scene<'_> {
                 } else {
                     Style::new().fg(theme::t().structure)
                 };
-                let style = dress(style, &r.text, plain, self.ground());
                 let (x, y) = line_label_at((px, py), badge.chars().count() as f64);
+                // A step brighter on a laid ground, as a kind's tag is.
+                let style = if style.fg == Some(theme::t().structure) && self.ground_under(buf, col(x).zip(row(y))) != self.ground() { style.fg(theme::t().muted) } else { style };
+                let style = dress(style, &r.text, plain, self.ground_under(buf, col(x).zip(row(y))));
                 put(buf, x, y, &badge, style);
             }
         }
@@ -847,7 +1028,7 @@ mod page_tests {
         let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
         term.draw(|f| {
             f.render_widget(
-                Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None },
+                Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None, fills: false },
                 f.area(),
             )
         })
@@ -903,7 +1084,7 @@ mod page_tests {
             let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
             term.draw(|f| {
                 f.render_widget(
-                    Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None },
+                    Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None, fills: false },
                     f.area(),
                 )
             })
@@ -991,6 +1172,7 @@ mod tests {
             glyphs: crate::ui::wire::Glyphs::Basic,
             refs: &[],
             open_schema: None,
+            fills: false,
         }
     }
 
@@ -1142,6 +1324,7 @@ mod tests {
                 glyphs: crate::ui::wire::Glyphs::Basic,
                 refs: &[],
                 open_schema: None,
+                fills: false,
             },
             60,
             12,
@@ -1177,6 +1360,7 @@ mod tests {
             glyphs: crate::ui::wire::Glyphs::Basic,
             refs: &[],
             open_schema: None,
+            fills: false,
         };
         let mut term = Terminal::new(TestBackend::new(60, 10)).unwrap();
         term.draw(|f| f.render_widget(scene(None), f.area())).unwrap();
@@ -1194,6 +1378,111 @@ mod tests {
             .filter(|&(x, y)| buf[(x, y)].fg == theme::t().yellow && buf[(x, y)].symbol().chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)))
             .count();
         assert!(yellow_braille >= 4, "the focused node is a braille mark, several cells of it: {yellow_braille}");
+    }
+
+    /// A document's cells as the screen lays them, fills and all.
+    fn laid(doc: &Document) -> Buffer {
+        let area = Rect::new(0, 0, 80, 30);
+        let mut buf = Buffer::empty(area);
+        Scene { fills: true, grid: true, ..plain(doc, crate::ui::wire::Ink::Lines) }.render(area, &mut buf);
+        buf
+    }
+
+    fn sized(doc: &mut Document, kind: ShapeKind, at: (f64, f64), size: (f64, f64)) -> ElementId {
+        let id = doc.add(kind, "", at.0, at.1);
+        let e = doc.element_mut(id).unwrap();
+        (e.w, e.h) = size;
+        id
+    }
+
+    #[test]
+    fn a_grouping_is_washed_and_one_inside_it_has_the_ground_again_turn_about() {
+        let _mode = theme::test_lock();
+        let mut doc = Document::default();
+        sized(&mut doc, ShapeKind::Account, (2.0, 2.0), (60.0, 24.0));
+        let location = sized(&mut doc, ShapeKind::Location, (6.0, 5.0), (50.0, 18.0));
+        sized(&mut doc, ShapeKind::Network, (10.0, 8.0), (30.0, 10.0));
+        let buf = laid(&doc);
+        let (page, account, inner, network) = (buf[(70, 15)].bg, buf[(4, 15)].bg, buf[(8, 15)].bg, buf[(20, 12)].bg);
+        assert_eq!(page, Color::Reset, "nothing is laid on the page");
+        assert_ne!(account, theme::t().ground, "the outermost is washed");
+        assert_eq!(inner, theme::t().ground, "the one inside it is the ground again");
+        assert_eq!(network, account, "and the one inside that is washed as the first");
+        // The wash reaches the cells the outline is drawn in, and no further.
+        assert_eq!((buf[(2, 2)].bg, buf[(62, 26)].bg, buf[(63, 15)].bg, buf[(1, 15)].bg), (account, account, Color::Reset, Color::Reset));
+        // Left open, it lays nothing, and what is inside it turns on what is under that.
+        doc.element_mut(location).unwrap().fill = crate::model::Fill::None;
+        let buf = laid(&doc);
+        assert_eq!((buf[(8, 15)].bg, buf[(20, 12)].bg), (account, theme::t().ground));
+        // The cells a picture is rasterised from lay none of it.
+        let mut bare = Buffer::empty(Rect::new(0, 0, 80, 30));
+        plain(&doc, crate::ui::wire::Ink::Lines).render(bare.area, &mut bare);
+        assert!(bare.content.iter().all(|c| c.bg == Color::Reset));
+    }
+
+    #[test]
+    fn a_thing_is_filled_in_its_layer_s_colour_over_what_it_stands_on_and_as_the_shape_it_is() {
+        let _mode = theme::test_lock();
+        let mut doc = Document::default();
+        sized(&mut doc, ShapeKind::Network, (2.0, 2.0), (40.0, 14.0));
+        let node = sized(&mut doc, ShapeKind::Node, (6.0, 5.0), (14.0, 5.0));
+        let alone = sized(&mut doc, ShapeKind::Node, (50.0, 5.0), (14.0, 5.0));
+        let round = sized(&mut doc, ShapeKind::Ellipse, (50.0, 14.0), (20.0, 9.0));
+        let buf = laid(&doc);
+        let (wash, on_wash, on_page) = (buf[(30, 12)].bg, buf[(12, 7)].bg, buf[(56, 7)].bg);
+        assert!(on_wash != wash && on_page != Color::Reset && on_wash != on_page, "a ground of its own, mixed over the one beneath: {on_wash:?} {on_page:?}");
+        assert_eq!(buf[(6, 5)].bg, on_wash, "out to the cells of its outline");
+        // An ellipse is filled as an ellipse: its middle, and not the corner of its box.
+        assert_ne!(buf[(60, 18)].bg, Color::Reset);
+        assert_eq!(buf[(50, 14)].bg, Color::Reset);
+        // `none` leaves it open; a colour of its own is that colour's tint.
+        doc.element_mut(node).unwrap().fill = crate::model::Fill::None;
+        doc.element_mut(alone).unwrap().fill = crate::model::Fill::Colour(crate::ontology::Paint::Purple.into());
+        doc.element_mut(round).unwrap().opacity = 50;
+        let after = laid(&doc);
+        assert_eq!(after[(12, 7)].bg, wash);
+        assert!(after[(56, 7)].bg != on_page && after[(56, 7)].bg != Color::Reset);
+        assert_ne!(after[(60, 18)].bg, buf[(60, 18)].bg, "and a fill fades with its shape");
+    }
+
+    #[test]
+    fn where_two_groupings_cross_the_overlap_is_hatched_and_a_nesting_is_not() {
+        let _mode = theme::test_lock();
+        let hatched = |buf: &Buffer, (x0, y0, x1, y1): (u16, u16, u16, u16)| (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|p| ["╱", "╲", "╳"].contains(&buf[*p].symbol())).count();
+        let mut doc = Document::default();
+        sized(&mut doc, ShapeKind::Network, (2.0, 2.0), (30.0, 12.0));
+        let inner = sized(&mut doc, ShapeKind::Network, (6.0, 5.0), (12.0, 6.0));
+        assert_eq!(hatched(&laid(&doc), (0, 0, 80, 30)), 0, "one inside another is told by its ground");
+        // Dragged across the first's edge, the two cross where they overlap.
+        doc.element_mut(inner).unwrap().x = 26.0;
+        let buf = laid(&doc);
+        assert!(hatched(&buf, (27, 6, 32, 11)) >= 5, "the overlap is hatched");
+        assert_eq!(hatched(&buf, (0, 0, 80, 30)), hatched(&buf, (26, 5, 33, 12)), "and nowhere else");
+        // Every row of it: the grid's dots are four cells apart as the hatch is, and took
+        // every fourth row from it when the hatch was laid first.
+        assert!((6..11).all(|y| hatched(&buf, (27, y, 32, y + 1)) > 0));
+        // A word written there takes its cells.
+        assert_eq!(buf[(29, 5)].symbol(), "n", "{:?}", (26..38).map(|x| buf[(x, 5)].symbol()).collect::<String>());
+    }
+
+    /// The dimmest words written on a laid ground are a kind's tag and a line's label, in
+    /// the muted ink there; a name is in the ink. Each is held to reading on the deepest
+    /// ground there is — a thing on a wash — for every layer, in both modes.
+    #[test]
+    fn the_words_on_a_laid_ground_still_read() {
+        for theme in [&theme::DARK, &theme::LIGHT] {
+            let rgb = |c: Color| match c {
+                Color::Rgb(r, g, b) => [r, g, b],
+                _ => panic!("the palette is rgb"),
+            };
+            for layer in theme.layers {
+                let wash = toward(rgb(theme.ground), rgb(layer), WASH);
+                let card = toward(wash, rgb(layer), CARD);
+                let card = Color::Rgb(card[0], card[1], card[2]);
+                assert!(theme::contrast(theme.muted, card) >= 3.0, "a tag on {layer:?}: {:.2}", theme::contrast(theme.muted, card));
+                assert!(theme::contrast(theme.ink, card) >= 4.5, "a name on {layer:?}: {:.2}", theme::contrast(theme.ink, card));
+            }
+        }
     }
 
     #[test]
@@ -1225,6 +1514,7 @@ mod tests {
                 glyphs: crate::ui::wire::Glyphs::Basic,
                 refs: &[],
                 open_schema: None,
+                fills: false,
             };
             term.draw(|f| f.render_widget(scene, f.area())).unwrap();
             let buf = term.backend().buffer().clone();
@@ -1289,6 +1579,7 @@ mod tests {
             glyphs: crate::ui::wire::Glyphs::Basic,
             refs: &[],
             open_schema: None,
+            fills: false,
         };
         assert!(!screen(scene((0.0, 0.0), None), 30, 10).contains("db"), "off screen");
         assert!(screen(scene((38.0, 28.0), None), 30, 10).contains("db"), "the camera brings it in");

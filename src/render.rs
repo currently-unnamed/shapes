@@ -79,6 +79,7 @@ pub fn cells(doc: &Document, grid: bool, labels: bool, border: f64) -> Buffer {
         // A picture is of one layer, and what it refers to is on the others.
         refs: &[],
         open_schema: None,
+        fills: false,
     }
     .render(area, &mut buf);
     buf

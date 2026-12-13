@@ -9206,6 +9206,7 @@ impl App {
                     glyphs: wire::glyphs(),
                     refs: &chips,
                     open_schema: None,
+                    fills: true,
                 },
                 f.area(),
             );
@@ -9288,6 +9289,7 @@ impl App {
                 glyphs: wire::glyphs(),
                 refs: &chips,
                 open_schema: self.props.as_ref().map(|p| p.target),
+                fills: true,
             },
             body,
         );
@@ -9945,6 +9947,27 @@ mod tests {
         let y = a.doc.add(Api, "Contacts API", 30.0, 2.0);
         a.set_cursor(x);
         (x, y)
+    }
+
+    /// The screen lays the fills — `canvas::Scene.fills` is the app's to say, and a scene
+    /// that left it off would draw every test of the canvas green and the app in outlines.
+    #[test]
+    fn the_screen_fills_a_shape_whose_fill_is_auto_and_leaves_one_set_to_none_open() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let _mode = theme::test_lock();
+        let mut a = app();
+        let (_, api) = two(&mut a);
+        let grounds = |a: &mut App| -> Vec<Color> {
+            let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            term.backend().buffer().content.iter().map(|c| c.bg).collect()
+        };
+        let filled = grounds(&mut a);
+        a.doc.element_mut(api).unwrap().fill = crate::model::Fill::None;
+        let open = grounds(&mut a);
+        let differ = filled.iter().zip(&open).filter(|(f, o)| f != o).count();
+        assert!(differ > 20, "the shape's cells had a ground of their own: {differ}");
+        assert!(filled.iter().zip(&open).all(|(f, o)| f == o || *o == theme::t().ground), "and with none they are the diagram's");
     }
 
     #[test]

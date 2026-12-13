@@ -906,10 +906,14 @@ fn build_pages() -> Vec<Page> {
              \n\
              A shape's: style — LOOK (eight fill-and-line pairs: paper, grey,\n\
              blue, green, orange, yellow, red, purple), FILL (auto for the layer's own\n\
-             pastel in the exports, none, or a colour), OUTLINE on or off, COLOUR of the\n\
+             colour, none, or a colour), OUTLINE on or off, COLOUR of the\n\
              line (the |palette|'s ten or any hex, blank for the layer's own), LINE\n\
              (solid, dashed, dotted), STROKE (1 to 3 dots) and OPACITY (10 to 100 %). On\n\
-             screen a fill tints the inside and opacity fades toward the ground; the\n\
+             screen a fill is a tint of its colour under the shape, and opacity fades\n\
+             toward the ground. A grouping's fill is a paler tint, and a grouping\n\
+             inside it has the ground again, turn about; where two groupings overlap\n\
+             and neither is inside the other, the overlap is hatched. Set FILL to none\n\
+             to leave a shape or a grouping open. The\n\
              exports fill, dash and blend for real; text — the label, BOLD, ITALIC,\n\
              UNDERLINE (the terminal's own; the family's faces in the pictures), TEXT\n\
              COLOUR, a LABEL BAND under it, WRAP (off cuts it to one line), LABEL WIDTH\n\

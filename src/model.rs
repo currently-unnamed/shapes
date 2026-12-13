@@ -1045,12 +1045,23 @@ pub enum Order {
     Backward,
 }
 
+/// What a grouping lays under the things in it ([`Document::grounds`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ground {
+    /// Its layer's colour, held well back toward the page.
+    Tint,
+    /// The page again: it stands on a wash, and is told from it by being plain.
+    Page,
+    /// The colour it was given.
+    Own(Colour),
+}
+
 /// What a shape is filled with. Written as one string — `auto`, `none`, a colour — so the
 /// file reads the way the sheet does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(into = "String", try_from = "String")]
 pub enum Fill {
-    /// The layer's own tint in the exports, and nothing on screen.
+    /// The layer's own colour: its pastel in the exports, a tint of its accent on screen.
     #[default]
     Auto,
     /// Nothing: the grid shows through.
@@ -2386,6 +2397,34 @@ impl Document {
         let mut v: Vec<&Element> = self.elements.iter().collect();
         v.sort_by_key(|e| self.layer_index(e.layer));
         v
+    }
+
+    /// What each grouping lays under what is in it, largest first: a wash of its layer's
+    /// colour on the page, the page again inside a wash, turn about — so wherever one
+    /// grouping holds another the two grounds differ, and how deep a thing is held is read
+    /// off what it stands on without a border being counted. A fill of `none` lays nothing
+    /// and is left out; a colour is that colour, and counts as a wash for what is inside.
+    ///
+    /// Which grouping is under which is by its centre, as it is drawn. `seen` says which
+    /// groupings are drawn at all: one that is hidden lays nothing for the next to turn on.
+    ///
+    /// The one place the turn is decided — the clean picture and the screen both lay what
+    /// this says, each in its own colours.
+    pub fn grounds(&self, seen: impl Fn(&Element) -> bool) -> Vec<(&Element, Ground)> {
+        let mut groupings: Vec<&Element> = self.elements.iter().filter(|e| e.kind.is_composite() && seen(e)).collect();
+        groupings.sort_by(|a, b| (b.w * b.h).partial_cmp(&(a.w * a.h)).unwrap_or(std::cmp::Ordering::Equal));
+        let mut out: Vec<(&Element, Ground)> = Vec::new();
+        for g in groupings {
+            let on_tint = out.iter().rev().find(|(o, _)| o.contains(g.center())).is_some_and(|(_, laid)| *laid != Ground::Page);
+            let laid = match g.fill {
+                Fill::None => continue,
+                Fill::Auto if on_tint => Ground::Page,
+                Fill::Auto => Ground::Tint,
+                Fill::Colour(c) => Ground::Own(c),
+            };
+            out.push((g, laid));
+        }
+        out
     }
 
     pub fn relations_in_order(&self) -> Vec<&Relation> {
