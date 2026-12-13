@@ -543,7 +543,7 @@ mod tests {
     #[test]
     fn turned_to_another_layer_it_offers_that_layer_s_kinds_and_keeps_the_search() {
         let mut s = State::new(View::Infrastructure);
-        s.retype(|f| f.push_str("e"));
+        s.retype(|f| f.push('e'));
         s.move_by(2);
         s.turn_to(View::Application);
         assert_eq!((s.sel, s.filter.as_str()), (0, "e"), "from the top, with what was typed");
