@@ -666,6 +666,11 @@ fn build_pages() -> Vec<Page> {
              On the diagram a reference written under a shape, and a schema's marker,\n\
              light and underline under the pointer: a click there follows the\n\
              reference to its layer, as gr does, or opens the schema, as P does.\n\
+             A shape's details — its schema's marker, its status, what it refers\n\
+             to — are written under the shape the pointer is on. gi (:details), or a\n\
+             click on the details box at the foot of the diagram, writes them under\n\
+             every shape; again, and they are the pointer's shape's only. The\n\
+             setting is kept in the config file.\n\
              In this manual the wheel scrolls the page, a click on a link follows\n\
              it, and the title strip has contents, back and close to click.\n\
              A whole drag is one undo step.\n\
@@ -2344,7 +2349,8 @@ fn build_pages() -> Vec<Page> {
         other, and both refer to the node they run on.\n\
         \n\
         A reference is not drawn as a line. It is written under the shape that makes it: ⇢ and\n\
-        the name of what it refers to, in that layer's colour.\n\
+        the name of what it refers to, in that layer's colour. Put the pointer on the shape\n\
+        to see them, or press gi to see every shape's.\n\
         \n\
         >  R  (:refer)   the reference picker, on the cursor's shape: everything on the\n\
         >                other layers, what this may refer to first and lit, with what\n\

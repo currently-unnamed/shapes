@@ -366,6 +366,7 @@ fn main() -> io::Result<()> {
     app.remember_bench_width(config.workbench_width);
     app.remember_page_share(config.markdown_share);
     app.toolbox = config.toolbox.unwrap_or(true);
+    app.details = config.details.unwrap_or(false);
     app.remember_workbench_pair([config.home_workbench, config.personal_workbench], [std::env::var(config::HOME_WORKBENCH).ok(), std::env::var(config::PERSONAL_WORKBENCH).ok()]);
     if let Some(path) = args.first() {
         // A file on the command line skips the title screen and the start dialog: you asked

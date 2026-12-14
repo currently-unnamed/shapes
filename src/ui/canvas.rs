@@ -70,6 +70,10 @@ pub struct Scene<'a> {
     pub refs: &'a [Chip],
     /// The shape whose schema is open in its dialog, if one is: its marker points down.
     pub open_schema: Option<ElementId>,
+    /// The shapes whose details are written under them — the schema's marker, the status,
+    /// the references — or `None` for every shape's. The app says which (`App::detailed`);
+    /// a picture has them all.
+    pub details: Option<&'a [ElementId]>,
     /// Whether a fill of `auto` is laid: a grouping's wash, a thing's own ground, the hatch
     /// where groupings cross. The screen lays them; the cells a picture is rasterised from
     /// do not — they are drawn in the screen's colours and set on the picture's own ground,
@@ -868,7 +872,7 @@ impl Scene<'_> {
         // `bottom()` itself — so it never fights the label for room, one chip after another
         // and wrapped to the shape's width.
         for e in self.doc.elements_in_order() {
-            if !self.doc.element_visible(e.id) {
+            if !self.doc.element_visible(e.id) || self.details.is_some_and(|only| !only.contains(&e.id)) {
                 continue;
             }
             // Its schema first, on a row of its own, in the shape's own layer's colour: it is
@@ -1145,7 +1149,7 @@ mod page_tests {
         let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
         term.draw(|f| {
             f.render_widget(
-                Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, selected: false, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None, fills: false },
+                Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, selected: false, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None, details: None, fills: false },
                 f.area(),
             )
         })
@@ -1201,7 +1205,7 @@ mod page_tests {
             let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
             term.draw(|f| {
                 f.render_widget(
-                    Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, selected: false, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None, fills: false },
+                    Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, selected: false, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None, details: None, fills: false },
                     f.area(),
                 )
             })
@@ -1290,6 +1294,7 @@ mod tests {
             glyphs: crate::ui::wire::Glyphs::Basic,
             refs: &[],
             open_schema: None,
+            details: None,
             fills: false,
         }
     }
@@ -1443,6 +1448,7 @@ mod tests {
                 glyphs: crate::ui::wire::Glyphs::Basic,
                 refs: &[],
                 open_schema: None,
+                details: None,
                 fills: false,
             },
             60,
@@ -1480,6 +1486,7 @@ mod tests {
             glyphs: crate::ui::wire::Glyphs::Basic,
             refs: &[],
             open_schema: None,
+            details: None,
             fills: false,
         };
         let mut term = Terminal::new(TestBackend::new(60, 10)).unwrap();
@@ -1635,6 +1642,7 @@ mod tests {
                 glyphs: crate::ui::wire::Glyphs::Basic,
                 refs: &[],
                 open_schema: None,
+                details: None,
                 fills: false,
             };
             term.draw(|f| f.render_widget(scene, f.area())).unwrap();
@@ -1777,6 +1785,7 @@ mod tests {
             glyphs: crate::ui::wire::Glyphs::Basic,
             refs: &[],
             open_schema: None,
+            details: None,
             fills: false,
         };
         assert!(!screen(scene((0.0, 0.0), None), 30, 10).contains("db"), "off screen");

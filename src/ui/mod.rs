@@ -502,6 +502,13 @@ pub struct App {
     /// in an `App` as it is made: `main` turns it on from the config, so a test's diagram
     /// starts at the left-hand edge unless the test is about the toolbox.
     pub toolbox: bool,
+    /// Whether every shape's details are written under it (`gi`, `:details`, the box at
+    /// the diagram's foot); off, only the shape the pointer is on has them. On in
+    /// `App::new` and set from the config by `main`, as the palette is, so a test's
+    /// diagram has what it clicks on.
+    pub details: bool,
+    /// Where the box that turns them on and off was last drawn, for a click.
+    details_area: Option<Rect>,
     /// The kind picked up from the toolbox: the next click on the diagram places it.
     armed: Option<ShapeKind>,
     /// Where the toolbox was drawn — `None` when it is not on screen — and each kind in it.
@@ -830,6 +837,8 @@ impl App {
             pressed: None,
             releasing: false,
             toolbox: false,
+            details: true,
+            details_area: None,
             armed: None,
             toolbox_at: Default::default(),
             tools_at: Default::default(),
@@ -5107,6 +5116,51 @@ impl App {
         }
     }
 
+    /// `gi`, `:details`: write every shape's details under it, or only the pointer's, and
+    /// keep that in the config file.
+    fn toggle_details(&mut self) {
+        self.details = !self.details;
+        let on = self.details;
+        let kept = match &self.config_file {
+            Some(file) => crate::config::save_to(file, |c| c.details = Some(on)).err(),
+            None => None,
+        };
+        match (on, kept) {
+            (_, Some(why)) => self.say(format!("details {} for this run — not kept: {why}", if on { "under every shape" } else { "under the pointer's shape only" }), Tone::Bad),
+            (true, None) => self.say("details written under every shape — gi: only under the shape the pointer is on", Tone::Note),
+            (false, None) => self.say("details written only under the shape the pointer is on — gi: under every shape", Tone::Note),
+        }
+    }
+
+    /// The shapes whose details are written under them — the schema's marker, the status,
+    /// what it refers to — or `None` for every shape's. The one place it is decided: the
+    /// draw writes those and a click finds only those, so nothing answers that is not seen.
+    ///
+    /// With details off they are the pointer's shape's and no other's — a diagram of
+    /// object types was a list of `▸ schema` with shapes between. The pointer's shape is
+    /// the one whose details it is on, before the one it is over: they are written
+    /// outside the shape, and going down to click one must not take them away. The shape
+    /// whose schema is open keeps its marker, which is what the dialog hangs from.
+    fn detailed(&self) -> Option<Vec<ElementId>> {
+        if self.details {
+            return None;
+        }
+        let mut only: Vec<ElementId> = self.props.as_ref().map(|p| p.target).into_iter().collect();
+        if let Some(at) = self.pointer.and_then(|(col, row)| self.world_at(col, row)) {
+            let chips = self.chips();
+            let on_details = |e: &Element| {
+                let mine: Vec<&canvas::Chip> = chips.iter().filter(|c| c.on == e.id).collect();
+                let rows = canvas::chip_rows(e, &mine) as f64;
+                let wide = canvas::place_chips(e, &mine).iter().map(|p| p.x + p.text.chars().count() as f64).fold(e.right(), f64::max);
+                at.1 > e.bottom() && at.1 <= e.bottom() + rows && at.0 >= e.x && at.0 <= wide
+            };
+            let shapes = self.doc.elements_in_order();
+            let under = shapes.iter().rev().filter(|e| self.doc.element_visible(e.id)).find(|e| on_details(e)).map(|e| e.id);
+            only.extend(under.or_else(|| self.element_at(at)));
+        }
+        Some(only)
+    }
+
     /// Whether the next key is the page's: the pane has the keys, and nothing is over
     /// the app that has them first — a question, a dialog, the manual, the command line.
     fn page_has_keys(&self) -> bool {
@@ -5916,7 +5970,8 @@ impl App {
     /// both make, so what lights under the pointer is what a click there follows.
     fn chip_written_at(&self, at: (f64, f64)) -> Option<(ElementId, usize, canvas::Placed)> {
         let chips = self.chips();
-        for e in self.doc.elements_in_order().into_iter().filter(|e| !e.refs.is_empty() && self.doc.element_visible(e.id)) {
+        let only = self.detailed();
+        for e in self.doc.elements_in_order().into_iter().filter(|e| !e.refs.is_empty() && self.doc.element_visible(e.id) && only.as_ref().is_none_or(|o| o.contains(&e.id))) {
             let mine: Vec<&canvas::Chip> = chips.iter().filter(|c| c.on == e.id).collect();
             let mut placed = canvas::place_chips(e, &mine);
             if let Some(nth) = placed.iter().position(|p| p.holds(at)) {
@@ -5946,7 +6001,8 @@ impl App {
 
     /// The shape whose schema marker is at a place on the diagram.
     fn schema_chip_at(&self, at: (f64, f64)) -> Option<ElementId> {
-        self.doc.elements_in_order().into_iter().filter(|e| self.doc.element_visible(e.id)).find_map(|e| {
+        let only = self.detailed();
+        self.doc.elements_in_order().into_iter().filter(|e| self.doc.element_visible(e.id) && only.as_ref().is_none_or(|o| o.contains(&e.id))).find_map(|e| {
             let open = self.props.as_ref().is_some_and(|p| p.target == e.id);
             let text = canvas::schema_chip(e, open)?;
             (at.1 == canvas::schema_row(e) && at.0 >= e.x + 1.0 && at.0 < e.x + 1.0 + text.chars().count() as f64).then_some(e.id)
@@ -6165,7 +6221,12 @@ impl App {
         if let Some(pk) = &self.colour {
             return pk.hovered(col, row).map(|(r, _)| r);
         }
-        self.sheet.as_ref().and_then(|sh| sh.hovered(col, row)).map(|(r, _)| r)
+        self.sheet
+            .as_ref()
+            .and_then(|sh| sh.hovered(col, row))
+            .map(|(r, _)| r)
+            // On the diagram, the box that turns the details on and off.
+            .or(self.details_area.filter(|r| self.sheet.is_none() && self.mode() == Mode::Normal && r.contains((col, row).into())))
     }
 
     /// The pointer moved with no button down: which shape it is over. A shape stays hovered
@@ -7627,6 +7688,16 @@ impl App {
         // The legend first: it sits over the diagram, so a click on it is for it — at
         // any zoom. It was asked after the zoomed diagram had taken the press, and a
         // layer could not be turned to from the legend below 100%.
+        // The box at the diagram's foot that turns the details on and off: `gi`, by that
+        // key's path, gated by the table. A tick box, so it answers the press.
+        if left && self.details_area.is_some_and(|r| r.contains((m.column, m.row).into())) {
+            self.drag = None;
+            if let Some(cmd) = keymap::COMMANDS.iter().find(|c| c.keys == "gi") {
+                let avail = (cmd.avail)(&self.whereami());
+                self.run_cmd(cmd, avail);
+            }
+            return;
+        }
         if left && let Some(hit) = self.legend_hit(m.column, m.row) {
             self.drag = None;
             return match hit {
@@ -8254,6 +8325,7 @@ impl App {
             (Some(Prefix::G), KeyCode::Char('V')) => self.planes_preview(),
             (Some(Prefix::G), KeyCode::Char('m')) => self.focus_pages(),
             (Some(Prefix::G), KeyCode::Char('k')) => self.toggle_legend(),
+            (Some(Prefix::G), KeyCode::Char('i')) => self.toggle_details(),
             (Some(Prefix::G), KeyCode::Char('x')) => self.open_planes_dialog(),
             (Some(Prefix::G), KeyCode::Char('n')) => {
                 let mut line = cmdline::State::new(':');
@@ -10071,6 +10143,7 @@ impl App {
             excmd::Op::Planes => self.planes_preview_of(&arg),
             excmd::Op::Legend => self.toggle_legend(),
             excmd::Op::Toolbox => self.toggle_toolbox(),
+            excmd::Op::Details => self.toggle_details(),
             excmd::Op::Layer => {
                 let (views, showing) = self.layers();
                 if arg.is_empty() {
@@ -10803,6 +10876,7 @@ impl App {
             // `:render` writes it, at the terminal's own size.
             let refused: Vec<RelationId> = self.doc.lint().into_iter().map(|p| p.relation).collect();
             let chips = self.chips();
+            let only = self.detailed();
             f.render_widget(
                 canvas::Scene {
                     doc: &self.doc,
@@ -10825,6 +10899,7 @@ impl App {
                     glyphs: wire::glyphs(),
                     refs: &chips,
                     open_schema: None,
+                    details: only.as_deref(),
                     fills: true,
                 },
                 f.area(),
@@ -10923,6 +10998,7 @@ impl App {
         let chips = self.chips();
         let letters = if self.pending_prefix == Some(Prefix::F) { Some(self.letters()) } else { None };
         let insert = self.insert.as_ref().map(|i| (i.target, i.buf.as_str()));
+        let only = self.detailed();
         let pulled = self.pulled_route();
         f.render_widget(
             canvas::Scene {
@@ -10946,6 +11022,7 @@ impl App {
                 glyphs: wire::glyphs(),
                 refs: &chips,
                 open_schema: self.props.as_ref().map(|p| p.target),
+                details: only.as_deref(),
                 fills: true,
             },
             body,
@@ -11041,7 +11118,7 @@ impl App {
             let live = (!self.modal() || self.adding()) && self.mode() == Mode::Normal && self.ctx.is_none() && self.props.is_none() && self.issues.is_none() && self.sheet.is_none() && self.colour.is_none();
             legend.draw(area, f.buffer_mut(), self.pointer.filter(|_| live));
         }
-        self.draw_counts(f, body);
+        self.details_area = self.draw_counts(f, body);
         self.draw_peek(f, body);
         // Not pinned, the workbench lies over the diagram: drawn after it and after what is
         // marked on it, and before every dialog, which lie over the panel in turn.
@@ -11480,13 +11557,23 @@ impl App {
     /// How much is drawn on the diagram on screen, on the diagram's last row, bottom left —
     /// just above the footer, across from the legend. It was in the header, where it ran
     /// over the tabs once there were a few. Not drawn on a body too short to spare the row.
-    fn draw_counts(&self, f: &mut Frame, body: Rect) {
+    /// What is on the diagram, counted, at its foot — and after it the box that says
+    /// whether every shape's details are written under it, ticked when they are. Gives
+    /// where the box was drawn, for a click (`gi`).
+    fn draw_counts(&self, f: &mut Frame, body: Rect) -> Option<Rect> {
         if body.height < 3 || body.width < 4 {
-            return;
+            return None;
         }
         let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
         let text = format!(" {} · {} ", plural(self.doc.elements.len(), "element"), plural(self.doc.relations.len(), "relation"));
-        f.buffer_mut().set_stringn(body.x, body.bottom() - 1, text, body.width as usize, Style::new().fg(theme::t().dim).bg(theme::t().ground));
+        f.buffer_mut().set_stringn(body.x, body.bottom() - 1, &text, body.width as usize, Style::new().fg(theme::t().dim).bg(theme::t().ground));
+        let tick = format!(" {} details ", if self.details { "☑" } else { "☐" });
+        let (from, wide) = (body.x + text.chars().count() as u16 + 1, tick.chars().count() as u16);
+        if from + wide > body.right() {
+            return None;
+        }
+        f.buffer_mut().set_string(from, body.bottom() - 1, &tick, Style::new().fg(if self.details { theme::t().ink } else { theme::t().muted }).bg(theme::t().ground));
+        Some(Rect::new(from, body.bottom() - 1, wide, 1))
     }
 
     fn draw_footer(&self, f: &mut Frame, foot: Rect) {
@@ -17545,6 +17632,65 @@ mod tests {
         key(&mut a, KeyCode::Esc);
         assert_eq!(a.doc.element(db).unwrap().refs.len(), 4);
         assert_eq!(a.doc.element(db).unwrap().h, before);
+    }
+
+    #[test]
+    fn details_are_written_under_the_pointers_shape_alone_until_they_are_turned_on_for_every_shape() {
+        let mut a = App::new();
+        a.loading = false;
+        a.run_excmd("view data".into());
+        for name in ["order", "customer"] {
+            a.run_excmd("add entity".into());
+            press(&mut a, name);
+            key(&mut a, KeyCode::Esc);
+        }
+        let order = a.doc.elements[0].clone();
+        let schemas = |out: &str| out.matches("▸ schema").count();
+        // As `main` starts it with nothing kept: off. Away from every shape, none is written.
+        a.details = false;
+        mouse(&mut a, MouseEventKind::Moved, 139, 3);
+        let out = drawn(&mut a);
+        assert!(schemas(&out) == 0 && out.contains("☐ details"), "{out}");
+        assert_eq!(a.schema_chip_at((order.x + 3.0, canvas::schema_row(&order))), None, "what is not written takes no click");
+        // On a shape: that shape's, and no other's.
+        let (c, r) = cell(&a, (order.x + 2.0, order.y + 1.0));
+        mouse(&mut a, MouseEventKind::Moved, c, r);
+        assert_eq!(schemas(&drawn(&mut a)), 1);
+        // Down onto the marker itself, which is under the shape and not on it: still there,
+        // and a click opens the schema.
+        let (c, r) = cell(&a, (order.x + 3.0, canvas::schema_row(&order)));
+        mouse(&mut a, MouseEventKind::Moved, c, r);
+        assert_eq!(schemas(&drawn(&mut a)), 1);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), c, r);
+        assert_eq!(a.props.as_ref().map(|p| p.target), Some(order.id));
+        key(&mut a, KeyCode::Esc);
+        // gi: every shape's, wherever the pointer is — and gi again takes them off.
+        mouse(&mut a, MouseEventKind::Moved, 139, 3);
+        press(&mut a, "gi");
+        let out = drawn(&mut a);
+        assert!(a.details && schemas(&out) == 2 && out.contains("☑ details"), "{out}");
+        press(&mut a, "gi");
+        assert!(!a.details && schemas(&drawn(&mut a)) == 0);
+        // The box at the diagram's foot is the same key, pressed.
+        let at = a.details_area.expect("the box is drawn");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 1, at.y);
+        assert!(a.details && schemas(&drawn(&mut a)) == 2);
+        a.run_excmd("details".into());
+        assert!(!a.details);
+    }
+
+    #[test]
+    fn the_details_setting_is_kept_in_the_config_file() {
+        let file = std::env::temp_dir().join(format!("shapes-details-{}.json", std::process::id()));
+        let mut a = App::new();
+        a.loading = false;
+        a.config_file = Some(file.clone());
+        a.details = false;
+        press(&mut a, "gi");
+        assert_eq!(crate::config::load_from(&file).details, Some(true));
+        press(&mut a, "gi");
+        assert_eq!(crate::config::load_from(&file).details, Some(false));
+        std::fs::remove_file(&file).ok();
     }
 
     #[test]

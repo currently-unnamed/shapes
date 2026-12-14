@@ -1178,6 +1178,16 @@ pub static COMMANDS: &[Cmd] = &[
         run: &[Stroke::k('g'), Stroke::k('k')],
     },
     Cmd {
+        keys: "gi",
+        short: "",
+        what: |_| "write every shape's details under it — its schema's marker, its status, what it refers to — or only under the shape the pointer is on",
+        section: Section::Diagram,
+        on: &[Stroke::k('i')],
+        prefix: Some(Prefix::G),
+        avail: |w| need(w.normal(), ONLY_NORMAL),
+        run: &[Stroke::k('g'), Stroke::k('i')],
+    },
+    Cmd {
         keys: "R",
         short: "",
         what: |_| "refer to something on another layer — the entity's database, the service's node; enter makes or takes away",

@@ -62,6 +62,11 @@ pub struct Config {
     /// Absent until it has been turned off or on, and it is then shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toolbox: Option<bool>,
+    /// Whether every shape's details are written under it — its schema's marker, its
+    /// status, its references: set by `:details`. Absent until it has been turned on or
+    /// off, and they are then written only under the shape the pointer is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<bool>,
 }
 
 /// What was left open in one workbench, at the last quit.
