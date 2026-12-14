@@ -66,7 +66,7 @@ impl Section {
             ],
             Section::Tab => &[
                 "each tab is one of two kinds — ARCHITECTURE, a model in five layers (data,",
-                "infrastructure, ontology, application, business; gl / gL or :view turn to",
+                "infrastructure, ontology, application, business; ^u / ^d or :view turn to",
                 "another), or FREEFORM, a whiteboard of plain shapes. The file holds them",
                 "all. :tabnew, :tabrename <name>, :tabclose, :tab N, :tabs.",
             ],
@@ -172,7 +172,7 @@ pub struct Where {
     /// How many tabs there are — `gt` has nothing to cycle through with one.
     pub tabs: usize,
     /// How many diagrams this tab holds: five layers if it is architecture, one if it is
-    /// freeform or a frame — and with one, `gl` has nowhere to go.
+    /// freeform or a frame — and with one, `^u` has nowhere to go.
     pub layers: usize,
     /// The tab is a frame: one diagram, of shapes of any layer. It has no layers either,
     /// and is told why in its own words.
@@ -392,17 +392,19 @@ pub static COMMANDS: &[Cmd] = &[
         on: &[Stroke::ctrl('h'), Stroke::ctrl('j'), Stroke::ctrl('k'), Stroke::ctrl('l')],
         prefix: None,
         avail: |w| {
-            need(!w.plain_keys, "this terminal sends shift+ctrl as ctrl, so ^hjkl move the shape here — ^yubn, o, or i then a side")
+            need(!w.plain_keys, "this terminal sends shift+ctrl as ctrl, so ^hjkl move the shape here — ^y ^b ^n, o, or i then a side")
                 .and(need(w.normal() && w.on_body() && !w.holding, ON_BODY))
         },
         run: &[],
     },
     Cmd {
-        keys: "^y ^u ^b ^n",
+        // No ^u here: on the diagram ^u is the layer above. The up-right corner is ^u from
+        // inside the shape.
+        keys: "^y ^b ^n",
         short: "",
-        what: |_| "open a linked shape at that corner — as from inside",
+        what: |_| "open a linked shape at that corner — up-left, down-left, down-right; up-right is i then ^u",
         section: Section::Relate,
-        on: &[Stroke::ctrl('y'), Stroke::ctrl('u'), Stroke::ctrl('b'), Stroke::ctrl('n')],
+        on: &[Stroke::ctrl('y'), Stroke::ctrl('b'), Stroke::ctrl('n')],
         prefix: None,
         avail: |w| need(w.normal() && w.on_body() && !w.holding, ON_BODY),
         run: &[],
@@ -1140,11 +1142,11 @@ pub static COMMANDS: &[Cmd] = &[
     Cmd {
         keys: "gc",
         short: "",
-        what: |_| "close this tab, as :tabclose — with unsaved work a dialog asks first: save and close, close without saving, or keep it open",
+        what: |_| "close this tab, as :tabclose — with unsaved work a dialog asks first: save and close, close without saving, or keep it open; closing the last tab opens the new diagram dialog",
         section: Section::Tab,
         on: &[Stroke::k('c')],
         prefix: Some(Prefix::G),
-        avail: |w| need(w.normal() && w.tabs > 1, "the only tab — :new starts over, ^t makes another"),
+        avail: |w| need(w.normal(), ONLY_NORMAL),
         run: &[Stroke::k('g'), Stroke::k('c')],
     },
     Cmd {
@@ -1154,7 +1156,7 @@ pub static COMMANDS: &[Cmd] = &[
         section: Section::Tab,
         on: &[Stroke::ctrl('w')],
         prefix: None,
-        avail: |w| need(w.normal() && w.tabs > 1, "the only tab — :new starts over, ^t makes another"),
+        avail: |w| need(w.normal(), ONLY_NORMAL),
         run: &[Stroke::ctrl('w')],
     },
     Cmd {
@@ -1270,14 +1272,15 @@ pub static COMMANDS: &[Cmd] = &[
         run: &[Stroke::k('g'), Stroke::k('R')],
     },
     Cmd {
-        keys: "gl / gL",
+        // ^d deletes nothing: the dispatcher's arm for these is before `d`'s and `u`'s.
+        keys: "^u / ^d",
         short: "",
-        what: |_| "the next / previous layer of this tab — 3gl is the third; :view <name> too",
+        what: |_| "the layer above / below in this tab — 3^u is the third from the bottom; :view <name> too",
         section: Section::Tab,
-        on: &[Stroke::k('l'), Stroke::k('L')],
-        prefix: Some(Prefix::G),
+        on: &[Stroke::ctrl('u'), Stroke::ctrl('d')],
+        prefix: None,
         avail: |w| need(w.normal() && w.layers > 1, if w.frame { "a frame has no layers — its shapes are on one diagram" } else { "a freeform tab has no layers — :tabnew architecture starts a model" }),
-        run: &[Stroke::k('g'), Stroke::k('l')],
+        run: &[Stroke::ctrl('u')],
     },
     // ── files ───────────────────────────────────────────────────────────────
     Cmd {

@@ -450,7 +450,7 @@ fn build_pages() -> Vec<Page> {
              >  type a label    then esc — t types text again later\n\
              >  o               a NEW shape off this one, already related: pick its kind,\n\
              >                  then (architecture) the kind of relation, then type its label\n\
-             >  gl              the next layer of the tab — the legend, bottom right, says which\n\
+             >  ^u  ^d          the layer above / below — the legend, bottom right, says which\n\
              >  R               what this shape refers to on the other layers\n\
              >  :w out.json     save\n\
              \n\
@@ -698,9 +698,10 @@ fn build_pages() -> Vec<Page> {
              \n\
              # a shape and its relation, in one move\n\
              \n\
-             ^hjkl on a shape opens a linked shape on that side, ^yubn at that corner —\n\
+             ^hjkl on a shape opens a linked shape on that side, ^y ^b ^n at that corner —\n\
              from the diagram, without stepping in — and the same chords work from inside\n\
-             the shape, out of its handles.\n\
+             the shape, out of its handles. The up-right corner is ^u from inside the\n\
+             shape (i): on the diagram ^u is the layer above.\n\
              \n\
              o on a shape OPENS a new shape off it, already related: the palette asks\n\
              which kind of shape (the ones that can take a specific relation from here\n\
@@ -963,7 +964,7 @@ fn build_pages() -> Vec<Page> {
              \n\
              A terminal without the kitty keyboard protocol sends shift+ctrl+h as ctrl+h.\n\
              There, ^h ^j ^k ^l on the diagram are the four-cell move as well, and a\n\
-             linked shape comes from o, the corners ^y ^u ^b ^n, or i then a side. The\n\
+             linked shape comes from o, the corners ^y ^b ^n, or i then a side. The\n\
              ? menu says so where you stand, and :debug names the kind of terminal.\n\
              \n\
              # properties\n\
@@ -1179,7 +1180,7 @@ fn build_pages() -> Vec<Page> {
              shape refers to on the layer it belongs to. Folded, the chip ends in the\n\
              total. Turn to the layer and the mark goes.\n\
              \n\
-             >  gl  gL               the next / previous layer; 3gl is the third\n\
+             >  ^u  ^d               the layer above / below; 3^u is the third from the bottom\n\
              >  :view <layer>        turn to it by name, or a prefix: :view infra\n\
              >  :view                which layer this is\n\
              >  gk  (:legend)        fold the legend to its chip, or open it again\n\
@@ -1211,13 +1212,20 @@ fn build_pages() -> Vec<Page> {
              >  :tabclose             close this tab (gc, or ^w). With unsaved changes in\n\
              >                        the tab's file a dialog asks: s saves and closes,\n\
              >                        y closes without saving, n or esc keeps it open.\n\
+             >                        Closing the last tab leaves the canvas blank, with no\n\
+             >                        tab in the header, and opens the new diagram dialog:\n\
+             >                        type a name and press enter, or press esc and open a\n\
+             >                        diagram from the |workbench|. gc opens the dialog again\n\
              >                        j / k and enter, or a click, pick an answer; a click\n\
              >                        off the dialog keeps the tab\n\
              >  :tabonly              close every tab but this one. With unsaved changes in\n\
              >                        a file that would close, a dialog lists those files —\n\
              >                        |questions|. :tabonly! closes without asking\n\
              >  gn                    rename this tab: the line opens on :tabrename\n\
-             >  right click           on a tab's name: turn to it, and a menu — rename, close\n\
+             >  right click           on a tab's name: turn to it, and a menu — rename, close,\n\
+             >                        close others (:tabonly)\n\
+             >  with the workbench up  a click on a tab's name, its ✕, and a right click on\n\
+             >                        it do the same, and the panel stays where it is\n\
              \n\
              # screens and journeys *journeys*\n\
              \n\
@@ -1301,7 +1309,7 @@ fn build_pages() -> Vec<Page> {
              When i brings a shape in, a derived line is drawn to a shape already there\n\
              only where every shape between the two is left off the frame.\n\
              \n\
-             R, gs, gl and the planes are an architecture tab's: a frame has no other\n\
+             R, gs, ^u, ^d and the planes are an architecture tab's: a frame has no other\n\
              layers. Wrapping a selection (g) makes the layer's own boundary around\n\
              shapes of one layer, and a plain grouping around shapes of several.\n\
              \n\
@@ -2282,8 +2290,8 @@ fn build_pages() -> Vec<Page> {
 
     // views
     let mut t = String::from("*views*  which layer a diagram is looking at\n\n\
-        :view <layer> turns an architecture tab to another of its five layers (gl and\n\
-        gL step through them), and the palette then offers only that layer's kinds.\n\
+        :view <layer> turns an architecture tab to another of its five layers (^u and\n\
+        ^d step through them), and the palette then offers only that layer's kinds.\n\
         Freeform is the other sort of tab: plain shapes and plain links, for\n\
         brainstorming. See |tabs|.\n\n");
     for v in View::ALL {

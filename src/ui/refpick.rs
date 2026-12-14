@@ -274,7 +274,7 @@ impl Widget for Picker<'_> {
         match s.nothing {
             // Said once, wrapped, rather than beside every row.
             Some(why) => out.extend(chrome::wrap(why, cols.saturating_sub(2)).into_iter().map(|l| Line::styled(format!(" {l}"), dim))),
-            None if all.is_empty() => out.push(Line::styled(" nothing on the other layers yet — gl turns to one, and what is drawn there is listed here", dim)),
+            None if all.is_empty() => out.push(Line::styled(" nothing on the other layers yet — ^u turns to one, and what is drawn there is listed here", dim)),
             None => {}
         }
         for row in all.iter().skip(off).take(view) {

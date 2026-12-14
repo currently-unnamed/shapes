@@ -230,7 +230,7 @@ pub static COMMANDS: &[ExCmd] = &[
     ExCmd { name: "layout", aliases: &["l"], op: Op::Layout, arg: Arg::Verb(&["flow", "kinds"]), what: "arrange everything: by flow (default) — what leads to what — or in rows by kind" },
     ExCmd { name: "lint", aliases: &[], op: Op::Lint, arg: Arg::None, what: "list every relation the rules refuse, and jump to the first — then a refused reference, then a shape inside a box that cannot hold its kind" },
     // Canonically `view`, so `:lay…` still means layout; `:layer` reaches it as an alias.
-    ExCmd { name: "view", aliases: &["layer"], op: Op::Layer, arg: Arg::View, what: "look at another layer of this tab — data, infrastructure, ontology, application, business; bare, says which this is (gl / gL step through them)" },
+    ExCmd { name: "view", aliases: &["layer"], op: Op::Layer, arg: Arg::View, what: "look at another layer of this tab — data, infrastructure, ontology, application, business; bare, says which this is (^u / ^d step through them)" },
     ExCmd { name: "refer", aliases: &["ref"], op: Op::Refer, arg: Arg::None, what: "what the cursor's shape refers to on the other layers — pick, enter makes or takes away (R); gr follows one" },
     ExCmd { name: "problems", aliases: &[], op: Op::Problems, arg: Arg::None, what: "every line, reference and place in a box the rules refuse on this tab, listed with its reason — enter goes to one (g!, or a click on the header's ⚠)" },
     ExCmd { name: "trace", aliases: &[], op: Op::Trace, arg: Arg::None, what: "the boxes the cursor's shape is in, what it rests on, and what rests on it, through every layer — enter goes there (gs)" },
@@ -247,7 +247,7 @@ pub static COMMANDS: &[ExCmd] = &[
     ExCmd { name: "tabnew", aliases: &["tn"], op: Op::TabNew, arg: Arg::Verb(&["architecture", "frame", "freeform"]), what: "a new tab — architecture, frame or freeform, then its name; with no name the dialog asks for it (^t)" },
     ExCmd { name: "tabrename", aliases: &["tr"], op: Op::TabRename, arg: Arg::Text, what: "rename this tab" },
     ExCmd { name: "titleblock", aliases: &["tb"], op: Op::TitleBlock, arg: Arg::None, what: "the tab's title block — the title, description, project, revision and name drawn on every picture of the tab, and where the block is put: along the bottom or down the side" },
-    ExCmd { name: "tabclose", aliases: &["tc"], op: Op::TabClose, arg: Arg::None, what: "close this tab (a dialog asks if it is the only copy of work; :tabclose! does not)" },
+    ExCmd { name: "tabclose", aliases: &["tc"], op: Op::TabClose, arg: Arg::None, what: "close this tab (a dialog asks if it is the only copy of work; :tabclose! does not); closing the last tab leaves the canvas blank and opens the new diagram dialog" },
     ExCmd { name: "tabonly", aliases: &["to"], op: Op::TabOnly, arg: Arg::None, what: "close every tab but this one (a dialog lists the files with unsaved changes: the checked are saved first; :tabonly! closes without asking)" },
     ExCmd { name: "tab", aliases: &[], op: Op::Tab, arg: Arg::Text, what: "go to tab N" },
     ExCmd { name: "tabs", aliases: &[], op: Op::Tabs, arg: Arg::None, what: "list the tabs" },

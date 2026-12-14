@@ -559,6 +559,9 @@ pub struct App {
     /// written by the header's draw, as the ⚠'s place is. A tab the header had no room
     /// for is an empty rectangle, so a click never lands on what is not there.
     tabs_at: std::cell::RefCell<Vec<Rect>>,
+    /// The last tab was closed and nothing has been opened, made or drawn since: see
+    /// [`App::vacant`], which is what to ask.
+    vacated: bool,
     /// Where the header drew the `+` after the tabs, for a click to find — `None` when
     /// there was no room for it.
     new_at: std::cell::Cell<Option<Rect>>,
@@ -805,6 +808,7 @@ impl App {
             issues: None,
             problems_at: Default::default(),
             tabs_at: Default::default(),
+            vacated: false,
             new_at: Default::default(),
             bench_at: Default::default(),
             brand_at: Default::default(),
@@ -965,6 +969,7 @@ impl App {
 
     /// Replace everything with a workspace — what opening a file and `:new` both do.
     fn load_workspace(&mut self, ws: Workspace) {
+        self.vacated = false;
         // The tree's browser closes with whatever was open under it. The export it lists is
         // the workbench's, and stays.
         self.tree = None;
@@ -1664,15 +1669,47 @@ impl App {
     /// A new tab looking at `view` — freeform, or architecture on that layer — named after
     /// its number, and switched to.
     fn new_tab(&mut self, view: View) {
+        // A tab made on purpose is a diagram, blank or not.
+        self.vacated = false;
         let n = self.tabs.len() + 1;
         self.tabs.push(TabSlot::of(Tab::new(format!("diagram {n}"), view)));
         self.switch_tab(self.tabs.len() - 1);
     }
 
-    /// Close the current tab. The last tab cannot be closed — `:new` is how you start over.
+    /// Whether no diagram is open: the last tab was closed, and nothing has been opened,
+    /// made or drawn since. The one place it is decided. The header then shows no tab and
+    /// the keys that need one say so.
+    ///
+    /// There is still a tab underneath — every method that says `self.doc` needs a
+    /// diagram to mean, and `self.tabs[self.tab]` is read everywhere — and it is the
+    /// blank one `:new` leaves. It is not shown as one until something is drawn on it,
+    /// and what is opened or made takes its place (`drop_if_still_blank`).
+    fn vacant(&self) -> bool {
+        self.vacated && self.tabs.len() == 1 && self.tab_is_blank(0)
+    }
+
+    /// The new diagram dialog, as it is raised over a canvas with nothing open: a file of
+    /// its own in the workbench, as the header's `+` makes — or, with no workbench to put
+    /// one in, a tab.
+    fn offer_new_diagram(&mut self) {
+        let makes = if self.workbench_root.is_some() { tabpick::Makes::File } else { tabpick::Makes::Tab };
+        self.tabpick = Some(tabpick::State::making(makes, View::default()));
+    }
+
+    /// Close the current tab. Closing the last one leaves nothing open ([`App::vacant`])
+    /// and asks for the next: the new diagram dialog, until one is made there or opened
+    /// from the workbench. It was refused once, and the only way to put a diagram away
+    /// was `:new`.
     fn close_tab(&mut self) {
         if self.tabs.len() == 1 {
-            self.say("the only tab — :new starts over, :tabnew adds another", Tone::Bad);
+            if !self.vacant() {
+                let name = self.tab_name().to_string();
+                // As `:new` starts over: a blank tab, no file, nothing unsaved.
+                self.new_document();
+                self.vacated = true;
+                self.say(format!("closed {name}"), Tone::Note);
+            }
+            self.offer_new_diagram();
             return;
         }
         let closing = self.tab;
@@ -2905,6 +2942,8 @@ impl App {
     }
 
     fn checkpoint(&mut self) {
+        // Something is being drawn: the canvas is a diagram again, and stays one.
+        self.vacated = false;
         self.undo.push(self.doc.clone());
         if self.undo.len() > UNDO_DEPTH {
             self.undo.remove(0);
@@ -3223,7 +3262,7 @@ impl App {
             searched: self.search.is_some(),
             elements: self.doc.elements.len(),
             dirty: self.dirty(),
-            tabs: self.tabs.len(),
+            tabs: if self.vacant() { 0 } else { self.tabs.len() },
             layers: self.tabs[self.tab].layers.len(),
             frame: self.tabs[self.tab].frame,
             refs: self.cursor_element().map_or(0, |e| e.refs.len()),
@@ -6461,18 +6500,52 @@ impl App {
         self.ctx = Some(ctxmenu::State { place: Some(place), ..ctxmenu::State::new("diagram".into(), theme::t().ink, at, entries) }.fitted());
     }
 
+    /// A press on a tab in the header, carried out: whether it was one. The one place a
+    /// tab answers the mouse — with the workbench's panel up as without, since the header
+    /// is above the panel.
+    fn tab_mouse(&mut self, m: &MouseEvent) -> bool {
+        let (left, right) = (m.kind == MouseEventKind::Down(MouseButton::Left), m.kind == MouseEventKind::Down(MouseButton::Right));
+        if !left && !right {
+            return false;
+        }
+        let Some(i) = self.tabs_at.borrow().iter().position(|r| m.row == r.y && m.column >= r.x && m.column < r.right()) else { return false };
+        // The one you are on is left alone: parking it and taking it out again would drop
+        // what is held.
+        if i != self.tab {
+            self.switch_tab(i);
+        }
+        if right {
+            // The menu of what can be done to a tab: rename it, close it, close the others.
+            self.hover = None;
+            self.open_tab_ctx((m.column, m.row));
+        } else if self.tabs_at.borrow().get(i).is_some_and(|r| m.column + TAB_CLOSE >= r.right()) {
+            // Its ✕, and the space either side: the tab is closed, by `:tabclose`'s own
+            // path — turned to first, so that a question about unsaved work is asked of
+            // the tab on screen. A click on its name only turns to it, as `:tab N` does.
+            self.run_excmd("tabclose".into());
+        }
+        true
+    }
+
     /// The context menu for the tab on screen, raised by a right click on its name in the
     /// header. Like the one for a shape, it lists commands from the command table and
-    /// decides nothing itself.
+    /// decides nothing itself. Closing the others has no key: it is `:tabonly`, run as
+    /// typed and named as the Tabs menu names it, so unsaved work is asked about by that
+    /// command's own path.
     fn open_tab_ctx(&mut self, at: (u16, u16)) {
         let w = self.whereami();
-        let entries = [("Rename…", "gn"), ("Close", "gc")]
+        let mut entries: Vec<ctxmenu::Entry> = [("Rename…", "gn"), ("Close", "gc")]
             .into_iter()
             .filter_map(|(label, keys)| {
                 let cmd = keymap::COMMANDS.iter().find(|c| c.keys == keys)?;
                 Some(ctxmenu::Entry { label: label.into(), act: ctxmenu::Act::Table(cmd), avail: (cmd.avail)(&w) })
             })
             .collect();
+        entries.push(ctxmenu::Entry {
+            label: excmd::Op::TabOnly.label().into(),
+            act: ctxmenu::Act::Ex { shown: ":tabonly".into(), line: "tabonly".into(), run: true },
+            avail: if self.tabs.len() > 1 { Avail::Yes } else { Avail::No("no other tabs to close") },
+        });
         self.ctx = Some(ctxmenu::State::new(self.tab_name().to_string(), theme::t().ink, at, entries));
     }
 
@@ -7452,6 +7525,12 @@ impl App {
                 }
                 return;
             }
+            // And a tab: turned to, closed by its ✕, or its menu raised, with the panel
+            // left where it is. A press there was nothing while the panel was up, and a
+            // tab could not be closed until the panel had been put away.
+            if !typing && self.confirm.is_none() && self.tab_mouse(&m) {
+                return;
+            }
             // A diagram's row in hand: it is being carried once the pointer is off the row
             // it was pressed on, and the row under the pointer is where it would land.
             if let Some((entry, from, moved)) = self.bench_drag.clone() {
@@ -7632,35 +7711,8 @@ impl App {
             }
             return;
         }
-        // A click on a tab's name in the header turns to it, as `:tab N` does. The one you
-        // are on is left alone: parking it and taking it out again would drop what is held.
-        if left {
-            let on = self.tabs_at.borrow().iter().position(|r| m.row == r.y && m.column >= r.x && m.column < r.right());
-            if let Some(i) = on {
-                // Its ✕, and the space either side: the tab is closed, by `:tabclose`'s
-                // own path — turned to first, so that a question about unsaved work is
-                // asked of the tab on screen.
-                let close = self.tabs_at.borrow().get(i).is_some_and(|r| m.column + TAB_CLOSE >= r.right());
-                if i != self.tab {
-                    self.switch_tab(i);
-                }
-                if close {
-                    self.run_excmd("tabclose".into());
-                }
-                return;
-            }
-        }
-        // A right click on a tab's name turns to it and raises the menu of what can be done
-        // to a tab: rename it, close it.
-        if m.kind == MouseEventKind::Down(MouseButton::Right) {
-            let on = self.tabs_at.borrow().iter().position(|r| m.row == r.y && m.column >= r.x && m.column < r.right());
-            if let Some(i) = on {
-                if i != self.tab {
-                    self.switch_tab(i);
-                }
-                self.hover = None;
-                return self.open_tab_ctx((m.column, m.row));
-            }
+        if self.tab_mouse(&m) {
+            return;
         }
         // A click on a word of the menu bar opens the menu under it.
         if (left || m.kind == MouseEventKind::Down(MouseButton::Right))
@@ -8308,7 +8360,7 @@ impl App {
             // A bare `g` outside visual mode is the prefix: gg, gd, gp, gu, gt, gT.
             (None, KeyCode::Char('g')) => {
                 self.pending_prefix = Some(Prefix::G);
-                // A count typed before the prefix is for the chord: 3gl is the third layer.
+                // A count typed before the prefix is for the chord: 3gr is the third reference.
                 self.count = given;
             }
             (Some(Prefix::G), KeyCode::Char('t')) => self.switch_tab((self.tab + 1) % self.tabs.len()),
@@ -8333,13 +8385,15 @@ impl App {
                 self.cmdline = Some(line);
             }
             (Some(Prefix::G), KeyCode::Char('c')) => self.run_excmd("tabclose".into()),
-            // A count names the layer, as it names the tab in vim: 3gl is the third.
-            (Some(Prefix::G), KeyCode::Char('l')) | (Some(Prefix::G), KeyCode::Char('L')) => {
+            // The layers, as the legend stacks them: ^u is the one above, ^d the one below,
+            // and round. A count names the layer, as it names the tab in vim: 3^u is the
+            // third. Before `d` and `u`, which do not ask whether ctrl is down.
+            (None, KeyCode::Char('u' | 'd')) if ctrl => {
                 let (views, showing) = self.layers();
                 let n = views.len();
                 let to = match (given, k.code) {
                     (Some(c), _) => c.clamp(1, n) - 1,
-                    (None, KeyCode::Char('l')) => (showing + 1) % n,
+                    (None, KeyCode::Char('u')) => (showing + 1) % n,
                     _ => (showing + n - 1) % n,
                 };
                 self.look_at(views[to]);
@@ -8373,7 +8427,7 @@ impl App {
             (_, KeyCode::Char('W')) => self.toggle_workbench(),
             (None, KeyCode::Char('e')) => self.open_expand(),
             // ^-direction on a shape: a linked shape that way, exactly as from inside it.
-            (_, KeyCode::Char(c @ ('h' | 'j' | 'k' | 'l' | 'y' | 'u' | 'b' | 'n'))) if ctrl => {
+            (_, KeyCode::Char(c @ ('h' | 'j' | 'k' | 'l' | 'y' | 'b' | 'n'))) if ctrl => {
                 if let Some(port) = palette::dir_of(c) {
                     self.open_off(Some(port));
                 }
@@ -9600,7 +9654,14 @@ impl App {
                     return;
                 }
                 self.tabpick = None;
+                // Made where nothing was open, it takes the blank tab's place.
+                let vacant = self.vacant();
                 self.new_tab(view);
+                if vacant {
+                    self.drop_if_still_blank(0);
+                    // The first of its file, as the tab it replaces was.
+                    self.all_saved();
+                }
                 self.tabs[self.tab].name = name;
                 self.say(format!("new {} tab: {}", view.badge(), self.tab_name()), Tone::Good);
             }
@@ -10109,7 +10170,7 @@ impl App {
                         self.follow_camera();
                         let across = match i.layers().len() {
                             1 => String::new(),
-                            n => format!(" — on {n} layers; gl turns through them"),
+                            n => format!(" — on {n} layers; ^u and ^d turn through them"),
                         };
                         self.say(format!("stamped {} — {}{across}", i.name, i.tagline), Tone::Good);
                     }
@@ -10238,7 +10299,7 @@ impl App {
                 let drawn = self.layer_docs().iter().any(|d| !d.elements.is_empty());
                 // Asked of the tab's own file: work unsaved in another tab is not lost
                 // by closing this one.
-                if self.tabs.len() > 1 && drawn && self.unsaved().contains(&self.tabs[self.tab].source) && !bang {
+                if drawn && self.unsaved().contains(&self.tabs[self.tab].source) && !bang {
                     self.ask(Confirm::CloseTab);
                 } else {
                     self.close_tab();
@@ -11470,7 +11531,9 @@ impl App {
         // others plain text. Each is also something to click, and the one under the pointer
         // is tinted, as whatever a click would take is in a dialog.
         let mut tabs = Vec::with_capacity(self.tabs.len());
-        for (i, t) in self.tabs.iter().enumerate() {
+        // With nothing open there is no tab to name: the `+` stands alone.
+        let open = if self.vacant() { &[][..] } else { &self.tabs[..] };
+        for (i, t) in open.iter().enumerate() {
             // Each ends in the ✕ that closes it, as a markdown tab does: the same mark,
             // in the same place, for the same thing.
             let text = format!(" {} {} {} ", i + 1, t.name, markdown::CLOSE);
@@ -11702,6 +11765,11 @@ mod tests {
         for c in keys.chars() {
             a.on_key(Stroke::k(c).event());
         }
+    }
+
+    /// `^u`: the layer above.
+    fn up(a: &mut App) {
+        a.on_key(Stroke::ctrl('u').event());
     }
 
     fn key(a: &mut App, code: KeyCode) {
@@ -12534,8 +12602,8 @@ mod tests {
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), area.x + 2, area.y + 1);
         mouse(&mut a, MouseEventKind::Up(MouseButton::Left), area.x + 2, area.y + 1);
         assert_eq!((a.doc.metadata.view, a.zoom), (View::Business, 2), "the legend's click is the legend's at any zoom");
-        press(&mut a, "gl");
-        assert_ne!(a.doc.metadata.view, View::Business, "and gl turns on from there");
+        up(&mut a);
+        assert_ne!(a.doc.metadata.view, View::Business, "and ^u turns on from there");
         assert_eq!(a.zoom, 2);
     }
 
@@ -13008,7 +13076,7 @@ mod tests {
         assert_eq!(a.doc.element(x).unwrap().y, before.y + BIG_STEP);
         a.on_key(Stroke::ctrl('h').event());
         assert_eq!(a.doc.element(x).unwrap().x, before.x - BIG_STEP, "and ctrl+h, which arrives as itself");
-        a.on_key(Stroke::ctrl('u').event());
+        a.on_key(Stroke::ctrl('y').event());
         assert!(a.palette.is_some(), "a corner still opens a linked shape");
         key(&mut a, KeyCode::Esc);
         // Inside the shape, ctrl+hjkl keep their reshape meaning on a plain terminal.
@@ -13469,8 +13537,21 @@ mod tests {
         assert_eq!(a.doc.relations[0].from_port, Some(Port::Handle(5)));
         key(&mut a, KeyCode::Esc);
         a.set_cursor(x);
+        a.on_key(Stroke::ctrl('y').event());
+        assert_eq!(a.palette.as_ref().unwrap().dir, Some(0), "up-left, a corner");
+        key(&mut a, KeyCode::Esc);
+        // ^u is the layer above on the diagram, and the up-right corner from inside.
+        let layer = a.doc.metadata.view;
+        up(&mut a);
+        assert!(a.palette.is_none() && a.doc.metadata.view != layer, "^u turns the layer and opens nothing");
+        a.on_key(Stroke::ctrl('d').event());
+        assert_eq!(a.doc.metadata.view, layer, "^d comes back, and deletes nothing");
+        assert!(a.confirm.is_none() && a.doc.element(x).is_some());
+        a.set_cursor(x);
+        press(&mut a, "i");
         a.on_key(Stroke::ctrl('u').event());
-        assert_eq!(a.palette.as_ref().unwrap().dir, Some(2), "up-right, a corner");
+        assert_eq!(a.palette.as_ref().unwrap().dir, Some(2), "up-right, from inside");
+        key(&mut a, KeyCode::Esc);
         key(&mut a, KeyCode::Esc);
         // On a relation it is refused with the reason, not silently ignored.
         key(&mut a, KeyCode::Tab);
@@ -13588,20 +13669,23 @@ mod tests {
     }
 
     #[test]
-    fn an_architecture_tab_is_five_layers_and_gl_turns_to_the_next() {
+    fn an_architecture_tab_is_five_layers_and_ctrl_u_and_ctrl_d_turn_to_the_one_above_and_below() {
         let mut a = App::new();
         a.loading = false;
         assert_eq!(a.layers(), (&View::FIVE[..], 0), "a new diagram is architecture, on its first layer");
         assert_eq!(a.doc.metadata.view, View::Data);
-        press(&mut a, "gl");
+        up(&mut a);
         assert_eq!(a.doc.metadata.view, View::Infrastructure);
         assert!(matches!(&a.status, Some((m, Tone::Layer(crate::ontology::Layer::Infrastructure))) if m.starts_with("infrastructure — what it runs on")), "what the layer is, in the layer's colour: {:?}", a.status);
-        press(&mut a, "gL");
+        a.on_key(Stroke::ctrl('d').event());
         assert_eq!(a.doc.metadata.view, View::Data);
-        press(&mut a, "gL");
+        a.on_key(Stroke::ctrl('d').event());
         assert_eq!(a.doc.metadata.view, View::Business, "and round the other way");
-        press(&mut a, "3gl");
+        press(&mut a, "3");
+        up(&mut a);
         assert_eq!(a.doc.metadata.view, View::Ontology, "a count names the layer");
+        press(&mut a, "gl");
+        assert_eq!(a.doc.metadata.view, View::Ontology, "gl is no longer a layer's key");
         a.run_excmd("view app".into());
         assert_eq!(a.doc.metadata.view, View::Application, ":view by name, or a prefix of it");
         a.run_excmd("layer business".into());
@@ -13624,7 +13708,7 @@ mod tests {
         press(&mut a, "order");
         key(&mut a, KeyCode::Esc);
         let (order, depth, camera) = (a.cursor, a.undo.len(), a.camera);
-        press(&mut a, "gl");
+        up(&mut a);
         assert!(a.doc.elements.is_empty(), "the infrastructure layer is its own diagram");
         assert!(a.cursor.is_none() && a.undo.is_empty(), "with nothing to stand on and nothing to undo");
         a.run_excmd("add database".into());
@@ -13635,7 +13719,7 @@ mod tests {
         press(&mut a, "uuuuuu");
         assert!(a.doc.elements.is_empty());
         a.camera = (300.0, 200.0);
-        press(&mut a, "gL");
+        a.on_key(Stroke::ctrl('d').event());
         assert_eq!(a.doc.elements.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["customer", "order"], "the entities were never touched");
         assert_eq!((a.cursor, a.undo.len(), a.camera), (order, depth, camera), "and you are back where you were, looking where you were");
         // A selection or a relation in hand does not come along to another layer.
@@ -13670,9 +13754,9 @@ mod tests {
         a.run_excmd("tabnew freeform notes".into());
         assert_eq!(a.layers(), (&[View::Freeform][..], 0));
         let w = a.whereami();
-        let gl = keymap::COMMANDS.iter().find(|c| c.keys == "gl / gL").expect("gl is in the table");
+        let gl = keymap::COMMANDS.iter().find(|c| c.keys == "^u / ^d").expect("^u is in the table");
         assert!(matches!((gl.avail)(&w), keymap::Avail::No(why) if why.contains("freeform")), "refused by the table, with the reason");
-        press(&mut a, "gl");
+        up(&mut a);
         assert_eq!(a.doc.metadata.view, View::Freeform);
         a.run_excmd("view data".into());
         assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("no layers") && m.contains(":tabnew architecture")), "{:?}", a.status);
@@ -13741,7 +13825,7 @@ mod tests {
         press(&mut a, "gT");
         assert_eq!((a.tab_name(), a.layers()), ("types", (&View::FIVE[..], 2)));
         assert_eq!(a.doc.elements[0].kind, ObjectType);
-        press(&mut a, "gL");
+        a.on_key(Stroke::ctrl('d').event());
         assert!(a.doc.elements.is_empty(), "and the other layers there, empty, to be drawn on");
     }
 
@@ -13829,7 +13913,7 @@ mod tests {
         let rows = screen(&mut a, 120, 30);
         assert!(rows[28].trim_end().ends_with("▸ application"), "{:?}", rows[28]);
         assert!(!rows.iter().any(|r| r.contains(legend::TITLE)));
-        press(&mut a, "gl");
+        up(&mut a);
         assert!(screen(&mut a, 120, 30)[28].trim_end().ends_with("▸ business"), "and follows the layer");
         a.run_excmd("legend".into());
         assert!(screen(&mut a, 120, 30).iter().any(|r| r.contains(legend::TITLE)), ":legend is the same switch");
@@ -14358,6 +14442,41 @@ mod tests {
     }
 
     #[test]
+    fn a_right_click_on_a_tab_closes_every_other_tab_and_asks_first_about_unsaved_work() {
+        let mut a = app();
+        let wb = bench("tabothers");
+        two(&mut a);
+        a.run_excmd(format!("w {}", wb.root.join("work.json").display()));
+        a.run_excmd("tabnew freeform second".into());
+        a.run_excmd("tabnew freeform third".into());
+        a.run_excmd("w".into());
+        drawn(&mut a);
+        let at = a.tabs_at.borrow().clone();
+        // On the second tab's name, from the third: it is the one kept.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), at[1].x + 1, at[1].y);
+        press(&mut a, "jj");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!((a.tabs.len(), a.tab_name()), (1, "second"), "{:?}", a.confirm);
+        // The only tab: the entry says why it does nothing.
+        drawn(&mut a);
+        let at = a.tabs_at.borrow().clone();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), at[0].x + 1, at[0].y);
+        assert!(matches!(a.ctx.as_ref().unwrap().entries[2].avail, Avail::No(_)));
+        key(&mut a, KeyCode::Esc);
+        // Work unsaved in a tab that would go: the question lists the file first.
+        a.run_excmd("tabnew freeform fourth".into());
+        a.run_excmd("add box".into());
+        key(&mut a, KeyCode::Esc);
+        drawn(&mut a);
+        let at = a.tabs_at.borrow().clone();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), at[0].x + 1, at[0].y);
+        press(&mut a, "jj");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.confirm, Some(Confirm::Discard(Pending::CloseOthers)));
+        assert_eq!(a.tabs.len(), 2, "nothing is closed until it is answered");
+    }
+
+    #[test]
     fn a_right_click_on_a_tab_offers_rename_and_close_and_close_asks_to_save_what_is_unsaved() {
         let mut a = app();
         let wb = bench("tabmenu");
@@ -14373,7 +14492,7 @@ mod tests {
         mouse(&mut a, MouseEventKind::Down(MouseButton::Right), at[0].x + 1, at[0].y);
         assert_eq!(a.tab, 0);
         let labels: Vec<String> = a.ctx.as_ref().expect("the menu").entries.iter().map(|e| e.label.clone()).collect();
-        assert_eq!(labels, ["Rename…", "Close"]);
+        assert_eq!(labels, ["Rename…", "Close", "Close others"]);
         // Rename: the command line, open on the command that does it.
         key(&mut a, KeyCode::Enter);
         assert_eq!(a.cmdline.as_ref().map(|c| c.buf.as_str()), Some("tabrename "));
@@ -14402,7 +14521,7 @@ mod tests {
         assert!(a.confirm.is_none());
         assert_eq!(a.tabs.len(), 1);
         // ^w is the same key by another name: it closes a saved tab, asks about an unsaved
-        // one, and is refused on the last tab with the reason gc gives.
+        // one, and on the last tab leaves nothing open, as gc does.
         a.run_excmd("tabnew freeform fourth".into());
         a.run_excmd("w".into());
         a.on_key(Stroke::ctrl('w').event());
@@ -14413,8 +14532,84 @@ mod tests {
         assert!(matches!(a.confirm, Some(Confirm::CloseTab)), "unsaved changes: asked first");
         press(&mut a, "y");
         assert_eq!(a.tabs.len(), 1);
+        // On the last tab it closes that too: nothing is open, and the next is asked for.
         a.on_key(Stroke::ctrl('w').event());
-        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("the only tab")), "{:?}", a.status);
+        assert!(a.vacant() && a.tabpick.is_some(), "{:?}", a.status);
+    }
+
+    #[test]
+    fn a_tab_is_turned_to_and_closed_with_the_workbench_s_panel_up_and_the_panel_stays() {
+        let mut a = app();
+        let wb = bench("tabs-under-panel");
+        two(&mut a);
+        a.run_excmd(format!("w {}", wb.root.join("work.json").display()));
+        a.run_excmd("tabnew freeform second".into());
+        a.run_excmd("tabnew freeform third".into());
+        a.run_excmd("w".into());
+        a.open_workbench(wb.root.clone());
+        if a.workbench.is_none() {
+            press(&mut a, "W");
+        }
+        assert!(!a.workbench.as_ref().expect("the workbench is up").pinned, "raised, not pinned");
+        drawn(&mut a);
+        let at = a.tabs_at.borrow().clone();
+        // A tab's name: turned to.
+        click(&mut a, at[0].x + 1, at[0].y);
+        assert!(a.tab == 0 && a.workbench.is_some());
+        // Another's ✕: turned to and closed, the panel where it was.
+        click(&mut a, at[1].right() - 2, at[1].y);
+        assert_eq!(a.tabs.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), [a.tabs[0].name.as_str(), "third"], "{:?}", a.status);
+        assert!(a.workbench.is_some(), "the panel is not hidden by it");
+        // And its menu, by a right click.
+        drawn(&mut a);
+        let at = a.tabs_at.borrow().clone();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), at[1].x + 1, at[1].y);
+        assert!(a.ctx.as_ref().is_some_and(|m| m.entries.iter().any(|e| e.label == "Close others")));
+    }
+
+    #[test]
+    fn closing_the_last_tab_leaves_a_blank_canvas_and_the_new_diagram_dialog_until_one_is_made_or_opened() {
+        let mut a = app();
+        let wb = bench("lasttab");
+        let file = wb.root.join("work.json");
+        two(&mut a);
+        a.run_excmd(format!("w {}", file.display()));
+        // Unsaved work in the last tab is asked about, as in any other.
+        two(&mut a);
+        press(&mut a, "gc");
+        assert!(matches!(a.confirm, Some(Confirm::CloseTab)) && a.tabs.len() == 1);
+        press(&mut a, "s");
+        // Closed: nothing drawn, no file, nothing unsaved, no tab in the header, the dialog up.
+        assert!(a.vacant() && a.doc.elements.is_empty() && a.path.is_none() && !a.dirty());
+        assert!(a.tabpick.is_some(), "the new diagram dialog");
+        let out = drawn(&mut a);
+        assert!(a.tabs_at.borrow().is_empty() && !out.contains(" 1 diagram 1 "), "{out}");
+        assert!(crate::persistence::load(&file).is_ok_and(|w| w.tabs[0].layers.iter().map(|d| d.elements.len()).sum::<usize>() == 4), "saved first");
+        // esc puts the dialog away and the canvas stays blank; gc asks again.
+        key(&mut a, KeyCode::Esc);
+        assert!(a.tabpick.is_none() && a.vacant());
+        press(&mut a, "gc");
+        assert!(a.tabpick.is_some() && a.vacant());
+        // A name and enter: the diagram made is the only tab.
+        press(&mut a, "next");
+        key(&mut a, KeyCode::Enter);
+        assert!(!a.vacant() && a.tabpick.is_none(), "{:?}", a.status);
+        assert_eq!((a.tabs.len(), a.tab_name()), (1, "next"));
+        drawn(&mut a);
+        assert_eq!(a.tabs_at.borrow().len(), 1);
+        // Closed again, and one opened in its place: the same.
+        press(&mut a, "gc");
+        key(&mut a, KeyCode::Esc);
+        assert!(a.vacant());
+        a.run_excmd(format!("o {}", file.display()));
+        assert!(!a.vacant() && a.tabs.len() == 1 && a.doc.elements.len() == 4, "{:?}", a.status);
+        // Drawn on after esc, the blank canvas is a diagram again, with its tab.
+        press(&mut a, "gc");
+        key(&mut a, KeyCode::Esc);
+        two(&mut a);
+        assert!(!a.vacant());
+        drawn(&mut a);
+        assert_eq!(a.tabs_at.borrow().len(), 1);
     }
 
     #[test]
@@ -17878,7 +18073,7 @@ mod tests {
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), c, row);
         assert_eq!(at(&a), on(0, View::Data, "order"));
         // On to another layer by its key, and to another tab.
-        press(&mut a, "gl");
+        up(&mut a);
         let further = a.doc.metadata.view;
         assert_ne!(further, View::Data);
         a.run_excmd("tabnew freeform another".into());
@@ -17906,7 +18101,7 @@ mod tests {
         a.on_key(back);
         assert_eq!(at(&a), on(0, View::Data, "order"));
         assert!(!a.forward.is_empty());
-        press(&mut a, "gl");
+        up(&mut a);
         assert!(a.forward.is_empty());
         // The app's own errands to another layer are not somewhere the reader went.
         let n = a.back.len();
@@ -18293,8 +18488,6 @@ mod tests {
         b.run_excmd("tabclose".into());
         assert_eq!(b.tabs.len(), 1);
         assert_eq!(b.doc.elements.len(), 2, "back on the first tab, diagram intact");
-        b.run_excmd("tabclose".into());
-        assert_eq!(b.tabs.len(), 1, "the only tab stays");
         assert!(!b.doc.metadata.page.grid, "each diagram has its own grid: the first was never turned on, and off is the default");
         b.run_excmd("grid".into());
         assert!(b.doc.metadata.page.grid, ":grid toggles");
@@ -19215,7 +19408,7 @@ mod tests {
         assert_eq!(seen.len(), 5, "and no two layers' are the same");
         // Turned by the key, as by anything else: it is read off what is on screen.
         let before = bar(&mut a);
-        press(&mut a, "gl");
+        up(&mut a);
         assert_ne!(bar(&mut a), before);
         // The menu open under a word is the same bar: the word picked takes the colour for ink.
         a.open_app_ctx(1);

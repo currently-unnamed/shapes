@@ -209,7 +209,7 @@ impl Legend<'_> {
             };
             buf.set_stringn(area.x, y, format!("{:^w$}", EXPORT, w = area.width as usize), area.width as usize, style);
         }
-        let keys = if self.frame { " gk fold" } else { " gl next  gk fold  gx ↑" };
+        let keys = if self.frame { " gk fold" } else { " ^u ^d turn  gk fold  gx ↑" };
         let ground = if over.is_some_and(|(h, row)| h == Hit::Toggle && row == area.bottom() - 1) { theme::t().hover } else { panel };
         buf.set_stringn(area.x, area.bottom() - 1, format!("{keys:<w$}", w = area.width as usize), area.width as usize, Style::new().fg(theme::t().dim).bg(ground));
     }
