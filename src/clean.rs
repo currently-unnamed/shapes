@@ -449,6 +449,22 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
                 let band = washes.iter().find(|w| w.rect == own).map_or_else(|| ground_at(&washes, (x, y), ground), |w| w.color);
                 titles.push(Item::Text { x, y, text: e.label.clone(), color: ink, font: e.text.font.clone(), size, bold: true, italic: false, underline: false, band: Some(band) });
             }
+            // A box that is a thing as well — an ontology application — says what it refers
+            // to as a whole: along its foot, where what is drawn inside it is not, each name
+            // in the ink of the layer it points at. On one line: a box is wide, and a second
+            // would come up into what it holds. Set with the titles, over the lines, on the
+            // box's own ground.
+            let (mut x, y) = (px(e.x + 2.0), py(e.bottom() - 1.0) + 2.0 * s);
+            let own = (px(e.x), py(e.y), px(e.right()), py(e.bottom()));
+            let band = washes.iter().find(|w| w.rect == own).map_or_else(|| ground_at(&washes, (x, y), ground), |w| w.color);
+            for (i, r) in o.referred.iter().filter(|r| r.from == e.id).enumerate() {
+                let color = if r.says.is_err() { paint_rgb(Paint::Red.into(), !dark) } else { crate::ui::theme::layer_rgb(r.to.layer, !dark) };
+                let name = r.name.clone().unwrap_or_else(|| "?".into());
+                let text = if i == 0 { name } else { format!(", {name}") };
+                let w = measure_small(&text, CORNER * s);
+                titles.push(Item::Text { x, y, text, color, font: small(), size: CORNER * s, bold: false, italic: false, underline: false, band: Some(band) });
+                x += w;
+            }
             continue;
         }
         // The kind's tag in the top-left corner, over the name, the way draw.io sets a shape's

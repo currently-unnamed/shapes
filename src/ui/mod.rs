@@ -13116,6 +13116,50 @@ mod tests {
     }
 
     #[test]
+    fn an_ontology_application_is_a_box_that_refers_as_a_whole_to_its_repository_and_its_platform() {
+        let (mut a, ..) = modelled();
+        for (kind, name) in [("repository", "orders-repo"), ("platform_application", "foundry")] {
+            a.run_excmd(format!("add {kind}"));
+            press(&mut a, name);
+            key(&mut a, KeyCode::Esc);
+        }
+        // The box, and a function drawn inside it: part of it by where it is, and by nothing kept.
+        a.run_excmd("view application".into());
+        a.run_excmd("add ontology-application".into());
+        press(&mut a, "Order desk");
+        key(&mut a, KeyCode::Esc);
+        let desk = a.doc.elements.iter().find(|e| e.label == "Order desk").unwrap().id;
+        assert_eq!(a.doc.element(desk).unwrap().kind, ShapeKind::OntologyApplication);
+        let (x, y) = { let e = a.doc.element(desk).unwrap(); (e.x, e.y) };
+        let route = a.doc.add(ShapeKind::Api, "orders", x + 4.0, y + 4.0);
+        assert!(a.doc.held().iter().any(|h| h.thing == route && h.says == Ok("is part of")), "{:?}", a.doc.held());
+        // R on the box is R on a shape: the table lets it, and the picker lists what an
+        // application may refer to first — nothing is refused for its being a box.
+        a.set_cursor(desk);
+        press(&mut a, "R");
+        let p = a.refpick.as_ref().expect("R opens the reference picker on the box");
+        let may: Vec<(&str, &str)> = p.rows.iter().filter_map(|r| r.says.ok().map(|v| (r.name.as_str(), v))).collect();
+        assert_eq!(may, [("orders-repo", "is kept in"), ("foundry", "runs on"), ("Order", "applies")], "{:?}", p.rows.iter().map(|r| (&r.name, r.says)).collect::<Vec<_>>());
+        assert!(p.rows.iter().any(|r| r.name == "k8s" && r.says.is_err_and(|why| why.contains("platform application"))), "the node is the platform's");
+        for _ in 0..3 {
+            key(&mut a, KeyCode::Enter);
+            press(&mut a, "j");
+        }
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.doc.element(desk).unwrap().refs.len(), 3);
+        assert_eq!(a.problems(), 0, "{:?}", a.status);
+        assert_eq!(a.chips().iter().filter(|c| c.on == desk && !c.broken).count(), 3, "and each is written under the box");
+        // The planes list it among the things, with what it says — and the repository reads it back.
+        let said = crate::planes::compose(&a.layer_docs()).listing();
+        assert!(said.contains("Order desk [application]") && said.contains("is kept in orders-repo") && said.contains("runs on foundry"), "{said}");
+        assert!(said.contains("keeps Order desk"), "{said}");
+        // The route inside it is a part, and is told to refer from the whole.
+        a.set_cursor(route);
+        press(&mut a, "R");
+        assert!(a.refpick.as_ref().unwrap().rows.iter().any(|r| r.name == "orders-repo" && r.says.is_err_and(|why| why.contains("as a whole"))));
+    }
+
+    #[test]
     fn two_entities_relate_to_each_other_and_one_database_stores_them_both() {
         let (mut a, db, customer, order) = modelled();
         press(&mut a, "R");

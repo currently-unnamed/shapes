@@ -891,7 +891,8 @@ fn build_pages() -> Vec<Page> {
              >  u  ^r        undo, redo — every edit is one step\n\
              \n\
              A box around things — a |schema|, a |network|, a |datacenter|, a |location|,\n\
-             an |account|, a |system|, a |role|, an |object_type_group|, a plain |grouping| — moves with\n\
+             an |account|, a |system|, an |ontology-application|, a |role|, an\n\
+             |object_type_group|, a plain |grouping| — moves with\n\
              everything drawn inside it. What is\n\
              inside is decided by position: dragging an element into a box puts it in\n\
              the grouping, and no member list is stored. In visual mode g wraps\n\
@@ -906,6 +907,11 @@ fn build_pages() -> Vec<Page> {
              |datacenter| is hosted in it, inside a |location| is located in it, and a\n\
              node inside a |network| is on it. Drag the\n\
              shape in to say it; drag it out to unsay it. Nothing is added to the file.\n\
+             \n\
+             An |ontology-application| is a box and a thing. The functions, APIs and\n\
+             other shapes drawn inside it are part of it. R on the box refers from the\n\
+             application as a whole: to the object types it applies, the |repository|\n\
+             it is kept in and the |platform_application| it runs on.\n\
              \n\
              A box drawn partly over another spans it, where the two kinds allow: a\n\
              network across two locations spans both. A shape that is not a box and\n\
@@ -2251,7 +2257,9 @@ fn build_pages() -> Vec<Page> {
         pairs listed below, each with what it says. Most go one layer down. Where\n\
         software is deployed goes further: a service, a microservice, a monolith,\n\
         a serverless function, an API or a micro UI RUNS ON a node and SITS\n\
-        BEHIND a gateway, and a function RUNS ON a node.\n\
+        BEHIND a gateway, and a function RUNS ON a node. An ontology application\n\
+        RUNS ON a platform application and IS KEPT IN a repository. It is a box:\n\
+        put the cursor on the box and press R to refer from the whole of it.\n\
         \n\
         References point at what a thing rests on, never back, and like the |rules|\n\
         they are advisory: one the table refuses is kept, written in red, counted in\n\

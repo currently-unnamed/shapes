@@ -57,7 +57,7 @@ fn slugs_are_unique_and_resolve_back_to_their_kind() {
 
 #[test]
 fn every_kind_lists_itself_exactly_once() {
-    assert_eq!(ShapeKind::ALL.len(), 72);
+    assert_eq!(ShapeKind::ALL.len(), 75);
     for (i, k) in ShapeKind::ALL.iter().enumerate() {
         assert!(!ShapeKind::ALL[i + 1..].contains(k), "{} appears twice", k.name());
     }
@@ -85,10 +85,11 @@ fn the_palette_is_limited_to_a_handful_of_kinds_a_layer() {
         // workspace and the project, a platform's hierarchy over what is provisioned —
         // and the data connection a source system is read through; fifteen with the
         // dataset, which is not the storage it sits in; sixteen with the artifact, the
-        // built thing that is deployed. The infrastructure is
+        // built thing that is deployed; eighteen with the repository an application is
+        // kept in and the platform application it runs on. The infrastructure is
         // the one layer let past ten, and that because seven of its kinds are boxes: a
         // thing is in several at once, and each says something different of it.
-        let most = if l == Layer::Infrastructure { 16 } else { 10 };
+        let most = if l == Layer::Infrastructure { 18 } else { 10 };
         assert!((2..=most).contains(&n), "{} has {n} kinds", l.name());
         let lines = RelationKind::ALL.iter().filter(|r| r.layer() == Some(l)).count();
         assert!(lines >= 2, "{} has {lines} kinds of line — a layer is its lines", l.name());
@@ -97,7 +98,14 @@ fn the_palette_is_limited_to_a_handful_of_kinds_a_layer() {
         // (`holds`), and a network, a building, a place and an account are four things to
         // be inside.
         let boxes = ShapeKind::ALL.iter().filter(|k| k.layer() == l && k.is_composite()).count();
-        assert_eq!(boxes, if l == Layer::Infrastructure { 7 } else { 1 }, "{} has its box to draw around things", l.name());
+        // And the application layer's two: a system is a name for what is in it, and an
+        // ontology application is that and a thing as well (`ShapeKind::is_thing`).
+        let expected = match l {
+            Layer::Infrastructure => 7,
+            Layer::Application => 2,
+            _ => 1,
+        };
+        assert_eq!(boxes, expected, "{} has its box to draw around things", l.name());
         assert_eq!(View::of(l).grouping().layer(), l, "and wrapping a selection makes that one");
     }
 }
@@ -267,7 +275,9 @@ fn the_application_layer_keeps_requests_and_events_apart() {
             assert_eq!(refers(other, like), refers(other, Service), "from {other:?}");
         }
     }
-    let looks: Vec<Shape> = ShapeKind::ALL.iter().filter(|k| k.layer() == Layer::Application).map(|k| k.shape()).collect();
+    // A box is dashed, whichever box it is: what tells a system from an application is the
+    // word on its edge.
+    let looks: Vec<Shape> = ShapeKind::ALL.iter().filter(|k| k.layer() == Layer::Application && !k.is_composite()).map(|k| k.shape()).collect();
     assert!(looks.iter().enumerate().all(|(i, s)| !looks[i + 1..].contains(s)), "and no two kinds of the layer are drawn alike: {looks:?}");
     assert_eq!(ShapeKind::parse("function"), Some(Function), "the ontology's function keeps its word");
     assert_eq!(ShapeKind::parse("serverless"), Some(Serverless));
@@ -375,12 +385,17 @@ fn every_element_kind_can_take_at_least_one_specific_relation_somewhere() {
     // lane says, it says by what is drawn inside it. A network is the one boundary that is
     // also a thing — two networks are linked. A location and an account are not: what is in
     // them is linked. A project is the other exception: an artifact is deployed into it —
-    // an install is into the project, and not into anything in it.
+    // an install is into the project, and not into anything in it. And an ontology
+    // application takes no line of its layer, but on a frame the reference it makes as a
+    // whole is drawn as one.
     for a in ShapeKind::ALL.into_iter().filter(|k| !k.is_sketch()) {
         let some = ShapeKind::ALL.iter().any(|b| {
             RelationKind::ALL.iter().any(|r| r.is_specific() && (allowed(*r, a, *b).is_ok() || allowed(*r, *b, a).is_ok()))
         });
-        assert_eq!(some, !a.is_composite() || a == Network || a == Project, "{}", a.name());
+        assert_eq!(some, !a.is_composite() || a == Network || a == Project || a == OntologyApplication, "{}", a.name());
+        if a == OntologyApplication {
+            assert!(RelationKind::ALL.iter().all(|r| r.layer().is_none() || ShapeKind::ALL.iter().all(|b| allowed(*r, a, *b).is_err() && allowed(*r, *b, a).is_err())), "no layer's line ends on it");
+        }
     }
 }
 
@@ -686,7 +701,7 @@ fn references_cross_layers_and_only_layers_and_say_what_they_mean() {
                 if a.layer().beneath() != Some(b.layer()) {
                     // Where software is deployed, and what it is shipped as; and what the
                     // work of delivery makes. None has anything between to derive it from.
-                    assert!(matches!(verb, "runs on" | "sits behind" | "is packaged as" | "delivers"), "{a:?} {verb} {b:?} skips a layer: name it here when it is meant");
+                    assert!(matches!(verb, "runs on" | "sits behind" | "is packaged as" | "delivers" | "is kept in"), "{a:?} {verb} {b:?} skips a layer: name it here when it is meant");
                 }
                 if !verbs.contains(&verb) {
                     verbs.push(verb);
@@ -695,7 +710,7 @@ fn references_cross_layers_and_only_layers_and_say_what_they_mean() {
         }
     }
     verbs.sort();
-    assert_eq!(verbs, ["applies", "delivers", "is constructed by", "is embodied by", "is packaged as", "outputs", "realizes", "runs on", "sits behind", "stores"], "a verb a step down the stack — on the two steps a transform is part of, its own — two for where software is deployed, one for what it is shipped as, and one for what the work of delivery makes");
+    assert_eq!(verbs, ["applies", "delivers", "is constructed by", "is embodied by", "is kept in", "is packaged as", "outputs", "realizes", "runs on", "sits behind", "stores"], "a verb a step down the stack — on the two steps a transform is part of, its own — two for where software is deployed, one for what it is shipped as, one for where an application's source is kept, and one for what the work of delivery makes");
     // Application qua deployment: software runs on a node and sits behind a gateway, said
     // straight to the infrastructure. A function runs on a node too.
     for software in [Service, Microservice, Monolith, Serverless, Api, MicroUi] {
@@ -719,7 +734,7 @@ fn references_cross_layers_and_only_layers_and_say_what_they_mean() {
     for a in ShapeKind::ALL {
         for b in ShapeKind::ALL {
             let r = refers(a, b);
-            if a.layer() == b.layer() || a.is_sketch() || b.is_sketch() || a.is_composite() || b.is_composite() || a.layer() == Layer::Data {
+            if a.layer() == b.layer() || !a.is_thing() || !b.is_thing() || a.layer() == Layer::Data {
                 assert!(r.is_err(), "{a:?} → {b:?} should be refused");
             }
             match r {
@@ -897,7 +912,7 @@ fn what_a_frame_derives_of_two_kinds_is_the_same_by_every_chain_and_never_said_a
     // `says` takes the first chain it finds. That is only an answer if every chain between
     // two kinds comes to the same verb — and if nothing derived is also a reference, which
     // would be the same thing said twice.
-    let things: Vec<ShapeKind> = ShapeKind::ALL.into_iter().filter(|k| !k.is_sketch() && !k.is_composite()).collect();
+    let things: Vec<ShapeKind> = ShapeKind::ALL.into_iter().filter(|k| k.is_thing()).collect();
     for a in &things {
         for b in &things {
             let mut verbs: Vec<&str> = things.iter().filter_map(|m| derived(said_down(*a, *m)?.0, said_down(*m, *b)?.0)).collect();
@@ -1059,3 +1074,78 @@ fn an_artifact_is_deployed_to_a_node_or_installed_into_a_project_and_delivery_is
     assert_eq!((read_back("delivers"), read_back("is packaged as")), (Some("is delivered by"), Some("packages")));
 }
 
+
+#[test]
+fn an_ontology_application_is_a_box_of_its_parts_and_as_a_whole_is_kept_in_a_repository_and_runs_on_a_platform() {
+    // Qua grouping: a box on the application layer, and what is drawn in it is part of it.
+    assert_eq!((OntologyApplication.layer(), OntologyApplication.is_composite()), (Layer::Application, true));
+    for part in [Serverless, Api, Service, Microservice, MicroUi, Topic, OntologyApplication] {
+        assert_eq!(holds(OntologyApplication, part), Ok("is part of"), "{part:?}");
+    }
+    assert_eq!(holds(System, OntologyApplication), Ok("is part of"), "an application is in a system");
+    assert!(holds(OntologyApplication, System).unwrap_err().contains("inside the system"));
+    assert!(holds(OntologyApplication, ExternalSystem).unwrap_err().contains("not yours"));
+    assert!(holds(OntologyApplication, Node).is_err(), "a box holds its own layer");
+    // A box takes no lines: what is inside it does.
+    for r in [Request, Publishes, Subscribes, Stream] {
+        assert!(allowed(r, OntologyApplication, Api).unwrap_err().contains("inside it"), "{r:?}");
+        no(r, Serverless, OntologyApplication);
+    }
+    // Qua whole: it is the one box that is a thing, and refers as software does.
+    for k in ShapeKind::ALL {
+        assert_eq!(k.is_thing(), !k.is_sketch() && (!k.is_composite() || k == OntologyApplication), "{}", k.name());
+    }
+    for applied in [ObjectType, ActionType, Function] {
+        assert_eq!(refers(OntologyApplication, applied), Ok("applies"), "{applied:?}");
+    }
+    assert_eq!(refers(OntologyApplication, Repository), Ok("is kept in"));
+    assert_eq!(refers(OntologyApplication, PlatformApplication), Ok("runs on"));
+    assert_eq!((refers(Task, OntologyApplication), refers(Process, OntologyApplication)), (Ok("realizes"), Ok("realizes")));
+    assert_eq!(read_back("is kept in"), Some("keeps"));
+    assert_eq!(refers_to_nothing(OntologyApplication), None);
+    // It is hosted: the node is the platform's, and the reason says what to refer to.
+    for k in [Node, Gateway, Artifact, Database] {
+        assert!(refers(OntologyApplication, k).unwrap_err().contains("platform application"), "{k:?}");
+    }
+    // The repository and the platform are the application's, as a whole: a part of it, and
+    // software on its own, are told to refer from the application.
+    for software in [Service, Microservice, Monolith, Serverless, Api, MicroUi] {
+        for k in [Repository, PlatformApplication] {
+            assert!(refers(software, k).unwrap_err().contains("as a whole"), "{software:?} → {k:?}");
+        }
+    }
+    // Every other box still refers to nothing and is referred to by nothing.
+    assert!(refers(System, Repository).is_err() && refers(Task, System).is_err() && refers(Task, Role).is_err());
+    // What follows: the work is supported by the platform, and the application reaches the
+    // data through the object types it applies — on a frame, a derived line.
+    assert_eq!(says(Task, PlatformApplication), Ok(Said { verb: "is supported by", derived: true }));
+    assert_eq!(says(OntologyApplication, Database), Ok(Said { verb: "uses", derived: true }));
+    assert_eq!(says(Repository, OntologyApplication), Ok(Said { verb: "keeps", derived: false }));
+    ok(Refers, OntologyApplication, Repository);
+    ok(Refers, PlatformApplication, OntologyApplication);
+}
+
+#[test]
+fn a_repository_and_a_platform_application_are_on_the_network_and_refer_to_nothing() {
+    assert_eq!((Repository.layer(), PlatformApplication.layer()), (Layer::Infrastructure, Layer::Infrastructure));
+    // A platform is joined and routed like a node; a repository answers, like a storage.
+    for k in [Repository, PlatformApplication] {
+        ok(NetworkLink, Node, k);
+        ok(NetworkLink, k, Gateway);
+        ok(Routes, Node, k);
+        assert_eq!(holds(Network, k), Ok("is on"), "{k:?}");
+        assert_eq!(holds(Project, k), Ok("is provisioned in"), "{k:?}");
+        // Neither is a pipeline's data, and neither is deployed.
+        for r in [Input, Output] {
+            assert!(allowed(r, k, Transform).is_err() && allowed(r, Transform, k).is_err(), "{r:?} / {k:?}");
+        }
+        assert!(allowed(Deploys, Artifact, k).is_err() && allowed(Deploys, k, Node).is_err(), "{k:?}");
+        assert!(refers_to_nothing(k).is_some(), "{k:?}");
+    }
+    ok(Routes, PlatformApplication, Database);
+    assert!(allowed(Routes, Repository, Node).unwrap_err().contains("does not start it"));
+    assert!(allowed(Input, Repository, Transform).unwrap_err().contains("keeps source"));
+    assert!(refers(Repository, Entity).unwrap_err().contains("keeps source"));
+    assert!(refers(PlatformApplication, Entity).unwrap_err().contains("platform application"));
+    assert!(refers(ObjectType, Repository).is_err() && refers(Function, PlatformApplication).is_err());
+}

@@ -194,6 +194,12 @@ impl Default for Workspace {
 ///    infrastructure layer. Every file written before opens as it did, and nothing new is kept: what a
 ///    shape is inside is read off where it is drawn. No bump: a file with neither in it is
 ///    what it was, and an older build refuses one that has, by the name it does not know.
+/// 3 (amended): a shape may be an `ontology_application` — a box of the application layer
+///    that refers as a whole — a `repository` or a `platform_application`, of the
+///    infrastructure. Every file written before opens as it did, and nothing new is kept: a
+///    box's references are the `refs` every shape has. No bump: a file with none of the
+///    three in it is what it was, and an older build refuses one that has, by the name it
+///    does not know.
 /// 3 (amended): a shape may be a `monolith` or a `serverless` — kinds of the application
 ///    layer. Every file written before opens as it did. No bump: a file with neither in it
 ///    is what it was, and an older build refuses one that has, by the name it does not know.

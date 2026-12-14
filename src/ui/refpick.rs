@@ -96,7 +96,7 @@ impl State {
             let Some(layer) = d.metadata.view.layer() else { continue };
             // A thing with a kind: a note or a boundary is not something to depend on, and
             // listing every one of them refused would bury the rows that matter.
-            for t in d.elements_in_order().into_iter().filter(|t| !t.kind.is_sketch() && !t.kind.is_composite()) {
+            for t in d.elements_in_order().into_iter().filter(|t| t.kind.is_thing()) {
                 let to = Ref { layer, id: t.id };
                 rows.push(Row { to, name: t.display(), kind: Some(t.kind), says: ontology::refers(from.kind, t.kind), on: from.refs.contains(&to) });
             }

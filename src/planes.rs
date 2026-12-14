@@ -155,7 +155,7 @@ impl<'a> Stack<'a> {
         let called = |end: End| format!("{} ({})", self.name(end).unwrap_or_else(|| "?".into()), end.layer.name());
         for (layer, doc) in &self.planes {
             out.push_str(&format!("{}\n", layer.name()));
-            for e in doc.elements_in_order().into_iter().filter(|e| !e.kind.is_sketch() && !e.kind.is_composite()) {
+            for e in doc.elements_in_order().into_iter().filter(|e| e.kind.is_thing()) {
                 out.push_str(&format!("  {} [{}]\n", e.display(), e.kind.short()));
                 for r in self.down(*layer, e.id) {
                     match r.says {
