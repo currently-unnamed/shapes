@@ -504,8 +504,8 @@ fn build_pages() -> Vec<Page> {
              >                 nothing happens. This is every button: a question's\n\
              >                 answers, a dialog's (OK, Cancel, Export, Close), the\n\
              >                 manual's, the ✕ of a tab, + and the workbench button\n\
-             >  a tab's ✕      turns red under the pointer, on a diagram's tab and a\n\
-             >                 page's; grey while pressed. Let go on it to close the tab\n\
+             >  a tab's ✕      turns grey under the pointer, on a diagram's tab and a\n\
+             >                 page's; red while pressed. Let go on it to close the tab\n\
              >  the palette    the column down the left of the diagram: the kinds of\n\
              >                 shape of the layer on screen, each with its picture.\n\
              >                 Click a kind to pick it up — the footer shows PLACING\n\
@@ -624,8 +624,9 @@ fn build_pages() -> Vec<Page> {
              >                 is in — zo and zi. A terminal keeps a pinch for itself\n\
              >                 and does not send it; hold ctrl and move two fingers\n\
              >  zoomed out     click a shape or a line to stand on it; drag anywhere to\n\
-             >                 move the view; double click for 100% at that place. Move,\n\
-             >                 resize and connect shapes with the mouse at 100%\n\
+             >                 move the view; double click for 100% at that place. Click\n\
+             >                 a layer in the legend to turn to it. Move, resize and\n\
+             >                 connect shapes with the mouse at 100%\n\
              >  the wheel      on the diagram, two fingers on a trackpad: move the view,\n\
              >                 a row a notch up or down and two columns across. Hold\n\
              >                 shift to turn an up-and-down wheel across. Not while the\n\
@@ -1197,10 +1198,14 @@ fn build_pages() -> Vec<Page> {
              >  :tabs                 list them\n\
              >  :tabnew <kind>        with no name: the new tab's dialog, that kind picked,\n\
              >                        to type the name in. A tab is named when it is made\n\
-             >  :tabclose             close this tab (gc, or ^w). With unsaved changes a dialog\n\
-             >                        asks: s saves and closes, y closes without saving,\n\
-             >                        n or esc keeps it open. j / k and enter, or a click,\n\
-             >                        pick an answer; a click off the dialog keeps the tab\n\
+             >  :tabclose             close this tab (gc, or ^w). With unsaved changes in\n\
+             >                        the tab's file a dialog asks: s saves and closes,\n\
+             >                        y closes without saving, n or esc keeps it open.\n\
+             >                        j / k and enter, or a click, pick an answer; a click\n\
+             >                        off the dialog keeps the tab\n\
+             >  :tabonly              close every tab but this one. With unsaved changes in\n\
+             >                        a file that would close, a dialog lists those files —\n\
+             >                        |questions|. :tabonly! closes without asking\n\
              >  gn                    rename this tab: the line opens on :tabrename\n\
              >  right click           on a tab's name: turn to it, and a menu — rename, close\n\
              \n\
@@ -1419,8 +1424,9 @@ fn build_pages() -> Vec<Page> {
              :export writes the tab as blueprints: the picture V previews, on its\n\
              sheet. An architecture tab is written as one file for each layer that\n\
              has anything drawn, named <file>-<layer> — claims-data.png,\n\
-             claims-application.png — and each sheet says which it is: 2 of 3. A\n\
-             frame or a freeform tab is one file. A frame's sheet names the layers\n\
+             claims-application.png — and each sheet says which it is: 2 of 3. The\n\
+             sheets are numbered from the top layer down: business first, data\n\
+             last. A frame or a freeform tab is one file. A frame's sheet names the layers\n\
              its shapes are of, each shape says its kind and its layer, and each\n\
              reference its verb.\n\
              \n\
@@ -1428,12 +1434,21 @@ fn build_pages() -> Vec<Page> {
              svg, pdf, html; the FILE, named after the tab; the ZOOM, with the width\n\
              and height it gives shown and typeable; a TRANSPARENT ground; the\n\
              APPEARANCE; the BORDER in cells; the GRID; the STATUS on the title\n\
-             block, final or draft. j/k, i to type, h/l to cycle, enter exports.\n\
+             block, final or draft; COLLATE, for a pdf. j/k, i to type, h/l to\n\
+             cycle, enter exports.\n\
              With the mouse: click a row to change it — a row that is typed opens\n\
              for typing, a row that is chosen turns to its next choice — turn the\n\
              wheel over a row to step it, and click Export or Cancel.\n\
              :export <file.svg> skips the dialog and writes the format the extension\n\
              names: on paper, final.\n\
+             \n\
+             COLLATE puts the sheets of a pdf in one file, a page to a sheet, in\n\
+             the order they are numbered. Set FORMAT to pdf, then:\n\
+             \n\
+             >  no          one file a sheet\n\
+             >  sheets      one pdf a diagram: a tab's layers under the FILE's own\n\
+             >              name; in a portfolio, each diagram file's sheets\n\
+             >  evidence    a portfolio only: every sheet in one pdf\n\
              \n\
              >  light       black line on white paper\n\
              >  dark        light line on a dark ground\n\
@@ -1475,7 +1490,12 @@ fn build_pages() -> Vec<Page> {
              Each sheet is numbered as evidence. Its title block shows PORTFOLIO,\n\
              the folder's name, and EVIDENCE, 3 of 12; its file is named\n\
              03-<diagram>-<layer>. The order is the workbench's: a folder's own\n\
-             diagrams by name, then the folders in it.\n\
+             diagrams by name, then the folders in it; within a diagram, the top\n\
+             layer first.\n\
+             \n\
+             As a pdf, COLLATE set to sheets writes one file a diagram, named\n\
+             03-<diagram>.pdf after its first sheet; evidence writes the whole\n\
+             portfolio as <folder>.pdf.\n\
              \n\
              The diagrams are read from disk: save first (:wall). A diagram with\n\
              nothing drawn has no sheet. A file that does not open is named in the\n\
@@ -1505,7 +1525,7 @@ fn build_pages() -> Vec<Page> {
              >  :q                quit. With unsaved work a dialog asks — |questions|:\n\
              >                    s saves every open diagram and quits, y quits\n\
              >                    without saving, n keeps working. :q! does not ask\n\
-             >  :recover          restore a draft of unsaved work — |drafts|\n\
+             >  :recover          list the drafts of unsaved work — |drafts|\n\
              >  :wa               save every open diagram, each to its own file\n\
              >  :wqa              the same, and then quit (:qwa and :xa too)\n\
              >  ZZ  ZQ            :wq and :q!, as vim chords\n\
@@ -1523,7 +1543,9 @@ fn build_pages() -> Vec<Page> {
              opened.\n\
              \n\
              Unsaved work is a COMPARISON against what was last saved: undo\n\
-             back to the saved state and the diagram is clean again.\n\
+             back to the saved state and the diagram is clean again. It is kept\n\
+             file by file: :w saves the file of the tab on screen and leaves the\n\
+             other open files as they were. :wa saves every open file.\n\
              \n\
              # questions\n\
              \n\
@@ -1540,44 +1562,71 @@ fn build_pages() -> Vec<Page> {
              >  click             on a button: that answer\n\
              >  n  esc  q         do nothing — a click off the dialog too\n\
              \n\
-             Any other key leaves the question up. The answers:\n\
+             Any other key leaves the question up.\n\
              \n\
-             >  :q :n :o :import, restoring a draft, over unsaved work\n\
-             >                    s  save every open diagram, then go on\n\
-             >                    y  go on without saving\n\
+             A question about several files lists them, a box to each, all checked\n\
+             when it opens:\n\
+             \n\
+             >  j k               move along the list\n\
+             >  space             check the row, or uncheck it\n\
+             >  a                 check every row; with every row checked, uncheck all\n\
+             >  click             on a box: check or uncheck. On a row: stand on it;\n\
+             >                    a double click checks or unchecks\n\
+             >  wheel             scroll the list\n\
+             >  h l  tab          walk the buttons\n\
+             \n\
+             The answers:\n\
+             \n\
+             >  :q :n :o :import :tabonly over unsaved work\n\
+             >                    lists the files with unsaved changes\n\
+             >                    s  save the checked files, then go on; the files\n\
+             >                       not checked lose their changes\n\
+             >                    y  go on without saving any\n\
              >  closing a tab over unsaved work\n\
              >                    s  save and close     y  close without saving\n\
              >  d on a shape or a picked set\n\
              >                    y  delete — u puts it back\n\
              >  d on a |workbench| row\n\
              >                    y  delete from disk\n\
-             >  a draft found at the start\n\
-             >                    r  restore     d  delete, asked once more\n\
+             >  drafts found at the start\n\
+             >                    lists the drafts, one to a file\n\
+             >                    r  restore the checked     d  delete the checked,\n\
+             >                    asked once more            n  keep them all\n\
              \n\
              The dialog opens on s where saving is an answer, on n where the delete is\n\
              from disk, and on y for a shape.\n\
              \n\
              # drafts *drafts*\n\
              \n\
-             A draft is a copy of everything open — every tab, saved or not — written\n\
-             two seconds after the last change, and every thirty seconds while changes\n\
-             keep coming. It is kept in the drafts folder beside the config file, not\n\
-             in a |workbench|. A draft never changes a diagram's file: :w does that.\n\
+             A draft is a copy of one file's tabs, kept while that file has unsaved\n\
+             changes. It is written two seconds after the last change, and every\n\
+             thirty seconds while changes keep coming. Tabs with no file yet have a\n\
+             draft of their own. Drafts are kept in the drafts folder beside the\n\
+             config file, not in a |workbench|. A draft never changes a diagram's\n\
+             file: :w does that.\n\
              \n\
-             >  :wa, :q, :wq      remove the draft\n\
-             >  :w                keeps it until every open diagram is saved\n\
+             >  :w                removes the draft of the file it saves\n\
+             >  :wa, :q, :wq      remove every draft\n\
+             >  u                 back to the saved state: the file's draft is removed\n\
              \n\
              When shapes ends without a quit — a crash, a closed terminal, a lost\n\
-             connection — the draft stays. The next start asks about it in a dialog\n\
-             (|questions|):\n\
+             connection — the drafts stay. The next start lists them in a dialog\n\
+             (|questions|), one row to a file, all checked:\n\
              \n\
-             >  r                 restore: the tabs come back as unsaved work, each\n\
-             >                    belonging to the file it was opened from. :w saves\n\
-             >  d                 delete the draft; asks once more, y deletes\n\
-             >  n  esc            keep it for later — :recover asks again\n\
+             >  space             check or uncheck a row; a click on its box too\n\
+             >  r                 restore the checked: each file's tabs come back as\n\
+             >                    unsaved work, in place of that file's tabs if it is\n\
+             >                    open. Other open tabs stay. :w saves\n\
+             >  d                 delete the checked drafts; asks once more, y deletes\n\
+             >  n  esc            keep them all for later — :recover lists them again\n\
              \n\
-             The question names any file that changed on disk after the draft was\n\
-             written. :w on a restored tab replaces what is in that file.\n\
+             A draft that is not checked is kept. The first restore also opens the\n\
+             other files that session had open, as they are on disk.\n\
+             \n\
+             A row says when its file changed on disk after the draft was written:\n\
+             :w on the restored tab replaces what is in that file. A draft is not\n\
+             restored over a file that is open with unsaved changes: save or close\n\
+             that file, then :recover.\n\
              \n\
              # import *import*\n\
              \n\

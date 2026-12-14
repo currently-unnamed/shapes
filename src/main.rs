@@ -467,7 +467,7 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
             Waited::Out => {
                 // Whichever was waited for: the draft if it was the draft that ran out.
                 if draft.is_some_and(|due| wait.is_some_and(|wait| due <= wait)) {
-                    app.write_draft();
+                    app.write_drafts();
                 }
                 continue;
             }

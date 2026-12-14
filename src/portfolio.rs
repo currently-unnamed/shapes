@@ -23,6 +23,8 @@ pub struct Written {
     /// The folder the sheets are in.
     pub folder: PathBuf,
     pub sheets: usize,
+    /// How many files they are in: as many as the sheets, unless they were collated.
+    pub files: usize,
     /// How many diagram files they came from.
     pub diagrams: usize,
     /// Files under the folder that would not open, by name.
@@ -86,10 +88,9 @@ pub fn export(folder: &Path, into: &Path, o: &Options, workbench: &str, sheet: &
     let mut sheets: Vec<(usize, usize, usize)> = Vec::new();
     for (f, (_, ws)) in read.iter().enumerate() {
         for (t, tab) in ws.tabs.iter().enumerate() {
-            for (l, doc) in tab.layers.iter().enumerate() {
-                if !doc.elements.is_empty() {
-                    sheets.push((f, t, l));
-                }
+            // From the top of the model down, as one tab's export has them.
+            for l in blueprint::sheets(&tab.layers) {
+                sheets.push((f, t, l));
             }
         }
     }
@@ -101,6 +102,10 @@ pub fn export(folder: &Path, into: &Path, o: &Options, workbench: &str, sheet: &
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let digits = sheets.len().to_string().len();
     let mut from: Vec<usize> = Vec::new();
+    // Collated, the sheets are kept until each file's are all drawn: the file a sheet
+    // goes in, and its pages so far, in the order of their evidence.
+    let mut collated: Vec<(PathBuf, Vec<export::Picture>)> = Vec::new();
+    let mut files = 0;
     for (n, &(f, t, l)) in sheets.iter().enumerate() {
         sheet(n + 1, sheets.len());
         let (path, ws) = &read[f];
@@ -108,7 +113,7 @@ pub fn export(folder: &Path, into: &Path, o: &Options, workbench: &str, sheet: &
         let doc = &tab.layers[l];
         let docs: Vec<&crate::model::Document> = tab.layers.iter().collect();
         // Its number among its own tab's sheets, as a tab's export has it.
-        let drawn: Vec<usize> = (0..tab.layers.len()).filter(|&i| !tab.layers[i].elements.is_empty()).collect();
+        let drawn = blueprint::sheets(&tab.layers);
         let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let stamp = Stamp {
             workbench: workbench.to_string(),
@@ -131,12 +136,32 @@ pub fn export(folder: &Path, into: &Path, o: &Options, workbench: &str, sheet: &
         let to = out.join(format!("{}.{}", parts.join("-"), o.format.extension()));
         let title = stamp.title.clone();
         let o = Options { referred: doc.referred(&docs), block: Some(stamp), ..o.clone() };
-        export::write(doc, &title, &o, &to)?;
         if !from.contains(&f) {
             from.push(f);
         }
+        if !o.collated() {
+            export::write(doc, &title, &o, &to)?;
+            files += 1;
+            continue;
+        }
+        // One file for the portfolio, named after it; or one a diagram, named as its
+        // first sheet would have been without the tab and the layer — so the files sort
+        // in the order their sheets are counted.
+        let into = match o.collate {
+            export::Collate::Evidence => out.join(format!("{}.pdf", slug(&called))),
+            _ => out.join(format!("{:0digits$}-{}.pdf", sheets.iter().position(|s| s.0 == f).unwrap_or(n) + 1, slug(&stem))),
+        };
+        let page = export::sheet_picture(doc, &o);
+        match collated.iter_mut().find(|(file, _)| *file == into) {
+            Some((_, pages)) => pages.push(page),
+            None => collated.push((into, vec![page])),
+        }
     }
-    Ok(Written { folder: out, sheets: sheets.len(), diagrams: from.len(), unread })
+    for (file, pages) in &collated {
+        export::write_pdf(pages, file)?;
+        files += 1;
+    }
+    Ok(Written { folder: out, sheets: sheets.len(), files, diagrams: from.len(), unread })
 }
 
 #[cfg(test)]
@@ -178,28 +203,50 @@ mod tests {
 
         let o = Options { format: Format::Svg, ..Options::blueprint() };
         let done = export(&audit, &root.join("out"), &o, "bench", &|_, _| {}).unwrap();
-        assert_eq!(done, Written { folder: root.join("out").join("audit"), sheets: 3, diagrams: 2, unread: vec!["c-broken.json".into()] });
+        assert_eq!(done, Written { folder: root.join("out").join("audit"), sheets: 3, files: 3, diagrams: 2, unread: vec!["c-broken.json".into()] });
         let mut names: Vec<String> = std::fs::read_dir(&done.folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
         names.sort();
-        // The folder's own diagrams first, then the folders in it; a layer where a tab has several.
-        assert_eq!(names, ["1-b-zone-data.svg", "2-b-zone-infrastructure.svg", "3-edge.svg"]);
+        // The folder's own diagrams first, then the folders in it; a layer where a tab has
+        // several, the upper layer before the lower.
+        assert_eq!(names, ["1-b-zone-infrastructure.svg", "2-b-zone-data.svg", "3-edge.svg"]);
         let read = |n: &str| std::fs::read_to_string(done.folder.join(n)).unwrap();
-        let (first, last) = (read("1-b-zone-data.svg"), read("3-edge.svg"));
-        for said in [">PORTFOLIO<", ">EVIDENCE<", ">audit<", ">1 of 3<", ">accounts<", ">bench<", ">b-zone.json<", ">1 of 2<", ">FINAL<"] {
+        let (first, last) = (read("1-b-zone-infrastructure.svg"), read("3-edge.svg"));
+        for said in [">PORTFOLIO<", ">EVIDENCE<", ">audit<", ">1 of 3<", ">vpc<", ">bench<", ">b-zone.json<", ">1 of 2<", ">FINAL<"] {
             assert!(first.contains(said), "the first sheet does not say {said}");
         }
         assert!(last.contains(">3 of 3<") && last.contains(">router<") && last.contains(">1 of 1<"));
-        assert!(read("2-b-zone-infrastructure.svg").contains(">2 of 3<"));
+        let second = read("2-b-zone-data.svg");
+        assert!(second.contains(">2 of 3<") && second.contains(">2 of 2<") && second.contains(">accounts<"));
+        // As PDFs, collated: a file a diagram with a page a sheet, or the whole of it in one.
+        let pages = |file: &Path| String::from_utf8_lossy(&std::fs::read(file).unwrap()).matches("/Type /Page ").count();
+        let pdf = |collate| Options { format: Format::Pdf, collate, ..Options::blueprint() };
+        let by_diagram = export(&audit, &root.join("sheets"), &pdf(export::Collate::Sheets), "bench", &|_, _| {}).unwrap();
+        assert_eq!((by_diagram.sheets, by_diagram.files), (3, 2));
+        assert_eq!((pages(&by_diagram.folder.join("1-b-zone.pdf")), pages(&by_diagram.folder.join("3-edge.pdf"))), (2, 1), "named by its first sheet's number");
+        let whole = export(&audit, &root.join("whole"), &pdf(export::Collate::Evidence), "bench", &|_, _| {}).unwrap();
+        assert_eq!((whole.sheets, whole.files, pages(&whole.folder.join("audit.pdf"))), (3, 1, 3));
+        // In the order of the evidence: the upper layer's page is before the lower's.
+        let text = String::from_utf8_lossy(&std::fs::read(whole.folder.join("audit.pdf")).unwrap()).to_string();
+        assert!(text.find("(vpc)").unwrap() < text.find("(accounts)").unwrap() && text.find("(accounts)").unwrap() < text.find("(router)").unwrap());
+        // Any other format is a file a sheet, whatever was asked.
+        let svg = export(&audit, &root.join("svg"), &Options { format: Format::Svg, collate: export::Collate::Evidence, ..Options::blueprint() }, "bench", &|_, _| {}).unwrap();
+        assert_eq!(svg.files, 3);
         std::fs::remove_dir_all(&root).ok();
     }
 
     /// `SHAPES_EYEBALL=<folder> SHAPES_OUT=<dir> cargo test eyeball_a_portfolio -- --ignored`:
-    /// a real folder, exported as the app would, to look at.
+    /// a real folder, exported as the app would, to look at. `SHAPES_COLLATE=sheets` or
+    /// `evidence` writes it as PDFs, collated.
     #[test]
     #[ignore]
     fn eyeball_a_portfolio() {
         let (Ok(from), Ok(out)) = (std::env::var("SHAPES_EYEBALL"), std::env::var("SHAPES_OUT")) else { return };
-        println!("{:?}", export(Path::new(&from), Path::new(&out), &Options::blueprint(), &name(Path::new(&from)), &|_, _| {}));
+        let o = match std::env::var("SHAPES_COLLATE").as_deref() {
+            Ok("sheets") => Options { format: Format::Pdf, collate: export::Collate::Sheets, ..Options::blueprint() },
+            Ok("evidence") => Options { format: Format::Pdf, collate: export::Collate::Evidence, ..Options::blueprint() },
+            _ => Options::blueprint(),
+        };
+        println!("{:?}", export(Path::new(&from), Path::new(&out), &o, &name(Path::new(&from)), &|_, _| {}));
     }
 
     #[test]

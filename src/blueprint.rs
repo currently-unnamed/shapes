@@ -66,6 +66,18 @@ impl Stamp {
     }
 }
 
+/// A tab's sheets: its layers that have anything drawn, by their place in the tab, the
+/// topmost first — business down to data, as the legend stands them and as a model is
+/// read. The one place the order is decided: a sheet's number, the order sheets are
+/// rendered in, a portfolio's evidence and the pages of a collated PDF all follow it. They
+/// ran from the data up once, the order the layers are kept in, and an export read from
+/// the bottom of the model to the top.
+pub fn sheets<'a>(layers: impl IntoIterator<Item = &'a crate::model::Document>) -> Vec<usize> {
+    let mut drawn: Vec<usize> = layers.into_iter().enumerate().filter(|(_, d)| !d.elements.is_empty()).map(|(i, _)| i).collect();
+    drawn.reverse();
+    drawn
+}
+
 /// What a sheet's LAYER cell says of a diagram: the layer it is — or, of a frame, which
 /// is of no one layer, the layers its shapes are of, the business first as the legend
 /// has them.

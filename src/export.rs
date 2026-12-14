@@ -98,6 +98,19 @@ pub enum Style {
     Clean,
 }
 
+/// Whether the sheets of a PDF export go into one file, and which sheets share one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Collate {
+    /// A file a sheet.
+    #[default]
+    Separate,
+    /// A diagram's sheets in one PDF, a page each: a tab's layers, and in a portfolio
+    /// every sheet of one diagram file.
+    Sheets,
+    /// A portfolio's every sheet in one PDF, in the order of its evidence.
+    Evidence,
+}
+
 /// Everything the export dialog asks.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -122,11 +135,20 @@ pub struct Options {
     /// holds the tab gives it (`App::stamp`); with none the picture is written bare, which
     /// is what the tests of the picture itself ask for.
     pub block: Option<crate::blueprint::Stamp>,
+    /// PDF only: the sheets in one file, a page each. Any other format is a file a sheet.
+    pub collate: Collate,
+}
+
+impl Options {
+    /// Whether what is written is one PDF of several sheets.
+    pub fn collated(&self) -> bool {
+        self.format == Format::Pdf && self.collate != Collate::Separate
+    }
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { format: Format::Png, zoom: 100, transparent: false, appearance: Appearance::Dark, border: 2, grid: false, font: None, referred: Vec::new(), style: Style::Terminal, draft: false, block: None }
+        Options { format: Format::Png, zoom: 100, transparent: false, appearance: Appearance::Dark, border: 2, grid: false, font: None, referred: Vec::new(), style: Style::Terminal, draft: false, block: None, collate: Collate::Separate }
     }
 }
 
@@ -517,6 +539,12 @@ pub fn html(p: &Picture, title: &str) -> String {
 /// A one-page PDF, written by hand: lines, dots and text in Courier. No compression, no
 /// embedded fonts — a file any reader opens, from a writer small enough to read.
 pub fn pdf(p: &Picture) -> Vec<u8> {
+    pdf_of(&[p])
+}
+
+/// One page's drawing, and what it asks of the page's resources: how much of a draft's
+/// mark shows, and the mark itself as a form where it is lettered.
+fn pdf_page(p: &Picture) -> (String, Option<f64>, Option<String>) {
     let clean = !p.mono;
     let (w, h) = (p.width as f64, p.height as f64);
     let flip = |y: f64| h - y;
@@ -630,12 +658,8 @@ pub fn pdf(p: &Picture) -> Vec<u8> {
             }
         }
     }
-    let mut out: Vec<u8> = Vec::new();
-    let mut offsets = Vec::new();
-    out.extend_from_slice(b"%PDF-1.4\n");
     // How much of a mark shows is the page's one graphics state: a sheet has one mark.
     let faint = p.items.iter().find_map(|i| match i { Item::Mark { opacity, .. } => Some(*opacity), _ => None });
-    let states = faint.map(|a| format!(" /ExtGState << /GS1 << /Type /ExtGState /ca {a:.2} >> >>")).unwrap_or_default();
     // A lettered mark is a form of its own, drawn as a group: its strokes are laid on one
     // another whole, and the group is what is seen through. Drawn straight onto the page,
     // each stroke would be seen through alone, and the mark darker where two overlap.
@@ -654,22 +678,56 @@ pub fn pdf(p: &Picture) -> Vec<u8> {
         }
         _ => None,
     });
-    let forms = if form.is_some() { " /XObject << /Fm1 9 0 R >>" } else { "" };
-    let mut objects: Vec<String> = vec![
-        "<< /Type /Catalog /Pages 2 0 R >>".into(),
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
-        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w:.1} {h:.1}] /Contents 4 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R >>{states}{forms} >> >>"),
-        format!("<< /Length {} >>\nstream\n{c}endstream", c.len()),
-        // Courier for the terminal picture, Helvetica for the clean one: every reader has both,
-        // in all four faces.
-        format!("<< /Type /Font /Subtype /Type1 /BaseFont /{} /Encoding /WinAnsiEncoding >>", if clean { "Helvetica" } else { "Courier" }),
-        format!("<< /Type /Font /Subtype /Type1 /BaseFont /{} /Encoding /WinAnsiEncoding >>", if clean { "Helvetica-Bold" } else { "Courier-Bold" }),
-        format!("<< /Type /Font /Subtype /Type1 /BaseFont /{} /Encoding /WinAnsiEncoding >>", if clean { "Helvetica-Oblique" } else { "Courier-Oblique" }),
-        format!("<< /Type /Font /Subtype /Type1 /BaseFont /{} /Encoding /WinAnsiEncoding >>", if clean { "Helvetica-BoldOblique" } else { "Courier-BoldOblique" }),
-    ];
-    if let Some(f) = form {
-        objects.push(format!("<< /Type /XObject /Subtype /Form /BBox [0 0 {w:.1} {h:.1}] /Group << /S /Transparency >> /Length {} >>\nstream\n{f}endstream", f.len()));
+    (c, faint, form)
+}
+
+/// Pictures as one PDF, a page each in the order given, every page the size of its own
+/// picture. The catalog and the page tree first, then each page with what it draws; the
+/// four faces of a family are written once, before the first page that is set in them.
+pub fn pdf_of(pages: &[&Picture]) -> Vec<u8> {
+    // The catalog and the page tree: said last, when the pages are known.
+    let mut objects: Vec<String> = vec![String::new(), String::new()];
+    // Where each family's four faces start: the terminal picture's, the clean one's.
+    let mut faces: [Option<usize>; 2] = [None, None];
+    let mut kids: Vec<usize> = Vec::new();
+    for p in pages {
+        let clean = !p.mono;
+        let (w, h) = (p.width as f64, p.height as f64);
+        let (c, faint, form) = pdf_page(p);
+        let first = match faces[clean as usize] {
+            Some(first) => first,
+            None => {
+                // Courier for the terminal picture, Helvetica for the clean one: every
+                // reader has both, in all four faces.
+                let family = if clean { "Helvetica" } else { "Courier" };
+                for face in ["", "-Bold", "-Oblique", "-BoldOblique"] {
+                    objects.push(format!("<< /Type /Font /Subtype /Type1 /BaseFont /{family}{face} /Encoding /WinAnsiEncoding >>"));
+                }
+                *faces[clean as usize].insert(objects.len() - 3)
+            }
+        };
+        // The page, then its drawing, then its mark where it has one.
+        let page = objects.len() + 1;
+        let states = faint.map(|a| format!(" /ExtGState << /GS1 << /Type /ExtGState /ca {a:.2} >> >>")).unwrap_or_default();
+        let forms = if form.is_some() { format!(" /XObject << /Fm1 {} 0 R >>", page + 2) } else { String::new() };
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w:.1} {h:.1}] /Contents {} 0 R /Resources << /Font << /F1 {first} 0 R /F2 {} 0 R /F3 {} 0 R /F4 {} 0 R >>{states}{forms} >> >>",
+            page + 1,
+            first + 1,
+            first + 2,
+            first + 3
+        ));
+        objects.push(format!("<< /Length {} >>\nstream\n{c}endstream", c.len()));
+        if let Some(f) = form {
+            objects.push(format!("<< /Type /XObject /Subtype /Form /BBox [0 0 {w:.1} {h:.1}] /Group << /S /Transparency >> /Length {} >>\nstream\n{f}endstream", f.len()));
+        }
+        kids.push(page);
     }
+    objects[0] = "<< /Type /Catalog /Pages 2 0 R >>".into();
+    objects[1] = format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.iter().map(|k| format!("{k} 0 R")).collect::<Vec<_>>().join(" "), kids.len());
+    let mut out: Vec<u8> = Vec::new();
+    let mut offsets = Vec::new();
+    out.extend_from_slice(b"%PDF-1.4\n");
     for (i, obj) in objects.iter().enumerate() {
         offsets.push(out.len());
         out.extend_from_slice(format!("{} 0 obj\n{obj}\nendobj\n", i + 1).as_bytes());
@@ -683,18 +741,28 @@ pub fn pdf(p: &Picture) -> Vec<u8> {
     out
 }
 
+/// The picture of a diagram, on its sheet when there is one to set it on: every format
+/// that is a picture comes through here, so they are framed alike.
+pub fn sheet_picture(doc: &Document, o: &Options) -> Picture {
+    let p = if o.style == Style::Clean { crate::clean::picture(doc, o) } else { picture(doc, o) };
+    let p = match &o.block {
+        Some(stamp) => crate::blueprint::sheet(p, stamp, o.scale(), o.appearance != Appearance::Light),
+        None => p,
+    };
+    if o.appearance == Appearance::Blue { crate::blueprint::cyanotype(p) } else { p }
+}
+
+/// Write sheets as one PDF at `path`, a page each in the order given. Returns a line
+/// saying what was written.
+pub fn write_pdf(sheets: &[Picture], path: &Path) -> Result<String, String> {
+    let pages: Vec<&Picture> = sheets.iter().collect();
+    std::fs::write(path, pdf_of(&pages)).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(format!("{} sheet{} → {}", sheets.len(), if sheets.len() == 1 { "" } else { "s" }, path.display()))
+}
+
 /// Write the diagram in `o.format` to `path`. Returns a line saying what was written.
 pub fn write(doc: &Document, title: &str, o: &Options, path: &Path) -> Result<String, String> {
-    // The picture, on its sheet when there is one to set it on: every format that is a
-    // picture comes through here, so they are framed alike.
-    let build = |o: &Options| {
-        let p = if o.style == Style::Clean { crate::clean::picture(doc, o) } else { picture(doc, o) };
-        let p = match &o.block {
-            Some(stamp) => crate::blueprint::sheet(p, stamp, o.scale(), o.appearance != Appearance::Light),
-            None => p,
-        };
-        if o.appearance == Appearance::Blue { crate::blueprint::cyanotype(p) } else { p }
-    };
+    let build = |o: &Options| sheet_picture(doc, o);
     match o.format {
         Format::Png if o.style == Style::Clean => {
             let p = build(o);

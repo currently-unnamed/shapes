@@ -48,7 +48,7 @@ pub mod wildmenu;
 pub mod wire;
 pub mod workbench;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -144,13 +144,14 @@ enum Confirm {
     Discard(Pending),
     /// `d` in the workbench panel — a real `rm`, of a file or of a folder and all in it.
     DeleteWorkbenchEntry(crate::workbench::Entry),
-    /// A draft no running session is writing: restore it, delete it, or leave it. `said`
-    /// is the question's title, made once when it is asked — how old the draft is and what
-    /// has changed on disk since are read off the disk, and the dialog is drawn every frame.
-    Recover { file: PathBuf, said: String },
-    /// `d` on that question. A draft is the only copy of the work in it, so it does not
-    /// go on the one answer.
-    DeleteDraft(PathBuf),
+    /// The drafts no running session is writing, a row each: restore the ticked, delete
+    /// them, or leave them all. `rows` is what each row says, made once when it is asked —
+    /// how old a draft is and whether its file has changed on disk since are read off the
+    /// disk, and the dialog is drawn every frame.
+    Recover { files: Vec<PathBuf>, rows: Vec<(String, String)> },
+    /// `d` on that question, of the drafts that were ticked. A draft is the only copy of
+    /// the work in it, so it does not go on the one answer.
+    DeleteDraft(Vec<PathBuf>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -159,8 +160,8 @@ enum Pending {
     New,
     Open(PathBuf),
     Import(PathBuf),
-    /// Restore the draft in this file.
-    Restore(PathBuf),
+    /// `:tabonly`: close every tab but the one on screen.
+    CloseOthers,
 }
 
 impl Pending {
@@ -170,7 +171,7 @@ impl Pending {
             Pending::New => "start a new diagram",
             Pending::Open(_) => "open another",
             Pending::Import(_) => "import another",
-            Pending::Restore(_) => "restore the draft",
+            Pending::CloseOthers => "close the other tabs",
         }
     }
 }
@@ -404,6 +405,11 @@ impl TabSlot {
         }
     }
 }
+/// The file a tab belongs to: the workbench file it was opened from (`TabSlot.source`), or
+/// with none the session's own — `App.path`, once it has one. What is saved, what is
+/// unsaved and what a draft is of are each said of one of these.
+type Home = Option<PathBuf>;
+
 /// What the mouse's pointer looks like (`App::pointer_shape`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pointer {
@@ -418,21 +424,28 @@ pub struct App {
     tabs: Vec<TabSlot>,
     pub tab: usize,
     pub doc: Document,
-    /// The document as last saved or opened, serialized — dirtiness is a comparison against
-    /// this, so undoing back to the saved state correctly reports clean.
-    saved: String,
+    /// Each file open here as it was last saved or opened — its tabs, serialized.
+    /// Dirtiness is a comparison against this, so undoing back to the saved state
+    /// correctly reports clean; and it is a file's, so saving one file leaves the others
+    /// as unsaved as they were. It was one string for the whole session once, and `:w` on
+    /// one workbench file called every other tab saved. A file with no entry has never
+    /// been on disk as it is here.
+    saved: BTreeMap<Home, String>,
     pub path: Option<PathBuf>,
     /// The folder drafts are written to and looked for in (see [`crate::draft`]). `None`
     /// writes and offers none: `main` sets it, so an `App` made by a test never touches
     /// the folder beside the real config file.
     pub drafts: Option<PathBuf>,
-    /// This session's hold on its own draft, taken the first time one is written.
+    /// This session's hold on its own drafts, taken the first time one is written.
     draft: Option<crate::draft::Session>,
-    /// The session as it was the last time it was looked at for a draft. Its own baseline
-    /// and not `saved`: saving one workbench file calls the whole session saved, so `dirty`
-    /// goes quiet over edits in every other tab, and a draft that listened to it would stop
-    /// being written exactly when it was the only copy.
-    draft_seen: String,
+    /// The drafts on disk: for each file that has one, where it is and the tabs it holds.
+    /// A file has a draft exactly while it is unsaved — `App::write_drafts` makes it so.
+    drafted: BTreeMap<Home, (PathBuf, String)>,
+    /// The session's record as it was last written beside the drafts.
+    draft_record: Option<crate::draft::Record>,
+    /// The open files as they were the last time they were looked at for a draft: a
+    /// difference is a change, and puts the next write off a pause.
+    draft_seen: Vec<(Home, String)>,
     /// When the session was first seen changed since the last draft, and when last: a
     /// draft is due a pause after the last change, or a while after the first.
     draft_pending: Option<(Instant, Instant)>,
@@ -737,11 +750,13 @@ impl App {
             tabs: vec![first],
             tab: 0,
             doc,
-            saved: String::new(),
+            saved: BTreeMap::new(),
             path: None,
             drafts: None,
             draft: None,
-            draft_seen: String::new(),
+            drafted: BTreeMap::new(),
+            draft_record: None,
+            draft_seen: Vec::new(),
             draft_pending: None,
             draft_refused: false,
             cursor: None,
@@ -864,7 +879,7 @@ impl App {
             loading: true,
             should_quit: false,
         };
-        app.saved = app.serialized();
+        app.all_saved();
         app
     }
 
@@ -892,8 +907,51 @@ impl App {
         Workspace { version: crate::model::WORKSPACE_VERSION, grid: true, current: self.tab, tabs, deprecated: false }
     }
 
-    fn serialized(&self) -> String {
-        serde_json::to_string(&self.workspace()).unwrap_or_default()
+    /// The files open here, in the order their first tabs stand, each with its tabs as
+    /// the file would hold them. The one place the tabs are sorted into files.
+    fn files(&self) -> Vec<(Home, Vec<Tab>)> {
+        let mut files: Vec<(Home, Vec<Tab>)> = Vec::new();
+        for (slot, tab) in self.tabs.iter().zip(self.workspace().tabs) {
+            match files.iter_mut().find(|(home, _)| *home == slot.source) {
+                Some((_, tabs)) => tabs.push(tab),
+                None => files.push((slot.source.clone(), vec![tab])),
+            }
+        }
+        files
+    }
+
+    /// Each open file's tabs, serialized: what is compared, for dirtiness and for a
+    /// draft. The tabs and nothing else — which tab is in front is not in it, so turning
+    /// to another tab is not a change to any file.
+    fn held(&self) -> Vec<(Home, String)> {
+        self.files().into_iter().map(|(home, tabs)| (home, serde_json::to_string(&tabs).unwrap_or_default())).collect()
+    }
+
+    /// The files that are not on disk as they are here.
+    fn unsaved(&self) -> Vec<Home> {
+        self.held().into_iter().filter(|(home, held)| self.saved.get(home) != Some(held)).map(|(home, _)| home).collect()
+    }
+
+    /// Every open file is as its file holds it — opened just now, or saved.
+    fn all_saved(&mut self) {
+        self.saved = self.held().into_iter().collect();
+    }
+
+    /// One file is as its file holds it.
+    fn file_saved(&mut self, home: &Home) {
+        match self.held().into_iter().find(|(h, _)| h == home) {
+            Some((home, held)) => self.saved.insert(home, held),
+            None => self.saved.remove(home),
+        };
+    }
+
+    /// What a file is called where it is listed: its name on disk, or for tabs no file
+    /// holds yet the first of them.
+    fn file_name(&self, home: &Home) -> String {
+        match home.as_ref().or(self.path.as_ref()) {
+            Some(path) => path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().to_string()),
+            None => format!("{:?} — no file yet", self.tabs.iter().find(|t| t.source.is_none()).map_or("", |t| t.name.as_str())),
+        }
     }
 
     /// Replace everything with a workspace — what opening a file and `:new` both do.
@@ -1622,6 +1680,22 @@ impl App {
             self.tab -= 1;
         }
         self.say(format!("closed {name}"), Tone::Note);
+    }
+
+    /// Close every tab but the one on screen.
+    fn close_others(&mut self) {
+        let n = self.tabs.len() - 1;
+        self.park();
+        let kept = self.tabs.remove(self.tab);
+        self.tabs = vec![kept];
+        // Every place remembered was on a tab by its number, and the numbers are gone.
+        self.trail.clear();
+        self.back.clear();
+        self.forward.clear();
+        // Park nothing: the diagram on screen is already in its slot.
+        self.tab = usize::MAX;
+        self.switch_tab(0);
+        self.say(format!("closed {n} tab{}", if n == 1 { "" } else { "s" }), Tone::Note);
     }
 
     /// A tab with nothing drawn on any of its layers and no file of its own — the tab the
@@ -2584,10 +2658,10 @@ impl App {
     pub fn open_path(&mut self, path: PathBuf) -> Result<(), String> {
         let (ws, converted) = persistence::load_noting(&path).map_err(|e| e.to_string())?;
         self.load_workspace(ws);
-        self.saved = self.serialized();
         self.path = Some(path.clone());
-        // Another file in place of the session: the draft was of what it replaced.
-        self.clear_draft();
+        self.all_saved();
+        // Another file in place of the session: the drafts were of what it replaced.
+        self.write_drafts();
         let (said, tone) = Self::opened(&path, converted);
         self.say(said, tone);
         Ok(())
@@ -2621,7 +2695,7 @@ impl App {
         let (shapes, lines) = (doc.elements.len(), doc.relations.len());
         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "diagram 1".into());
         self.load_workspace(Workspace::single(name, doc));
-        self.saved = self.serialized();
+        self.all_saved();
         self.path = None;
         let came = format!("imported {} — {shapes} shapes, {lines} lines", path.display());
         match loose {
@@ -2811,14 +2885,14 @@ impl App {
 
     fn new_document(&mut self) {
         self.load_workspace(Workspace::new());
-        self.saved = self.serialized();
+        self.all_saved();
         self.path = None;
-        // What the draft held was thrown away, or saved first.
-        self.clear_draft();
+        // What the drafts held was thrown away, or saved first.
+        self.write_drafts();
     }
 
     pub fn dirty(&self) -> bool {
-        self.serialized() != self.saved
+        !self.unsaved().is_empty()
     }
 
     fn checkpoint(&mut self) {
@@ -4454,7 +4528,7 @@ impl App {
                 // architecture with its five layers and the first of them showing.
                 let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "diagram 1".into());
                 self.load_workspace(Workspace::single(stem, Document::on(view)));
-                self.saved = self.serialized();
+                self.all_saved();
                 self.path = Some(path.clone());
                 self.say(format!("a new {} diagram — :w saves it to {}", view.kind(), path.display()), Tone::Good);
             }
@@ -4556,10 +4630,8 @@ impl App {
     /// start dialog — never by itself. The status line says what came back.
     fn restore_workbench_session(&mut self, path: &Path, unremembered: &str) {
         let session = crate::config::workbench_session(path).unwrap_or_default();
-        // Coming back to where the last session left off is not work done in this one: if
-        // there was nothing unsaved before, there is nothing unsaved after — the tab it
-        // lands on included, which is otherwise a difference from what any file holds.
-        let clean = !self.dirty();
+        // Coming back to where the last session left off is not work done in this one:
+        // each diagram is settled as it is opened, and the tab it lands on is no file's.
         for p in &session.tabs {
             self.workbench_open_diagram(PathBuf::from(p));
         }
@@ -4577,9 +4649,6 @@ impl App {
         }
         // The panel stays up: coming into a workbench is coming to its folder, and what
         // was open last time is behind it, a click away.
-        if clean {
-            self.saved = self.serialized();
-        }
         self.say(format!("workbench: {} — restored {n} diagram{}{unremembered}", path.display(), if n == 1 { "" } else { "s" }), Tone::Good);
     }
 
@@ -4779,9 +4848,6 @@ impl App {
     /// hold a whole family of diagrams. Nothing here is replaced, so unlike `:open` this
     /// never has to ask about unsaved work.
     fn workbench_open_diagram(&mut self, path: PathBuf) {
-        // Whether there was unsaved work before: what is added below is what is on disk,
-        // so a session that was clean is still clean after — and one that was not, is not.
-        let clean = !self.dirty();
         // Noted before anything changes: if the tab on screen is still blank (the one the
         // app started with, most often), the diagram opened takes its place rather than
         // piling up beside a tab nobody was going to use.
@@ -4807,14 +4873,14 @@ impl App {
                 self.tabs.push(TabSlot { name, source: Some(path.clone()), ..slot });
             }
             self.switch_tab(land_on);
+            // What was added is what is on disk: this file is saved, and no other is
+            // made any more or less so by its coming.
+            self.file_saved(&Some(path.clone()));
             let (said, tone) = Self::opened(&path, converted);
             self.say(said, tone);
         }
         if let Some(idx) = blank {
             self.drop_if_still_blank(idx);
-        }
-        if clean {
-            self.saved = self.serialized();
         }
     }
 
@@ -4976,28 +5042,33 @@ impl App {
         chrome::hit(&self.page_tabs_at.borrow(), col, row).filter(|(_, hit)| matches!(hit, markdown::Hit::Close(_))).map(|(r, _)| r)
     }
 
-    /// The ✕ of a tab under the pointer, lit: red, the colour of what cannot be put back
-    /// by the next click. A tab's own tint is not enough to say so — the whole tab takes
-    /// it, its name included, and a click on the name only turns to it; and the tab in
-    /// front has no tint at all, being a solid block already. So the three cells that
-    /// close are marked apart from the rest, on whichever ground the tab is drawn. Held,
-    /// it is grey as any button is (`draw_pressed`), and this stands aside.
+    /// The ✕ of a tab under the pointer, grey. A tab's own tint is not enough to say what
+    /// a click would take — the whole tab takes it, its name included, and a click on the
+    /// name only turns to it; and the tab in front has no tint at all, being a solid block
+    /// already. So the three cells that close are marked apart from the rest, on whichever
+    /// ground the tab is drawn. Held, it is red (`draw_pressed`), and this stands aside.
+    ///
+    /// It was red here and grey while held, which was backwards: resting on it does
+    /// nothing, and red is for the moment that will.
     fn draw_close_pointed(&self, buf: &mut Buffer) {
         let Some((col, row)) = self.pointer.filter(|_| self.pressed.is_none()) else { return };
         let Some(close) = self.button_at(col, row).filter(|b| self.close_at(col, row) == Some(*b)) else { return };
-        buf.set_style(close.intersection(buf.area), Style::new().fg(theme::t().inverse).bg(theme::t().red).add_modifier(Modifier::BOLD));
+        buf.set_style(close.intersection(buf.area), Style::new().fg(theme::t().panel).bg(theme::t().dim).remove_modifier(Modifier::BOLD));
     }
 
     /// The button in hand, drawn grey — while the pointer is over it. Slid off, it is as
     /// it was: let go there, nothing happens, and it says so by not looking pressed.
+    ///
+    /// The ✕ of a tab is the one that is red in hand: the colour of what cannot be put
+    /// back by the next click, shown when letting go is what closes the tab.
     fn draw_pressed(&self, buf: &mut Buffer) {
-        let Some(button) = self.pressed.filter(|b| self.pointer.is_some_and(|at| b.contains(at.into()))) else { return };
-        let within = button.intersection(buf.area);
-        for y in within.y..within.bottom() {
-            for x in within.x..within.right() {
-                buf[(x, y)].set_style(Style::new().fg(theme::t().panel).bg(theme::t().dim).remove_modifier(Modifier::BOLD));
-            }
-        }
+        let Some((col, row)) = self.pointer else { return };
+        let Some(button) = self.pressed.filter(|b| b.contains((col, row).into())) else { return };
+        let style = match self.close_at(col, row) == Some(button) {
+            true => Style::new().fg(theme::t().inverse).bg(theme::t().red).add_modifier(Modifier::BOLD),
+            false => Style::new().fg(theme::t().panel).bg(theme::t().dim).remove_modifier(Modifier::BOLD),
+        };
+        buf.set_style(button.intersection(buf.area), style);
     }
 
     /// The toolbox's mouse, for an event over its column. Whether the event was its.
@@ -5231,7 +5302,13 @@ impl App {
                 // by its path, and `:w` goes there: the path is the new one from now.
                 for tab in &mut self.tabs {
                     if let Some(rest) = tab.source.as_ref().and_then(|src| src.strip_prefix(&entry.path).ok().map(Path::to_path_buf)) {
-                        tab.source = Some(if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) });
+                        let moved = Some(if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) });
+                        // What it was last saved as goes with it: the file is the same
+                        // file, and moving it has not made its tabs unsaved.
+                        if let Some(was) = self.saved.remove(&tab.source) {
+                            self.saved.insert(moved.clone(), was);
+                        }
+                        tab.source = moved;
                     }
                 }
                 if let Some(st) = &mut self.workbench {
@@ -7044,7 +7121,15 @@ impl App {
         // A question is over everything and has the mouse to itself: a click on an answer
         // is that answer, a click off it is no, and nothing under it is reached.
         if let Some(c) = self.confirm.clone() {
-            if left && let Some(key) = self.asking.click(&self.question(&c), m.column, m.row) {
+            // The wheel moves its list, where it has one; a click on a row or its box is
+            // the dialog's own and answers nothing.
+            match m.kind {
+                MouseEventKind::ScrollDown => self.asking.wheel(true),
+                MouseEventKind::ScrollUp => self.asking.wheel(false),
+                _ => {}
+            }
+            let question = self.question(&c);
+            if left && let Some(key) = self.asking.click(&question, m.column, m.row, double) {
                 self.confirm = None;
                 self.answered(c, key);
             }
@@ -7539,6 +7624,17 @@ impl App {
             self.tabpick = Some(tabpick::State::making(tabpick::Makes::File, View::default()));
             return;
         }
+        // The legend first: it sits over the diagram, so a click on it is for it — at
+        // any zoom. It was asked after the zoomed diagram had taken the press, and a
+        // layer could not be turned to from the legend below 100%.
+        if left && let Some(hit) = self.legend_hit(m.column, m.row) {
+            self.drag = None;
+            return match hit {
+                legend::Hit::Toggle => self.toggle_legend(),
+                legend::Hit::Layer(at) => self.look_at(self.layers().0[at]),
+                legend::Hit::Export => self.open_planes_dialog(),
+            };
+        }
         if self.zoom > 1 && self.zoomed_mouse(&m, double) {
             return;
         }
@@ -7591,13 +7687,6 @@ impl App {
             MouseEventKind::Drag(MouseButton::Left) => self.pulled_to(&m),
             MouseEventKind::Down(MouseButton::Left) => {
                 self.drag = None;
-                // The legend first: it sits over the diagram, so a click on it is for it.
-                match self.legend_hit(m.column, m.row) {
-                    Some(legend::Hit::Toggle) => return self.toggle_legend(),
-                    Some(legend::Hit::Layer(at)) => return self.look_at(self.layers().0[at]),
-                    Some(legend::Hit::Export) => return self.open_planes_dialog(),
-                    None => {}
-                }
                 let Some(at) = self.world_at(m.column, m.row) else { return };
                 // Ctrl held, on a shape — its outline as much as its inside: pick it, and
                 // start picking. Asked before anything else a press on a shape could mean.
@@ -8910,7 +8999,8 @@ impl App {
     fn question(&self, c: &Confirm) -> ask::Question {
         let rows = |rows: &[(char, &str)]| rows.iter().map(|(key, what)| (*key, what.to_string())).collect::<Vec<_>>();
         let delete = || rows(&[('y', "Delete"), (ask::NO, "Cancel")]);
-        let save = |all: bool| rows(&[('s', if all { "Save all" } else { "Save" }), ('y', "Don't save"), (ask::NO, "Cancel")]);
+        let save = |all: bool| rows(&[('s', if all { "Save checked" } else { "Save" }), ('y', "Don't save"), (ask::NO, "Cancel")]);
+        let mut checks = Vec::new();
         let (title, asks, detail, rows, open) = match c {
             Confirm::DeleteElement(id) => {
                 let name = self.doc.element(*id).map(|e| e.display()).unwrap_or_default();
@@ -8923,7 +9013,15 @@ impl App {
             }
             Confirm::DeletePicked => ("delete shapes", format!("Delete {} picked elements and their relations?", self.selection.len()), None, delete(), 0),
             Confirm::CloseTab => ("close a tab", format!("Save the changes to {:?} before closing it?", self.tab_name()), None, save(false), 0),
-            Confirm::Discard(p) => ("unsaved changes", format!("Save your changes before you {}?", p.verb()), None, save(true), 0),
+            Confirm::Discard(p) => {
+                // The files that would lose work, a row each: what is ticked is saved.
+                let files = self.files();
+                for home in self.at_stake(p) {
+                    let tabs = files.iter().find(|(h, _)| *h == home).map_or(0, |(_, tabs)| tabs.len());
+                    checks.push((self.file_name(&home), format!("{tabs} tab{}", if tabs == 1 { "" } else { "s" })));
+                }
+                ("unsaved changes", format!("Save your changes before you {}?", p.verb()), Some("A checked file is saved. The others lose their changes.".to_string()), save(true), 0)
+            }
             Confirm::DeleteWorkbenchEntry(entry) => {
                 let (title, asks) = match entry.kind {
                     crate::workbench::NodeKind::Folder => ("delete a folder", format!("Delete the folder {:?} and everything in it from disk?", entry.name)),
@@ -8931,15 +9029,17 @@ impl App {
                 };
                 (title, asks, Some("u does not bring it back.".to_string()), delete(), 1)
             }
-            Confirm::DeleteDraft(_) => ("delete a draft", "Delete the draft?".to_string(), Some("It is the only copy of that work.".to_string()), delete(), 1),
-            Confirm::Recover { said, .. } => {
-                // `said` is which draft, then what is in it: the first is asked about and
-                // the second is the line under the question.
-                let (which, holds) = said.split_once(": ").unwrap_or((said, ""));
-                ("a draft was found", format!("Restore the {which}?"), Some(holds.to_string()).filter(|h| !h.is_empty()), rows(&[('r', "Restore"), ('d', "Delete"), (ask::NO, "Later")]), 0)
+            Confirm::DeleteDraft(files) => match files.len() {
+                1 => ("delete a draft", "Delete the draft?".to_string(), Some("It is the only copy of that work.".to_string()), delete(), 1),
+                n => ("delete drafts", format!("Delete {n} drafts?"), Some("Each is the only copy of that work.".to_string()), delete(), 1),
+            },
+            Confirm::Recover { rows: drafts, .. } => {
+                checks = drafts.clone();
+                let detail = "A draft is the unsaved work of a file, from a session that ended without a quit.";
+                ("drafts were found", "Restore the checked drafts?".to_string(), Some(detail.to_string()), rows(&[('r', "Restore"), ('d', "Delete"), (ask::NO, "Later")]), 0)
             }
         };
-        ask::Question { title: title.to_string(), asks, detail, rows, open }
+        ask::Question { title: title.to_string(), asks, detail, checks, rows, open }
     }
 
     fn confirm_key(&mut self, k: KeyEvent) {
@@ -8961,12 +9061,15 @@ impl App {
         if key == ask::NO {
             let kept = match c {
                 Confirm::CloseTab => "kept open",
-                Confirm::Recover { .. } => "draft kept — :recover",
+                Confirm::Recover { .. } => "drafts kept — :recover",
                 _ => "cancelled",
             };
             self.say(kept, Tone::Note);
             return;
         }
+        // The rows that were ticked, of a question that lists what it is asked of.
+        let ticked = self.asking.ticked.clone();
+        let ticked = |i: usize| ticked.get(i).copied().unwrap_or(false);
         match (c, key) {
             (Confirm::DeleteElement(id), 'y') => self.delete_element(id),
             (Confirm::DeletePicked, 'y') => self.delete_picked(),
@@ -8977,21 +9080,30 @@ impl App {
             }
             (Confirm::CloseTab, 'y') => self.close_tab(),
             (Confirm::Discard(p), 's') => {
-                if self.write_all() {
+                let files: Vec<Home> = self.at_stake(&p).into_iter().enumerate().filter(|(i, _)| ticked(*i)).map(|(_, home)| home).collect();
+                if self.write_files(&files) {
                     self.discard_then(p);
                 }
             }
             (Confirm::Discard(p), 'y') => self.discard_then(p),
             (Confirm::DeleteWorkbenchEntry(entry), 'y') => self.workbench_delete(entry),
-            (Confirm::DeleteDraft(file), 'y') => {
-                crate::draft::delete(&file);
-                // The next one, if there is one; the status line is this one's either way.
+            (Confirm::DeleteDraft(files), 'y') => {
+                for file in &files {
+                    crate::draft::delete(file);
+                }
+                // The ones that were not ticked, if there are any; the status line is
+                // about these either way.
                 self.offer_drafts();
-                self.say("draft deleted", Tone::Note);
+                self.say(if files.len() == 1 { "draft deleted".to_string() } else { format!("{} drafts deleted", files.len()) }, Tone::Note);
             }
-            (Confirm::Recover { file, .. }, 'r') if self.dirty() => self.ask(Confirm::Discard(Pending::Restore(file))),
-            (Confirm::Recover { file, .. }, 'r') => self.restore_draft(&file),
-            (Confirm::Recover { file, .. }, 'd') => self.ask(Confirm::DeleteDraft(file)),
+            (Confirm::Recover { files, .. }, 'r' | 'd') => {
+                let files: Vec<PathBuf> = files.into_iter().enumerate().filter(|(i, _)| ticked(*i)).map(|(_, file)| file).collect();
+                match key {
+                    _ if files.is_empty() => self.say("no draft is checked — drafts kept, :recover", Tone::Note),
+                    'r' => self.restore_drafts(&files),
+                    _ => self.ask(Confirm::DeleteDraft(files)),
+                }
+            }
             _ => {}
         }
     }
@@ -8999,7 +9111,7 @@ impl App {
     fn discard_then(&mut self, p: Pending) {
         match p {
             Pending::Quit => self.should_quit = true,
-            Pending::Restore(file) => self.restore_draft(&file),
+            Pending::CloseOthers => self.close_others(),
             Pending::New => self.new_document(),
             Pending::Open(path) => {
                 if let Err(e) = self.open_path(path) {
@@ -9474,19 +9586,68 @@ impl App {
 
     // ─── drafts ─────────────────────────────────────────────────────────────
 
-    /// How long the loop may wait for a key before a draft is due — `None` when there is
-    /// nothing to write, and the loop waits as long as it likes. Called once a turn of the
-    /// loop, and it is where a change is noticed: by comparing, as dirtiness is, so that an
-    /// undo back to what the last draft held is not a change.
+    /// The files a question about unsaved work is asked of: those that would lose it.
+    /// Every unsaved file, for what replaces the session or ends it; for closing the
+    /// other tabs, the unsaved files with a tab among them.
+    fn at_stake(&self, p: &Pending) -> Vec<Home> {
+        let mut unsaved = self.unsaved();
+        if *p == Pending::CloseOthers {
+            unsaved.retain(|home| self.tabs.iter().enumerate().any(|(i, t)| i != self.tab && t.source == *home));
+        }
+        unsaved
+    }
+
+    /// Save these files, each in its own way: a workbench's back in its file, the tabs no
+    /// workbench file holds in the session's own. Whether every one of them was written —
+    /// what was asked for after waits on that.
+    fn write_files(&mut self, files: &[Home]) -> bool {
+        for home in files {
+            let written = match (home, self.path.clone()) {
+                (Some(source), _) => self.write_workbench_source(source),
+                (None, Some(path)) => self.write_own(path),
+                (None, None) => {
+                    self.say(format!("{} — :w <path> on it, then ask again", self.file_name(home)), Tone::Bad);
+                    false
+                }
+            };
+            if !written {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether the drafts on disk are not what the session holds: an unsaved file with no
+    /// draft or an old one, a draft of a file that is saved or closed, a record that
+    /// lists other files than are open.
+    fn drafts_behind(&self, held: &[(Home, String)]) -> bool {
+        let unsaved: Vec<&(Home, String)> = held.iter().filter(|(home, held)| self.saved.get(home) != Some(held)).collect();
+        unsaved.len() != self.drafted.len()
+            || unsaved.iter().any(|(home, held)| self.drafted.get(home).map(|(_, drafted)| drafted) != Some(held))
+            || (!self.drafted.is_empty() && self.draft_record.as_ref() != Some(&self.record()))
+    }
+
+    /// Where the session is working, for its record: the files open, and the workbench.
+    fn record(&self) -> crate::draft::Record {
+        let mut files: Vec<PathBuf> = Vec::new();
+        for file in self.tabs.iter().filter_map(|t| t.source.clone().or_else(|| self.path.clone())) {
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+        crate::draft::Record { version: crate::draft::VERSION, workbench: self.workbench_root.clone(), files }
+    }
+
+    /// How long the loop may wait for a key before the drafts are due — `None` when there
+    /// is nothing to write, and the loop waits as long as it likes. Called once a turn of
+    /// the loop, and it is where a change is noticed: by comparing, as dirtiness is, so
+    /// that an undo back to what the last draft held is not a change.
     pub fn draft_wait(&mut self, now: Instant) -> Option<Duration> {
         self.drafts.as_ref()?;
-        let is = self.serialized();
-        // Nothing to keep: the session is as its files are, and has no draft to bring up
-        // to date. A session that has one keeps it current until it is cleared, clean or
-        // not — `saved` is reset by saving a single file (see `draft_seen`).
-        let wanted = is != self.saved || self.draft.as_ref().is_some_and(|d| d.written());
-        if is != self.draft_seen {
-            self.draft_seen = is;
+        let held = self.held();
+        let wanted = self.drafts_behind(&held);
+        if held != self.draft_seen {
+            self.draft_seen = held;
             let first = self.draft_pending.map_or(now, |(first, _)| first);
             self.draft_pending = Some((first, now));
         }
@@ -9497,21 +9658,66 @@ impl App {
         Some((last + DRAFT_PAUSE).min(first + DRAFT_LONGEST).saturating_duration_since(now))
     }
 
-    /// Write the session's draft, as it stands. The loop calls this when [`Self::draft_wait`]
-    /// runs out with no key pressed.
-    pub fn write_draft(&mut self) {
+    /// Make the drafts on disk what the session holds: a draft of each unsaved file as it
+    /// stands, none of a file that is saved, closed or thrown away, and the record beside
+    /// them while there is one. The loop calls this when [`Self::draft_wait`] runs out
+    /// with no key pressed, and a save calls it at once — the file just written has
+    /// nothing left for a draft to hold. The one place a draft is written or removed
+    /// while the session runs.
+    pub fn write_drafts(&mut self) {
         self.draft_pending = None;
         let Some(dir) = self.drafts.clone() else { return };
-        let draft = crate::draft::Draft::of(&self.workspace(), self.path.clone(), self.workbench_root.clone(), self.tabs.iter().map(|t| t.source.clone()).collect());
-        let written = match &self.draft {
-            Some(session) => session.write(&draft),
-            None => crate::draft::Session::begin(&dir).and_then(|session| {
-                let written = session.write(&draft);
-                self.draft = Some(session);
-                written
-            }),
-        };
-        if let Err(e) = written
+        let mut failed: Option<std::io::Error> = None;
+        let mut unsaved: Vec<Home> = Vec::new();
+        for (home, tabs) in self.files() {
+            let held = serde_json::to_string(&tabs).unwrap_or_default();
+            if self.saved.get(&home) == Some(&held) {
+                continue;
+            }
+            unsaved.push(home.clone());
+            if self.drafted.get(&home).is_some_and(|(_, drafted)| *drafted == held) {
+                continue;
+            }
+            if self.draft.is_none() {
+                match crate::draft::Session::begin(&dir) {
+                    Ok(session) => self.draft = Some(session),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            let Some(session) = &self.draft else { break };
+            let at = self.drafted.get(&home).map_or_else(|| session.fresh(), |(at, _)| at.clone());
+            // As the file would be written: on the tab in front, if it is one of these.
+            let current = self.tabs.iter().enumerate().filter(|(_, t)| t.source == home).position(|(i, _)| i == self.tab).unwrap_or(0);
+            let ws = Workspace { version: crate::model::WORKSPACE_VERSION, grid: true, current, tabs, deprecated: false };
+            let draft = crate::draft::Draft::of(&ws, home.clone().or_else(|| self.path.clone()), home.is_none());
+            match session.write(&at, &draft) {
+                Ok(()) => {
+                    self.drafted.insert(home, (at, held));
+                }
+                Err(e) => failed = Some(e),
+            }
+        }
+        // A file that is saved, or closed, or was thrown away has no draft.
+        self.drafted.retain(|home, (at, _)| {
+            let keep = unsaved.contains(home);
+            if !keep {
+                crate::draft::remove(at);
+            }
+            keep
+        });
+        if let Some(session) = &self.draft {
+            let record = (!self.drafted.is_empty()).then(|| self.record());
+            if record != self.draft_record {
+                match session.record(record.as_ref()) {
+                    Ok(()) => self.draft_record = record,
+                    Err(e) => failed = failed.or(Some(e)),
+                }
+            }
+        }
+        if let Some(e) = failed
             && !self.draft_refused
         {
             self.draft_refused = true;
@@ -9519,86 +9725,157 @@ impl App {
         }
     }
 
-    /// The draft written one last time, as the app goes down some way other than a quit —
+    /// The drafts written one last time, as the app goes down some way other than a quit —
     /// a panic, a terminal that has gone. Whether a draft is on disk to be restored.
     pub fn keep_draft(&mut self) -> bool {
-        if self.drafts.is_some() && (self.dirty() || self.draft.as_ref().is_some_and(|d| d.written())) {
-            self.write_draft();
-        }
-        self.draft.as_ref().is_some_and(|d| d.written())
-    }
-
-    /// Take this session's draft away: what it held is in its files, or was thrown away
-    /// by choice.
-    fn clear_draft(&mut self) {
-        if let Some(session) = &self.draft {
-            session.clear();
-        }
-        self.draft_pending = None;
+        self.write_drafts();
+        !self.drafted.is_empty()
     }
 
     /// A quit: nothing is left to restore, and the session lets go of its name.
     pub fn end_draft(&mut self) {
-        self.clear_draft();
-        self.draft = None;
-    }
-
-    /// After a save that leaves the draft in place: write it again. The draft records when
-    /// each file was last changed on disk, to say which have changed since, and a save has
-    /// just changed one — left alone, the draft would call the user's own save a change.
-    fn redraft(&mut self) {
-        if self.draft.as_ref().is_some_and(|d| d.written()) {
-            self.draft_seen.clear();
+        for (at, _) in std::mem::take(&mut self.drafted).into_values() {
+            crate::draft::remove(&at);
         }
+        if let Some(session) = self.draft.take() {
+            session.record(None).ok();
+        }
+        self.draft_record = None;
+        self.draft_pending = None;
     }
 
-    /// Ask about the newest draft that no running session is writing: restore it, delete
-    /// it, or leave it. `false` when there is none.
+    /// Ask about the drafts that no running session is writing, newest first, a row to
+    /// each: restore the ticked, delete them, or leave them. `false` when there are none.
     pub fn offer_drafts(&mut self) -> bool {
         let Some(dir) = &self.drafts else { return false };
-        let Some((file, draft)) = crate::draft::orphans(dir).into_iter().next() else { return false };
-        let tabs = draft.tabs();
-        let stale = draft.stale();
-        let changed = if stale.is_empty() { String::new() } else { format!(", {} changed on disk since", stale.join(", ")) };
-        let said = format!("draft from {}: {tabs} tab{}{changed}", draft.age(), if tabs == 1 { "" } else { "s" });
-        self.ask(Confirm::Recover { file, said });
+        let found = crate::draft::orphans(dir);
+        if found.is_empty() {
+            return false;
+        }
+        let rows = found
+            .iter()
+            .map(|(_, draft)| {
+                let tabs = draft.tabs();
+                let changed = if draft.stale() { ", changed on disk since" } else { "" };
+                (Self::draft_name(draft), format!("{}, {tabs} tab{}{changed}", draft.age(), if tabs == 1 { "" } else { "s" }))
+            })
+            .collect();
+        self.ask(Confirm::Recover { files: found.into_iter().map(|(file, _)| file).collect(), rows });
         true
     }
 
-    /// Put a draft back as the session: its tabs, the file each belongs to, the workbench
-    /// it was in. Nothing is written to a diagram's file — what comes back is unsaved, and
-    /// `:w` is still the only thing that saves it.
-    fn restore_draft(&mut self, file: &Path) {
-        let read = std::fs::read_to_string(file).map_err(|e| e.to_string()).and_then(|text| serde_json::from_str::<crate::draft::Draft>(&text).map_err(|e| e.to_string()));
-        let draft = match read {
-            Ok(draft) => draft,
-            Err(why) => return self.say(format!("draft not restored: {why}"), Tone::Bad),
-        };
-        let ws = match persistence::from_value(draft.workspace.clone(), "diagram 1".into()) {
-            Ok((ws, _)) => ws,
-            Err(why) => return self.say(format!("draft not restored: {why}"), Tone::Bad),
-        };
-        let stale = draft.stale();
-        if let Some(root) = draft.workbench.as_ref().filter(|root| self.workbench_root.as_ref() != Some(*root) && root.is_dir()) {
-            self.open_workbench(root.clone());
+    /// What a draft is called where it is listed: its file's name, or its first tab.
+    fn draft_name(draft: &crate::draft::Draft) -> String {
+        match &draft.file {
+            Some(path) => path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().to_string()),
+            None => format!("{:?} — no file yet", draft.first_tab()),
         }
-        self.load_workspace(ws);
-        for (slot, source) in self.tabs.iter_mut().zip(draft.sources) {
-            slot.source = source;
+    }
+
+    /// Restore these drafts, each on its own, and say what came of it.
+    fn restore_drafts(&mut self, files: &[PathBuf]) {
+        let (mut restored, mut changed, mut refused) = (0, Vec::new(), Vec::new());
+        for file in files {
+            match self.restore_draft(file) {
+                Ok((name, stale)) => {
+                    restored += 1;
+                    changed.extend(stale.then_some(name));
+                }
+                Err(why) => refused.push(why),
+            }
         }
-        self.path = draft.path;
-        // None of it is on disk: whatever the session is compared against, it differs.
-        self.saved = String::new();
-        // This session's own draft first, and the one restored is deleted only once that
-        // is on disk — there is no moment with the work in memory alone.
-        self.write_draft();
-        if self.draft.as_ref().is_some_and(|d| d.written()) {
+        let came = match restored {
+            0 => "no draft restored".to_string(),
+            1 => "draft restored".to_string(),
+            n => format!("{n} drafts restored"),
+        };
+        match (refused.first(), changed.as_slice()) {
+            (Some(why), _) => self.say(format!("{came} — {why}"), Tone::Bad),
+            (None, []) => self.say(format!("{came} — not saved until :w"), Tone::Note),
+            (None, names) => self.say(format!("{came} — {} changed on disk since: :w replaces what is there", names.join(", ")), Tone::Note),
+        }
+    }
+
+    /// Put one file's draft back: its tabs, in place of that file's if it is open and
+    /// beside everything else that is. Nothing is written to a diagram's file — what comes
+    /// back is unsaved, and `:w` is still the only thing that saves it. The first draft
+    /// restored of a session opens the files its record says were open with it.
+    ///
+    /// The file's name and whether it has changed on disk since — or why not: a draft is
+    /// not put over work that is unsaved here, which would be one loss to mend another.
+    fn restore_draft(&mut self, file: &Path) -> Result<(String, bool), String> {
+        let draft = std::fs::read_to_string(file).map_err(|e| e.to_string()).and_then(|text| serde_json::from_str::<crate::draft::Draft>(&text).map_err(|e| e.to_string()));
+        let draft = draft.map_err(|why| format!("draft not read: {why}"))?;
+        let name = Self::draft_name(&draft);
+        let ws = persistence::from_value(draft.workspace.clone(), "diagram 1".into()).map(|(ws, _)| ws).map_err(|why| format!("{name} not restored: {why}"))?;
+        if ws.tabs.is_empty() {
+            return Err(format!("{name} not restored: the draft has no tabs"));
+        }
+        // Where the session was working, the first time one of its drafts is restored.
+        if let Some(record) = crate::draft::take_record(file) {
+            if let Some(root) = record.workbench.filter(|root| self.workbench_root.as_ref() != Some(root) && root.is_dir()) {
+                self.open_workbench(root);
+            }
+            // Not the draft's own file: where its tabs go is decided below, and it is
+            // read from disk there if it is to be.
+            for open in record.files.into_iter().filter(|f| f.is_file() && Some(f) != draft.file.as_ref()) {
+                if !self.is_open(&open) {
+                    self.workbench_open_diagram(open);
+                }
+            }
+        }
+        // Whose the tabs are here. A session's own go back as this session's own where
+        // that place is free — the same file, or nothing but a blank tab and no file —
+        // and otherwise as the file they were saved in, beside what is open.
+        let free = self.path.is_none() && (0..self.tabs.len()).filter(|&i| self.tabs[i].source.is_none()).all(|i| self.tab_is_blank(i));
+        let open_as_a_file = |path: &PathBuf| self.tabs.iter().any(|t| t.source.as_ref() == Some(path));
+        let (home, replaces): (Home, bool) = match (&draft.file, draft.own) {
+            // Already open beside this session's own tabs: it is that file's draft.
+            (Some(path), _) if open_as_a_file(path) => (Some(path.clone()), true),
+            (Some(path), true) if self.path.as_ref() == Some(path) => (None, true),
+            (_, true) if free => (None, true),
+            (Some(path), _) => (Some(path.clone()), true),
+            // Tabs with no file, and this session has tabs of its own: they join them.
+            (None, _) => (None, false),
+        };
+        if replaces && !(home.is_none() && free) && self.unsaved().contains(&home) {
+            return Err(format!("{name} has unsaved changes here — save or close it, then :recover"));
+        }
+        // The file as it is on disk first, where it is not open: what the draft is
+        // compared against from here on is the file, so undoing back to it is clean.
+        if let Some(path) = home.as_ref().filter(|p| p.is_file() && !self.tabs.iter().any(|t| t.source.as_ref() == Some(*p))) {
+            self.workbench_open_diagram(path.clone());
+        }
+        if home.is_none() && free {
+            self.path = draft.file.clone();
+            self.saved.remove(&None);
+        }
+        self.park();
+        let mut at = self.tabs.len();
+        if replaces {
+            at = self.tabs.iter().position(|t| t.source == home).unwrap_or(at);
+            self.tabs.retain(|t| t.source != home);
+            at = at.min(self.tabs.len());
+        }
+        let front = at + ws.current.min(ws.tabs.len() - 1);
+        for (i, slot) in TabSlot::all_of(ws).into_iter().enumerate() {
+            self.tabs.insert(at + i, TabSlot { source: home.clone(), ..slot });
+        }
+        // Every place remembered was on a tab by its number, and the numbers have moved.
+        self.insert = None;
+        self.trail.clear();
+        self.back.clear();
+        self.forward.clear();
+        // Park nothing: the diagram that was on screen is in its slot, or gone.
+        self.tab = usize::MAX;
+        self.switch_tab(front);
+        // This session's own draft of it first, and the one restored is deleted only once
+        // that is on disk — there is no moment with the work in memory alone.
+        self.write_drafts();
+        if self.drafts.is_none() || self.drafted.contains_key(&home) || !self.unsaved().contains(&home) {
             crate::draft::delete(file);
         }
-        match stale.as_slice() {
-            [] => self.say("draft restored — not saved until :w", Tone::Note),
-            names => self.say(format!("draft restored — {} changed on disk since: :w replaces what is there", names.join(", ")), Tone::Note),
-        }
+        Ok((name, draft.stale()))
     }
 
     // ─── ex-commands ────────────────────────────────────────────────────────
@@ -9886,10 +10163,21 @@ impl App {
                 // Anything drawn on any of the tab's layers, not only the one on screen: an
                 // architecture tab turned to an empty layer used to close without a word.
                 let drawn = self.layer_docs().iter().any(|d| !d.elements.is_empty());
-                if self.tabs.len() > 1 && drawn && self.dirty() && !bang {
+                // Asked of the tab's own file: work unsaved in another tab is not lost
+                // by closing this one.
+                if self.tabs.len() > 1 && drawn && self.unsaved().contains(&self.tabs[self.tab].source) && !bang {
                     self.ask(Confirm::CloseTab);
                 } else {
                     self.close_tab();
+                }
+            }
+            excmd::Op::TabOnly => {
+                if self.tabs.len() == 1 {
+                    self.say("no other tabs", Tone::Note);
+                } else if !self.at_stake(&Pending::CloseOthers).is_empty() && !bang {
+                    self.ask(Confirm::Discard(Pending::CloseOthers));
+                } else {
+                    self.close_others();
                 }
             }
             excmd::Op::Tab => match arg.parse::<usize>() {
@@ -10056,7 +10344,9 @@ impl App {
         let on = self.tabs[self.tab].layer;
         let sheets = self.sheets();
         let which: Vec<usize> = if picture && sheets.contains(&on) && self.tabs[self.tab].layers.len() > 1 { sheets } else { vec![on] };
-        let by_layer = picture && self.tabs[self.tab].layers.len() > 1;
+        // A PDF's sheets in one file, where that was asked for and there are several.
+        let collated = o.collated() && which.len() > 1;
+        let by_layer = picture && self.tabs[self.tab].layers.len() > 1 && !collated;
         // Each sheet as it is now — the layer, its title, where it goes and what it is
         // told — put together here and handed to the job whole: the layers go on being
         // edited while it writes.
@@ -10088,10 +10378,22 @@ impl App {
             return self.say(e, Tone::Bad);
         }
         let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| format!(" → {}", p.display())).unwrap_or_default();
+        let into = path.to_path_buf();
         self.start_job(format!("exporting {}", file_name(path)), move |sheet| {
             let mut done: Vec<(PathBuf, String)> = Vec::new();
             let mut failed: Option<String> = None;
             let of = wanted.len();
+            if collated {
+                let mut pages = Vec::new();
+                for (n, (doc, _, o, _)) in wanted.iter().enumerate() {
+                    sheet(n + 1, of);
+                    pages.push(crate::export::sheet_picture(doc, o));
+                }
+                return match crate::export::write_pdf(&pages, &into) {
+                    Ok(said) => (format!("exported {said}"), Tone::Good),
+                    Err(e) => (e, Tone::Bad),
+                };
+            }
             // Every sheet is tried: one that cannot be written does not keep the rest back.
             for (n, (doc, title, o, to)) in wanted.into_iter().enumerate() {
                 sheet(n + 1, of);
@@ -10165,7 +10467,12 @@ impl App {
         // job's to do: the footer counts them from the first one on.
         self.start_job(format!("exporting portfolio {called}"), move |sheet| match crate::portfolio::export(&folder, &into, &o, &bench, sheet) {
             Ok(done) => {
-                let mut said = format!("exported portfolio {called}: {} sheets of {} diagrams → {}", done.sheets, done.diagrams, done.folder.display());
+                let files = match done.files {
+                    n if n == done.sheets => String::new(),
+                    1 => " in 1 file".to_string(),
+                    n => format!(" in {n} files"),
+                };
+                let mut said = format!("exported portfolio {called}: {} sheets of {} diagrams{files} → {}", done.sheets, done.diagrams, done.folder.display());
                 if !done.unread.is_empty() {
                     said.push_str(&format!(" — not read: {}", done.unread.join(", ")));
                 }
@@ -10181,7 +10488,7 @@ impl App {
     /// The tab's sheets: its layers that have anything drawn, by their place in the tab.
     /// A blueprint is one sheet a layer, and a layer with nothing on it is not a sheet.
     fn sheets(&self) -> Vec<usize> {
-        self.layer_docs().iter().enumerate().filter(|(_, d)| !d.elements.is_empty()).map(|(i, _)| i).collect()
+        crate::blueprint::sheets(self.layer_docs())
     }
 
     /// What a picture's title block says, for a rendering made now of the layer on
@@ -10383,11 +10690,17 @@ impl App {
             self.say("no file name — :w <path>", Tone::Bad);
             return false;
         };
+        self.write_own(path)
+    }
+
+    /// The session's own file, written: every tab, as it always held. It is the tabs no
+    /// workbench file holds that are saved by it — a workbench's are saved in their own.
+    fn write_own(&mut self, path: PathBuf) -> bool {
         match persistence::save(&self.workspace(), &path) {
             Ok(()) => {
-                self.saved = self.serialized();
                 self.path = Some(path.clone());
-                self.redraft();
+                self.file_saved(&None);
+                self.write_drafts();
                 // A file written into the workbench's folder is the disk changing under it,
                 // as much as one the panel made: what it draws is the workbench's from now.
                 if self.workbench_root.as_ref().is_some_and(|root| path.canonicalize().is_ok_and(|p| p.starts_with(root))) {
@@ -10434,9 +10747,9 @@ impl App {
             }
             saved += 1;
         }
-        self.saved = self.serialized();
+        self.all_saved();
         // Every open diagram is in its file: there is nothing left for a draft to hold.
-        self.clear_draft();
+        self.write_drafts();
         self.say(if saved == 0 { "nothing to save".to_string() } else { format!("saved {saved} file{}", if saved == 1 { "" } else { "s" }) }, Tone::Good);
         true
     }
@@ -10455,11 +10768,10 @@ impl App {
         let deprecated = self.registry.as_ref().is_some_and(|r| r.deprecated.contains(source));
         match persistence::save(&Workspace { current, tabs, deprecated, ..all }, source) {
             Ok(()) => {
-                // Saving one workbench file does not put every other tab of the session on
-                // disk too. Calling the session settled all the same is what a plain `:w`
-                // does, and what opening a workbench tab without asking already assumed.
-                self.saved = self.serialized();
-                self.redraft();
+                // This file and no other: the rest of the session is as unsaved as it was,
+                // and this file's draft has nothing left to hold.
+                self.file_saved(&Some(source.to_path_buf()));
+                self.write_drafts();
                 // What is on disk under the root is what the registry is compiled from: an
                 // element deleted from this file, or added to it, is in or out of the
                 // workbench's elements from now, not from the next time the panel is raised.
@@ -11289,7 +11601,7 @@ mod tests {
         a.loading = false;
         on_layer(&mut a, View::Application);
         // Still a fresh, clean diagram: the layer it starts on is not unsaved work.
-        a.saved = a.serialized();
+        a.all_saved();
         a
     }
 
@@ -11331,7 +11643,7 @@ mod tests {
         a.run_excmd("quit".into());
         assert_eq!(a.confirm, Some(Confirm::Discard(Pending::Quit)));
         let out = drawn(&mut a);
-        for said in ["unsaved changes", "Save your changes before you quit?", " s  Save all ", " y  Don't save ", " n  Cancel "] {
+        for said in ["unsaved changes", "Save your changes before you quit?", " s  Save checked ", " y  Don't save ", " n  Cancel "] {
             assert!(out.contains(said), "{said}");
         }
         assert!(!out.contains("y/n"), "and nothing of it on the footer");
@@ -11540,12 +11852,13 @@ mod tests {
         // unseen as well, to be found: what is seen does not depend on the reader's fonts.
         assert!(svg.contains(r#"fill-opacity="0">FINAL<"#) && svg.matches("<polygon").count() > 200, "{}", svg.matches("<polygon").count());
         assert!(!svg.contains(r#"font-weight="bold""#), "no text is left to be drawn in a font");
-        // The dialog's last row is the status; from the top, k goes round to it.
+        // The status is the row over the last, which is a PDF's; from the top, k goes
+        // round to them.
         a.run_excmd("export".into());
         press(&mut a, "l");
-        press(&mut a, "kl");
+        press(&mut a, "kkl");
         assert!(a.export.as_ref().unwrap().options.draft);
-        press(&mut a, "jji");
+        press(&mut a, "jjji");
         for _ in 0..a.export.as_ref().unwrap().file.display().to_string().chars().count() {
             key(&mut a, KeyCode::Backspace);
         }
@@ -11559,6 +11872,39 @@ mod tests {
         // What V shows is a draft; the layer and the block's place are this tab's.
         let s = a.stamp(true);
         assert_eq!((s.draft, s.layer.as_str(), s.project.as_str()), (true, a.doc.metadata.view.name(), "Cloud"));
+    }
+
+    #[test]
+    fn a_tabs_sheets_go_into_one_pdf_when_the_dialog_is_asked_to_collate_them_top_layer_first() {
+        let mut a = app();
+        two(&mut a);
+        a.look_at(View::Data);
+        a.doc.add(ShapeKind::Box, "down here", 2.0, 2.0);
+        a.run_excmd("export".into());
+        // The last row is a PDF's: on any other format it says so and does not turn.
+        press(&mut a, "k");
+        let said = |a: &App| a.export.as_ref().unwrap().value(exportdlg::Field::Collate, &a.doc);
+        press(&mut a, "l");
+        assert_eq!(said(&a), "no — format pdf collates");
+        // Format pdf, and then it turns: no, sheets, and round — all of a portfolio is a portfolio's.
+        press(&mut a, "j");
+        while a.export.as_ref().unwrap().options.format != crate::export::Format::Pdf {
+            press(&mut a, "l");
+        }
+        press(&mut a, "kl");
+        assert_eq!(said(&a), "sheets — the tab's layers in one pdf");
+        press(&mut a, "ll");
+        assert_eq!(a.export.as_ref().unwrap().options.collate, crate::export::Collate::Sheets);
+        // Into a scratch file, not the folder renders go in.
+        let file = std::env::temp_dir().join(format!("shapes-collated-{}.pdf", std::process::id()));
+        a.export.as_mut().unwrap().file = file.clone();
+        key(&mut a, KeyCode::Enter);
+        a.settle();
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.starts_with("exported 2 sheets → ")), "{:?}", a.status);
+        let pdf = String::from_utf8_lossy(&std::fs::read(&file).unwrap()).to_string();
+        std::fs::remove_file(&file).ok();
+        assert_eq!(pdf.matches("/Type /Page ").count(), 2, "one file, a page a sheet");
+        assert!(pdf.contains("/Count 2") && pdf.find("(CRM)").unwrap() < pdf.find("(down here)").unwrap(), "the application's sheet before the data's");
     }
 
     #[test]
@@ -11577,12 +11923,13 @@ mod tests {
         let file = |v: View| named.with_file_name(format!("shapes-set-{}-{}.svg", std::process::id(), v.name()));
         let (one, two) = (std::fs::read_to_string(file(first)).unwrap(), std::fs::read_to_string(file(other)).unwrap());
         assert!(!named.exists(), "nothing is written under the bare name");
-        // Each is its own layer's drawing, says which layer, and is numbered in the tab's order.
+        // Each is its own layer's drawing, says which layer, and is numbered from the top
+        // of the model down.
         assert!(one.contains(">CRM<") && !one.contains(">over here<") && two.contains(">over here<") && !two.contains(">CRM<"));
         assert!(one.contains(&format!(">{}<", first.name())) && two.contains(&format!(">{}<", other.name())));
         let order = |v: View| View::FIVE.iter().position(|x| *x == v).unwrap();
         let (lower, upper) = if order(first) < order(other) { (&one, &two) } else { (&two, &one) };
-        assert!(lower.contains(">1 of 2<") && upper.contains(">2 of 2<"));
+        assert!(upper.contains(">1 of 2<") && lower.contains(">2 of 2<"));
         // The three layers with nothing on them are not sheets.
         for v in View::FIVE.into_iter().filter(|v| *v != first && *v != other) {
             assert!(!file(v).exists(), "{} has nothing drawn", v.name());
@@ -11864,127 +12211,272 @@ mod tests {
         press(&mut a, "L");
         assert_eq!(a.draft_wait(t + DRAFT_LONGEST), Some(Duration::ZERO), "half a minute of edits with no pause is long enough");
         assert_eq!(drafts_in(&dir), 0, "nothing is written until the loop says the wait ran out");
-        a.write_draft();
+        a.write_drafts();
         assert_eq!(drafts_in(&dir), 1);
         assert_eq!(a.draft_wait(now), None, "written: nothing is due until the next change");
         assert!(crate::workbench::scan(&dir).is_empty(), "and no draft is a row, were the folder ever raised as a workbench");
-        // Undo all the way back: clean, but the draft is of the edit, so it is brought up to date.
+        // Undo all the way back: the file is as it is on disk, and has nothing to draft.
         while a.dirty() {
             press(&mut a, "u");
         }
-        assert!(a.draft_wait(now).is_some(), "the draft on disk is not what the session holds");
-        a.write_draft();
+        assert!(a.draft_wait(now).is_some(), "the draft on disk is of work that is no longer there");
+        a.write_drafts();
+        assert_eq!(drafts_in(&dir), 0);
         // A quit — asked about, and answered — leaves nothing to restore.
         a.run_excmd("add service".into());
         key(&mut a, KeyCode::Esc);
+        a.write_drafts();
+        assert_eq!(drafts_in(&dir), 1);
         a.run_excmd("q".into());
         press(&mut a, "y");
         assert!(a.should_quit);
         a.end_draft();
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "neither the draft nor its lock");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "neither the draft, nor the record, nor the lock");
         let mut b = app();
         b.drafts = Some(dir);
         assert!(!b.offer_drafts() && b.confirm.is_none());
     }
 
-    #[test]
-    fn a_restored_draft_is_unsaved_until_it_is_written() {
-        let dir = drafts("restore");
-        let file = dir.join("orders.json");
-        let mut a = app();
-        a.drafts = Some(dir.clone());
-        two(&mut a);
-        a.run_excmd(format!("w {}", file.display()));
-        a.run_excmd("add service".into());
-        key(&mut a, KeyCode::Esc);
-        a.run_excmd("tabnew freeform notes".into());
-        assert!(a.draft_wait(Instant::now()).is_some());
-        a.write_draft();
-        let held = a.workspace();
-        // A running session's draft is its own: a second shapes started beside it is not asked.
-        let mut b = app();
-        b.drafts = Some(dir.clone());
-        assert!(!b.offer_drafts(), "the session that wrote it is still running");
-        // The session ends with no quit — as a crash ends it: the lock goes, the draft stays.
-        drop(a);
-        assert!(b.offer_drafts());
-        let Some(Confirm::Recover { said, .. }) = &b.confirm else { panic!("{:?}", b.confirm) };
-        assert_eq!(said, "draft from less than a minute ago: 2 tabs");
-        press(&mut b, "r");
-        assert_eq!(serde_json::to_value(b.workspace()).unwrap(), serde_json::to_value(&held).unwrap(), "every tab, as it was");
-        assert_eq!(b.path.as_deref(), Some(file.as_path()), "and the file it belongs to");
-        assert!(b.dirty(), "none of it is on disk");
-        assert!(matches!(&b.status, Some((m, Tone::Note)) if m == "draft restored — not saved until :w"), "{:?}", b.status);
-        assert_eq!(persistence::load(&file).unwrap().tabs.len(), 1, "restoring wrote nothing to the diagram's file");
-        assert_eq!(drafts_in(&dir), 1, "the draft is this session's now, and the one restored is gone");
-        let mut c = app();
-        c.drafts = Some(dir.clone());
-        assert!(!c.offer_drafts(), "it is b's, and b is running");
-        // :w saves it, and the draft stays until everything open is saved.
-        b.run_excmd("w".into());
-        assert_eq!(persistence::load(&file).unwrap().tabs.len(), 2);
-        assert_eq!(drafts_in(&dir), 1);
-        b.run_excmd("wa".into());
-        assert_eq!(drafts_in(&dir), 0, "every open diagram is in its file");
+    /// Two diagrams in a folder, both open in `a` as a workbench's are, a shape added to
+    /// each and neither saved: the two files.
+    fn two_files_unsaved(a: &mut App, tag: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("shapes-files-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(&root).unwrap();
+        let (orders, billing) = (root.join("orders.json"), root.join("billing.json"));
+        diagram_of(&orders, &["Order"]);
+        diagram_of(&billing, &["Invoice"]);
+        for file in [&orders, &billing] {
+            a.workbench_open_diagram(file.clone());
+            a.run_excmd("add service".into());
+            key(a, KeyCode::Esc);
+        }
+        (orders, billing)
+    }
+
+    /// How many shapes the tabs of a file hold, as they are open in `a`.
+    fn shapes_of(a: &App, file: &Path) -> usize {
+        a.files().into_iter().find(|(home, _)| home.as_deref() == Some(file)).map_or(0, |(_, tabs)| tabs.iter().flat_map(|t| &t.layers).map(|d| d.elements.len()).sum())
     }
 
     #[test]
-    fn a_draft_names_the_files_saved_since_and_is_deleted_only_on_a_second_answer() {
-        let dir = drafts("stale");
-        let file = dir.join("orders.json");
+    fn unsaved_work_is_a_files_and_saving_one_file_leaves_the_other_unsaved_and_its_draft_in_place() {
+        let dir = drafts("by-file");
         let mut a = app();
         a.drafts = Some(dir.clone());
-        two(&mut a);
-        a.run_excmd(format!("w {}", file.display()));
-        a.run_excmd("add service".into());
-        key(&mut a, KeyCode::Esc);
-        a.write_draft();
-        // The app's own save is not a change: the draft is written again after it.
+        let (orders, billing) = two_files_unsaved(&mut a, "by-file");
+        assert_eq!(a.unsaved(), vec![Some(orders.clone()), Some(billing.clone())]);
+        a.write_drafts();
+        assert_eq!(drafts_in(&dir), 2, "a draft a file");
+        // Turning to another tab is no change to any file.
+        let before = a.held();
+        press(&mut a, "gT");
+        assert_eq!(a.tabs[a.tab].source.as_ref(), Some(&orders));
+        assert_eq!(a.held(), before);
+        // :w saves the file on screen: its draft goes, and the other file is as it was.
         a.run_excmd("w".into());
-        assert!(a.draft_wait(Instant::now()).is_some(), "the draft still says the file is as it was before the save");
-        a.write_draft();
+        assert_eq!(a.unsaved(), vec![Some(billing.clone())], "saving one file is not saving the session");
+        assert_eq!(drafts_in(&dir), 1, "and its draft went with the save, not a pause later");
+        assert!(a.dirty());
+        a.run_excmd("wa".into());
+        assert!(!a.dirty());
+        assert_eq!(drafts_in(&dir), 0, "every open diagram is in its file");
+        assert!(!dir.read_dir().unwrap().flatten().any(|e| e.path().extension().is_some_and(|x| x == "session")), "and no record is kept of a session with no draft");
+    }
+
+    #[test]
+    fn drafts_found_are_listed_and_the_checked_are_restored_each_into_its_own_file() {
+        let dir = drafts("restore");
+        let mut a = app();
+        a.drafts = Some(dir.clone());
+        let (orders, billing) = two_files_unsaved(&mut a, "restore");
+        assert!(a.draft_wait(Instant::now()).is_some());
+        a.write_drafts();
+        // A running session's drafts are its own: a second shapes started beside it is not asked.
+        let mut b = app();
+        b.drafts = Some(dir.clone());
+        assert!(!b.offer_drafts(), "the session that wrote them is still running");
+        // The session ends with no quit — as a crash ends it: the lock goes, the drafts stay.
+        drop(a);
+        assert!(b.offer_drafts());
+        let Some(Confirm::Recover { rows, .. }) = b.confirm.clone() else { panic!("{:?}", b.confirm) };
+        let mut said = rows.clone();
+        said.sort();
+        assert_eq!(said, [("billing.json".to_string(), "less than a minute ago, 1 tab".to_string()), ("orders.json".to_string(), "less than a minute ago, 1 tab".to_string())]);
+        let out = drawn(&mut b);
+        for said in ["drafts were found", "Restore the checked drafts?", "☑ orders.json", "☑ billing.json", " r  Restore ", " d  Delete ", " n  Later "] {
+            assert!(out.contains(said), "{said}: {out}");
+        }
+        // One of the two is unticked: it is left as a draft, and the other comes back.
+        let at = rows.iter().position(|(name, _)| name == "billing.json").unwrap();
+        b.asking.ticked[at] = false;
+        press(&mut b, "r");
+        assert_eq!(b.tabs[b.tab].source.as_ref(), Some(&orders), "in front, and belonging to its file");
+        assert_eq!(shapes_of(&b, &orders), 2, "the draft's two shapes, not the file's one");
+        assert_eq!(b.unsaved(), vec![Some(orders.clone())]);
+        assert!(matches!(&b.status, Some((m, Tone::Note)) if m == "draft restored — not saved until :w"), "{:?}", b.status);
+        assert_eq!(persistence::load(&orders).unwrap().tabs[0].layers.iter().map(|d| d.elements.len()).sum::<usize>(), 1, "restoring wrote nothing to the diagram's file");
+        // The record of where that session was working: the other file is open again, as it is on disk.
+        assert_eq!(shapes_of(&b, &billing), 1, "open as the file holds it — its draft was not asked for");
+        assert_eq!(drafts_in(&dir), 2, "this session's own draft of the one restored, and the one left");
+        let mut c = app();
+        c.drafts = Some(dir.clone());
+        assert!(c.offer_drafts(), "the one left is still nobody's");
+        assert!(matches!(&c.confirm, Some(Confirm::Recover { files, .. }) if files.len() == 1), "b's own is b's, and b is running: {:?}", c.confirm);
+        // Saved, there is nothing unsaved and nothing of this session's to draft.
+        b.run_excmd("w".into());
+        assert!(!b.dirty());
+        assert_eq!(drafts_in(&dir), 1);
+        // The one left, restored over the file open here.
+        key(&mut c, KeyCode::Esc);
+        assert!(matches!(&c.status, Some((m, _)) if m == "drafts kept — :recover"), "{:?}", c.status);
+        drop(c);
+        b.run_excmd("recover".into());
+        press(&mut b, "r");
+        assert_eq!((shapes_of(&b, &billing), b.unsaved()), (2, vec![Some(billing.clone())]));
+        assert_eq!(b.tabs.iter().filter(|t| t.source.as_ref() == Some(&billing)).count(), 1, "in place of the tab that was open, not beside it");
+        b.run_excmd("w".into());
+        assert_eq!(drafts_in(&dir), 0);
+    }
+
+    #[test]
+    fn a_draft_is_not_restored_over_unsaved_work_and_says_when_its_file_changed_on_disk() {
+        let dir = drafts("stale");
+        let mut a = app();
+        a.drafts = Some(dir.clone());
+        let (orders, billing) = two_files_unsaved(&mut a, "stale");
+        a.write_drafts();
         drop(a);
         let mut b = app();
         b.drafts = Some(dir.clone());
-        assert!(b.offer_drafts());
-        assert!(matches!(&b.confirm, Some(Confirm::Recover { said, .. }) if !said.contains("changed on disk")), "{:?}", b.confirm);
-        // Somebody else saves the file.
-        std::fs::File::options().write(true).open(&file).unwrap().set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+        // Somebody else saves one of the files.
+        std::fs::File::options().write(true).open(&billing).unwrap().set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+        // And the other is open here, with work of its own.
+        b.workbench_open_diagram(orders.clone());
+        b.run_excmd("add api".into());
         key(&mut b, KeyCode::Esc);
-        assert!(b.confirm.is_none() && matches!(&b.status, Some((m, _)) if m == "draft kept — :recover"), "{:?}", b.status);
         b.run_excmd("recover".into());
-        assert!(matches!(&b.confirm, Some(Confirm::Recover { said, .. }) if said.ends_with("1 tab, orders.json changed on disk since")), "{:?}", b.confirm);
+        let Some(Confirm::Recover { rows, .. }) = &b.confirm else { panic!("{:?}", b.confirm) };
+        assert!(rows.iter().any(|(name, more)| name == "billing.json" && more.ends_with("1 tab, changed on disk since")), "{rows:?}");
+        assert!(rows.iter().any(|(name, more)| name == "orders.json" && !more.contains("changed")), "{rows:?}");
+        press(&mut b, "r");
+        let Some((said, Tone::Bad)) = &b.status else { panic!("{:?}", b.status) };
+        assert_eq!(said, "draft restored — orders.json has unsaved changes here — save or close it, then :recover");
+        assert_eq!((shapes_of(&b, &billing), shapes_of(&b, &orders)), (2, 2), "billing's draft is in; orders is as it was here");
+        assert_eq!(drafts_in(&dir), 3, "this session's two, and the one not restored");
         // d asks again; anything but y keeps it.
+        b.run_excmd("recover".into());
         press(&mut b, "d");
-        assert!(matches!(b.confirm, Some(Confirm::DeleteDraft(_))));
+        assert!(matches!(&b.confirm, Some(Confirm::DeleteDraft(files)) if files.len() == 1), "{:?}", b.confirm);
         press(&mut b, "n");
-        assert_eq!(drafts_in(&dir), 1);
+        assert_eq!(drafts_in(&dir), 3);
         b.run_excmd("recover".into());
         press(&mut b, "dy");
-        assert_eq!(drafts_in(&dir), 0);
+        assert_eq!(drafts_in(&dir), 2);
         assert!(matches!(&b.status, Some((m, _)) if m == "draft deleted"), "{:?}", b.status);
         b.run_excmd("recover".into());
         assert!(matches!(&b.status, Some((m, _)) if m == "no drafts to recover"), "{:?}", b.status);
     }
 
     #[test]
-    fn restoring_a_draft_over_unsaved_work_asks_first() {
-        let dir = drafts("over");
+    fn tabs_with_no_file_are_a_draft_of_their_own_and_come_back_as_the_sessions_own() {
+        let dir = drafts("own");
+        let file = dir.join("orders.json");
         let mut a = app();
         a.drafts = Some(dir.clone());
         two(&mut a);
-        a.write_draft();
+        a.write_drafts();
+        assert_eq!(drafts_in(&dir), 1, "no file yet, and drafted all the same");
+        a.run_excmd(format!("w {}", file.display()));
+        assert_eq!(drafts_in(&dir), 0);
+        a.run_excmd("tabnew freeform notes".into());
+        a.write_drafts();
+        let held = a.workspace();
         drop(a);
+        // A session with nothing of its own yet takes them as its own, file and all.
         let mut b = app();
-        b.drafts = Some(dir);
-        b.run_excmd("add service".into());
-        key(&mut b, KeyCode::Esc);
-        b.run_excmd("recover".into());
+        b.drafts = Some(dir.clone());
+        assert!(b.offer_drafts());
+        assert!(matches!(&b.confirm, Some(Confirm::Recover { rows, .. }) if rows[0] == ("orders.json".to_string(), "less than a minute ago, 2 tabs".to_string())), "{:?}", b.confirm);
         press(&mut b, "r");
-        assert!(matches!(b.confirm, Some(Confirm::Discard(Pending::Restore(_)))), "{:?}", b.confirm);
-        assert_eq!(b.doc.elements.len(), 1, "not yet");
-        press(&mut b, "y");
-        assert_eq!(b.doc.elements.len(), 2, "the draft's two shapes, in place of the one");
+        assert_eq!(serde_json::to_value(b.workspace().tabs).unwrap(), serde_json::to_value(&held.tabs).unwrap(), "every tab, as it was");
+        assert_eq!(b.path.as_deref(), Some(file.as_path()), "and the file they belong to");
+        assert!(b.dirty(), "the second tab is not on disk");
+        assert_eq!(persistence::load(&file).unwrap().tabs.len(), 1, "restoring wrote nothing to the diagram's file");
+        b.run_excmd("w".into());
+        assert_eq!((persistence::load(&file).unwrap().tabs.len(), drafts_in(&dir)), (2, 0));
+    }
+
+    #[test]
+    fn a_question_over_unsaved_work_lists_the_files_and_saves_the_checked_ones() {
+        let mut a = app();
+        let (orders, billing) = two_files_unsaved(&mut a, "checked");
+        a.run_excmd("q".into());
+        assert_eq!(a.confirm, Some(Confirm::Discard(Pending::Quit)));
+        let out = drawn(&mut a);
+        for said in ["Save your changes before you quit?", "☑ orders.json  1 tab", "☑ billing.json  1 tab", "A checked file is saved. The others lose their changes.", " s  Save checked "] {
+            assert!(out.contains(said), "{said}: {out}");
+        }
+        // The box of the second row, clicked: the row is unticked, and nothing is answered.
+        let (down, up) = (MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left));
+        // The screen `drawn` gives is 140 across, its rows one after another.
+        let at = out.chars().collect::<Vec<_>>().windows(9).position(|w| w.iter().collect::<String>() == "☑ billing").unwrap();
+        let (x, y) = ((at % 140) as u16, (at / 140) as u16);
+        mouse(&mut a, down, x, y);
+        mouse(&mut a, up, x, y);
+        assert!(a.confirm.is_some() && a.asking.ticked == [true, false], "{:?}", a.asking.ticked);
+        assert!(drawn(&mut a).contains("☐ billing.json"));
+        press(&mut a, "s");
+        assert!(a.should_quit);
+        let shapes = |file: &Path| persistence::load(file).unwrap().tabs[0].layers.iter().map(|d| d.elements.len()).sum::<usize>();
+        assert_eq!((shapes(&orders), shapes(&billing)), (2, 1), "the checked file is saved, and the other is as it was on disk");
+    }
+
+    #[test]
+    fn a_layer_is_turned_to_from_the_legend_and_by_gl_while_zoomed_out_and_the_zoom_is_kept() {
+        let mut a = app();
+        two(&mut a);
+        drawn(&mut a);
+        press(&mut a, "zo");
+        assert_eq!(a.zoom, 2);
+        let area = a.legend_area.expect("an architecture tab has a legend");
+        // The bars are business down to data under the title: the first is business.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), area.x + 2, area.y + 1);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), area.x + 2, area.y + 1);
+        assert_eq!((a.doc.metadata.view, a.zoom), (View::Business, 2), "the legend's click is the legend's at any zoom");
+        press(&mut a, "gl");
+        assert_ne!(a.doc.metadata.view, View::Business, "and gl turns on from there");
+        assert_eq!(a.zoom, 2);
+    }
+
+    #[test]
+    fn tabonly_closes_every_other_tab_and_asks_first_about_the_files_that_would_lose_work() {
+        let mut a = app();
+        a.run_excmd("tabonly".into());
+        assert!(matches!(&a.status, Some((m, _)) if m == "no other tabs"), "{:?}", a.status);
+        let (orders, billing) = two_files_unsaved(&mut a, "only");
+        // On billing's tab: orders is the one that would go.
+        a.run_excmd("tabonly".into());
+        assert_eq!(a.confirm, Some(Confirm::Discard(Pending::CloseOthers)));
+        let out = drawn(&mut a);
+        assert!(out.contains("Save your changes before you close the other tabs?") && out.contains("☑ orders.json") && !out.contains("billing.json  1 tab"), "{out}");
+        press(&mut a, "n");
+        assert_eq!(a.tabs.len(), 2, "cancelled: nothing is closed");
+        a.run_excmd("tabonly".into());
+        press(&mut a, "s");
+        assert_eq!(a.tabs.len(), 1);
+        assert_eq!(a.tabs[0].source.as_ref(), Some(&billing));
+        assert_eq!(shapes_of(&a, &billing), 2, "the tab kept is as it was, unsaved work and all");
+        assert_eq!(a.unsaved(), vec![Some(billing.clone())]);
+        assert_eq!(persistence::load(&orders).unwrap().tabs[0].layers.iter().map(|d| d.elements.len()).sum::<usize>(), 2, "and the one closed was saved first");
+        assert!(matches!(&a.status, Some((m, _)) if m == "closed 1 tab"), "{:?}", a.status);
+        // With a bang nothing is asked.
+        a.workbench_open_diagram(orders.clone());
+        a.run_excmd("add api".into());
+        key(&mut a, KeyCode::Esc);
+        press(&mut a, "gT");
+        a.run_excmd("tabonly!".into());
+        assert!(a.confirm.is_none() && a.tabs.len() == 1);
     }
 
     #[test]
@@ -13326,7 +13818,7 @@ mod tests {
         }
         let db = a.doc.elements.iter().find(|e| e.label == "orders-pg").unwrap().id;
         a.set_cursor(db);
-        a.saved = a.serialized();
+        a.all_saved();
         (a, db, customer, order)
     }
 
@@ -13498,7 +13990,7 @@ mod tests {
         a.run_excmd(format!("view {layer}"));
         let id = a.doc.elements.iter().find(|e| e.label == label).unwrap_or_else(|| panic!("no {label} on {layer}")).id;
         a.set_cursor(id);
-        a.saved = a.serialized();
+        a.all_saved();
         a
     }
 
@@ -14189,7 +14681,7 @@ mod tests {
         };
         // A menu lists its commands by a word or a few, each beside the command it is.
         let tabs = open(&mut a, "Tabs");
-        assert_eq!(tabs, ["New [▸]", "Rename… [:tabrename]", "Title block [:titleblock]", "Close [:tabclose]", "Go to… [:tab]", "List [:tabs]"]);
+        assert_eq!(tabs, ["New [▸]", "Rename… [:tabrename]", "Title block [:titleblock]", "Close [:tabclose]", "Close others [:tabonly]", "Go to… [:tab]", "List [:tabs]"]);
         // It hangs under the word it was opened from, in line with it, and is only as wide
         // as its own words; the bar is a row, on the header's.
         drawn(&mut a);
@@ -14201,8 +14693,9 @@ mod tests {
         };
         assert_eq!((menu.y, menu.height), (at.y, 1));
         assert_eq!((sub.x, sub.y), (word(&a, "Tabs"), menu.bottom()));
-        let widest = |m: &ctxmenu::State| m.entries.iter().map(|e| e.label.chars().count() + e.keys().chars().count()).max().unwrap() as u16;
-        assert_eq!(sub.width, widest(a.ctx.as_ref().unwrap().sub.as_ref().unwrap()) + 6, "as wide as its longest entry needs, and no wider");
+        // Its longest name and its longest command, which need not be one entry's.
+        let widest = |m: &ctxmenu::State| (m.entries.iter().map(|e| e.label.chars().count()).max().unwrap() + m.entries.iter().map(|e| e.keys().chars().count()).max().unwrap()) as u16;
+        assert_eq!(sub.width, widest(a.ctx.as_ref().unwrap().sub.as_ref().unwrap()) + 6, "as wide as its two columns need, and no wider");
         assert_eq!(menu.width, 140, "the bar is the width of the screen");
         assert!(word(&a, "Help") + 6 <= 60, "and its words fit a small terminal");
         // A command that takes a word from a short list is a menu of the words: → opens it.
@@ -18371,7 +18864,7 @@ mod tests {
     }
 
     #[test]
-    fn the_x_of_a_tab_is_red_under_the_pointer_grey_while_held_and_the_name_beside_it_is_neither() {
+    fn the_x_of_a_tab_is_grey_under_the_pointer_red_while_held_and_the_name_beside_it_is_neither() {
         use ratatui::{backend::TestBackend, Terminal};
         // Colours are read back across many draws: a test that turns the palette to light
         // in between made the red asked for here a different red from the one drawn.
@@ -18395,16 +18888,16 @@ mod tests {
             assert!(at_rest != red && at_rest != grey);
             // On the name: the ✕ is as it was. A click there turns to the tab and closes nothing.
             mouse(&mut a, moved, name, y);
-            assert_ne!(ground(&mut a, x, y), red);
+            assert_ne!(ground(&mut a, x, y), grey);
             // On the ✕, and on the space either side of it: all three cells, and not the name.
             for over in [x - 1, x, x + 1] {
                 mouse(&mut a, moved, over, y);
-                assert!((x - 1..=x + 1).all(|c| ground(&mut a, c, y) == red), "the mark and the space either side");
-                assert_ne!(ground(&mut a, x - 2, y), red, "the name's last cell is the name's");
+                assert!((x - 1..=x + 1).all(|c| ground(&mut a, c, y) == grey), "the mark and the space either side");
+                assert_ne!(ground(&mut a, x - 2, y), grey, "the name's last cell is the name's");
             }
-            // Held: grey, as a button is. Let go off it: nothing closed, and as it was.
+            // Held: red, all three cells. Let go off it: nothing closed, and as it was.
             mouse(&mut a, down, x, y);
-            assert_eq!(ground(&mut a, x, y), grey);
+            assert!((x - 1..=x + 1).all(|c| ground(&mut a, c, y) == red));
             mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 0, 20);
             mouse(&mut a, up, 0, 20);
             assert_eq!((a.tabs.len(), ground(&mut a, x, y)), (2, at_rest));
@@ -18413,11 +18906,15 @@ mod tests {
         let x = tabs[0].right() - 2;
         press(&mut a, "a");
         mouse(&mut a, moved, x, tabs[0].y);
-        assert_ne!(ground(&mut a, x, tabs[0].y), red);
+        assert_ne!(ground(&mut a, x, tabs[0].y), grey);
         key(&mut a, KeyCode::Esc);
         // Pressed and let go on it, it closes the tab: red was the last thing it said.
         mouse(&mut a, moved, x, tabs[0].y);
+        assert_eq!(ground(&mut a, x, tabs[0].y), grey);
+        mouse(&mut a, down, x, tabs[0].y);
         assert_eq!(ground(&mut a, x, tabs[0].y), red);
+        mouse(&mut a, up, x, tabs[0].y);
+        assert!(a.confirm.is_some(), "the tab has unsaved work, so closing it is asked about");
     }
 
     /// A button did what it does the moment the mouse's button went down on it: there
@@ -21159,7 +21656,7 @@ mod tests {
         assert!(a.last_resolved.starts_with("refused"), "and :debug's last key says the table refused it: {}", a.last_resolved);
 
         // Every new surface is in :debug's list while it is up, and has the mouse.
-        a.saved = a.serialized();
+        a.all_saved();
         let _wb = in_bench(&mut a, "panels");
         let panels = |a: &App| a.debug_rows().into_iter().find(|(name, _)| *name == "panels").map(|(_, v)| v).unwrap();
         a.run_excmd("import!".into());

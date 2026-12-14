@@ -15,6 +15,12 @@
 //! `enter` gives lit. The answers were rows once, a list under a title that was also the
 //! question — which read as a menu of things to do, not as something being asked.
 //!
+//! A question about several things at once lists them, a box to each ([`Question::checks`]):
+//! the files with unsaved work before a quit, the drafts found at the start. It was going
+//! to be a question a file, which is as many dialogs as there are files and no way to see
+//! them together. The ticks are the dialog's ([`State::ticked`]); what a ticked row means
+//! is the answer's to say — saved, restored, deleted.
+//!
 //! The dialog only answers, with the letter of the button that was chosen. What is asked
 //! is `App::question`'s to say and what an answer does is `App::answered`'s.
 
@@ -34,17 +40,23 @@ const MARGIN: u16 = 2;
 /// The space between two buttons on a row.
 const BETWEEN: u16 = 2;
 
+/// How many of a question's rows are shown at once; the rest are scrolled to.
+const VIEW: usize = 8;
+
 /// The answer every question has: do nothing. `esc`, `q` and a click off the dialog give it.
 pub const NO: char = 'n';
 
 /// What is asked: the strip's few words for what it is about, the question, a line more
 /// where the question cannot say it all, and the answers in the order their buttons are
 /// drawn, each with its letter.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Question {
     pub title: String,
     pub asks: String,
     pub detail: Option<String>,
+    /// What the question is asked of, where that is several things: a row each with a box
+    /// to tick — what it is, and a few words more about it. Empty for most questions.
+    pub checks: Vec<(String, String)>,
     pub rows: Vec<(char, String)>,
     /// The button the dialog opens on, which is the one `enter` gives if nothing is read:
     /// the answer that loses nothing, wherever there is one.
@@ -63,7 +75,8 @@ impl Question {
     pub fn width(&self, most: u16) -> u16 {
         let buttons: usize = self.rows.iter().map(|(key, what)| button(*key, what).chars().count()).sum::<usize>() + BETWEEN as usize * self.rows.len().saturating_sub(1);
         let said = self.asks.chars().count().max(self.detail.as_deref().map_or(0, |d| d.chars().count())).min((WIDEST - 2 * MARGIN) as usize);
-        let widest = buttons.max(said).max(self.title.chars().count());
+        let checks = self.checks.iter().map(|(what, more)| 4 + what.chars().count() + 2 + more.chars().count()).max().unwrap_or(0).min((WIDEST - 2 * MARGIN) as usize);
+        let widest = buttons.max(said).max(checks).max(self.title.chars().count());
         (widest as u16 + 2 * MARGIN).max(WIDTH).min(most)
     }
 
@@ -95,12 +108,18 @@ impl Question {
         rows
     }
 
-    /// The strip; air; the question and its detail; air; the buttons, a row of air
-    /// between two rows of them; air; the hint.
+    /// How many rows the list of what is asked about takes: its rows, as many as are
+    /// shown at once, and a row of air over them.
+    fn listed(&self) -> usize {
+        if self.checks.is_empty() { 0 } else { 1 + self.checks.len().min(VIEW) }
+    }
+
+    /// The strip; air; the question and its detail; the list; air; the buttons, a row of
+    /// air between two rows of them; air; the hint.
     pub fn height(&self, width: u16) -> u16 {
         let (asks, detail) = self.said(width);
         let buttons = self.button_rows(width).len();
-        (1 + 1 + asks.len() + detail.len() + 1 + buttons + buttons.saturating_sub(1) + 1 + 1) as u16
+        (1 + 1 + asks.len() + detail.len() + self.listed() + 1 + buttons + buttons.saturating_sub(1) + 1 + 1) as u16
     }
 }
 
@@ -112,12 +131,27 @@ pub struct State {
     pub drawn: std::cell::RefCell<Vec<(Rect, usize)>>,
     /// Where the dialog itself was drawn: a click anywhere else answers [`NO`].
     pub area: std::cell::Cell<Rect>,
+    /// Which of the question's rows are ticked: all of them, as it opens.
+    pub ticked: Vec<bool>,
+    /// The row the keys are on.
+    pub at: usize,
+    scroll: chrome::Scroll,
+    /// Where each row was drawn, and its box within it — the row first, the box after,
+    /// so a cell of the box is found as the box.
+    listed: std::cell::RefCell<Vec<(Rect, Listed)>>,
+}
+
+/// What a cell of the list is: a row's box, or the rest of the row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Listed {
+    Tick(usize),
+    Row(usize),
 }
 
 impl State {
     /// A dialog for a question, standing on the button the question opens on.
     pub fn open(q: &Question) -> State {
-        State { sel: q.open.min(q.rows.len().saturating_sub(1)), ..Default::default() }
+        State { sel: q.open.min(q.rows.len().saturating_sub(1)), ticked: vec![true; q.checks.len()], ..Default::default() }
     }
 
     /// The answer at a screen cell, and where it is.
@@ -125,11 +159,41 @@ impl State {
         chrome::hit(&self.drawn.borrow(), col, row)
     }
 
+    /// Tick a row, or take its tick away.
+    fn tick(&mut self, i: usize) {
+        if let Some(on) = self.ticked.get_mut(i) {
+            *on = !*on;
+        }
+    }
+
+    /// A notch of the wheel: the list moves, the row the keys are on does not.
+    pub fn wheel(&self, down: bool) {
+        self.scroll.wheel(down);
+    }
+
     /// What a click at a screen cell answers: the button under it, or — off the dialog —
-    /// [`NO`], as esc does. `None` on the dialog and on no button.
-    pub fn click(&self, q: &Question, col: u16, row: u16) -> Option<char> {
+    /// [`NO`], as esc does. `None` on the dialog and on no button. On a row's box it
+    /// ticks the row or takes the tick away, and so does the second click of a double
+    /// anywhere on the row; a single click on the row only stands on it.
+    pub fn click(&mut self, q: &Question, col: u16, row: u16, double: bool) -> Option<char> {
         if let Some((_, i)) = self.hovered(col, row) {
             return q.rows.get(i).map(|(key, _)| *key);
+        }
+        let listed = chrome::hit(&self.listed.borrow(), col, row).map(|(_, hit)| hit);
+        match listed {
+            Some(Listed::Tick(i)) => {
+                self.at = i;
+                self.tick(i);
+                return None;
+            }
+            Some(Listed::Row(i)) => {
+                self.at = i;
+                if double {
+                    self.tick(i);
+                }
+                return None;
+            }
+            None => {}
         }
         let a = self.area.get();
         let off = col < a.x || col >= a.right() || row < a.y || row >= a.bottom();
@@ -141,8 +205,29 @@ impl State {
     /// a stray key would close unread.
     pub fn key(&mut self, q: &Question, k: KeyEvent) -> Option<char> {
         let n = q.rows.len().max(1);
+        // With a list, j and k are the list's and a button is walked to with h, l and tab.
+        let listed = self.ticked.len();
+        let letter = |c: char| q.rows.iter().any(|(key, _)| *key == c);
         match k.code {
             KeyCode::Esc | KeyCode::Char('q') => Some(NO),
+            KeyCode::Char('j') | KeyCode::Down if listed > 0 => {
+                self.at = (self.at + 1).min(listed - 1);
+                None
+            }
+            KeyCode::Char('k') | KeyCode::Up if listed > 0 => {
+                self.at = self.at.saturating_sub(1);
+                None
+            }
+            KeyCode::Char(' ') if listed > 0 => {
+                self.tick(self.at);
+                None
+            }
+            // Every row, or none: all of them unless all of them already are.
+            KeyCode::Char('a') if listed > 0 && !letter('a') => {
+                let all = self.ticked.iter().all(|on| *on);
+                self.ticked.iter_mut().for_each(|on| *on = !all);
+                None
+            }
             KeyCode::Char('l' | 'j') | KeyCode::Right | KeyCode::Down | KeyCode::Tab => {
                 self.sel = (self.sel + 1) % n;
                 None
@@ -169,7 +254,9 @@ impl Widget for Dialog<'_> {
         s.drawn.borrow_mut().clear();
         s.area.set(area);
         let inner = chrome::panel(buf, area, &q.title, theme::t().yellow);
-        let body = chrome::hint(buf, inner, " h/l pick   enter   click   esc cancels");
+        let keys = if q.checks.is_empty() { " h/l pick   enter   click   esc cancels" } else { " j/k row   space check   a all   h/l pick   enter   esc cancels" };
+        let body = chrome::hint(buf, inner, keys);
+        s.listed.borrow_mut().clear();
         // One more column in than the panel's own, either side.
         let (left, right) = (body.x + MARGIN - 1, (body.right() + 1).saturating_sub(MARGIN));
         let room = right.saturating_sub(left) as usize;
@@ -180,6 +267,29 @@ impl Widget for Dialog<'_> {
                 buf.set_stringn(left, y, line, room, Style::new().fg(ink));
             }
             y += 1;
+        }
+        if !q.checks.is_empty() {
+            y += 1;
+            let view = q.checks.len().min(VIEW);
+            let top = s.scroll.offset(s.at, q.checks.len(), view);
+            for (i, (what, more)) in q.checks.iter().enumerate().skip(top).take(view) {
+                if y < body.bottom() {
+                    let on = i == s.at;
+                    let ticked = s.ticked.get(i).copied().unwrap_or(false);
+                    let head = format!("{}{} {what}", chrome::marker(on), if ticked { "☑" } else { "☐" });
+                    buf.set_stringn(left, y, &head, room, Style::new().fg(if on { theme::t().bright } else { theme::t().ink }));
+                    let used = head.chars().count() + 2;
+                    if used < room {
+                        buf.set_stringn(left + used as u16, y, more, room - used, Style::new().fg(theme::t().muted));
+                    }
+                    // The row, and then its box: the box is found first, being the last put down
+                    // is no help to `chrome::hit`, which takes the first — so it goes first.
+                    let mut listed = s.listed.borrow_mut();
+                    listed.push((Rect { x: left, y, width: 3.min(room as u16), height: 1 }, Listed::Tick(i)));
+                    listed.push((Rect { x: left, y, width: room as u16, height: 1 }, Listed::Row(i)));
+                }
+                y += 1;
+            }
         }
         y += 1;
         // The buttons, each row of them set to the right-hand edge, as a dialog's are.
@@ -213,6 +323,7 @@ mod tests {
             title: "close a tab".into(),
             asks: "Save the changes to \"orders\" before closing it?".into(),
             detail: None,
+            checks: Vec::new(),
             rows: vec![('s', "Save".into()), ('y', "Don't save".into()), (NO, "Cancel".into())],
             open: 0,
         }
@@ -279,18 +390,19 @@ mod tests {
 
     #[test]
     fn a_click_on_a_button_answers_it_and_a_click_off_the_dialog_answers_no() {
-        let (s, q) = (State::default(), closing());
+        let (mut s, q) = (State::default(), closing());
         let area = Rect::new(10, 5, q.width(80), q.height(q.width(80)));
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
         Dialog { state: &s, question: &q }.render(area, &mut buf);
-        let at = |i: usize| s.drawn.borrow()[i].0;
-        assert_eq!(s.click(&q, area.x + 3, area.y), None, "the title strip is the dialog, and no answer");
-        assert_eq!(s.click(&q, area.x + 3, area.y + 2), None, "nor is the question");
-        assert_eq!(s.click(&q, at(0).x, at(0).y), Some('s'));
-        assert_eq!(s.click(&q, at(1).x + 2, at(1).y), Some('y'));
-        assert_eq!(s.click(&q, at(2).right() - 1, at(2).y), Some(NO));
-        assert_eq!(s.click(&q, at(1).x - 1, at(1).y), None, "between two buttons is neither");
-        assert_eq!(s.click(&q, area.x - 1, area.y + 2), Some(NO), "off it, as esc");
+        let rects: Vec<Rect> = s.drawn.borrow().iter().map(|(r, _)| *r).collect();
+        let at = |i: usize| rects[i];
+        assert_eq!(s.click(&q, area.x + 3, area.y, false), None, "the title strip is the dialog, and no answer");
+        assert_eq!(s.click(&q, area.x + 3, area.y + 2, false), None, "nor is the question");
+        assert_eq!(s.click(&q, at(0).x, at(0).y, false), Some('s'));
+        assert_eq!(s.click(&q, at(1).x + 2, at(1).y, false), Some('y'));
+        assert_eq!(s.click(&q, at(2).right() - 1, at(2).y, false), Some(NO));
+        assert_eq!(s.click(&q, at(1).x - 1, at(1).y, false), None, "between two buttons is neither");
+        assert_eq!(s.click(&q, area.x - 1, area.y + 2, false), Some(NO), "off it, as esc");
     }
 
     #[test]
@@ -299,12 +411,13 @@ mod tests {
             title: "delete a folder".into(),
             asks: format!("Delete the folder {:?} and everything in it from disk, with every diagram that is in it?", "a-folder-with-a-long-name"),
             detail: Some("u does not bring it back.".into()),
+            checks: Vec::new(),
             rows: vec![('y', "Delete".into()), (NO, "Cancel".into())],
             open: 1,
         };
         let w = q.width(120);
         assert_eq!(w, WIDEST, "as wide as a question makes it, and then it wraps");
-        let s = State::open(&q);
+        let mut s = State::open(&q);
         let area = Rect::new(0, 0, w, q.height(w));
         let mut buf = Buffer::empty(area);
         Dialog { state: &s, question: &q }.render(area, &mut buf);
@@ -314,7 +427,7 @@ mod tests {
         let rows = s.drawn.borrow().clone();
         assert_eq!(rows.len(), 2, "both answers are on it");
         assert_eq!((rows[0].0.y, rows[1].0.y), (6, 6), "under the question, its second line and the detail");
-        assert_eq!(s.click(&q, rows[1].0.x + 1, rows[1].0.y), Some(NO));
+        assert_eq!(s.click(&q, rows[1].0.x + 1, rows[1].0.y, false), Some(NO));
         // On a screen too narrow for the row, a button a row — every one still on it.
         let narrow = closing();
         assert_eq!(narrow.width(30), 30, "never wider than the screen");
@@ -324,5 +437,45 @@ mod tests {
         Dialog { state: &s, question: &narrow }.render(area, &mut buf);
         let ys: Vec<u16> = s.drawn.borrow().iter().map(|(r, _)| r.y).collect();
         assert!(ys.len() == 3 && ys[0] < ys[2] && ys[2] < area.bottom() - 1, "{ys:?} in {area:?}");
+    }
+
+    #[test]
+    fn a_question_about_several_things_lists_them_ticked_and_a_box_is_ticked_by_space_or_a_click() {
+        let q = Question {
+            title: "unsaved changes".into(),
+            asks: "Save your changes before you quit?".into(),
+            detail: None,
+            checks: vec![("orders.json".into(), "2 tabs".into()), ("billing.json".into(), "1 tab".into())],
+            rows: vec![('s', "Save checked".into()), ('y', "Don't save".into()), (NO, "Cancel".into())],
+            open: 0,
+        };
+        let mut s = State::open(&q);
+        assert_eq!(s.ticked, [true, true], "all of them, as it opens");
+        let w = q.width(80);
+        let area = Rect::new(4, 2, w, q.height(w));
+        assert_eq!(area.height, 10, "the list and a row of air over it");
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        Dialog { state: &s, question: &q }.render(area, &mut buf);
+        let out = text(&buf, area);
+        assert!(out[4].contains("▸☑ orders.json  2 tabs") && out[5].contains(" ☑ billing.json  1 tab"), "{out:#?}");
+        // The keys: j and k are the list's, space ticks, a is all or none.
+        let press = |s: &mut State, code| s.key(&q, KeyEvent::new(code, KeyModifiers::NONE));
+        assert_eq!(press(&mut s, KeyCode::Char('j')), None);
+        assert_eq!(press(&mut s, KeyCode::Char(' ')), None);
+        assert_eq!((s.at, s.ticked.clone(), s.sel), (1, vec![true, false], 0), "the buttons are where they were");
+        press(&mut s, KeyCode::Char('a'));
+        assert_eq!(s.ticked, [true, true], "all, unless all already are");
+        press(&mut s, KeyCode::Char('a'));
+        assert_eq!(s.ticked, [false, false]);
+        assert_eq!(press(&mut s, KeyCode::Enter), Some('s'), "enter is still the lit button");
+        // The mouse: the box ticks, the row only stands there, twice on the row ticks.
+        let (x, y) = (area.x + MARGIN, area.y + 4);
+        assert_eq!(s.click(&q, x + 1, y, false), None);
+        assert_eq!((s.at, s.ticked.clone()), (0, vec![true, false]));
+        assert_eq!(s.click(&q, x + 8, y + 1, false), None);
+        assert_eq!((s.at, s.ticked.clone()), (1, vec![true, false]), "a click on the row stands on it");
+        assert_eq!(s.click(&q, x + 8, y + 1, true), None);
+        assert_eq!(s.ticked, [true, true]);
+        assert_eq!(s.hovered(x + 1, y), None, "a row is no button");
     }
 }

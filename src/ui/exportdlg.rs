@@ -14,7 +14,7 @@
 //! typing a width or a height sets the zoom that gives it.
 
 use super::{chrome, theme};
-use crate::export::{Appearance, Format, Options};
+use crate::export::{Appearance, Collate, Format, Options};
 use crate::model::Document;
 use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
@@ -41,10 +41,12 @@ pub enum Field {
     Border,
     Grid,
     Status,
+    /// A PDF's sheets in one file. Last, so the rows above it are where they were.
+    Collate,
 }
 
 impl Field {
-    pub const ALL: [Field; 10] = [
+    pub const ALL: [Field; 11] = [
         Field::Format,
         Field::File,
         Field::Zoom,
@@ -55,6 +57,7 @@ impl Field {
         Field::Border,
         Field::Grid,
         Field::Status,
+        Field::Collate,
     ];
 
     fn name(self) -> &'static str {
@@ -69,6 +72,7 @@ impl Field {
             Field::Border => "border",
             Field::Grid => "grid",
             Field::Status => "status",
+            Field::Collate => "collate",
         }
     }
 
@@ -83,6 +87,7 @@ impl Field {
             Field::Border => "cells",
             Field::Grid => "yes / no",
             Field::Status => "final / draft",
+            Field::Collate => "pdf — sheets in one file",
         }
     }
 
@@ -155,6 +160,13 @@ impl State {
             Field::Border => self.options.border.to_string(),
             Field::Grid => yes(self.options.grid),
             Field::Status => if self.options.draft { "draft".into() } else { "final".into() },
+            Field::Collate if self.options.format != Format::Pdf => "no — format pdf collates".into(),
+            Field::Collate => match (self.options.collate, self.portfolio.is_some()) {
+                (Collate::Separate, _) => "no — one file a sheet".into(),
+                (Collate::Sheets, false) => "sheets — the tab's layers in one pdf".into(),
+                (Collate::Sheets, true) => "sheets — one pdf a diagram".into(),
+                (Collate::Evidence, _) => "evidence — every sheet in one pdf".into(),
+            },
         }
     }
 
@@ -176,6 +188,13 @@ impl State {
             }
             Field::Grid => self.options.grid = !self.options.grid,
             Field::Status => self.options.draft = !self.options.draft,
+            // A PDF's alone; and all of a portfolio as one is a portfolio's alone — a
+            // tab's sheets are one diagram's.
+            Field::Collate if self.options.format == Format::Pdf => {
+                let choices: &[Collate] = if self.portfolio.is_some() { &[Collate::Separate, Collate::Sheets, Collate::Evidence] } else { &[Collate::Separate, Collate::Sheets] };
+                let i = choices.iter().position(|c| *c == self.options.collate).unwrap_or(0) as isize;
+                self.options.collate = choices[(i + delta).rem_euclid(choices.len() as isize) as usize];
+            }
             Field::Zoom => self.options.zoom = (self.options.zoom as i64 + delta as i64 * 25).clamp(10, 800) as u32,
             Field::Border => self.options.border = (self.options.border as i64 + delta as i64).clamp(0, 20) as u32,
             _ => {}
