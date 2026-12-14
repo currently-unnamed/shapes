@@ -1094,22 +1094,23 @@ impl App {
             let called = |id| d.element(id).map(|e| e.display()).unwrap_or_else(|| "?".into());
             for p in d.lint() {
                 let Some(r) = d.relation(p.relation) else { continue };
-                out.push(problems::Row { at, layer, what: problems::What::Line(r.id), who: format!("{} → {}", called(r.from), called(r.to)), kind: r.kind.name().to_string(), why: p.why });
+                out.push(problems::Row { at, layer, what: problems::What::Line(r.id), title: format!("{} → {}", called(r.from), called(r.to)), who: format!("{} → {}", called(r.from), called(r.to)), kind: r.kind.name().to_string(), facts: vec![("line", r.kind.name().to_string()), ("from", called(r.from)), ("to", called(r.to))], why: p.why });
             }
             for r in d.referred(&docs) {
                 let Err(why) = r.says else { continue };
-                let who = format!("{} → {} ({})", called(r.from), r.name.as_deref().unwrap_or("(gone)"), r.to.layer.name());
-                out.push(problems::Row { at, layer, what: problems::What::Reference(r.from), who, kind: "reference".into(), why });
+                let to = format!("{} ({})", r.name.as_deref().unwrap_or("(gone)"), r.to.layer.name());
+                let who = format!("{} → {to}", called(r.from));
+                out.push(problems::Row { at, layer, what: problems::What::Reference(r.from), title: who.clone(), who, kind: "reference".into(), facts: vec![("shape", called(r.from)), ("refers to", to)], why });
             }
             for h in d.held() {
                 let Err(why) = h.says else { continue };
-                out.push(problems::Row { at, layer, what: problems::What::Thing(h.thing), who: format!("{} in {}", called(h.thing), called(h.boundary)), kind: "position".into(), why });
+                out.push(problems::Row { at, layer, what: problems::What::Thing(h.thing), title: format!("{} in {}", called(h.thing), called(h.boundary)), who: format!("{} in {}", called(h.thing), called(h.boundary)), kind: "position".into(), facts: vec![("shape", called(h.thing)), ("drawn in", called(h.boundary))], why });
             }
             for (id, why) in self.gone(d) {
-                out.push(problems::Row { at, layer, what: problems::What::Thing(id), who: called(id), kind: "not in the export".into(), why });
+                out.push(problems::Row { at, layer, what: problems::What::Thing(id), title: called(id), who: called(id), kind: "not in the export".into(), facts: vec![("shape", called(id))], why });
             }
-            for (id, who) in self.contradicted(d) {
-                out.push(problems::Row { at, layer, what: problems::What::Thing(id), who, kind: "another diagram".into(), why: crate::registry::CONTRADICTED });
+            for (id, who, facts) in self.contradicted(d) {
+                out.push(problems::Row { at, layer, what: problems::What::Thing(id), title: called(id), who, kind: "another diagram".into(), facts, why: crate::registry::CONTRADICTED });
             }
         }
         out
@@ -1128,14 +1129,17 @@ impl App {
     /// — in Clerk in flow.json`. `Registry::elsewhere` decides; this walks the diagram as
     /// it is now, saved or not, and leaves out the file it was opened from, which on disk
     /// still says what it said when it was written. Nothing with no workbench, and nothing
-    /// on a frame, whose shapes are copies and say nothing of the model.
-    fn contradicted(&self, doc: &Document) -> Vec<(ElementId, String)> {
+    /// on a frame, whose shapes are copies and say nothing of the model. With the sentence,
+    /// the same taken apart for the problems panel: the shape, its box here, and each
+    /// other box with its file.
+    fn contradicted(&self, doc: &Document) -> Vec<(ElementId, String, problems::Facts)> {
         let Some(reg) = self.registry.as_ref().filter(|r| !r.nestings.is_empty() && !doc.metadata.view.is_frame()) else { return Vec::new() };
         let own = self.tabs[self.tab].source.as_deref();
         let mut out = Vec::new();
         for (thing, boundary) in doc.nested() {
             let (Some(t), Some(b)) = (doc.element(thing), doc.element(boundary)) else { continue };
             let mut said: Vec<String> = Vec::new();
+            let mut facts = vec![("shape", t.display()), ("here", format!("in {}", b.display()))];
             for n in reg.elsewhere(&known(t), &known(b), b.kind, own) {
                 // A box that is on this diagram around the one the shape is in, or in it,
                 // is no second box: the other diagram only drew a step more or a step less.
@@ -1145,10 +1149,11 @@ impl App {
                 let says = format!("in {} in {file}", other.name);
                 if !said.contains(&says) {
                     said.push(says);
+                    facts.push(("elsewhere", format!("in {} — {file}", other.name)));
                 }
             }
             if !said.is_empty() {
-                out.push((thing, format!("{} in {} — {}", t.display(), b.display(), said.join(", "))));
+                out.push((thing, format!("{} in {} — {}", t.display(), b.display(), said.join(", ")), facts));
             }
         }
         out
@@ -5054,6 +5059,9 @@ impl App {
         if let Some(d) = &self.refpick {
             return among(&d.drawn.borrow(), col, row, |hit| matches!(hit, refpick::Hit::Toggle | refpick::Hit::Go | refpick::Hit::Close));
         }
+        if let Some(d) = &self.issues {
+            return among(&d.drawn.borrow(), col, row, |hit| !matches!(hit, problems::Hit::Row(_)));
+        }
         if let Some(d) = &self.export {
             return among(&d.drawn.borrow(), col, row, |hit| !matches!(hit, exportdlg::Hit::Row(_)));
         }
@@ -7406,13 +7414,16 @@ impl App {
             match m.kind {
                 MouseEventKind::ScrollDown => p.scroll.wheel(true),
                 MouseEventKind::ScrollUp => p.scroll.wheel(false),
-                MouseEventKind::Down(MouseButton::Left) => match p.row_at(m.column, m.row) {
-                    Some(i) => {
+                MouseEventKind::Down(MouseButton::Left) => match p.hovered(m.column, m.row).map(|(_, hit)| hit) {
+                    Some(problems::Hit::Row(i)) => {
                         p.sel = i;
                         if double {
                             self.issues_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
                         }
                     }
+                    // A button is its key.
+                    Some(problems::Hit::Go) => self.issues_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                    Some(problems::Hit::Close) => self.issues_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
                     None if !p.contains(m.column, m.row) => self.issues = None,
                     None => {}
                 },
@@ -11309,7 +11320,7 @@ impl App {
             self.dialog_area = Some(area);
         }
         if let Some(p) = &self.issues {
-            let area = chrome::centered(body, problems::WIDTH, problems::height(p, body.height));
+            let area = chrome::centered(body, problems::WIDTH, problems::height(p, problems::WIDTH.min(body.width), body.height));
             f.render_widget(problems::Panel { state: p }, area);
         }
         if let Some(h) = &self.help {
@@ -15370,11 +15381,11 @@ mod tests {
         assert_eq!(p.picked().map(|r| r.who.as_str()), Some("orders-pg → Order (ontology)"), "it opens on the one on the layer in front");
         // The picked row's reason is on the panel in full; the other's is not.
         let out = drawn(&mut a);
-        assert!(out.contains("2 things the rules refuse") && out.contains("── infrastructure") && out.contains("── ontology"), "{out}");
+        assert!(out.contains("2 problems on this tab") && out.contains("── infrastructure") && out.contains("── ontology"), "{out}");
         assert!(out.contains("refers to the entities it stores"), "{out}");
         assert!(!out.contains("embodied by what keeps it"), "one reason at a time: {out}");
         // A click on the other row picks it, and its reason takes the place of the first.
-        let (rect, _) = *a.issues.as_ref().unwrap().drawn.borrow().iter().find(|(_, i)| *i == 1).unwrap();
+        let (rect, _) = *a.issues.as_ref().unwrap().drawn.borrow().iter().find(|(_, hit)| *hit == problems::Hit::Row(1)).unwrap();
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), rect.x + 4, rect.y);
         assert_eq!(a.issues.as_ref().unwrap().sel, 1);
         let out = drawn(&mut a);
@@ -21697,7 +21708,29 @@ mod tests {
         assert_eq!(rows.iter().map(|r| (r.kind.as_str(), r.who.as_str())).collect::<Vec<_>>(), [("another diagram", "File in Clerk — in Approver in other.json")]);
         assert_eq!(rows[0].why, crate::registry::CONTRADICTED);
         assert_eq!(a.problems(), 1, "counted in the header");
-        // Listed, and gone to like any other.
+        // Listed by the shape's name, and taken apart under the list: the shape, its box
+        // here, the box and the file elsewhere — a line each — and the reason whole.
+        press(&mut a, "g!");
+        let out = drawn(&mut a);
+        assert!(out.contains("1 problem on this tab") && out.contains("▸ File  another diagram"), "{out}");
+        assert!(out.contains("shape      File  ") && out.contains("here       in Clerk  ") && out.contains("elsewhere  in Approver — other.json  "), "{out}");
+        assert!(out.contains("two diagrams of this workbench") && out.contains(" of them  "), "the reason to its last word: {out}");
+        // Its buttons are the keys, pressed and let go: Close is esc, Go to it is enter.
+        let button = |a: &App, hit: problems::Hit| a.issues.as_ref().unwrap().drawn.borrow().iter().find(|(_, h)| *h == hit).map(|(r, _)| *r).expect("the button is drawn");
+        assert!(out.contains(" enter  Go to it ") && out.contains(" esc  Close "), "{out}");
+        let close = button(&a, problems::Hit::Close);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), close.x + 2, close.y);
+        assert!(a.issues.is_some(), "a button is held until it is let go");
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), close.x + 2, close.y);
+        assert!(a.issues.is_none());
+        a.cursor = None;
+        press(&mut a, "g!");
+        drawn(&mut a);
+        let go = button(&a, problems::Hit::Go);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), go.x + 2, go.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), go.x + 2, go.y);
+        assert!(a.issues.is_none());
+        assert_eq!(a.cursor_element().map(|e| e.display()), Some("File".to_string()), "the button goes to it");
         press(&mut a, "g!");
         key(&mut a, KeyCode::Enter);
         assert_eq!(a.cursor_element().map(|e| e.display()), Some("File".to_string()));

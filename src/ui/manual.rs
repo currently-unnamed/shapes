@@ -955,7 +955,13 @@ fn build_pages() -> Vec<Page> {
              network. Where another diagram of the |workbench| draws a shape of this\n\
              diagram in a different box of the same kind, :lint and g! list it as\n\
              another diagram, with both boxes and the other file's name, and the\n\
-             header counts it. Move the shape into the same box in both diagrams, or\n\
+             header counts it. In the problems list (g!, or a click on the header's ⚠)\n\
+             a row is the shape's name and the kind of problem. Under the list the\n\
+             picked row is set out a line each: the shape, here (its box on this\n\
+             diagram), elsewhere (the box and the file of each other diagram), then\n\
+             the reason. Click a row to read it; double click it, press enter or click\n\
+             Go to it to stand on the shape; esc, Close or a click off the list closes.\n\
+             The wheel scrolls the list. Move the shape into the same box in both diagrams, or\n\
              out of the box in one. A shape drawn in no box is not listed, and neither\n\
              is a box drawn inside the other. A type in two type groups is not listed.\n\
              The diagram is read as it is on screen; the other files as they are saved.\n\

@@ -128,7 +128,7 @@ impl Entry {
 /// What is said of a shape two diagrams draw in two boxes of one kind — by `:lint` and by
 /// `--check` on a folder, in the same words. One sentence for every kind of box: which
 /// boxes and which files are said beside it.
-pub const CONTRADICTED: &str = "another diagram of this workbench draws this shape in a different box of the same kind, and a shape is in one — move it into the same box in both, or out of the box in one";
+pub const CONTRADICTED: &str = "two diagrams of this workbench draw this shape in different boxes of the same kind, and a shape is in one box of a kind — move it into the same box in both diagrams, or out of the box in one of them";
 
 /// One thing the diagrams of a workbench draw in boxes that cannot all be right: what it
 /// is called, and each box it is drawn in with the file that draws it there.

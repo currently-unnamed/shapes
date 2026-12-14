@@ -3,9 +3,11 @@
 //! The header counts what is refused on the whole tab, and a count is a question: *which*?
 //! `:lint` answers with the first and goes there, which is right for one and tedious for nine.
 //! This is the list: every refused line and every refused reference, on every layer, a row
-//! each, with the whole of the reason for the one the selection is on — one at a time, in
-//! full, where a row has no room for it. Enter goes to it: its layer, the cursor on it, and
-//! the reason said again on the footer where the work is.
+//! each — a few words, what it is about and what kind of problem — and under the list the
+//! one the selection is on taken apart: each thing it names on a line of its own with a
+//! caption, then the whole of the reason. It was once one sentence a row, which ran off the
+//! panel's edge before it said which box or which file. Enter, or the button, goes to it: its
+//! layer, the cursor on it, and the reason said again on the footer where the work is.
 //!
 //! It lists what [`App::problem_list`] finds, which is also what the header counts, so the
 //! number and the rows cannot differ. Nothing in it can be changed: the fix is on the diagram.
@@ -27,17 +29,35 @@ pub enum What {
     Thing(ElementId),
 }
 
+/// The things a problem names, each with what it is to the problem.
+pub type Facts = Vec<(&'static str, String)>;
+
 #[derive(Clone, Debug)]
 pub struct Row {
     /// Which of the tab's diagrams it is on, and that diagram's layer — `None` on a sketch.
     pub at: usize,
     pub layer: Option<Layer>,
     pub what: What,
-    /// The two ends, in words: "orders-pg → Order (ontology)".
+    /// What it is about, in the few words a row has room for: "orders-pg → Order".
+    pub title: String,
+    /// The whole of it in one line, for the footer: "orders-pg → Order (ontology)".
     pub who: String,
     /// What kind of thing was refused: the line's kind, or "reference".
     pub kind: String,
+    /// Each thing the problem names, with what it is to the problem: the shape, the box it
+    /// is in here, the box and the file elsewhere. Read one to a line under the list.
+    pub facts: Facts,
     pub why: &'static str,
+}
+
+/// What a click on the panel is on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hit {
+    Row(usize),
+    /// The button that goes to the picked problem: `enter`.
+    Go,
+    /// The button that closes the panel: `esc`.
+    Close,
 }
 
 pub struct State {
@@ -45,9 +65,9 @@ pub struct State {
     pub sel: usize,
     /// How far the list is scrolled: the wheel's to move, the selection's to bring back.
     pub scroll: chrome::Scroll,
-    /// Where each row was drawn, written by the draw and read by a click — the list has a
-    /// heading wherever the layer changes, so only the draw knows where a row is.
-    pub drawn: std::cell::RefCell<Vec<(Rect, usize)>>,
+    /// Where each row and button was drawn, written by the draw and read by a click — the
+    /// list has a heading wherever the layer changes, so only the draw knows where a row is.
+    pub drawn: std::cell::RefCell<Vec<(Rect, Hit)>>,
     /// The whole panel, as drawn: a click outside it closes it.
     pub area: std::cell::Cell<Rect>,
 }
@@ -68,13 +88,9 @@ impl State {
         }
     }
 
-    /// The row at a screen cell, and where it is.
-    pub fn hovered(&self, col: u16, row: u16) -> Option<(Rect, usize)> {
+    /// The row or button at a screen cell, and where it is.
+    pub fn hovered(&self, col: u16, row: u16) -> Option<(Rect, Hit)> {
         chrome::hit(&self.drawn.borrow(), col, row)
-    }
-
-    pub fn row_at(&self, col: u16, row: u16) -> Option<usize> {
-        self.hovered(col, row).map(|(_, i)| i)
     }
 
     pub fn contains(&self, col: u16, row: u16) -> bool {
@@ -84,12 +100,52 @@ impl State {
 }
 
 pub const WIDTH: u16 = 100;
-/// Lines kept under the list for the picked row's reason, and the rule above them.
-const REASON: usize = 4;
+/// Under the picked problem: a row of air, the buttons, a row of air.
+const FOOT: usize = 3;
+/// The fewest rows the list is given when the panel has to be cut short.
+const LIST_LEAST: usize = 2;
 
-pub fn height(state: &State, avail: u16) -> u16 {
+/// The room for words across a panel `width` wide: the margin either side, and a space.
+fn across(width: u16) -> usize {
+    (width as usize).saturating_sub(4).max(1)
+}
+
+/// `text` in `width` cells, ending in … where it is cut.
+fn clip(text: &str, width: usize) -> String {
+    match text.chars().count() > width {
+        true => text.chars().take(width.saturating_sub(1)).chain(['…']).collect(),
+        false => text.to_string(),
+    }
+}
+
+/// The picked problem, taken apart: what it is, each thing it names under its caption,
+/// and the reason whole. One place, so the panel is as tall as what it will write.
+fn detail(r: &Row, width: usize) -> Vec<Line<'static>> {
+    let t = theme::t();
+    let mut out = vec![Line::raw(""), Line::from(vec![Span::styled(format!(" {}", clip(&r.title, width.saturating_sub(r.kind.chars().count() + 3))), Style::new().fg(t.red).bold()), Span::styled(format!("  {}", r.kind), Style::new().fg(t.dim))])];
+    let caption = r.facts.iter().map(|(c, _)| c.chars().count()).max().unwrap_or(0);
+    for (c, says) in &r.facts {
+        for (i, l) in chrome::wrap(says, width.saturating_sub(caption + 4)).into_iter().enumerate() {
+            let c = if i == 0 { c } else { "" };
+            out.push(Line::from(vec![Span::styled(format!("   {c:<caption$}  "), Style::new().fg(t.dim)), Span::styled(l, Style::new().fg(t.ink))]));
+        }
+    }
+    out.push(Line::raw(""));
+    for l in chrome::wrap(r.why, width) {
+        out.push(Line::styled(format!(" {l}"), Style::new().fg(t.ink)));
+    }
+    out
+}
+
+/// The rows kept under the list: the tallest problem's, so the list does not move as the
+/// selection does.
+fn kept(state: &State, width: u16) -> usize {
+    state.rows.iter().map(|r| detail(r, across(width)).len()).max().unwrap_or(0)
+}
+
+pub fn height(state: &State, width: u16, avail: u16) -> u16 {
     let headings = state.rows.iter().map(|r| r.at).collect::<std::collections::BTreeSet<_>>().len();
-    ((state.rows.len() + headings + REASON + 3) as u16).min(avail)
+    ((state.rows.len() + headings + kept(state, width) + FOOT + 2) as u16).min(avail)
 }
 
 pub struct Panel<'a> {
@@ -101,11 +157,14 @@ impl Widget for Panel<'_> {
         let s = self.state;
         s.area.set(area);
         let n = s.rows.len();
-        let inner = chrome::panel(buf, area, &format!("{n} thing{} the rules refuse — on this tab", if n == 1 { "" } else { "s" }), theme::t().red);
-        let body = chrome::hint(buf, inner, " j/k pick   enter go to it   click picks, double click goes   esc");
+        let inner = chrome::panel(buf, area, &format!("{n} problem{} on this tab", if n == 1 { "" } else { "s" }), theme::t().red);
+        let body = chrome::hint(buf, inner, " j/k or a click: read one   enter or a double click: go to it   the wheel scrolls   esc: close");
         let dim = Style::new().fg(theme::t().dim);
-        // The list above, the picked row's reason below it.
-        let list_h = (body.height as usize).saturating_sub(REASON);
+        let width = across(area.width);
+        // The list above, the picked row taken apart below it, the buttons under that. Cut
+        // short, the list keeps a couple of rows and the reason loses its last lines.
+        let under = (kept(s, area.width) + FOOT).min((body.height as usize).saturating_sub(LIST_LEAST));
+        let list_h = (body.height as usize).saturating_sub(under);
         let mut lines: Vec<(Line, Option<usize>)> = Vec::new();
         let mut last: Option<usize> = None;
         for (i, r) in s.rows.iter().enumerate() {
@@ -116,7 +175,9 @@ impl Widget for Panel<'_> {
             }
             let on = i == s.sel;
             let who = if on { Style::new().fg(theme::t().inverse).bg(theme::t().red).bold() } else { Style::new().fg(theme::t().ink) };
-            lines.push((Line::from(vec![Span::raw(format!(" {} ", chrome::marker(on))), Span::styled(r.who.clone(), who), Span::styled(format!("  {}", r.kind), dim)]), Some(i)));
+            // The kind is always in sight: the title gives way to it.
+            let title = clip(&r.title, width.saturating_sub(r.kind.chars().count() + 5));
+            lines.push((Line::from(vec![Span::raw(format!(" {} ", chrome::marker(on))), Span::styled(title, who), Span::styled(format!("  {}", r.kind), dim)]), Some(i)));
         }
         // Keep the picked row in sight.
         let cur = lines.iter().position(|(_, i)| *i == Some(s.sel)).unwrap_or(0);
@@ -125,21 +186,34 @@ impl Widget for Panel<'_> {
         let mut out: Vec<Line> = Vec::new();
         for (k, (line, i)) in lines.into_iter().skip(off).take(list_h).enumerate() {
             if let Some(i) = i {
-                drawn.push((Rect { x: body.x, y: body.y + k as u16, width: body.width, height: 1 }, i));
+                drawn.push((Rect { x: body.x, y: body.y + k as u16, width: body.width, height: 1 }, Hit::Row(i)));
             }
             out.push(line);
         }
-        *s.drawn.borrow_mut() = drawn;
         while out.len() < list_h {
             out.push(Line::raw(""));
         }
-        // The reason, whole: the one thing a row has no room for.
         if let Some(r) = s.picked() {
-            out.push(Line::styled(format!(" {}", r.who), Style::new().fg(theme::t().red).bold()));
-            for l in chrome::wrap(r.why, (body.width as usize).saturating_sub(2)).into_iter().take(REASON - 1) {
-                out.push(Line::styled(format!(" {l}"), Style::new().fg(theme::t().ink)));
-            }
+            out.extend(detail(r, width).into_iter().take(under.saturating_sub(FOOT)));
         }
         Paragraph::new(out).render(body, buf);
+        // The buttons, along the bottom and set to the right-hand edge, as a dialog's are:
+        // each with its key, the one enter gives lit.
+        if under >= FOOT {
+            let buttons = [(" enter  Go to it ", Hit::Go, theme::t().red), (" esc  Close ", Hit::Close, theme::t().muted)];
+            let wide: u16 = buttons.iter().map(|(w, ..)| w.chars().count() as u16 + 2).sum::<u16>().saturating_sub(2);
+            let y = body.bottom() - 2;
+            let mut x = body.right().saturating_sub(wide + 1).max(body.x);
+            for (text, hit, ground) in buttons {
+                let w = (text.chars().count() as u16).min(body.right().saturating_sub(x));
+                if w == 0 {
+                    break;
+                }
+                buf.set_stringn(x, y, text, w as usize, Style::new().fg(theme::t().inverse).bg(ground).bold());
+                drawn.push((Rect { x, y, width: w, height: 1 }, hit));
+                x += w + 2;
+            }
+        }
+        *s.drawn.borrow_mut() = drawn;
     }
 }
