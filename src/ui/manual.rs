@@ -504,6 +504,8 @@ fn build_pages() -> Vec<Page> {
              >                 nothing happens. This is every button: a question's\n\
              >                 answers, a dialog's (OK, Cancel, Export, Close), the\n\
              >                 manual's, the ✕ of a tab, + and the workbench button\n\
+             >  a tab's ✕      turns red under the pointer, on a diagram's tab and a\n\
+             >                 page's; grey while pressed. Let go on it to close the tab\n\
              >  the palette    the column down the left of the diagram: the kinds of\n\
              >                 shape of the layer on screen, each with its picture.\n\
              >                 Click a kind to pick it up — the footer shows PLACING\n\
@@ -733,7 +735,10 @@ fn build_pages() -> Vec<Page> {
              beside the shape — under it, when the line's label is long enough to want\n\
              the room — and joined, a link type with its cardinality and the API name\n\
              on each side. The link's description is a field of the line's properties\n\
-             (c), not a label. A connection to something on another layer is a REFERENCE,\n\
+             (c), not a label. Where the workbench's diagrams draw the far end in a\n\
+             box that is on this diagram — a task in a role's lane — it is put in\n\
+             that box. Otherwise it is put clear of every box, in none; e on it then\n\
+             lists the box it is in. A connection to something on another layer is a REFERENCE,\n\
              and no line is drawn for it (|references|): the far end is put on the\n\
              layer it belongs on, the reference is made as R makes one, and the view\n\
              stays where it is — gr goes to it. So the dataset a Foundry object type\n\
@@ -933,6 +938,15 @@ fn build_pages() -> Vec<Page> {
              \n\
              >  gs  (:trace)  where the cursor's shape is, and for a box what is in it\n\
              >  :lint  g!     a shape inside a box that cannot hold its kind, with the reason\n\
+             \n\
+             A shape is in one box of a kind: a task is one role's, a node is on one\n\
+             network. Where another diagram of the |workbench| draws a shape of this\n\
+             diagram in a different box of the same kind, :lint and g! list it as\n\
+             another diagram, with both boxes and the other file's name, and the\n\
+             header counts it. Move the shape into the same box in both diagrams, or\n\
+             out of the box in one. A shape drawn in no box is not listed, and neither\n\
+             is a box drawn inside the other. A type in two type groups is not listed.\n\
+             The diagram is read as it is on screen; the other files as they are saved.\n\
              \n\
              Each kind's page lists the boxes it may be in and what that says.\n\
              \n\
@@ -1148,6 +1162,11 @@ fn build_pages() -> Vec<Page> {
              — which is what the colours on the diagram mean. The layer on screen is at\n\
              full strength, marked ▸ ◂; the number beside a layer is how many shapes are\n\
              drawn on it. Folded, it is one chip naming the layer on screen.\n\
+             \n\
+             A layer marked +2 in place of its number, its bar brighter, had two shapes\n\
+             added to it while another layer was on screen: e (|expand|) puts what a\n\
+             shape refers to on the layer it belongs to. Folded, the chip ends in the\n\
+             total. Turn to the layer and the mark goes.\n\
              \n\
              >  gl  gL               the next / previous layer; 3gl is the third\n\
              >  :view <layer>        turn to it by name, or a prefix: :view infra\n\
@@ -1617,6 +1636,10 @@ fn build_pages() -> Vec<Page> {
              it and :lint goes to it.\n\
              \n\
              >  shapes --check <file>    lint a file and exit\n\
+             >  shapes --check <folder>  lint every diagram of that workbench, and list\n\
+             >                           a shape two of them draw in different boxes\n\
+             >                           of a kind (|position|); exits 1 if anything\n\
+             >                           is listed, 0 if nothing is\n\
              >  shapes --ontology        the whole ontology, as JSON\n\
              >  shapes --version         the version\n"
                 .to_string(),

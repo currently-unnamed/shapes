@@ -15,6 +15,13 @@
 //! where it is: an edge that says that (`Via::Within`), from the thing to the box it is
 //! directly in, so that `e` can draw the nesting again on another diagram.
 //!
+//! The edges of two diagrams are added together, and for a line that is all there is to
+//! do: one diagram draws a link the other leaves out. A nesting is different, because a
+//! thing is in one box of a kind — a task is one role's — so two diagrams that draw it in
+//! two say two things that cannot both be so. The registry keeps each nesting with the
+//! file that draws it ([`Nesting`]) and [`Registry::elsewhere`] is the one place that
+//! disagreement is judged; `:lint` lists what it finds, and refuses nothing.
+//!
 //! Identity, decided once here ([`Key::of`]): a shape that carries a RID — one that came out
 //! of a Foundry export — is that resource and nothing else, whatever it has since been
 //! called. Only a shape with none is known by name: its `api_name` or, failing that, its
@@ -118,6 +125,27 @@ impl Entry {
     }
 }
 
+/// What is said of a shape two diagrams draw in two boxes of one kind — by `:lint` and by
+/// `--check` on a folder, in the same words. One sentence for every kind of box: which
+/// boxes and which files are said beside it.
+pub const CONTRADICTED: &str = "another diagram of this workbench draws this shape in a different box of the same kind, and a shape is in one — move it into the same box in both, or out of the box in one";
+
+/// One thing the diagrams of a workbench draw in boxes that cannot all be right: what it
+/// is called, and each box it is drawn in with the file that draws it there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Disagreement {
+    pub thing: String,
+    pub places: Vec<(String, PathBuf)>,
+}
+
+/// One diagram's drawing of a thing directly in a box: both by token, and the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Nesting {
+    pub thing: String,
+    pub boundary: String,
+    pub path: PathBuf,
+}
+
 #[derive(Default)]
 pub struct Registry {
     pub entries: HashMap<Key, Entry>,
@@ -137,6 +165,10 @@ pub struct Registry {
     /// `deprecated` is, so the panel can mark a row without opening the file again. A file
     /// that would not load is not here, and its row is not marked.
     pub kinds: HashMap<PathBuf, Vec<&'static str>>,
+    /// Every nesting the diagrams draw, each with the file that draws it. The `Via::Within`
+    /// edges are these with the file left off; an edge is for drawing a nesting again, and
+    /// this is for asking which diagram said it.
+    pub nestings: Vec<Nesting>,
     /// How the entries are filed, worked out once and asked many times ([`Filing`]).
     pub(crate) filing: std::cell::OnceCell<Filing>,
 }
@@ -165,6 +197,88 @@ impl Registry {
     /// back into a `Key` as well.
     pub fn by_token(&self, token: &str) -> Option<&Entry> {
         self.entries.values().find(|e| e.key.token() == token)
+    }
+
+    /// The boxes the diagrams draw `thing` in, nearest first: the ones it is directly in,
+    /// then the ones those are in. What `e` asks before it puts a shape down beside a box.
+    pub fn boxes_of(&self, thing: &str) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        // Asked of the thing first, then of each box found, in the order found.
+        for asked in 0.. {
+            let from = match asked {
+                0 => thing.to_string(),
+                _ => match found.get(asked - 1) {
+                    Some(b) => b.clone(),
+                    None => break,
+                },
+            };
+            for n in self.nestings.iter().filter(|n| n.thing == from) {
+                if n.boundary != thing && !found.contains(&n.boundary) {
+                    found.push(n.boundary.clone());
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether some diagram draws `inner` inside `outer`, at any depth.
+    pub fn within(&self, inner: &str, outer: &str) -> bool {
+        self.boxes_of(inner).iter().any(|b| b == outer)
+    }
+
+    /// The diagrams that contradict `thing` being drawn directly in `boundary`, a box of
+    /// kind `kind`: each draws it directly in another box of that kind, and neither box is
+    /// inside the other. `but` is a file not to ask — the one the drawing being judged is
+    /// saved as, which says on disk whatever it said when it was last written.
+    ///
+    /// The one place two diagrams are found to disagree. Only where a thing is in one box
+    /// of the kind (`ontology::holds_alone`); a thing drawn in no box in one diagram says
+    /// nothing there, and is contradicted by nothing.
+    pub fn elsewhere(&self, thing: &str, boundary: &str, kind: ShapeKind, but: Option<&Path>) -> Vec<&Nesting> {
+        if !crate::ontology::holds_alone(kind) {
+            return Vec::new();
+        }
+        self.nestings
+            .iter()
+            .filter(|n| n.thing == thing && n.boundary != boundary && but != Some(n.path.as_path()))
+            .filter(|n| self.by_token(&n.boundary).is_some_and(|b| b.key.kind == kind))
+            .filter(|n| !self.within(boundary, &n.boundary) && !self.within(&n.boundary, boundary))
+            .collect()
+    }
+
+    /// Every disagreement between the workbench's files, as they are saved: each thing
+    /// once, in the order it is first met, with every place that some other place
+    /// contradicts. [`Registry::elsewhere`] asked of every nesting — nothing is judged here.
+    pub fn disagreements(&self) -> Vec<Disagreement> {
+        let name = |token: &str| self.by_token(token).map_or_else(|| token.to_string(), |e| e.name.clone());
+        let mut found: Vec<(&str, Disagreement)> = Vec::new();
+        for n in &self.nestings {
+            let Some(kind) = self.by_token(&n.boundary).map(|b| b.key.kind) else { continue };
+            if self.elsewhere(&n.thing, &n.boundary, kind, Some(&n.path)).is_empty() {
+                continue;
+            }
+            let place = (name(&n.boundary), n.path.clone());
+            match found.iter_mut().find(|(thing, _)| *thing == n.thing) {
+                Some((_, d)) if d.places.contains(&place) => {}
+                Some((_, d)) => d.places.push(place),
+                None => found.push((&n.thing, Disagreement { thing: name(&n.thing), places: vec![place] })),
+            }
+        }
+        found.into_iter().map(|(_, d)| d).collect()
+    }
+
+    /// The same, as `--check <folder>` prints it: a line a thing, its files named from the
+    /// workbench's root, and the reason once under them. Empty when the files agree.
+    pub fn disagreement_report(&self, root: &Path) -> String {
+        let mut out = String::new();
+        for d in self.disagreements() {
+            let places: Vec<String> = d.places.iter().map(|(b, path)| format!("in {b} ({})", path.strip_prefix(root).unwrap_or(path).display())).collect();
+            out.push_str(&format!("position: {} is drawn {}\n", d.thing, places.join(" and ")));
+        }
+        if !out.is_empty() {
+            out.push_str(&format!("  {CONTRADICTED}\n"));
+        }
+        out
     }
 
     /// Same shape as `foundry_import::Index::connections` — every edge touching `token` whose
@@ -404,6 +518,7 @@ fn load_all(paths: &[PathBuf], threads: usize) -> Vec<Option<crate::model::Works
 pub fn build(root: &Path) -> Registry {
     let mut entries: HashMap<Key, Entry> = HashMap::new();
     let mut edges = Vec::new();
+    let mut nestings = Vec::new();
     let mut deprecated = HashSet::new();
     let mut kinds: HashMap<PathBuf, Vec<&'static str>> = HashMap::new();
     // What the frames draw, by file: looked up once every layer has been read.
@@ -484,6 +599,7 @@ pub fn build(root: &Path) -> Registry {
                 for (thing, boundary) in doc.nested() {
                     if let (Some(from_key), Some(to_key)) = (local.get(&thing), local.get(&boundary)) {
                         edges.push(plain(Via::Within, from_key, to_key));
+                        nestings.push(Nesting { thing: from_key.token(), boundary: to_key.token(), path: path.clone() });
                     }
                 }
                 // A reference whose target has been deleted names nothing, and is no edge.
@@ -508,7 +624,7 @@ pub fn build(root: &Path) -> Registry {
             }
         }
     }
-    Registry { entries, edges, deprecated, kinds, ..Registry::default() }
+    Registry { entries, edges, deprecated, kinds, nestings, ..Registry::default() }
 }
 
 #[cfg(test)]
@@ -551,6 +667,72 @@ mod tests {
         let mut within: Vec<(String, String)> = reg.edges.iter().filter(|e| e.via == Via::Within).map(|e| (name(&e.from), name(&e.to))).collect();
         within.sort();
         assert_eq!(within, [("ORD".to_string(), "Chicago".to_string()), ("ORD network".to_string(), "ORD".to_string())], "the network is in the location by way of the datacenter, and that is not said twice");
+    }
+
+    /// A file of one business layer: each role a lane with the tasks named drawn in it,
+    /// and a role named after `in` drawn around the lane before it.
+    fn lanes(path: &Path, roles: &[(&str, &[&str])], around: Option<&str>) {
+        let mut doc = Document::on(View::Business);
+        let mut boxed = |kind, name: &str, (x, y, w, h): (f64, f64, f64, f64)| {
+            let id = doc.add(kind, name, x, y);
+            let e = doc.element_mut(id).unwrap();
+            (e.w, e.h) = (w, h);
+        };
+        for (row, (role, tasks)) in roles.iter().enumerate() {
+            let y = 4.0 + row as f64 * 14.0;
+            boxed(ShapeKind::Role, role, (4.0, y, 100.0, 10.0));
+            for (col, task) in tasks.iter().enumerate() {
+                boxed(ShapeKind::Task, task, (8.0 + col as f64 * 20.0, y + 3.0, 16.0, 5.0));
+            }
+        }
+        if let Some(outer) = around {
+            boxed(ShapeKind::Role, outer, (0.0, 0.0, 110.0, 8.0 + roles.len() as f64 * 14.0));
+        }
+        persistence::save(&Workspace::single("t".into(), doc), path).unwrap();
+    }
+
+    #[test]
+    fn two_diagrams_that_draw_one_task_in_two_roles_disagree_and_a_role_around_a_role_is_not_a_second() {
+        let root = tmp("disagree");
+        lanes(&root.join("a.json"), &[("Approver", &["Review"]), ("Clerk", &["File"])], Some("Back office"));
+        lanes(&root.join("b.json"), &[("Approver", &["Review", "File"])], None);
+        // A step less than a.json draws: the task straight in the role around its lane.
+        lanes(&root.join("c.json"), &[("Back office", &["File"])], None);
+        let reg = build(&root);
+        let token = |kind, name: &str| Key { kind, ident: Ident::Name(name.into()) }.token();
+        let (file, review) = (token(ShapeKind::Task, "File"), token(ShapeKind::Task, "Review"));
+        let role = |name: &str| token(ShapeKind::Role, name);
+        assert_eq!(reg.boxes_of(&file)[..1], [role("Clerk")], "nearest first, in the files' order");
+        assert!(reg.within(&role("Clerk"), &role("Back office")) && !reg.within(&role("Back office"), &role("Clerk")));
+
+        let other = |boundary: &str, but: Option<&str>| -> Vec<(String, String)> {
+            let but = but.map(|f| root.join(f));
+            let mut found: Vec<(String, String)> =
+                reg.elsewhere(&file, &role(boundary), ShapeKind::Role, but.as_deref()).into_iter().map(|n| (reg.by_token(&n.boundary).unwrap().name.clone(), n.path.file_name().unwrap().to_string_lossy().into_owned())).collect();
+            found.sort();
+            found
+        };
+        assert_eq!(other("Clerk", Some("a.json")), [("Approver".to_string(), "b.json".to_string())], "the clerk's in one, the approver's in another; the role around the clerk is no third");
+        assert_eq!(other("Approver", Some("b.json")), [("Clerk".to_string(), "a.json".to_string())], "and the same from the other side; c.json's back office is around the approver in a.json, and so is no second box");
+        assert_eq!(other("Back office", Some("c.json")), [], "a step less is not a disagreement, with the clerk or with the approver a.json draws in it");
+        // The file a drawing was opened from is not asked; with none named, every file is.
+        assert_eq!(other("Clerk", None), [("Approver".to_string(), "b.json".to_string())]);
+        assert_eq!(other("Approver", None), [("Clerk".to_string(), "a.json".to_string())]);
+        // The whole workbench, as `--check <folder>` says it: the one task, and the two
+        // places that contradict each other — not the back office, which contradicts neither.
+        let all = reg.disagreements();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].thing, "File");
+        assert_eq!(all[0].places, [("Clerk".to_string(), root.join("a.json")), ("Approver".to_string(), root.join("b.json"))]);
+        assert_eq!(reg.disagreement_report(&root), format!("position: File is drawn in Clerk (a.json) and in Approver (b.json)\n  {CONTRADICTED}\n"));
+        // With b.json gone the files agree, and there is nothing to print.
+        std::fs::remove_file(root.join("b.json")).unwrap();
+        assert_eq!(build(&root).disagreement_report(&root), "");
+        // Review is the approver's wherever it is drawn.
+        assert!(reg.elsewhere(&review, &role("Approver"), ShapeKind::Role, None).is_empty());
+        // A type is filed in as many groups as want it: nothing to disagree about.
+        assert!(!crate::ontology::holds_alone(ShapeKind::ObjectTypeGroup) && crate::ontology::holds_alone(ShapeKind::Role));
+        assert!(reg.elsewhere(&file, &role("Clerk"), ShapeKind::ObjectTypeGroup, None).is_empty());
     }
 
     #[test]

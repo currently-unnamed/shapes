@@ -2558,6 +2558,16 @@ pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static s
     }
 }
 
+/// Whether a thing is in one box of this kind and no other — so that two diagrams which
+/// draw it in two of them cannot both be right. A task is one role's, a node is on one
+/// network, a network is provisioned in one account. A type group is the exception: a type
+/// is filed in as many groups as want it. A plain grouping says nothing, so it cannot be
+/// contradicted. One box inside another of its kind is not two boxes — a task in a role in
+/// a role is in both — and whoever asks this allows for that.
+pub fn holds_alone(boundary: ShapeKind) -> bool {
+    boundary.is_composite() && !boundary.is_sketch() && boundary != ObjectTypeGroup
+}
+
 /// What a thing of kind `inside` says of a box of kind `boundary` it is drawn wholly inside,
 /// read from the thing to the box — "a node *is on* a network", "a network *is provisioned
 /// in* an account" — or why being drawn there says nothing true.

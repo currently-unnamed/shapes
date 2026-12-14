@@ -10,6 +10,12 @@
 //! there, quieter. The number beside a layer is how many shapes are drawn on it, so the
 //! stack also says how much of the model exists.
 //!
+//! A layer that is not on screen can be drawn on all the same: expanding a shape puts what
+//! it refers to on the layer that thing belongs to, and nothing appears where the reader is
+//! looking. So the legend marks that layer — its bar brought up, and `+2` where its count
+//! was — until it is turned to. A flash was the other way to say it and was not taken: it
+//! is gone by the time the eye gets to the corner, and it cannot say how many.
+//!
 //! It sits over the diagram, so it folds: collapsed it is one chip naming the layer on
 //! screen — the answer to "where am I" never leaves — and `gk`, or a click on it, opens it
 //! again. A click on a layer's bar turns to that layer.
@@ -37,6 +43,9 @@ pub struct Legend<'a> {
     /// to turn to, and no planes to export — and the number is how many shapes of that
     /// layer the frame has.
     pub frame: bool,
+    /// How many shapes were added to each layer while it was off screen, not yet looked
+    /// at — in `layers`' order; a layer it does not reach has none.
+    pub added: &'a [usize],
 }
 
 /// What a click on the legend means.
@@ -71,11 +80,27 @@ impl Legend<'_> {
     }
 
     /// The legend folded: the layer on screen, and nothing else.
+    /// And, after it, how many shapes were added on the layers that are not: folded,
+    /// there is no bar to mark, and opening it says which.
     fn chip(&self) -> String {
-        match self.frame {
-            true => " ▸ frame ".into(),
-            false => format!(" ▸ {} ", self.layers.get(self.showing).map_or("", |(l, _)| l.name())),
+        let name = match self.frame {
+            true => "frame",
+            false => self.layers.get(self.showing).map_or("", |(l, _)| l.name()),
+        };
+        match self.unseen() {
+            0 => format!(" ▸ {name} "),
+            n => format!(" ▸ {name}  +{} ", n.min(99)),
         }
+    }
+
+    /// How many shapes were added to layer `i` unseen.
+    fn added_to(&self, i: usize) -> usize {
+        self.added.get(i).copied().unwrap_or(0)
+    }
+
+    /// The same, over every layer.
+    fn unseen(&self) -> usize {
+        (0..self.layers.len()).map(|i| self.added_to(i)).sum()
     }
 
     /// What a click at a screen cell means, given where the legend was drawn.
@@ -120,6 +145,12 @@ impl Legend<'_> {
                 None => Style::new().fg(theme::t().inverse).bg(colour).bold(),
             };
             buf.set_stringn(area.x, area.y, self.chip(), area.width as usize, style);
+            // What was added elsewhere, in the mark's own colour, so it is not read as
+            // part of the layer's name.
+            if self.unseen() > 0 && over.is_none() {
+                let name_w = self.chip().trim_end().rsplit_once("  ").map_or(0, |(name, _)| name.chars().count() as u16 + 1);
+                buf.set_style(Rect { x: area.x + name_w, width: area.width.saturating_sub(name_w), ..area }, Style::new().fg(theme::t().yellow).bg(theme::t().inverse).bold());
+            }
             return;
         }
         let inner = chrome::panel(buf, area, TITLE, theme::t().structure);
@@ -143,7 +174,9 @@ impl Legend<'_> {
             // colour itself; the rest are faded toward the panel, so the stack is still a
             // key to the colours but only one of them shouts.
             let bar_w = inner.width.saturating_sub(5) as usize;
-            let bg = if on { colour_of(*layer) } else { theme::fade(colour_of(*layer), if pointed { 75 } else { 45 }, panel) };
+            // One with shapes added unseen is brought up as far as the pointer brings one.
+            let added = self.added_to(i);
+            let bg = if on { colour_of(*layer) } else { theme::fade(colour_of(*layer), if pointed || added > 0 { 75 } else { 45 }, panel) };
             let style = Style::new().fg(theme::t().inverse).bg(bg);
             let name = format!("{:^bar_w$}", layer.name());
             let (left, right) = if on && !self.frame { ("▸", "◂") } else { (" ", " ") };
@@ -156,7 +189,11 @@ impl Legend<'_> {
                 buf.set_style(Rect { x: area.x, y, width: 1, height: 1 }, Style::new().bg(ground));
                 buf.set_style(Rect { x: inner.x + 2 + bar_w as u16, y, width: area.right().saturating_sub(inner.x + 2 + bar_w as u16), height: 1 }, Style::new().bg(ground));
             }
-            if *drawn > 0 {
+            // What was added unseen takes the count's place: the count has it in it already.
+            if added > 0 {
+                let mark = format!("{:>3}", format!("+{}", added.min(99)));
+                buf.set_stringn(inner.x + 2 + bar_w as u16, y, mark, 3, Style::new().fg(theme::t().yellow).bg(ground).bold());
+            } else if *drawn > 0 {
                 let count = format!("{:>3}", (*drawn).min(999));
                 buf.set_stringn(inner.x + 2 + bar_w as u16, y, count, 3, Style::new().fg(theme::t().muted).bg(ground));
             }
@@ -204,7 +241,7 @@ mod tests {
 
     #[test]
     fn open_it_is_a_stack_of_the_layers_business_on_top_with_the_one_on_screen_marked() {
-        let l = Legend { layers: &FIVE, showing: 3, open: true, frame: false };
+        let l = Legend { layers: &FIVE, showing: 3, open: true, frame: false, added: &[] };
         let (rows, buf) = drawn(&l, 80, 24);
         let area = l.area(Rect::new(0, 0, 80, 24)).unwrap();
         assert_eq!((area.right(), area.bottom()), (79, 24), "bottom right, a cell in from the edge");
@@ -227,23 +264,23 @@ mod tests {
 
     #[test]
     fn folded_it_is_one_chip_that_still_says_which_layer_this_is() {
-        let l = Legend { layers: &FIVE, showing: 1, open: false, frame: false };
+        let l = Legend { layers: &FIVE, showing: 1, open: false, frame: false, added: &[] };
         let (rows, buf) = drawn(&l, 80, 24);
         assert!(rows[23].ends_with(" ▸ infrastructure  "), "{:?}", rows[23]);
         assert!(rows[..23].iter().all(|r| r.trim().is_empty()), "and nothing else");
         let area = l.area(Rect::new(0, 0, 80, 24)).unwrap();
         assert_eq!(buf[(area.x + 3, 23)].bg, theme::layer_color(Layer::Infrastructure));
         // Too small a terminal to open it in, and it is the chip whatever was asked.
-        let open = Legend { layers: &FIVE, showing: 1, open: true, frame: false };
+        let open = Legend { layers: &FIVE, showing: 1, open: true, frame: false, added: &[] };
         assert_eq!(open.area(Rect::new(0, 0, 80, 9)).map(|a| a.height), Some(1));
         assert_eq!(open.area(Rect::new(0, 0, 30, 24)).map(|a| a.height), Some(1));
         // A freeform tab has no layers, and no legend.
-        assert_eq!(Legend { layers: &[(Layer::Sketch, 3)], showing: 0, open: true, frame: false }.area(Rect::new(0, 0, 80, 24)), None);
+        assert_eq!(Legend { layers: &[(Layer::Sketch, 3)], showing: 0, open: true, frame: false, added: &[] }.area(Rect::new(0, 0, 80, 24)), None);
     }
 
     #[test]
     fn what_the_pointer_is_on_shows_that_a_click_would_take_it() {
-        let l = Legend { layers: &FIVE, showing: 3, open: true, frame: false };
+        let l = Legend { layers: &FIVE, showing: 3, open: true, frame: false, added: &[] };
         let area = l.area(Rect::new(0, 0, 80, 24)).unwrap();
         let (_, rest) = drawn(&l, 80, 24);
         let mid = area.x + area.width / 2;
@@ -275,8 +312,35 @@ mod tests {
     }
 
     #[test]
+    fn a_layer_drawn_on_while_off_screen_is_marked_with_how_many_were_added() {
+        let l = Legend { layers: &FIVE, showing: 3, open: true, frame: false, added: &[0, 2, 0, 0, 0] };
+        let quiet = Legend { added: &[], ..l };
+        let area = l.area(Rect::new(0, 0, 80, 24)).unwrap();
+        let ((rows, buf), (_, rest)) = (drawn(&l, 80, 24), drawn(&quiet, 80, 24));
+        // Infrastructure is the fourth bar down.
+        let y = area.y + 4;
+        let row: String = rows[y as usize].chars().skip(area.x as usize).collect();
+        assert!(row.contains("infrastructure") && row.trim_end().ends_with("+2"), "{row:?}");
+        let mid = area.x + area.width / 2;
+        assert!(buf[(mid, y)].bg != rest[(mid, y)].bg && buf[(mid, y)].bg != theme::layer_color(Layer::Infrastructure), "brought up, short of the one on screen");
+        assert_eq!(buf[(area.right() - 2, y)].fg, theme::t().yellow);
+        // Every other row is as it was, its count with it.
+        for other in (area.y..area.bottom()).filter(|r| *r != y) {
+            assert!((area.x..area.right()).all(|x| buf[(x, other)] == rest[(x, other)]), "row {other}");
+        }
+        // Folded there is no bar to mark: the chip says how many, over every layer.
+        let folded = Legend { open: false, added: &[1, 2, 0, 0, 0], ..l };
+        let (rows, buf) = drawn(&folded, 80, 24);
+        assert!(rows[23].ends_with(" ▸ application  +3  "), "{:?}", rows[23]);
+        let chip = folded.area(Rect::new(0, 0, 80, 24)).unwrap();
+        assert_eq!(buf[(chip.right() - 2, 23)].fg, theme::t().yellow);
+        assert_eq!(buf[(chip.x + 3, 23)].bg, theme::layer_color(Layer::Application), "the name is as it was");
+        assert_eq!(folded.hit(chip, chip.right() - 2, chip.y), Some(Hit::Toggle));
+    }
+
+    #[test]
     fn a_click_on_a_bar_is_its_layer_and_anywhere_else_on_it_folds_it() {
-        let l = Legend { layers: &FIVE, showing: 0, open: true, frame: false };
+        let l = Legend { layers: &FIVE, showing: 0, open: true, frame: false, added: &[] };
         let area = l.area(Rect::new(0, 0, 80, 24)).unwrap();
         assert_eq!(l.hit(area, area.x + 4, area.y), Some(Hit::Toggle), "the title");
         assert_eq!(l.hit(area, area.x + 4, area.y + 1), Some(Hit::Layer(4)), "the top bar is business");

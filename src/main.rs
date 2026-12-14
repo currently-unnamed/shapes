@@ -47,7 +47,9 @@ shapes — architecture diagrams in five layers, in the terminal
   shapes <folder>           open that folder as a workbench, its panel up
   shapes --light | --dark   the palette for this run; :theme sets and keeps one
   shapes --version          the version, and exit
-  shapes --check <file>     lint a file and exit
+  shapes --check <file>     lint a file and exit: 0 clean, 1 if the rules refuse anything
+  shapes --check <folder>   lint every diagram of that workbench, and say where two of them draw
+                            one shape in different boxes of a kind; exit as for a file
   shapes --mock <file> [order | source]
                             write a mock architecture — a shop's order-to-cash on all five layers, or
                             with `source` a source system and the path its data takes into Foundry, or
@@ -61,6 +63,43 @@ shapes — architecture diagrams in five layers, in the terminal
                                 it — or with --planes the whole tab, its layers stood over one another;
                                 --only keeps the layers named, joined through the ones left out
 ";
+
+/// `--check` on one file: every layer of every tab, printed, and whether nothing was refused.
+/// A file that will not open is said and is not clean.
+fn check_file(path: &std::path::Path) -> bool {
+    let ws = match persistence::load(path) {
+        Ok(ws) => ws,
+        Err(e) => {
+            eprintln!("{}: {e}", path.display());
+            return false;
+        }
+    };
+    let mut clean = true;
+    for t in &ws.tabs {
+        if ws.tabs.len() > 1 {
+            println!("tab {}:", t.name);
+        }
+        // Every layer is checked, and each says which it is: an empty one has
+        // nothing wrong with it and nothing worth a line.
+        let drawn: Vec<_> = t.layers.iter().filter(|d| !d.elements.is_empty()).collect();
+        if drawn.is_empty() {
+            print!("{}", ontology::emit::report(t.current()));
+        }
+        let layers: Vec<&model::Document> = t.layers.iter().collect();
+        for d in drawn {
+            let report = ontology::emit::report(d);
+            // And what it refers to on the other layers: still there, and
+            // something its kind may refer to.
+            let refs = ontology::emit::references(d, &layers);
+            if t.layers.len() > 1 {
+                println!("{}:", d.metadata.view.name());
+            }
+            print!("{report}{refs}");
+            clean &= report.starts_with("ok:") && refs.is_empty();
+        }
+    }
+    clean
+}
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -271,42 +310,30 @@ fn main() -> io::Result<()> {
         }
         Some("--check") => {
             let Some(path) = args.get(1) else {
-                eprintln!("usage: shapes --check <file>");
+                eprintln!("usage: shapes --check <file | folder>");
                 std::process::exit(2);
             };
-            return match persistence::load(std::path::Path::new(path)) {
-                Ok(ws) => {
-                    let mut clean = true;
-                    for t in &ws.tabs {
-                        if ws.tabs.len() > 1 {
-                            println!("tab {}:", t.name);
-                        }
-                        // Every layer is checked, and each says which it is: an empty one has
-                        // nothing wrong with it and nothing worth a line.
-                        let drawn: Vec<_> = t.layers.iter().filter(|d| !d.elements.is_empty()).collect();
-                        if drawn.is_empty() {
-                            print!("{}", ontology::emit::report(t.current()));
-                        }
-                        let layers: Vec<&model::Document> = t.layers.iter().collect();
-                        for d in drawn {
-                            let report = ontology::emit::report(d);
-                            // And what it refers to on the other layers: still there, and
-                            // something its kind may refer to.
-                            let refs = ontology::emit::references(d, &layers);
-                            if t.layers.len() > 1 {
-                                println!("{}:", d.metadata.view.name());
-                            }
-                            print!("{report}{refs}");
-                            clean &= report.starts_with("ok:") && refs.is_empty();
-                        }
-                    }
-                    if clean { Ok(()) } else { std::process::exit(1) }
+            let path = std::path::Path::new(path);
+            // A folder is a workbench: each of its diagrams as a file is checked, and then
+            // the diagrams against each other — which no one file can be asked.
+            let clean = if path.is_dir() {
+                let mut clean = true;
+                for file in registry::diagram_files(path) {
+                    println!("{}:", file.strip_prefix(path).unwrap_or(&file).display());
+                    clean &= check_file(&file);
                 }
-                Err(e) => {
-                    eprintln!("{path}: {e}");
-                    std::process::exit(1);
+                let between = registry::build(path).disagreement_report(path);
+                if !between.is_empty() {
+                    print!("between diagrams:\n{between}");
                 }
+                clean && between.is_empty()
+            } else {
+                check_file(path)
             };
+            if clean {
+                return Ok(());
+            }
+            std::process::exit(1);
         }
         _ => {}
     }

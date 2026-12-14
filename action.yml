@@ -1,0 +1,77 @@
+# The workbench check, for a repository that is a shapes workbench.
+#
+#   - uses: actions/checkout@v4
+#   - uses: currently-unnamed/shapes@main
+#
+# Installs the released shapes from the Homebrew tap and runs `shapes --check <folder>`:
+# every diagram of the workbench is linted, and the diagrams are checked against each
+# other. The job fails if anything is listed. The folder's own portfolio says which
+# folders are the workbench's, as it does in the app, so `.github` and `.git` are passed by.
+#
+# Linux and macOS runners only: Homebrew is what it installs from.
+name: shapes workbench check
+description: Lint every diagram of a shapes workbench and fail where the rules refuse something or two diagrams contradict each other.
+branding:
+  icon: check-square
+  color: blue
+
+inputs:
+  path:
+    description: The workbench's folder, from the repository's root.
+    required: false
+    default: "."
+
+runs:
+  using: composite
+  steps:
+    - name: Install shapes
+      shell: bash
+      env:
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        HOMEBREW_NO_ENV_HINTS: "1"
+      run: |
+        # A Linux runner has Homebrew and leaves it off the PATH.
+        if ! command -v brew >/dev/null 2>&1; then
+          if [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
+            eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          else
+            echo "::error::Homebrew is not on this runner. Use a Linux or macOS runner."
+            exit 1
+          fi
+        fi
+        brew install currently-unnamed/tap/shapes
+        # For the steps after this one, the caller's included.
+        echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+        "$(brew --prefix)/bin/shapes" --version
+
+    - name: Check the workbench
+      shell: bash
+      env:
+        WORKBENCH: ${{ inputs.path }}
+      run: |
+        # A release from before the workbench check takes the folder for a file and fails
+        # on every repository alike: say that, not that the workbench is wrong.
+        if ! shapes --help | grep -q -- '--check <folder>'; then
+          echo "::error::$(shapes --version) cannot check a workbench. A newer release of shapes is needed."
+          exit 1
+        fi
+        if [ ! -d "$WORKBENCH" ]; then
+          echo "::error::$WORKBENCH is not a folder."
+          exit 1
+        fi
+        set +e
+        shapes --check "$WORKBENCH" 2>&1 | tee "$RUNNER_TEMP/shapes-check.txt"
+        status=${PIPESTATUS[0]}
+        set -e
+        if [ "$status" -ne 0 ]; then
+          {
+            echo "### shapes workbench check"
+            echo
+            echo '```'
+            # What was refused, without a line for every layer that is clean.
+            grep -v '^ok: ' "$RUNNER_TEMP/shapes-check.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::The workbench check listed something. See the job's log."
+        fi
+        exit "$status"

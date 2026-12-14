@@ -332,6 +332,11 @@ struct Parked {
     camera: (f64, f64),
     undo: Vec<Document>,
     redo: Vec<Document>,
+    /// How many shapes the app has put on this layer while another was on screen — an
+    /// expand whose far end belongs here — since the reader last turned to it. The legend
+    /// marks the layer with it, since nothing appears on the layer being looked at.
+    /// `App::add_ontology_reference` counts, `switch_layer` clears, and it is not saved.
+    added: usize,
 }
 
 /// Somewhere the cursor has been: a tab, a layer of it, and the shape it was on there.
@@ -965,6 +970,8 @@ impl App {
         self.leave_a_place();
         self.park();
         self.tabs[self.tab].layer = to;
+        // Looked at now: what was added here unseen is seen.
+        self.tabs[self.tab].layers[to].added = 0;
         self.unpark();
     }
 
@@ -1029,6 +1036,9 @@ impl App {
             for (id, why) in self.gone(d) {
                 out.push(problems::Row { at, layer, what: problems::What::Thing(id), who: called(id), kind: "not in the export".into(), why });
             }
+            for (id, who) in self.contradicted(d) {
+                out.push(problems::Row { at, layer, what: problems::What::Thing(id), who, kind: "another diagram".into(), why: crate::registry::CONTRADICTED });
+            }
         }
         out
     }
@@ -1039,6 +1049,42 @@ impl App {
     fn gone(&self, doc: &Document) -> Vec<(ElementId, &'static str)> {
         let Some(index) = &self.ontology else { return Vec::new() };
         doc.elements.iter().filter_map(|e| index.gone(e).map(|why| (e.id, why))).collect()
+    }
+
+    /// The shapes of a diagram that another diagram of the workbench draws in a different
+    /// box of the same kind, each with both boxes and the files in words: `File in Approver
+    /// — in Clerk in flow.json`. `Registry::elsewhere` decides; this walks the diagram as
+    /// it is now, saved or not, and leaves out the file it was opened from, which on disk
+    /// still says what it said when it was written. Nothing with no workbench, and nothing
+    /// on a frame, whose shapes are copies and say nothing of the model.
+    fn contradicted(&self, doc: &Document) -> Vec<(ElementId, String)> {
+        let Some(reg) = self.registry.as_ref().filter(|r| !r.nestings.is_empty() && !doc.metadata.view.is_frame()) else { return Vec::new() };
+        let own = self.tabs[self.tab].source.as_deref();
+        let mut out = Vec::new();
+        for (thing, boundary) in doc.nested() {
+            let (Some(t), Some(b)) = (doc.element(thing), doc.element(boundary)) else { continue };
+            let mut said: Vec<String> = Vec::new();
+            for n in reg.elsewhere(&known(t), &known(b), b.kind, own) {
+                // A box that is on this diagram around the one the shape is in, or in it,
+                // is no second box: the other diagram only drew a step more or a step less.
+                let nested_here = self.doc_has(doc, &n.boundary).is_some_and(|o| b.inside(o) || o.inside(b));
+                let Some(other) = reg.by_token(&n.boundary).filter(|_| !nested_here) else { continue };
+                let file = n.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                let says = format!("in {} in {file}", other.name);
+                if !said.contains(&says) {
+                    said.push(says);
+                }
+            }
+            if !said.is_empty() {
+                out.push((thing, format!("{} in {} — {}", t.display(), b.display(), said.join(", "))));
+            }
+        }
+        out
+    }
+
+    /// The element of `doc` known as `raw`, if it draws one.
+    fn doc_has<'d>(&self, doc: &'d Document, raw: &str) -> Option<&'d Element> {
+        doc.elements.iter().find(|e| known(e) == raw)
     }
 
     /// `g!`, `:problems`, a click on the header's ⚠: the list of them.
@@ -1463,6 +1509,13 @@ impl App {
         (r > l && b > t).then_some(Rect { x: l as u16, y: t as u16, width: (r - l) as u16, height: (b - t) as u16 })
     }
 
+    /// How many shapes were added to each of those layers while it was off screen and not
+    /// yet looked at, in the same order: what the legend marks. A frame has one diagram and
+    /// nothing is put on it unseen.
+    fn legend_added(&self) -> Vec<usize> {
+        self.tabs[self.tab].layers.iter().map(|p| p.added).collect()
+    }
+
     /// The tab's layers in their own order, each with how many shapes are drawn on it: what
     /// the legend shows. Empty for a freeform tab, which has none. A frame has all five on
     /// its one diagram, and the count is of its shapes of each.
@@ -1476,7 +1529,8 @@ impl App {
     /// What a click at a screen cell would be to the legend, where it was last drawn.
     fn legend_hit(&self, col: u16, row: u16) -> Option<legend::Hit> {
         let stack = self.legend_layers();
-        let legend = legend::Legend { layers: &stack, showing: self.tabs[self.tab].layer, open: self.legend_open, frame: self.doc.metadata.view.is_frame() };
+        let added = self.legend_added();
+        let legend = legend::Legend { layers: &stack, showing: self.tabs[self.tab].layer, open: self.legend_open, frame: self.doc.metadata.view.is_frame(), added: &added };
         self.legend_area.and_then(|area| legend.hit(area, col, row))
     }
 
@@ -1609,9 +1663,15 @@ impl App {
         let here = self.tabs[self.tab].layer;
         // The app's errand, not the reader's: ^o must not lead to a layer never looked at.
         let was = std::mem::replace(&mut self.retracing, true);
+        // Nor is it the reader's look at that layer: what the legend marks as added there
+        // unseen is still unseen when the app has been and gone.
+        let unseen = self.tabs[self.tab].layers.get(at).map_or(0, |p| p.added);
         self.switch_layer(at);
         let out = f(self);
         self.switch_layer(here);
+        if let Some(p) = self.tabs[self.tab].layers.get_mut(at).filter(|_| at != here) {
+            p.added = unseen;
+        }
         self.retracing = was;
         out
     }
@@ -2217,6 +2277,7 @@ impl App {
                     crate::foundry_import::apply_link_notation(&mut self.doc, rel, edge);
                 }
                 self.place_expanded(source, other, edge.prefers_vertical());
+                self.settle_by_the_model(other, other_raw, edge.prefers_vertical());
                 Some(other)
             }
             // On a frame both things are on the one diagram, and what crosses is a line:
@@ -2255,15 +2316,15 @@ impl App {
         let (w, h) = other_kind.default_size();
         let other = self.visiting(at, |app| {
             app.checkpoint();
-            let id = match app.placed_as(other_raw) {
-                Some(id) => id,
+            let (id, new) = match app.placed_as(other_raw) {
+                Some(id) => (id, false),
                 None => {
                     let (x, y) = app.free_spot(w, h);
                     let id = app.place_known(other_raw, Via::Reference)?;
                     if let Some(e) = app.doc.element_mut(id) {
                         (e.x, e.y) = (x, y);
                     }
-                    id
+                    (id, true)
                 }
             };
             // When it is the far end that refers, the reference is its, made where it is.
@@ -2271,9 +2332,14 @@ impl App {
             if !outward && !app.doc.element(id).is_some_and(|e| e.refs.contains(&back)) {
                 app.toggle_reference(id, back);
             }
-            Some(id)
+            Some((id, new))
         });
-        let Some(other) = other else { return };
+        let Some((other, new)) = other else { return };
+        // A shape drawn where it cannot be seen: the legend marks its layer until it is
+        // turned to.
+        if new && at != self.tabs[self.tab].layer {
+            self.tabs[self.tab].layers[at].added += 1;
+        }
         let to = Ref { layer: other_kind.layer(), id: other };
         if outward && !self.doc.element(source).is_some_and(|e| e.refs.contains(&to)) {
             self.toggle_reference(source, to);
@@ -2311,6 +2377,45 @@ impl App {
         if let Some(e) = self.doc.element_mut(new_el) {
             e.x = x;
             e.y = y;
+        }
+    }
+
+    /// Where a shape a line has just brought in belongs, by what the workbench's diagrams
+    /// say: inside the nearest box they draw it in that is on this diagram, and otherwise
+    /// on no box at all.
+    ///
+    /// `place_expanded` puts it a gutter from the shape it was reached from, and that is
+    /// arithmetic: it knows nothing of the boxes. But where a shape is drawn is a statement
+    /// — a task in a lane is that role's — and the next task of a process is very often
+    /// another role's. Left where the gutter put it, it lay in the first role's lane and
+    /// this diagram said something no other did; or it lay across the lane's edge and said
+    /// nothing anyone could read. So the model is asked, and a shape it puts in no box here
+    /// is moved off every box: to be in none is to say nothing, which is always true.
+    fn settle_by_the_model(&mut self, new_el: ElementId, raw: &str, vertical: bool) {
+        let said = self.registry.as_ref().map(|r| r.boxes_of(raw)).unwrap_or_default();
+        if let Some(boundary) = said.iter().find_map(|b| self.placed_as(b)) {
+            let around = self.boxes_around(boundary);
+            self.put_inside(new_el, boundary, true);
+            self.grow_to_hold(&around, boundary);
+            return;
+        }
+        // Past the boxes it lies on — on along the way it was going — and then down past
+        // any shape it has come to lie on. Each step is further right or further down, so
+        // it ends; the count is only against a diagram stranger than any drawn.
+        for _ in 0..64 {
+            let Some(e) = self.doc.element(new_el) else { return };
+            let (x, y, r, b) = (e.x, e.y, e.right(), e.bottom());
+            let on: Vec<&Element> = self.doc.elements.iter().filter(|o| o.id != new_el && o.x < r && x < o.right() && o.y < b && y < o.bottom()).collect();
+            let boxes = || on.iter().filter(|o| o.kind.is_composite());
+            let to = match (boxes().next().is_some(), vertical, on.is_empty()) {
+                (_, _, true) => return,
+                (true, false, _) => (boxes().map(|o| o.right()).fold(r, f64::max) + layout::GUT_X, y),
+                (true, true, _) => (x, boxes().map(|o| o.bottom()).fold(b, f64::max) + layout::GUT_Y),
+                (false, ..) => (x, on.iter().map(|o| o.bottom()).fold(b, f64::max) + layout::GUT_Y),
+            };
+            if let Some(e) = self.doc.element_mut(new_el) {
+                (e.x, e.y) = to;
+            }
         }
     }
 
@@ -4853,18 +4958,34 @@ impl App {
             return None;
         }
         let on = |r: &Rect| r.contains((col, row).into());
-        // A diagram's tab: the ✕ at its end, and the space either side of it.
+        self.close_at(col, row).or_else(|| [self.new_at.get(), self.bench_at.get()].into_iter().flatten().find(on))
+    }
+
+    /// The ✕ of a tab at a screen cell, where it is drawn — a diagram's tab or a page's:
+    /// the mark and the space either side of it. Only where the two are; whether a press
+    /// there is the tab's to take is `button_at`'s to say, which asks this last.
+    fn close_at(&self, col: u16, row: u16) -> Option<Rect> {
+        let on = |r: &Rect| r.contains((col, row).into());
         if let Some(tab) = self.tabs_at.borrow().iter().find(|r| on(r)) {
             let close = Rect { x: tab.right().saturating_sub(TAB_CLOSE), width: TAB_CLOSE.min(tab.width), ..*tab };
             return Some(close).filter(on);
         }
-        if let Some(button) = [self.new_at.get(), self.bench_at.get()].into_iter().flatten().find(on) {
-            return Some(button);
-        }
         if self.pages.is_empty() {
             return None;
         }
-        among(&self.page_tabs_at.borrow(), col, row, |hit| matches!(hit, markdown::Hit::Close(_)))
+        chrome::hit(&self.page_tabs_at.borrow(), col, row).filter(|(_, hit)| matches!(hit, markdown::Hit::Close(_))).map(|(r, _)| r)
+    }
+
+    /// The ✕ of a tab under the pointer, lit: red, the colour of what cannot be put back
+    /// by the next click. A tab's own tint is not enough to say so — the whole tab takes
+    /// it, its name included, and a click on the name only turns to it; and the tab in
+    /// front has no tint at all, being a solid block already. So the three cells that
+    /// close are marked apart from the rest, on whichever ground the tab is drawn. Held,
+    /// it is grey as any button is (`draw_pressed`), and this stands aside.
+    fn draw_close_pointed(&self, buf: &mut Buffer) {
+        let Some((col, row)) = self.pointer.filter(|_| self.pressed.is_none()) else { return };
+        let Some(close) = self.button_at(col, row).filter(|b| self.close_at(col, row) == Some(*b)) else { return };
+        buf.set_style(close.intersection(buf.area), Style::new().fg(theme::t().inverse).bg(theme::t().red).add_modifier(Modifier::BOLD));
     }
 
     /// The button in hand, drawn grey — while the pointer is over it. Slid off, it is as
@@ -10598,7 +10719,8 @@ impl App {
         }
         // The legend, over the diagram's bottom-right corner and under every panel.
         let stack = self.legend_layers();
-        let legend = legend::Legend { layers: &stack, showing: self.tabs[self.tab].layer, open: self.legend_open, frame: self.doc.metadata.view.is_frame() };
+        let added = self.legend_added();
+        let legend = legend::Legend { layers: &stack, showing: self.tabs[self.tab].layer, open: self.legend_open, frame: self.doc.metadata.view.is_frame(), added: &added };
         self.legend_area = legend.area(body);
         if let Some(area) = self.legend_area {
             // Only while a click there would be the legend's: with a dialog up, or a label
@@ -10778,6 +10900,7 @@ impl App {
         if let Some(rect) = self.pointed().filter(|_| self.pressed.is_none()) {
             chrome::hover(f.buffer_mut(), rect);
         }
+        self.draw_close_pointed(f.buffer_mut());
         self.draw_pressed(f.buffer_mut());
         self.draw_footer(f, foot);
 
@@ -18247,6 +18370,53 @@ mod tests {
         assert_eq!(crate::config::load_from(&config).toolbox, Some(false));
     }
 
+    #[test]
+    fn the_x_of_a_tab_is_red_under_the_pointer_grey_while_held_and_the_name_beside_it_is_neither() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut a = app();
+        two(&mut a);
+        a.run_excmd("tabnew freeform second".into());
+        drawn(&mut a);
+        let tabs = a.tabs_at.borrow().clone();
+        let ground = |a: &mut App, col: u16, row: u16| {
+            let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            term.backend().buffer()[(col, row)].bg
+        };
+        let (down, up, moved) = (MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left), MouseEventKind::Moved);
+        let (red, grey) = (theme::t().red, theme::t().dim);
+        // The tab behind and the tab in front alike: each is drawn on a ground of its own.
+        for tab in [tabs[0], tabs[1]] {
+            let (x, name, y) = (tab.right() - 2, tab.x + 2, tab.y);
+            let at_rest = ground(&mut a, x, y);
+            assert!(at_rest != red && at_rest != grey);
+            // On the name: the ✕ is as it was. A click there turns to the tab and closes nothing.
+            mouse(&mut a, moved, name, y);
+            assert_ne!(ground(&mut a, x, y), red);
+            // On the ✕, and on the space either side of it: all three cells, and not the name.
+            for over in [x - 1, x, x + 1] {
+                mouse(&mut a, moved, over, y);
+                assert!((x - 1..=x + 1).all(|c| ground(&mut a, c, y) == red), "the mark and the space either side");
+                assert_ne!(ground(&mut a, x - 2, y), red, "the name's last cell is the name's");
+            }
+            // Held: grey, as a button is. Let go off it: nothing closed, and as it was.
+            mouse(&mut a, down, x, y);
+            assert_eq!(ground(&mut a, x, y), grey);
+            mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 0, 20);
+            mouse(&mut a, up, 0, 20);
+            assert_eq!((a.tabs.len(), ground(&mut a, x, y)), (2, at_rest));
+        }
+        // Under a dialog the header is not what a click is for, and the ✕ says nothing.
+        let x = tabs[0].right() - 2;
+        press(&mut a, "a");
+        mouse(&mut a, moved, x, tabs[0].y);
+        assert_ne!(ground(&mut a, x, tabs[0].y), red);
+        key(&mut a, KeyCode::Esc);
+        // Pressed and let go on it, it closes the tab: red was the last thing it said.
+        mouse(&mut a, moved, x, tabs[0].y);
+        assert_eq!(ground(&mut a, x, tabs[0].y), red);
+    }
+
     /// A button did what it does the moment the mouse's button went down on it: there
     /// was no way out of a press that landed on the wrong one.
     #[test]
@@ -19964,6 +20134,46 @@ mod tests {
     }
 
     #[test]
+    fn a_shape_an_expand_puts_on_another_layer_is_marked_on_the_legend_until_that_layer_is_turned_to() {
+        let mut a = app();
+        let _wb = in_bench(&mut a, "marked");
+        import_export(&mut a, "marked", &foundry_fixture_json(""));
+        tree_on(&mut a, "Customer");
+        key(&mut a, KeyCode::Enter);
+        let infra = View::FIVE.iter().position(|v| *v == View::Infrastructure).unwrap();
+        assert!(a.legend_added().iter().all(|n| *n == 0), "nothing yet");
+        assert!(!screen(&mut a).contains("+1"));
+
+        expand_on(&mut a, Via::Reference);
+        key(&mut a, KeyCode::Enter);
+        let mut marked = vec![0; 5];
+        marked[infra] = 1;
+        assert_eq!(a.legend_added(), marked, "the dataset went on the infrastructure layer, unseen");
+        let text = screen(&mut a);
+        let bar = text.lines().find(|l| l.contains("infrastructure") && l.contains("+1")).unwrap_or_else(|| panic!("the legend says so on that layer's bar: {text}"));
+        assert!(bar.trim_end().ends_with("+1"), "{bar:?}");
+
+        // Undone here and made again, the dataset is found where it is: nothing is added,
+        // and the app going there to look is not the reader looking.
+        press(&mut a, "u");
+        expand_on(&mut a, Via::Reference);
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.legend_added(), marked, "still the one, still unseen");
+
+        // Folded, the chip carries it.
+        press(&mut a, "gk");
+        assert!(screen(&mut a).contains("▸ ontology  +1"), "{}", screen(&mut a));
+        press(&mut a, "gk");
+
+        // Turned to, it is seen; and it stays seen on the way back.
+        on_layer(&mut a, View::Infrastructure);
+        assert!(a.legend_added().iter().all(|n| *n == 0));
+        on_layer(&mut a, View::Ontology);
+        assert!(a.legend_added().iter().all(|n| *n == 0));
+        assert!(!screen(&mut a).contains("+1"));
+    }
+
+    #[test]
     fn a_adds_everything_expand_offers_a_line_here_and_a_reference_beneath_in_one_step() {
         let mut a = app();
         let _wb = in_bench(&mut a, "all");
@@ -20547,6 +20757,126 @@ mod tests {
         let st = a.expandpick.as_mut().unwrap_or_else(|| panic!("e on {name} offers nothing"));
         st.sel = st.rows.iter().position(|r| format!("{} {}", r.verb, r.other_label) == row).unwrap_or_else(|| panic!("{name} is not offered {row:?}"));
         key(a, KeyCode::Enter);
+    }
+
+    /// A workbench with one diagram of the business layer: two lanes, the approver's with
+    /// Review and Sign in it and the clerk's with File, and the three in sequence — out of
+    /// the first lane, into the second and back.
+    fn lanes_bench(tag: &str) -> Bench {
+        let wb = bench(tag);
+        let mut d = crate::model::Document::on(View::Business);
+        let mut boxed = |kind, name: &str, (x, y, w, h): (f64, f64, f64, f64)| {
+            let id = d.add(kind, name, x, y);
+            let e = d.element_mut(id).unwrap();
+            (e.w, e.h) = (w, h);
+            id
+        };
+        boxed(ShapeKind::Role, "Approver", (0.0, 0.0, 70.0, 10.0));
+        boxed(ShapeKind::Role, "Clerk", (0.0, 12.0, 70.0, 10.0));
+        let review = boxed(ShapeKind::Task, "Review", (4.0, 3.0, 16.0, 5.0));
+        let file = boxed(ShapeKind::Task, "File", (28.0, 15.0, 16.0, 5.0));
+        let sign = boxed(ShapeKind::Task, "Sign", (50.0, 3.0, 16.0, 5.0));
+        d.connect(RelationKind::Sequence, review, file).unwrap();
+        d.connect(RelationKind::Sequence, file, sign).unwrap();
+        persistence::save(&Workspace::single("flow".into(), d), &wb.root.join("flow.json")).unwrap();
+        wb
+    }
+
+    /// What the diagram on screen says by position: (the thing, the box it is in).
+    fn in_boxes(a: &App) -> Vec<(String, String)> {
+        let name = |id| a.doc.element(id).unwrap().display();
+        let mut said: Vec<(String, String)> = a.doc.held().into_iter().map(|h| (name(h.thing), name(h.boundary))).collect();
+        said.sort();
+        said
+    }
+
+    #[test]
+    fn e_along_a_line_puts_the_far_shape_in_the_box_the_workbench_draws_it_in_and_otherwise_on_none() {
+        let wb = lanes_bench("lanes-place");
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        for row in ["shapes", "business", "Role"] {
+            walk_to(&mut a, row);
+            key(&mut a, KeyCode::Enter);
+        }
+        walk_to(&mut a, "Approver");
+        key(&mut a, KeyCode::Enter);
+        expand_to(&mut a, "Approver", "holds Review");
+        let pair = |t: &str, b: &str| (t.to_string(), b.to_string());
+        assert_eq!(in_boxes(&a), [pair("Review", "Approver")]);
+
+        // The next task is the clerk's, and the clerk's lane is not drawn here. A gutter to
+        // the right of Review is inside the approver's lane, which would say it is the
+        // approver's: it is put past the lane instead, on no box, saying nothing.
+        expand_to(&mut a, "Review", "is followed by File");
+        assert_eq!(in_boxes(&a), [pair("Review", "Approver")], "File is in no box");
+        let at = |a: &App, name: &str| a.doc.elements.iter().find(|e| e.display() == name).map(|e| (e.x, e.y, e.right(), e.bottom())).unwrap();
+        let (file, lane) = (at(&a, "File"), at(&a, "Approver"));
+        assert!(file.0 >= lane.2 || file.1 >= lane.3 || file.2 <= lane.0 || file.3 <= lane.1, "nor across the lane's edge: {file:?} {lane:?}");
+        assert_eq!(a.doc.relations.len(), 1, "the line is drawn all the same");
+        // Whose it is, is still to be asked for.
+        assert!(offered(&mut a, "File").contains(&"is done by Clerk".to_string()));
+        expand_to(&mut a, "File", "is done by Clerk");
+        assert_eq!(in_boxes(&a), [pair("File", "Clerk"), pair("Review", "Approver")]);
+
+        // And the task after is the approver's again: its lane is here, so it goes in it —
+        // not beside File, in the clerk's.
+        expand_to(&mut a, "File", "is followed by Sign");
+        assert_eq!(in_boxes(&a), [pair("File", "Clerk"), pair("Review", "Approver"), pair("Sign", "Approver")]);
+        let (sign, review) = (at(&a, "Sign"), at(&a, "Review"));
+        assert!(sign.0 >= review.2 || sign.2 <= review.0 || sign.1 >= review.3 || sign.3 <= review.1, "beside what the lane holds, not on it");
+        assert_eq!(a.problems(), 0, "and this diagram says what flow.json says");
+        // One step: the task, its line and the lane's growing, if it grew.
+        press(&mut a, "u");
+        assert_eq!(in_boxes(&a), [pair("File", "Clerk"), pair("Review", "Approver")]);
+    }
+
+    #[test]
+    fn a_shape_another_diagram_draws_in_a_different_box_of_the_kind_is_listed_until_the_two_agree() {
+        let wb = lanes_bench("lanes-disagree");
+        // A second diagram: File in the approver's lane.
+        let mut d = crate::model::Document::on(View::Business);
+        let lane = d.add(ShapeKind::Role, "Approver", 0.0, 0.0);
+        {
+            let e = d.element_mut(lane).unwrap();
+            (e.w, e.h) = (70.0, 10.0);
+        }
+        d.add(ShapeKind::Task, "File", 4.0, 3.0);
+        persistence::save(&Workspace::single("other".into(), d), &wb.root.join("other.json")).unwrap();
+
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        walk_to(&mut a, "flow.json");
+        key(&mut a, KeyCode::Enter);
+        // Each diagram is one the rules pass; it is the two together that cannot be so.
+        assert!(a.doc.lint().is_empty() && a.doc.held().iter().all(|h| h.says.is_ok()));
+        let rows = a.problem_list();
+        assert_eq!(rows.iter().map(|r| (r.kind.as_str(), r.who.as_str())).collect::<Vec<_>>(), [("another diagram", "File in Clerk — in Approver in other.json")]);
+        assert_eq!(rows[0].why, crate::registry::CONTRADICTED);
+        assert_eq!(a.problems(), 1, "counted in the header");
+        // Listed, and gone to like any other.
+        press(&mut a, "g!");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.cursor_element().map(|e| e.display()), Some("File".to_string()));
+
+        // Out of the lane it says nothing, and nothing contradicts that — judged as it is
+        // drawn now, not as it was saved.
+        let file = a.cursor.unwrap();
+        a.checkpoint();
+        a.doc.element_mut(file).unwrap().y = 30.0;
+        assert_eq!(a.problems(), 0);
+        // Into the approver's lane, it is flow.json that agrees with other.json — and the
+        // file this was opened from, which still says the clerk's on disk, is not asked.
+        (a.doc.element_mut(file).unwrap().x, a.doc.element_mut(file).unwrap().y) = (24.0, 3.0);
+        assert_eq!(in_boxes(&a).iter().filter(|(t, _)| t == "File").collect::<Vec<_>>(), [&("File".to_string(), "Approver".to_string())]);
+        assert_eq!(a.problems(), 0);
+        // And a diagram never saved is asked against every file.
+        press(&mut a, "u");
+        let drawn = a.doc.clone();
+        a.run_excmd("tabnew architecture".into());
+        on_layer(&mut a, View::Business);
+        a.doc.elements = drawn.elements;
+        assert_eq!(a.problem_list().iter().map(|r| r.who.as_str()).collect::<Vec<_>>(), ["File in Clerk — in Approver in other.json"]);
     }
 
     #[test]
