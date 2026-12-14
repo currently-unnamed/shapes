@@ -194,6 +194,12 @@ impl Default for Workspace {
 ///    infrastructure layer. Every file written before opens as it did, and nothing new is kept: what a
 ///    shape is inside is read off where it is drawn. No bump: a file with neither in it is
 ///    what it was, and an older build refuses one that has, by the name it does not know.
+/// 3 (amended): a `platform_application` is a box of the application layer, where 1.8.0
+///    had it a shape of the infrastructure. The file names the kind and not its layer, so a
+///    file that drew one on the infrastructure layer opens as it was saved: the shape is
+///    listed by `:lint` as outside its view, and a reference made to it from an ontology
+///    application is kept and marked, both ends being on one layer now. Nothing is
+///    rewritten — move the shape to the application layer and draw the application in it.
 /// 3 (amended): a shape may be an `ontology_application` — a box of the application layer
 ///    that refers as a whole — a `repository` or a `platform_application`, of the
 ///    infrastructure. Every file written before opens as it did, and nothing new is kept: a

@@ -891,11 +891,16 @@ fn build_pages() -> Vec<Page> {
              >  u  ^r        undo, redo — every edit is one step\n\
              \n\
              A box around things — a |schema|, a |network|, a |datacenter|, a |location|,\n\
-             an |account|, a |system|, an |ontology-application|, a |role|, an\n\
+             an |account|, a |system|, an |ontology-application|, a\n\
+             |platform_application|, a |role|, an\n\
              |object_type_group|, a plain |grouping| — moves with\n\
              everything drawn inside it. What is\n\
              inside is decided by position: dragging an element into a box puts it in\n\
-             the grouping, and no member list is stored. In visual mode g wraps\n\
+             the grouping, and no member list is stored. A box that is moved takes what\n\
+             was inside it when the move began: a shape it passes over on the way stays\n\
+             where it is, and a shape inside the box where it is put down moves with\n\
+             it from then on. A drag is one move; so is a run of H J K L with no other\n\
+             key between. In visual mode g wraps\n\
              what you picked in one and opens the line to name it; gp goes up to the\n\
              grouping a shape is inside, and gu dissolves the one under the cursor,\n\
              leaving what was inside where it is.\n\
@@ -910,8 +915,14 @@ fn build_pages() -> Vec<Page> {
              \n\
              An |ontology-application| is a box and a thing. The functions, APIs and\n\
              other shapes drawn inside it are part of it. R on the box refers from the\n\
-             application as a whole: to the object types it applies, the |repository|\n\
-             it is kept in and the |platform_application| it runs on.\n\
+             application as a whole, to anything on the ontology and infrastructure\n\
+             layers: the object types it applies, the |repository| it is kept in, the\n\
+             |dataset| it uses. It refers to nothing on the data layer.\n\
+             \n\
+             A |platform_application| is a box and a thing too. Draw an ontology\n\
+             application inside the platform it runs on. R on the platform's box\n\
+             refers from the platform as a whole, to the infrastructure layer only:\n\
+             the |node| it runs on, the |database| it uses.\n\
              \n\
              A box drawn partly over another spans it, where the two kinds allow: a\n\
              network across two locations spans both. A shape that is not a box and\n\
@@ -2258,7 +2269,9 @@ fn build_pages() -> Vec<Page> {
         software is deployed goes further: a service, a microservice, a monolith,\n\
         a serverless function, an API or a micro UI RUNS ON a node and SITS\n\
         BEHIND a gateway, and a function RUNS ON a node. An ontology application\n\
-        RUNS ON a platform application and IS KEPT IN a repository. It is a box:\n\
+        refers to anything on the ontology and infrastructure layers: it IS KEPT\n\
+        IN a repository and USES a database, a dataset or a data connection. A\n\
+        platform application refers to the infrastructure layer only. Each is a box:\n\
         put the cursor on the box and press R to refer from the whole of it.\n\
         \n\
         References point at what a thing rests on, never back, and like the |rules|\n\

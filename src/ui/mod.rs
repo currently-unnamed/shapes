@@ -656,6 +656,13 @@ pub struct App {
     workbenches: Vec<PathBuf>,
     /// What the mouse is dragging, while the left button is down.
     drag: Option<Drag>,
+    /// What the move in hand carries: the cursor's shape, and what was inside it when the
+    /// move began — a drag from press to release, or a run of `H J K L` with no other key
+    /// between. A box is asked what is in it once, as it sets off, and not again until it
+    /// is put down: asked at every step, it took up each shape it passed half over, like a
+    /// net, and carried it off. Put down, the box holds whatever it was put down round.
+    /// [`App::movable`] is the one place this is read.
+    carried: Option<(ElementId, Vec<ElementId>)>,
     /// The shape the cursor was on when a click on the empty canvas took it off everything.
     /// With the cursor off, nothing is highlighted and every shape is its own colour; the
     /// next key puts it back here, because the keyboard has to be standing somewhere.
@@ -838,6 +845,7 @@ impl App {
             conflictpick: None,
             workbenches: Vec::new(),
             drag: None,
+            carried: None,
             rested: None,
             hover: None,
             pointer: None,
@@ -3720,12 +3728,30 @@ impl App {
             return self.selection.clone();
         }
         let Some(e) = self.cursor_element() else { return Vec::new() };
+        // A box on its way somewhere takes what it set off with ([`App::carried`]).
+        if let Some((_, set)) = self.carried.as_ref().filter(|(id, _)| *id == e.id) {
+            return set.clone();
+        }
         let mut v = vec![e.id];
         v.extend(self.doc.members(e.id));
         v
     }
 
+    /// The cursor's shape is setting off: what it holds now is what it takes with it, until
+    /// it is put down. Nothing is kept for a picked set, which is carried as it is.
+    fn set_off(&mut self) {
+        self.carried = None;
+        if !self.visual {
+            self.carried = self.cursor.map(|id| (id, self.movable()));
+        }
+    }
+
     fn nudge(&mut self, dx: f64, dy: f64) {
+        // The first of a run of moves: the box sets off with what is in it. Any other key
+        // puts it down (`key_pressed`), and the next move asks again.
+        if self.carried.as_ref().is_none_or(|(id, _)| Some(*id) != self.cursor) {
+            self.set_off();
+        }
         let ids: Vec<ElementId> = self.movable().into_iter().filter(|id| !self.doc.element_locked(*id)).collect();
         if ids.is_empty() {
             if self.cursor.is_some_and(|id| self.doc.element_locked(id)) {
@@ -5961,6 +5987,8 @@ impl App {
 
     /// The left button came up: whatever the mouse had hold of is let go.
     fn released(&mut self, at: Option<(f64, f64)>) {
+        // The button is up: whatever was being carried is put down where it is.
+        self.carried = None;
         let (from, dir, moved, anchored) = match self.drag.take() {
             Some(Drag::Arrow { from, dir, moved, anchored, .. }) => (from, dir, moved, anchored),
             // The canvas, pressed and let go without moving: a click on nothing. The
@@ -6431,6 +6459,11 @@ impl App {
                 let (dx, dy) = ((to.0 - last.0).round(), (to.1 - last.1).round());
                 if dx == 0.0 && dy == 0.0 {
                     return;
+                }
+                // The pointer's first move: the box sets off with what is in it, and takes
+                // that and nothing more until the button comes up.
+                if !moved {
+                    self.set_off();
                 }
                 let ids: Vec<ElementId> = self.movable().into_iter().filter(|id| !self.doc.element_locked(*id)).collect();
                 // The shape under the pointer is what is being dragged: if it is locked,
@@ -7630,6 +7663,17 @@ impl App {
     fn key_pressed(&mut self, k: KeyEvent) {
         // A key is the keyboard taking over: the arrows the pointer left on a shape go.
         self.hover = None;
+        // A run of moves is one carry: H J K L, by whichever chord the terminal sends, and
+        // the count before one. Any other key puts the box down where it is.
+        let moving = match k.code {
+            KeyCode::Char('H' | 'J' | 'K' | 'L') => true,
+            KeyCode::Char('h' | 'j' | 'k' | 'l') => k.modifiers.contains(KeyModifiers::CONTROL),
+            KeyCode::Char(c) => c.is_ascii_digit(),
+            _ => false,
+        };
+        if !moving {
+            self.carried = None;
+        }
         // And so does a kind in hand from the toolbox, which only a click places: esc is
         // putting it back and nothing more, and any other key then does what it does.
         if self.armed.take().is_some() && k.code == KeyCode::Esc {
@@ -11955,6 +11999,54 @@ mod tests {
     }
 
     #[test]
+    fn a_box_on_the_move_takes_what_it_set_off_with_and_picks_up_only_where_it_is_put_down() {
+        let mut a = app();
+        let g = a.doc.add(System, "CRM", 0.0, 0.0);
+        let inside = a.doc.add(Service, "in", 4.0, 4.0);
+        // In the box's way: its centre is inside the box for part of the journey.
+        let passed = a.doc.add(Service, "passed", 50.0, 4.0);
+        let was = a.doc.element(passed).unwrap().x;
+        a.set_cursor(g);
+        // Over it and out the other side, a key at a time.
+        for _ in 0..12 {
+            press(&mut a, "5L");
+        }
+        assert_eq!(a.doc.element(g).unwrap().x, 60.0);
+        assert_eq!(a.doc.element(inside).unwrap().x, 64.0, "what it set off with went with it");
+        assert_eq!(a.doc.element(passed).unwrap().x, was, "and what it passed over stayed where it was");
+        // Put down round a shape — any other key is putting it down — it has it, and the
+        // next move takes it.
+        key(&mut a, KeyCode::Esc);
+        let dropped = a.doc.add(Service, "dropped", 70.0, 4.0);
+        assert!(a.doc.members(g).contains(&dropped), "membership is still where a thing is drawn");
+        a.set_cursor(g);
+        press(&mut a, "L");
+        assert_eq!(a.doc.element(dropped).unwrap().x, 71.0);
+        // The same by the mouse, by the box's name: one drag, the pointer reported many times.
+        let mut a = app();
+        let g = a.doc.add(System, "CRM", 0.0, 0.0);
+        let inside = a.doc.add(Service, "in", 4.0, 4.0);
+        let passed = a.doc.add(Service, "passed", 50.0, 4.0);
+        let (c, row) = cell(&a, (3.0, 0.0));
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), c, row);
+        for step in 1..=12 {
+            mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), c + step * 5, row);
+        }
+        assert_eq!((a.doc.element(g).unwrap().x, a.doc.element(inside).unwrap().x), (60.0, 64.0));
+        assert_eq!(a.doc.element(passed).unwrap().x, 50.0, "the net is gone");
+        // Let go round a shape, the box has it: the next drag takes it along.
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), c + 48, row);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), c + 48, row);
+        assert!(a.carried.is_none() && a.doc.members(g).contains(&passed), "{:?}", a.doc.element(g).map(|e| e.x));
+        let (c, row) = cell(&a, (a.doc.element(g).unwrap().x + 3.0, 0.0));
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), c, row);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), c + 2, row);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), c + 2, row);
+        assert_eq!(a.doc.element(passed).unwrap().x, 52.0, "dropped round it, it is in the box");
+        assert_eq!(a.undo.len(), 2, "and each drag is still one undo step");
+    }
+
+    #[test]
     fn f_jumps_by_letter_and_search_finds_a_label() {
         let mut a = app();
         let (x, y) = two(&mut a);
@@ -13116,43 +13208,60 @@ mod tests {
     }
 
     #[test]
-    fn an_ontology_application_is_a_box_that_refers_as_a_whole_to_its_repository_and_its_platform() {
+    fn an_ontology_application_is_a_box_that_refers_as_a_whole_and_runs_on_the_platform_it_is_drawn_in() {
         let (mut a, ..) = modelled();
-        for (kind, name) in [("repository", "orders-repo"), ("platform_application", "foundry")] {
-            a.run_excmd(format!("add {kind}"));
-            press(&mut a, name);
-            key(&mut a, KeyCode::Esc);
-        }
-        // The box, and a function drawn inside it: part of it by where it is, and by nothing kept.
+        a.run_excmd("add repository".into());
+        press(&mut a, "orders-repo");
+        key(&mut a, KeyCode::Esc);
+        // The platform, the application inside it, and a route inside that: each said by
+        // where it is drawn, and by nothing kept.
         a.run_excmd("view application".into());
+        let platform = a.doc.add(ShapeKind::PlatformApplication, "foundry", 0.0, 0.0);
         a.run_excmd("add ontology-application".into());
         press(&mut a, "Order desk");
         key(&mut a, KeyCode::Esc);
         let desk = a.doc.elements.iter().find(|e| e.label == "Order desk").unwrap().id;
         assert_eq!(a.doc.element(desk).unwrap().kind, ShapeKind::OntologyApplication);
-        let (x, y) = { let e = a.doc.element(desk).unwrap(); (e.x, e.y) };
-        let route = a.doc.add(ShapeKind::Api, "orders", x + 4.0, y + 4.0);
-        assert!(a.doc.held().iter().any(|h| h.thing == route && h.says == Ok("is part of")), "{:?}", a.doc.held());
+        {
+            let e = a.doc.element_mut(desk).unwrap();
+            (e.x, e.y) = (4.0, 3.0);
+        }
+        let route = a.doc.add(ShapeKind::Api, "orders", 8.0, 7.0);
+        let held = a.doc.held();
+        assert!(held.iter().any(|h| h.thing == route && h.boundary == desk && h.says == Ok("is part of")), "{held:?}");
+        assert!(held.iter().any(|h| h.thing == desk && h.boundary == platform && h.says == Ok("runs on")), "{held:?}");
         // R on the box is R on a shape: the table lets it, and the picker lists what an
         // application may refer to first — nothing is refused for its being a box.
         a.set_cursor(desk);
         press(&mut a, "R");
         let p = a.refpick.as_ref().expect("R opens the reference picker on the box");
         let may: Vec<(&str, &str)> = p.rows.iter().filter_map(|r| r.says.ok().map(|v| (r.name.as_str(), v))).collect();
-        assert_eq!(may, [("orders-repo", "is kept in"), ("foundry", "runs on"), ("Order", "applies")], "{:?}", p.rows.iter().map(|r| (&r.name, r.says)).collect::<Vec<_>>());
-        assert!(p.rows.iter().any(|r| r.name == "k8s" && r.says.is_err_and(|why| why.contains("platform application"))), "the node is the platform's");
-        for _ in 0..3 {
+        // Anything on the infrastructure and ontology layers, each with its verb; nothing on the data.
+        assert_eq!(may, [("k8s", "runs on"), ("orders-pg", "uses"), ("orders-repo", "is kept in"), ("Order", "applies")], "{:?}", p.rows.iter().map(|r| (&r.name, r.says)).collect::<Vec<_>>());
+        assert!(p.rows.iter().any(|r| r.name == "customer" && r.says.is_err_and(|why| why.contains("no direct access to data"))), "the data is the infrastructure's");
+        for _ in 0..4 {
             key(&mut a, KeyCode::Enter);
             press(&mut a, "j");
         }
         key(&mut a, KeyCode::Esc);
-        assert_eq!(a.doc.element(desk).unwrap().refs.len(), 3);
+        assert_eq!(a.doc.element(desk).unwrap().refs.len(), 4);
         assert_eq!(a.problems(), 0, "{:?}", a.status);
-        assert_eq!(a.chips().iter().filter(|c| c.on == desk && !c.broken).count(), 3, "and each is written under the box");
-        // The planes list it among the things, with what it says — and the repository reads it back.
+        assert_eq!(a.chips().iter().filter(|c| c.on == desk && !c.broken).count(), 4, "and each is written under the box");
+        // The platform refers too, as a whole — to the infrastructure and nothing else.
+        a.set_cursor(platform);
+        press(&mut a, "R");
+        let p = a.refpick.as_ref().unwrap();
+        let may: Vec<(&str, &str)> = p.rows.iter().filter_map(|r| r.says.ok().map(|v| (r.name.as_str(), v))).collect();
+        assert_eq!(may, [("k8s", "runs on"), ("orders-pg", "uses"), ("orders-repo", "is kept in")]);
+        assert!(p.rows.iter().any(|r| r.name == "Order" && r.says.is_err_and(|why| why.contains("infrastructure layer only"))));
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.problems(), 0, "{:?}", a.status);
+        // The planes list both among the things, with what each says — and the repository reads it back.
         let said = crate::planes::compose(&a.layer_docs()).listing();
-        assert!(said.contains("Order desk [application]") && said.contains("is kept in orders-repo") && said.contains("runs on foundry"), "{said}");
+        assert!(said.contains("Order desk [application]") && said.contains("is kept in orders-repo") && said.contains("foundry [platform]"), "{said}");
         assert!(said.contains("keeps Order desk"), "{said}");
+        assert_eq!(said.matches("uses orders-pg").count(), 1, "said outright, and so not listed again as derived: {said}");
         // The route inside it is a part, and is told to refer from the whole.
         a.set_cursor(route);
         press(&mut a, "R");

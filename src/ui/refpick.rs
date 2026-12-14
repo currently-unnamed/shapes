@@ -280,7 +280,7 @@ impl Widget for Picker<'_> {
         for row in all.iter().skip(off).take(view) {
             let i = match row {
                 Line_::Refused => {
-                    out.push(Line::styled(" refused from here — kept anyway, and marked", dim.bold()));
+                    out.push(Line::styled(" not allowed by the rules — enter still refers, and marks it", dim.bold()));
                     continue;
                 }
                 Line_::Layer(l, lit) => {
@@ -424,7 +424,7 @@ mod tests {
         assert!(out.contains("orders-pg refers to") && out.contains(" data · ") && out.contains(" application · "), "{out}");
         assert!(out.contains("☑ order") && out.contains("☐ customer") && out.contains("stores"), "{out}");
         assert!(out.contains(" enter  Stop referring ") && out.contains(" g  Go there ") && out.contains(" esc  Close "), "the keys, as buttons: {out}");
-        assert!(out.contains("refused from here") && out.contains("· a database or a storage service refers to the entitie"), "{out}");
+        assert!(out.contains("not allowed by the rules") && out.contains("· a database or a storage service refers to the entitie"), "{out}");
         assert_eq!(out.matches("· a database or a storage service refers to").count(), 1, "the reason is the shape's own: said once for the run, not beside every row");
         // Empty, it says how to get something to refer to.
         let lone = Tab::new("empty", View::Infrastructure);

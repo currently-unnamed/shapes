@@ -81,7 +81,10 @@ pub fn compose<'a>(layers: &[&'a Document]) -> Stack<'a> {
                 let (Ok(first), Ok(second)) = (a.says, b.says) else { continue };
                 let Some(verb) = ontology::derived(first, second) else { continue };
                 let made = Riser { from: a.from, to: b.to, says: Ok(verb), derived: true, through: Vec::new() };
-                if !chained.contains(&made) && !found.contains(&made) {
+                // What was said outright is not derived as well: an application may say it
+                // uses a database that the object type it applies also leads to.
+                let said = risers.iter().any(|r| r.from == made.from && r.to == made.to && r.says.is_ok());
+                if !said && !chained.contains(&made) && !found.contains(&made) {
                     found.push(made);
                 }
             }

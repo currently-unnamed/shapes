@@ -23,9 +23,9 @@
 //! | layer | the things | the lines |
 //! | --- | --- | --- |
 //! | **data** | entities and their attributes | relationships, with a cardinality at each end |
-//! | **infrastructure** | nodes, platforms, databases, stores, repositories, gateways, networks | network links and routes, with a bandwidth |
+//! | **infrastructure** | nodes, databases, stores, repositories, gateways, networks | network links and routes, with a bandwidth |
 //! | **ontology** | object types, interfaces, action types | link types and their semantics |
-//! | **application** | services, microservices, monoliths, serverless functions, micro UIs, APIs, topics, ontology applications | requests, events and streams |
+//! | **application** | services, microservices, monoliths, serverless functions, micro UIs, APIs, topics, ontology applications and the platforms they run on | requests, events and streams |
 //! | **business** | processes, tasks, events, decisions | sequence and triggers |
 //!
 //! **The layers never connect.** A line joins two things on one layer, and a line from a
@@ -323,10 +323,6 @@ pub enum ShapeKind {
     // ── the infrastructure layer ────────────────────────────────────────────────
     /// Something that computes: a server, a VM, a cluster, a container host.
     Node,
-    /// A platform that applications are built and hosted on — a PaaS, a low-code or
-    /// automation platform, Foundry itself: what an ontology application runs on, where
-    /// other software runs on a node.
-    PlatformApplication,
     /// A database server or managed instance — where entities are stored.
     Database,
     /// Object, file or block storage.
@@ -416,6 +412,10 @@ pub enum ShapeKind {
     /// functions, routes and config that make it up, and, taken whole, a thing: the one
     /// box that refers and is referred to ([`ShapeKind::is_thing`]).
     OntologyApplication,
+    /// A platform that applications are built and hosted on — a PaaS, a low-code or
+    /// automation platform, Foundry itself: a box around the ontology applications that
+    /// run on it, and, taken whole, a thing that refers to the infrastructure under it.
+    PlatformApplication,
     /// A boundary around the services that make up one system: a box around them.
     System,
     // ── the business layer ──────────────────────────────────────────────────────
@@ -473,9 +473,9 @@ impl ShapeKind {
     /// first and the box around things last.
     pub const ALL: [ShapeKind; 75] = [
         Entity, Schema,
-        Node, PlatformApplication, Database, Storage, Dataset, Artifact, Repository, Gateway, DataConnection, External, Transform, Network, Datacenter, Location, Account, Organization, Workspace, Project,
+        Node, Database, Storage, Dataset, Artifact, Repository, Gateway, DataConnection, External, Transform, Network, Datacenter, Location, Account, Organization, Workspace, Project,
         ObjectType, Interface, ActionType, Function, SharedProperty, ValueType, ObjectTypeGroup,
-        Service, Microservice, Monolith, Serverless, MicroUi, Api, Topic, ExternalSystem, OntologyApplication, System,
+        Service, Microservice, Monolith, Serverless, MicroUi, Api, Topic, ExternalSystem, OntologyApplication, PlatformApplication, System,
         Process, Task, Event, Decision, Role,
         Grouping,
         Box, RoundedBox, Circle, Diamond, Cylinder, Cloud, Parallelogram, Hexagon, Text,
@@ -750,9 +750,9 @@ impl ShapeKind {
     pub fn layer(self) -> Layer {
         match self {
             Entity | Schema => Layer::Data,
-            Node | PlatformApplication | Database | Storage | Dataset | Artifact | Repository | Gateway | DataConnection | External | Transform | Network | Datacenter | Location | Account | Organization | Workspace | Project => Layer::Infrastructure,
+            Node | Database | Storage | Dataset | Artifact | Repository | Gateway | DataConnection | External | Transform | Network | Datacenter | Location | Account | Organization | Workspace | Project => Layer::Infrastructure,
             ObjectType | Interface | ActionType | Function | SharedProperty | ValueType | ObjectTypeGroup => Layer::Ontology,
-            Service | Microservice | Monolith | Serverless | MicroUi | Api | Topic | ExternalSystem | OntologyApplication | System => Layer::Application,
+            Service | Microservice | Monolith | Serverless | MicroUi | Api | Topic | ExternalSystem | OntologyApplication | PlatformApplication | System => Layer::Application,
             Process | Task | Event | Decision | Role => Layer::Business,
             Grouping => Layer::Sketch,
             Box | RoundedBox | Circle | Diamond | Cylinder | Cloud | Parallelogram | Hexagon | Text => Layer::Sketch,
@@ -762,10 +762,10 @@ impl ShapeKind {
 
     pub fn category(self) -> Category {
         match self {
-            Node | PlatformApplication | Gateway | DataConnection | External | Service | Microservice | Monolith | Serverless | MicroUi | ExternalSystem => Category::Active,
+            Node | Gateway | DataConnection | External | Service | Microservice | Monolith | Serverless | MicroUi | ExternalSystem => Category::Active,
             ActionType | Function | Transform | Process | Task | Event | Decision => Category::Behaviour,
             Entity | Database | Storage | Dataset | Artifact | Repository | ObjectType | Interface | SharedProperty | ValueType | Api | Topic => Category::Passive,
-            Schema | Network | Datacenter | Location | Account | Organization | Workspace | Project | ObjectTypeGroup | OntologyApplication | System | Role | Grouping => Category::Composite,
+            Schema | Network | Datacenter | Location | Account | Organization | Workspace | Project | ObjectTypeGroup | OntologyApplication | PlatformApplication | System | Role | Grouping => Category::Composite,
             Box | RoundedBox | Circle | Diamond | Cylinder | Cloud | Parallelogram | Hexagon | Text => Category::Shape,
             Square | Ellipse | Triangle | PredefinedProcess | Document | InternalStorage | Cube | Step | Trapezoid | Tape | Note | Card | Callout | StickFigure | DataStorage | Delay | Display | ManualInput | OffPage | BlockArrow | DoubleArrow | And | Or => Category::Shape,
         }
@@ -792,8 +792,6 @@ impl ShapeKind {
             // A repository is a record kept end to end, every version after the last: the
             // tape, which nothing else on the layer is.
             Repository => Shape::Tape,
-            // A platform is a base that other things stand on: wider at the foot.
-            PlatformApplication => Shape::Trapezoid,
             Gateway => Shape::Hexagon,
             // A data connection leans the way data comes in through it: the flowchart's
             // box for what goes in or out, which nothing else on the layer is.
@@ -830,7 +828,7 @@ impl ShapeKind {
             Event => Shape::Ellipse,
             Decision => Shape::Diamond,
             // Every box around things is dashed and open, on every layer.
-            Schema | Network | Datacenter | Location | Account | Organization | Workspace | Project | ObjectTypeGroup | OntologyApplication | System | Role | Grouping => Shape::Dashed,
+            Schema | Network | Datacenter | Location | Account | Organization | Workspace | Project | ObjectTypeGroup | OntologyApplication | PlatformApplication | System | Role | Grouping => Shape::Dashed,
             // The plain shapes are their own outline, and nothing else.
             Box => Shape::Rectangle,
             RoundedBox => Shape::RoundedRectangle,
@@ -881,8 +879,8 @@ impl ShapeKind {
             Database | Storage | Dataset | Artifact => (14.0, 5.0),
             // A row taller than the others kept: the wave along the top takes one from the tag.
             Repository => (16.0, 6.0),
-            // The slanted sides take a column each off the row the tag is on.
-            PlatformApplication => (20.0, 5.0),
+            // Room for an ontology application inside it, which is a box of the usual size.
+            PlatformApplication => (48.0, 20.0),
             Microservice => (18.0, 5.0),
             // The cube's depth takes a row and two columns off the face the label is on.
             Monolith => (20.0, 6.0),
@@ -921,15 +919,16 @@ impl ShapeKind {
     }
 
     /// A thing with a kind: what a reference is made by and made to ([`refers`]), and what
-    /// the planes list. Every kind of the five layers but a box around things — and the one
-    /// box that is a thing as well. An ontology application is spoken of two ways: *qua
+    /// the planes list. Every kind of the five layers but a box around things — and the two
+    /// boxes that are things as well, an ontology application and the platform application
+    /// it runs on. An ontology application is spoken of two ways: *qua
     /// grouping* it is its functions, routes and config, which are drawn inside it; *qua
     /// whole* it is software, which applies the ontology, is kept in a repository and runs
     /// on a platform. The first is said by position ([`holds`]) and the second by reference,
     /// so the two cannot be confused — and this is the one place it is decided which boxes
     /// are things. A new box that refers is a kind named here, never a loosened test.
     pub fn is_thing(self) -> bool {
-        !self.is_sketch() && (!self.is_composite() || self == OntologyApplication)
+        !self.is_sketch() && (!self.is_composite() || matches!(self, OntologyApplication | PlatformApplication))
     }
 
     /// A plain shape — one the rules leave alone, and one whose kind is not worth printing
@@ -957,7 +956,7 @@ impl ShapeKind {
             Entity => "a table, or what a table is about — a customer, an order — its attributes and keys",
             Schema => "a namespace of entities — a database schema, a subject area — a box around them",
             Node => "a computing resource — a server, a virtual machine, a cluster, a container host",
-            PlatformApplication => "a platform applications are built and hosted on — a PaaS, an automation platform",
+            PlatformApplication => "a platform applications run on — a PaaS, an automation platform — a box around them",
             Database => "a database server or managed instance — where entities are stored",
             Storage => "object, file or block storage — a bucket, a share, a volume",
             Dataset => "a dataset — a named, versioned table a transform writes and the next one reads",
@@ -1043,7 +1042,7 @@ impl ShapeKind {
             Storage => "Somewhere bytes are kept that is not a database: an object store, a file share, a block volume. Entities that are files or extracts refer to it. Like a database, it answers traffic rather than starting it.",
             Dataset => "A named, versioned table of data: Foundry's dataset, a lakehouse table. A transform writes it along an output line and the next transform reads it along an input line, so a pipeline reads dataset, transform, dataset; a data connection's sync lands one. It is not the storage it sits in — a bucket or a volume is a storage — and it is not on the network. What it holds is an entity on the data layer, which it refers to; an object type on the ontology layer is embodied by the last one.",
             Artifact => "A built, versioned thing, kept until it is put somewhere to run or to be used: a container image, a package, a release, a version of a Foundry Marketplace product. It is what delivery makes — the process or the task on the business layer that builds and releases it refers to it, as what it delivers, and the software on the application layer refers to the artifact it is packaged as. A deploys line takes it to where it lands: the node it runs on, or the project it is installed into. Draw it inside the project or the account that publishes it. It is not on the network and keeps no data.",
-            PlatformApplication => "A platform that applications are built and hosted on: a PaaS, a low-code or automation platform, Foundry — a system in which automations are built and run, each applying an ontology in its logic. An ontology application on the application layer refers to the platform application it runs on. It is on the network like a node: a network link joins it to the rest, a route says what traffic reaches it, and it is drawn inside the network, the account or the project it is in. Use a node for a server, a VM or a cluster that a service runs on. A platform application refers to nothing.",
+            PlatformApplication => "A platform that applications are built and hosted on: a PaaS, a low-code or automation platform, Foundry — a system in which automations are built and run, each applying an ontology in its logic. It is two things. As a grouping it is a dashed box on the application layer: an ontology application drawn inside it runs on it, and moves with it. As a whole it refers to the infrastructure layer and to nothing else: it runs on a node, sits behind a gateway, is kept in a repository, is packaged as an artifact, and uses a database, a storage, a dataset, a data connection or a transform. It does not refer to the ontology: the ontology applications inside it apply that. It takes no lines of its own: join the functions and routes inside its applications. Use a node, on the infrastructure layer, for a server, a VM or a cluster.",
             Repository => "Where source is kept, with its history: a Git repository, a Foundry code repository. An ontology application on the application layer, taken whole, refers to the repository it is kept in — the functions, routes and config drawn inside the application are in that repository with it. It is reached over the network like a storage service: a network link joins it, a route goes to it, and it starts no traffic. Draw it inside the project or the account it belongs to. It is not a dataset or an artifact: it keeps source, not a pipeline's data, and nothing is deployed from it but what is built — draw that as an artifact. A repository refers to nothing.",
             Gateway => "A device or service that traffic passes through and that decides what gets through: a router, a firewall, a load balancer, a VPN endpoint, a NAT. Draw one wherever two networks meet — a route that crosses a boundary without a gateway on it is a hole or an omission.",
             DataConnection => "A connection to a source system that data is brought in through: Foundry's Data Connection source, a replication link, an ingestion endpoint. Draw it inside the project or account that owns it. A network link or a route joins it to the database or the gateway of the system it reads; an input line takes what it reads to the transform that syncs it, and an output line to the dataset the sync writes. It keeps no data itself.",
@@ -1071,7 +1070,7 @@ impl ShapeKind {
             Api => "The promise a service makes to its callers, separate from the service that keeps it: a REST API, a gRPC service, a GraphQL endpoint. Callers request the API; the API's own request to a service says which service is behind it. Draw one when the contract matters — when it is versioned, shared, or fronted by a gateway — and leave it out when one service calls another directly.",
             Topic => "Where messages wait between the service that sends them and the services that want them: a topic, a queue, an event stream. Services publish to it and subscribe to it; the publisher does not know who is listening. A topic takes no request: where a message is sent and no answer is waited for, publish to the topic.",
             ExternalSystem => "Software you depend on and do not run: a SaaS product, a payment provider, a partner's system. It is requested like any service and may call back, but nothing inside it is yours to draw.",
-            OntologyApplication => "An application built on a platform to apply an ontology: a Foundry application, an automation, a low-code app. It is two things. As a grouping it is a dashed box — the serverless functions, the APIs that are its routes, and the rest of what makes it up are drawn inside it, are part of it and move with it. As a whole it is software: it refers to the object types, action types and functions it applies, to the repository it is kept in, and to the platform application it runs on; and a task or a process on the business layer refers to the application that realizes it. It takes no lines of its own: join the functions and routes inside it. Use a system for a boundary that is only a name for what is in it, and a service for software that runs on a node of its own.",
+            OntologyApplication => "An application built on a platform to apply an ontology: a Foundry application, an automation, a low-code app. It is two things. As a grouping it is a dashed box — the serverless functions, the APIs that are its routes, and the rest of what makes it up are drawn inside it, are part of it and move with it. As a whole it is software, and it refers to anything on the ontology and infrastructure layers: it applies the ontology's types and functions, runs on a node, sits behind a gateway, is kept in a repository, is packaged as an artifact, and uses a database, a storage, a dataset, a data connection or a transform. It refers to nothing on the data layer: what it reads and writes there is derived from what it uses. Draw it inside the platform application it runs on. A task or a process on the business layer refers to the application that realizes it. It takes no lines of its own: join the functions and routes inside it. Use a system for a boundary that is only a name for what is in it.",
             System => "A boundary around the services, APIs and topics that together are one system — what the business calls by a single name. A dashed box: what is inside moves with it. It makes no calls itself; the services inside it do.",
             Process => "Work that starts, ends and produces a result somebody wants: order to cash, employee onboarding. Drawn as a chevron so a row of them reads as a value chain. A process is started by an event or by another process, and its insides are tasks in sequence. It refers to the services that support it and the object types it is about.",
             Task => "One step of a process: something a person or a system does, small enough to be done in one go. Tasks follow one another in sequence. A task refers to the service or API that supports it, or to the action type that carries it out — by a reference, not by a line.",
@@ -2268,7 +2267,6 @@ fn allowed_infrastructure(rel: RelationKind, src: ShapeKind, dst: ShapeKind) -> 
         NetworkLink | Routes if src == Transform || dst == Transform => Err(NOT_NETWORKED),
         NetworkLink | Routes | Input | Output if src == Artifact || dst == Artifact => Err("an artifact is a built thing, kept until it is deployed — it is not on the network and is no part of a pipeline's data; draw a deploys line from it to the node or the project it lands in"),
         Input | Output if src == Repository || dst == Repository => Err("a repository keeps source, not a pipeline's data — a transform reads a dataset, a database or a storage; join the repository to what reaches it with a network link or a route"),
-        Input | Output if src == PlatformApplication || dst == PlatformApplication => Err("a platform application hosts applications and keeps none of a pipeline's data — a transform reads a dataset, a database or a storage; join the platform to the network with a network link or a route"),
         NetworkLink | Routes if src == Dataset || dst == Dataset => Err("a dataset is not on the network — it is data a transform writes and reads; draw an output line to it from the transform that builds it, and an input line from it to the one that reads it"),
         NetworkLink => Ok(()),
         Routes => match src {
@@ -2339,6 +2337,9 @@ fn allowed_application(rel: RelationKind, src: ShapeKind, dst: ShapeKind) -> Res
     // which.
     if src == OntologyApplication || dst == OntologyApplication {
         return Err("an ontology application is a box around its functions and routes — those make the calls and take them, so join the function or the API drawn inside it");
+    }
+    if src == PlatformApplication || dst == PlatformApplication {
+        return Err("a platform application is a box around the applications that run on it — it makes no calls and takes none, so join the function or the API drawn inside the application");
     }
     // A micro UI is where a person's requests begin. It calls and is not called — except
     // by another micro UI, which loads it — and what it has to say to a topic, the service
@@ -2423,9 +2424,12 @@ fn allowed_business(rel: RelationKind, src: ShapeKind, dst: ShapeKind) -> Result
 /// spoken of as what it means — application *qua ontology*, applying object types — and as
 /// something deployed — application *qua deployment*, running on a node — and a service
 /// with no object type at all still runs somewhere. An ontology application is the same
-/// said of software that is hosted: it *runs on* a platform application, and *is kept in*
-/// a repository — and it says so as a whole, though it is drawn as a box
-/// ([`ShapeKind::is_thing`]). (A service once referred straight to its
+/// said of software that is hosted: it *is kept in* a repository and *uses* a dataset —
+/// and it says so as a whole, though it is drawn as a box ([`ShapeKind::is_thing`]). The
+/// platform application it runs on is on its own layer, so that is said by position
+/// ([`holds`]); the platform, as a whole, refers to the infrastructure and nothing else. It may refer to anything on the ontology and infrastructure
+/// layers, each pair with its verb, and to nothing on the data layer, which only the
+/// infrastructure has. (A service once referred straight to its
 /// database and its entities too, and a task to an object type: the same thing said twice,
 /// once by the reference and once by the chain. Those stay derived.)
 ///
@@ -2446,7 +2450,7 @@ pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static s
     // The kinds that refer to nothing, whatever is beneath them.
     match src {
         Entity => return Err("an entity refers to nothing — the data layer is the lowest of the five; the database or storage that stores an entity refers to it"),
-        Node | PlatformApplication | Gateway | DataConnection | External => return Err("only what keeps data refers to it — a database or a storage service stores entities; a node, a platform application, a gateway, a data connection and an external network store nothing"),
+        Node | Gateway | DataConnection | External => return Err("only what keeps data refers to it — a database or a storage service stores entities; a node, a gateway, a data connection and an external network store nothing"),
         Repository => return Err("a repository refers to nothing — it keeps source, not entities; the ontology application kept in it refers to it"),
         Interface | ActionType | SharedProperty | ValueType => return Err("on the ontology layer it is the object type that refers — to the database or storage that embodies it, or the transform that constructs it; a function refers to the node it runs on"),
         Artifact => return Err("an artifact refers to nothing — it is a built thing, kept until it is deployed; the software packaged as it and the work that delivers it refer to it"),
@@ -2458,15 +2462,17 @@ pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static s
     // Down, to any layer beneath — never up.
     // The reason says what the thing does refer to, which is the way to turn.
     const SOFTWARE: &str = "software refers to what it applies, on the ontology layer directly beneath, and to the node it runs on — what it has to do with the data is derived from that";
-    const APPLICATION: &str = "an ontology application refers to what it applies, on the ontology layer directly beneath, to the repository it is kept in and to the platform application it runs on — what it has to do with the data is derived from that";
+    const APPLICATION: &str = "an ontology application has no direct access to data — refer to the database, the storage or the dataset that keeps it, on the infrastructure layer, or to the object type it applies; what it reads and writes is derived from that";
     // What is an ontology application's, asked for by other software.
-    const OF_AN_APPLICATION: &str = "a repository and a platform application are referred to by an ontology application, as a whole — draw the application around this and refer from it; software on its own runs on a node and is packaged as an artifact";
+    const OF_AN_APPLICATION: &str = "a repository is referred to by an ontology application or a platform application, as a whole — draw the application around this and refer from it; software on its own runs on a node and is packaged as an artifact";
+    const PLATFORM: &str = "a platform application refers to the infrastructure layer only — the node it runs on, the repository it is kept in, the database or dataset it uses; the ontology is applied by the ontology applications drawn inside it";
     if !src.layer().is_above(dst.layer()) {
         return Err(match src {
             Function => "a function refers to the node it runs on — the object type refers to the database or storage that embodies it",
             ObjectType => "an object type refers to the database or storage that embodies it or the transform that constructs it, on the infrastructure layer directly beneath — the entity that backs it is derived from that",
             Service | Microservice | Monolith | Serverless | Api | MicroUi => SOFTWARE,
             OntologyApplication => APPLICATION,
+            PlatformApplication => PLATFORM,
             _ => "a database or a storage service refers to the entities it stores, and a transform to the ones it outputs, on the data layer directly beneath — and to nothing above it",
         });
     }
@@ -2488,18 +2494,30 @@ pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static s
         (Service | Microservice | Monolith | Serverless | Api | MicroUi, Gateway) => Ok("sits behind"),
         // And what it is shipped as: the artifact that a deploys line takes to that node.
         (Service | Microservice | Monolith | Serverless | Api | MicroUi, Artifact) => Ok("is packaged as"),
-        (Service | Microservice | Monolith | Serverless | Api | MicroUi, Repository | PlatformApplication) => Err(OF_AN_APPLICATION),
-        // An application, taken whole: what it applies, as any software says it; where its
-        // source is kept; and what hosts it. The last two go straight to the infrastructure,
-        // as where a service is deployed does — nothing on the ontology layer could bear
-        // either out. It is hosted and has no node of its own: the node is the platform's.
-        (OntologyApplication, ObjectType | ActionType | Function) => Ok("applies"),
-        (OntologyApplication, Repository) => Ok("is kept in"),
-        (OntologyApplication, PlatformApplication) => Ok("runs on"),
-        (OntologyApplication, Node | Gateway | Artifact) => Err("an ontology application runs on a platform application and is kept in a repository — refer to those; the node, the gateway and the artifact are the platform's, or a service's"),
-        (OntologyApplication, Entity) => Err(APPLICATION),
-        (OntologyApplication, Database | Storage | Dataset | Transform | External) => Err("an ontology application runs on a platform application and is kept in a repository — refer to those; the database or storage it uses is derived from the object types it applies"),
-        (OntologyApplication, _) => Err("an ontology application applies the ontology's object types, action types and functions — an interface, a shared property or a value type is applied through the object type that has it"),
+        (Service | Microservice | Monolith | Serverless | Api | MicroUi, Repository) => Err(OF_AN_APPLICATION),
+        // An application, taken whole, refers to anything on the two layers it is built
+        // from — the ontology and the infrastructure — and to nothing on the data layer:
+        // only the infrastructure has the data, and an application reaches it through
+        // what keeps it. Each pair still has its verb, by what the lower thing is: it
+        // applies the ontology; it runs on what hosts it, sits behind a gateway, is kept in
+        // a repository, is packaged as an artifact; and it uses the rest. That last is the
+        // one pair that may be both said and derived — an application that applies an
+        // object type uses the database that embodies it, and may say so outright too. The
+        // two cannot disagree, since the verb is the same, and the planes list it once
+        // (`planes::compose`).
+        (OntologyApplication, ObjectType | Interface | ActionType | Function | SharedProperty | ValueType) => Ok("applies"),
+        // The platform it runs on is on its own layer, and is said by position: the
+        // application is drawn inside it (`holds`).
+        //
+        // A platform application says the same of the infrastructure, and of nothing
+        // else: what applies the ontology is the application built on it.
+        (OntologyApplication | PlatformApplication, Node) => Ok("runs on"),
+        (OntologyApplication | PlatformApplication, Gateway) => Ok("sits behind"),
+        (OntologyApplication | PlatformApplication, Repository) => Ok("is kept in"),
+        (OntologyApplication | PlatformApplication, Artifact) => Ok("is packaged as"),
+        (OntologyApplication | PlatformApplication, Database | Storage | Dataset | DataConnection | Transform | External) => Ok("uses"),
+        (OntologyApplication, _) => Err(APPLICATION),
+        (PlatformApplication, _) => Err(PLATFORM),
         (Service | Microservice | Monolith | Serverless | Api | MicroUi, Database | Storage | Dataset | Transform | External) => Err("software runs on a node and sits behind a gateway — refer to those; the database or storage it uses is derived from the object types it applies"),
         (Service | Microservice | Monolith | Serverless | Api | MicroUi, Entity) => Err(SOFTWARE),
         (Service | Microservice | Monolith | Serverless | Api | MicroUi, _) => Err("software applies the ontology's object types, action types and functions — an interface, a shared property or a value type is applied through the object type that has it"),
@@ -2529,16 +2547,16 @@ pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static s
 /// infrastructure layer has seven boxes where every other layer has one — a network, a
 /// building, a place, and an account, an organization, a workspace and a project are
 /// different things to be inside, and a thing is inside several of them at once. The
-/// application layer has two for the same reason: a function in an ontology application
-/// is part of something that is kept in a repository and runs on a platform, and one in a
-/// system is part of a name.
+/// application layer has three for the same reason: a function in an ontology application
+/// is part of something that is kept in a repository, an application in a platform
+/// application runs on it, and one in a system is part of a name.
 ///
 /// Like `allowed` and `refers` it is advisory: a shape drawn where the table refuses it
 /// stays where it is and is listed with the reason.
 pub fn holds(boundary: ShapeKind, inside: ShapeKind) -> Result<&'static str, &'static str> {
     const NOT_YOURS: &str = "a network that is not yours is drawn outside your own boxes — join it to what is inside them with a network link or a route";
     if !boundary.is_composite() {
-        return Err("only a box around things has anything inside it — a schema, a network, a datacenter, a location, an account, an organization, a workspace, a project, a group, an ontology application, a system or a role");
+        return Err("only a box around things has anything inside it — a schema, a network, a datacenter, a location, an account, an organization, a workspace, a project, a group, an ontology application, a platform application, a system or a role");
     }
     if boundary.is_sketch() || inside.is_sketch() {
         return Err("a plain grouping or a plain shape has no kind, so being inside says nothing — give both a kind from this layer");
@@ -2548,9 +2566,9 @@ pub fn holds(boundary: ShapeKind, inside: ShapeKind) -> Result<&'static str, &'s
     }
     match (boundary, inside) {
         (Schema, Entity) => Ok("belongs to"),
-        (Schema | Network | Datacenter | Location | Account | Organization | Workspace | Project | OntologyApplication | System | Role, k) if k == boundary => Ok("is part of"),
+        (Schema | Network | Datacenter | Location | Account | Organization | Workspace | Project | OntologyApplication | PlatformApplication | System | Role, k) if k == boundary => Ok("is part of"),
         (_, External) => Err(NOT_YOURS),
-        (Network, Node | PlatformApplication | Database | Storage | Repository | Gateway | DataConnection) => Ok("is on"),
+        (Network, Node | Database | Storage | Repository | Gateway | DataConnection) => Ok("is on"),
         (Network, Artifact) => Err("an artifact is not on the network — it is a built thing, kept in a project or an account; draw it inside that, and outside the network"),
         (Network, Dataset) => Err("a dataset is not on the network — it is data, kept in a project or an account; draw it inside that, and outside the network"),
         (Network, Transform) => Err("a transform is not on the network — it is code that runs when its inputs change; draw it inside the location or the account, and outside the network"),
@@ -2578,6 +2596,12 @@ pub fn holds(boundary: ShapeKind, inside: ShapeKind) -> Result<&'static str, &'s
         (Account, _) => Ok("is provisioned in"),
         (ObjectTypeGroup, ObjectTypeGroup) => Err("a type group holds types, not other groups — draw the two groups side by side"),
         (ObjectTypeGroup, _) => Ok("is grouped in"),
+        // Where an application runs: on the platform it is drawn inside. Said by position,
+        // since the two are on one layer and a reference only crosses layers.
+        (PlatformApplication, System) => Err("a system is a boundary around applications and platforms, not something hosted on one — draw the platform inside the system"),
+        (PlatformApplication, ExternalSystem) => Err("an external system is not yours and does not run on your platform — draw it outside the platform and join the function that calls it by a request"),
+        (PlatformApplication, _) => Ok("runs on"),
+        (OntologyApplication, PlatformApplication) => Err("a platform application hosts applications, it is not part of one — draw the application inside the platform"),
         (OntologyApplication, System) => Err("a system is a boundary around applications, not a part of one — draw the application inside the system"),
         (OntologyApplication, ExternalSystem) => Err("an external system is not yours and is no part of your application — draw it outside the application and join the function that calls it by a request"),
         // The application as a grouping: its functions, its routes and the rest of it.
@@ -3006,11 +3030,14 @@ pub static RULES: &[&str] = &[
      not what is the same kind.",
     "AN ONTOLOGY APPLICATION IS A BOX AND A THING. On the application layer it is a box around \
      the functions, routes and config that make it up: each is part of it. Taken whole it is \
-     software built on a platform, and it refers like software: it applies object types, \
-     action types and functions, is kept in a repository and runs on a platform application \
-     — both on the infrastructure layer. Refer from the application for what is true of all \
-     of it, and from the function or the API inside it for what is true of that part. A \
-     service runs on a node; an ontology application runs on a platform application.",
+     software built on a platform, and it refers to anything on the ontology and \
+     infrastructure layers: it applies the ontology's types and functions, is kept in a \
+     repository, and uses a database, a dataset or a data connection. It refers to nothing \
+     on the data layer: only the infrastructure has the data. Refer from the application \
+     for what is true of all of it, and from the function or the API inside it for what is \
+     true of that part. A PLATFORM APPLICATION is a box too, on the same layer: draw the \
+     ontology application inside the platform it runs on. The platform refers to the \
+     infrastructure layer only — the node it runs on, the database it uses.",
     "WHERE A THING IS DRAWN SAYS WHERE IT IS. The infrastructure layer has seven boxes: a \
      network, a datacenter, a location, and the four that say whose a thing is and who is \
      given access to it — an account, an organization, a workspace and a project, each \
