@@ -18373,6 +18373,9 @@ mod tests {
     #[test]
     fn the_x_of_a_tab_is_red_under_the_pointer_grey_while_held_and_the_name_beside_it_is_neither() {
         use ratatui::{backend::TestBackend, Terminal};
+        // Colours are read back across many draws: a test that turns the palette to light
+        // in between made the red asked for here a different red from the one drawn.
+        let _theme = theme::test_lock();
         let mut a = app();
         two(&mut a);
         a.run_excmd("tabnew freeform second".into());
@@ -18422,6 +18425,7 @@ mod tests {
     #[test]
     fn a_button_is_held_grey_while_it_is_pressed_and_does_what_it_does_only_when_let_go_on_it() {
         use ratatui::{backend::TestBackend, Terminal};
+        let _theme = theme::test_lock();
         let mut a = app();
         let (crm, _) = two(&mut a);
         let ground = |a: &mut App, at: Rect| {
