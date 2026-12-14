@@ -328,6 +328,8 @@ impl Scene<'_> {
         let row = |wy: f64| ((wy - cy) / z).floor() as i64;
         let within = |x: i64, y: i64| x >= 0 && y >= 0 && x < area.width as i64 && y < area.height as i64;
         let picked_tint = theme::fade(theme::t().green, 28, self.ground());
+        // One screen cell in for each box a name is under: a name is one row here.
+        let clear = self.headroom((z, z), |_| z);
         for e in self.doc.elements_in_order() {
             if !self.doc.element_visible(e.id) {
                 continue;
@@ -354,11 +356,16 @@ impl Scene<'_> {
                 true => e.label.chars().take(room - 1).chain(['…']).collect(),
                 false => e.label.clone(),
             };
-            // A grouping's name on its top edge, at the left; a shape's in its middle.
+            // A grouping's name on its top edge, at the left; a shape's in its middle — or
+            // as near that as is on screen, as at full size ([`kept`]), here in screen cells.
             let (x, y) = match composite {
                 true => (x0 + 1, y0),
                 false => (x0 + 1 + (room - name.chars().count()) as i64 / 2, (y0 + y1) / 2),
             };
+            let (in_x, in_y) = clear.get(&e.id).map_or((0.0, 0.0), |c| ((c.0 / z).ceil(), (c.1 / z).ceil()));
+            let top = if composite { y0 } else { y0 + 1 };
+            let x = kept(x as f64, name.chars().count() as f64, ((x0 + 1) as f64, x1 as f64), (in_x, area.width as f64)) as i64;
+            let y = kept(y as f64, 1.0, (top as f64, y1 as f64), (in_y, area.height as f64)) as i64;
             let style = match (on, picked) {
                 (true, _) => Style::new().fg(theme::t().inverse).bg(theme::t().yellow).bold(),
                 (_, true) => Style::new().fg(theme::t().inverse).bg(theme::t().green).bold(),
@@ -371,6 +378,47 @@ impl Scene<'_> {
                 }
             }
         }
+    }
+
+    /// How far in from the view's left and top edges each shape's words are kept, when they
+    /// are kept on screen ([`kept`]): past the kind and name of every box the shape is
+    /// drawn in whose own are held at that edge. Without it a network's name and its
+    /// account's are written on the same cells as soon as both run off the top.
+    ///
+    /// `step` is what one box takes across and down, and `rows` how many rows a box's words
+    /// are, all in the diagram's cells. Across, only a box cut by the left edge is moved
+    /// in, by a step for each box round it — the indent the boxes have when all of them
+    /// are in view. Down, every shape is kept under the boxes held above it.
+    ///
+    /// "Drawn in" is the outline wholly inside the box's, and nothing more: this is where
+    /// words are written, not what the diagram says — that is `Document::held`'s.
+    fn headroom(&self, step: (f64, f64), rows: impl Fn(&Element) -> f64) -> std::collections::HashMap<ElementId, (f64, f64)> {
+        let (cx, cy) = self.camera;
+        let within = |e: &Element, b: &Element| b.id != e.id && b.x <= e.x && b.y <= e.y && b.right() >= e.right() && b.bottom() >= e.bottom();
+        // The widest first, so that a box is asked about after every box it is in.
+        let mut boxes: Vec<&Element> = self.doc.elements.iter().filter(|e| e.kind.is_composite() && self.doc.element_visible(e.id)).collect();
+        boxes.sort_by(|a, b| (b.w * b.h).total_cmp(&(a.w * a.h)));
+        // Each box done so far, and whether its words are held at the top of the view.
+        let mut done: Vec<(&Element, bool)> = Vec::new();
+        let mut room = std::collections::HashMap::new();
+        let clear_of = |e: &Element, done: &[(&Element, bool)]| {
+            let round: Vec<&(&Element, bool)> = done.iter().filter(|(b, _)| within(e, b)).collect();
+            let across = if e.kind.is_composite() && e.x < cx { step.0 * round.len() as f64 } else { 0.0 };
+            let down: f64 = round.iter().filter(|(_, held)| *held).map(|(b, _)| step.1 * rows(b)).sum();
+            (across, down)
+        };
+        for b in boxes {
+            let clear = clear_of(b, &done);
+            room.insert(b.id, clear);
+            done.push((b, b.y < cy + clear.1 && b.bottom() > cy));
+        }
+        for e in self.doc.elements.iter().filter(|e| !e.kind.is_composite() && self.doc.element_visible(e.id)) {
+            let clear = clear_of(e, &done);
+            if clear != (0.0, 0.0) {
+                room.insert(e.id, clear);
+            }
+        }
+        room
     }
 
     /// The grounds, under everything: each grouping's wash, the hatch where groupings cross,
@@ -677,10 +725,17 @@ impl Scene<'_> {
             buf.set_stringn(area.x + start as u16, y, &s, (area.width as usize).saturating_sub(start), style);
         };
 
+        // What each shape's words are kept clear of at the view's left and top, and where
+        // the view ends: a shape longer than the screen keeps its kind and its name on it.
+        let room = self.headroom((2.0, 1.0), |b| if b.label.is_empty() { 1.0 } else { 2.0 });
+        let (view_r, view_b) = (cx + area.width as f64, cy + area.height as f64);
+
         for e in self.doc.elements_in_order() {
             if !self.doc.element_visible(e.id) {
                 continue;
             }
+            let (in_x, in_y) = room.get(&e.id).copied().unwrap_or((0.0, 0.0));
+            let (view_x, view_y) = ((cx + in_x, view_r), (cy + in_y, view_b));
             let on = self.cursor == Some(e.id) && self.labels;
             let composite = e.kind.is_composite();
             let typing = matches!(self.insert, Some((Target::Element(id), _)) if id == e.id);
@@ -744,9 +799,18 @@ impl Scene<'_> {
                 Style::new().fg(if laid { theme::t().muted } else { theme::t().dim })
             };
             if composite {
-                put(buf, e.x + 2.0, e.y, &format!(" {} ", e.kind.short()), tag_style);
+                // The kind on the top edge and the name under it, as one block: it stays at
+                // the view's edge while the box runs off the left or the top.
+                let (tag, name) = (format!(" {} ", e.kind.short()), format!(" {label} "));
+                let (wide, tall) = match label.is_empty() {
+                    true => (tag.chars().count(), 1.0),
+                    false => (tag.chars().count().max(name.chars().count()), 2.0),
+                };
+                let x = kept(e.x + 2.0, wide as f64, (e.x + 1.0, e.right()), view_x);
+                let y = kept(e.y, tall, (e.y, e.bottom()), view_y);
+                put(buf, x, y, &tag, tag_style);
                 if !label.is_empty() {
-                    put(buf, e.x + 2.0, e.y + 1.0, &format!(" {label} "), label_style);
+                    put(buf, x, y + 1.0, &name, label_style);
                 }
             } else {
                 let inner_w = (e.w as usize).saturating_sub(2).max(1);
@@ -754,16 +818,31 @@ impl Scene<'_> {
                 // an ellipse's included, has room for it — and never on a plain shape, whose
                 // kind is its outline.
                 let tag = e.tag();
+                let inside = ((e.x + 1.0, e.right()), (e.y + 1.0, e.bottom()));
+                // The row the kind was moved to, if it was: the name is kept under it.
+                let mut under = None;
                 if !e.kind.is_sketch() && e.h >= 4.0 && inner_w > tag.chars().count() + 1 {
                     let tw = tag.chars().count() as f64;
-                    put(buf, e.x + (e.w - tw) / 2.0, e.y + 1.0, &tag, tag_style);
+                    let x = kept(e.x + (e.w - tw) / 2.0, tw, inside.0, view_x);
+                    let y = kept(e.y + 1.0, 1.0, inside.1, view_y);
+                    put(buf, x, y, &tag, tag_style);
                     if let Some(m) = e.status.mark(false) {
-                        put(buf, e.x + (e.w - tw) / 2.0 + tw - 1.0, e.y + 1.0, m, tag_style.fg(theme::t().red));
+                        put(buf, x + tw - 1.0, y, m, tag_style.fg(theme::t().red));
                     }
+                    under = (y != e.y + 1.0).then_some(y + 1.0);
                 }
                 if self.labels || typing {
-                    for (x, y, l) in label_lines(e, &label) {
-                        put(buf, x, y, &l, label_style);
+                    // The lines move as the block they were set as, so a wrapped name keeps
+                    // its shape. A label set outside its shape is not inside to be kept, and
+                    // `kept` leaves it.
+                    let lines = label_lines(e, &label);
+                    let left = lines.iter().map(|l| l.0).fold(f64::INFINITY, f64::min);
+                    let right = lines.iter().map(|l| l.0 + l.2.chars().count() as f64).fold(f64::NEG_INFINITY, f64::max);
+                    let top = lines.first().map_or(0.0, |l| l.1);
+                    let dx = kept(left, right - left, inside.0, view_x) - left;
+                    let dy = kept(top, lines.len() as f64, inside.1, (under.unwrap_or(view_y.0), view_y.1)) - top;
+                    for (x, y, l) in lines {
+                        put(buf, x + dx, y + dy, &l, label_style);
                     }
                 }
             }
@@ -890,6 +969,32 @@ pub fn abbreviated(text: &str) -> std::borrow::Cow<'_, str> {
 /// mouse — which has to know whether it came down on the words — cannot disagree.
 pub fn line_label_at(point: Point, width: f64) -> Point {
     (point.0 - width / 2.0, point.1 - 1.5)
+}
+
+/// Where words are written so that they stay on screen while their shape does: `at` is
+/// where they are set, `len` how many cells they take, `inside` the cells of the shape they
+/// may be written in and `view` the cells on screen — one axis at a time, each a first cell
+/// and the cell after the last.
+///
+/// Set where they are if that is on screen. Run off the near edge of the view, they are
+/// written at that edge; run off the far edge, against it — and never outside `inside`, so
+/// the words leave with the last of their shape and not before. Words that are not set
+/// inside their shape — a label moved off it, a name wider than its box — are left where
+/// they are: there is no boundary to keep them in.
+///
+/// The one place this is decided, for the screen at every zoom. A picture shows the whole
+/// diagram, so nothing in one is moved.
+pub fn kept(at: f64, len: f64, inside: (f64, f64), view: (f64, f64)) -> f64 {
+    if at < inside.0 || at + len > inside.1 {
+        return at;
+    }
+    if at < view.0 {
+        view.0.min(inside.1 - len)
+    } else if at + len > view.1 {
+        (view.1 - len).max(inside.0)
+    } else {
+        at
+    }
 }
 
 /// Where a label's lines sit inside a shape: wrapped to the box, placed by its alignment.
@@ -1570,6 +1675,82 @@ mod tests {
         e.kind = ShapeKind::Node;
         e.text.valign = VAlign::Top;
         assert_eq!(label_lines(&e, "hi")[0].1, 2.0, "under the kind's tag on a typed shape");
+    }
+
+    /// What the screen reads with the camera at a place, in line art.
+    fn seen(doc: &Document, camera: (f64, f64), zoom: f64, w: u16, h: u16) -> Vec<String> {
+        let scene = Scene { camera, zoom, ..plain(doc, crate::ui::wire::Ink::Lines) };
+        screen(scene, w, h).lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn words_are_kept_at_the_edge_of_the_view_and_never_outside_their_shape() {
+        // On screen where they are set: left alone.
+        assert_eq!(kept(12.0, 4.0, (1.0, 60.0), (10.0, 40.0)), 12.0);
+        // Run off the near edge: written at it. Off the far edge: against it.
+        assert_eq!(kept(3.0, 4.0, (1.0, 60.0), (10.0, 40.0)), 10.0);
+        assert_eq!(kept(50.0, 4.0, (1.0, 60.0), (10.0, 40.0)), 36.0);
+        // No further than the shape goes: the words leave with the last of it.
+        assert_eq!(kept(3.0, 4.0, (1.0, 9.0), (10.0, 40.0)), 5.0);
+        assert_eq!(kept(50.0, 4.0, (48.0, 60.0), (10.0, 40.0)), 48.0);
+        // Set outside the shape, there is nothing to keep them in.
+        assert_eq!(kept(0.0, 4.0, (1.0, 60.0), (10.0, 40.0)), 0.0);
+    }
+
+    #[test]
+    fn a_shape_longer_than_the_view_keeps_its_kind_and_name_on_screen_while_any_of_it_is() {
+        let mut doc = Document::default();
+        let wide = sized(&mut doc, ShapeKind::Service, (0.0, 0.0), (120.0, 6.0));
+        doc.element_mut(wide).unwrap().label = "billing".into();
+        let tag = doc.element(wide).unwrap().tag();
+        let all = |rows: &[String]| rows.join("\n");
+        // Its middle is where they are set, and the view is of its right-hand end.
+        let rows = seen(&doc, (90.0, 0.0), 1.0, 30, 8);
+        assert!(all(&rows).contains("billing") && all(&rows).contains(&tag), "{}", all(&rows));
+        // And of its left-hand end: against the far edge of the view.
+        let rows = seen(&doc, (0.0, 0.0), 1.0, 30, 8);
+        assert!(rows.iter().any(|r| r.ends_with("billing")), "{}", all(&rows));
+        // Past the end of it they are gone with it.
+        let rows = seen(&doc, (121.0, 0.0), 1.0, 30, 8);
+        assert!(!all(&rows).contains("billing") && !all(&rows).contains(&tag));
+
+        // Down a tall one: the kind on the view's first row, the name under it.
+        let mut doc = Document::default();
+        let tall = sized(&mut doc, ShapeKind::Service, (0.0, 0.0), (20.0, 60.0));
+        doc.element_mut(tall).unwrap().label = "billing".into();
+        let rows = seen(&doc, (0.0, 40.0), 1.0, 30, 8);
+        assert!(rows[0].contains(&tag) && rows[1].contains("billing"), "{}", all(&rows));
+        // Its last rows: the two go no lower than its inside.
+        let rows = seen(&doc, (0.0, 58.0), 1.0, 30, 8);
+        assert!(rows[0].contains(&tag) && rows[1].contains("billing"), "{}", all(&rows));
+        // One row of its inside left, the name has it; on its outline alone, nothing.
+        let rows = seen(&doc, (0.0, 59.0), 1.0, 30, 8);
+        assert!(rows[0].contains("billing"), "{}", all(&rows));
+        let rows = seen(&doc, (0.0, 60.0), 1.0, 30, 8);
+        assert!(!all(&rows).contains("billing"), "{}", all(&rows));
+        // From further off, its name alone, kept the same way.
+        let rows = seen(&doc, (0.0, 44.0), 2.0, 30, 8);
+        assert!(all(&rows).contains("billing"), "{}", all(&rows));
+    }
+
+    #[test]
+    fn boxes_run_off_the_top_write_their_names_one_under_the_other_and_what_is_in_them_under_those() {
+        let mut doc = Document::default();
+        let outer = sized(&mut doc, ShapeKind::Network, (0.0, 0.0), (60.0, 80.0));
+        let inner = sized(&mut doc, ShapeKind::Network, (4.0, 4.0), (50.0, 70.0));
+        let thing = sized(&mut doc, ShapeKind::Node, (10.0, 10.0), (20.0, 50.0));
+        doc.element_mut(outer).unwrap().label = "estate".into();
+        doc.element_mut(inner).unwrap().label = "subnet".into();
+        doc.element_mut(thing).unwrap().label = "host".into();
+        let rows = seen(&doc, (0.0, 30.0), 1.0, 70, 12);
+        let row_of = |word: &str| rows.iter().position(|r| r.contains(word)).unwrap_or_else(|| panic!("{word} is not on screen:\n{}", rows.join("\n")));
+        assert_eq!((row_of("estate"), row_of("subnet"), row_of("host")), (1, 3, 5), "{}", rows.join("\n"));
+        // Each is written where it would start with the whole of it in view.
+        let col_of = |word: &str| rows[row_of(word)].find(word).unwrap();
+        assert!(col_of("estate") < col_of("subnet"));
+        // All of it in view, nothing is moved.
+        let rows = seen(&doc, (0.0, 0.0), 1.0, 70, 12);
+        assert!(rows[1].contains("estate") && rows[5].contains("subnet"), "{}", rows.join("\n"));
     }
 
     #[test]

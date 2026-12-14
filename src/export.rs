@@ -153,8 +153,8 @@ impl Default for Options {
 }
 
 impl Options {
-    /// The blueprint, to hand on: the clean picture on paper, final. What `:export` writes
-    /// unless its dialog is told otherwise.
+    /// The blueprint, to hand on: the clean picture on paper, final. What `:export <file>`
+    /// writes; its dialog starts from this and opens on draft (`exportdlg::State::new`).
     pub fn blueprint() -> Options {
         Options { draft: false, ..Options::preview() }
     }

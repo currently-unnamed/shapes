@@ -495,6 +495,11 @@ fn build_pages() -> Vec<Page> {
              The view follows the cursor, moving as little as it can. A diagram can be\n\
              bigger than the terminal.\n\
              \n\
+             A shape wider or taller than the view keeps its kind and its name on\n\
+             screen: they are written at the edge of the view, inside the shape, until\n\
+             the last of the shape has gone. The names of boxes drawn one inside\n\
+             another are written one under the other.\n\
+             \n\
              # the mouse\n\
              \n\
              Everything can be done from the keyboard. The mouse does this:\n\
@@ -1413,11 +1418,12 @@ fn build_pages() -> Vec<Page> {
              \n\
              >  DRAFT   a preview: V, gV, and a planes preview. DRAFT is written across\n\
              >          the diagram.\n\
-             >  FINAL   a file to hand on: :export, :render, and planes written to a\n\
-             >          file. The status cell is filled.\n\
+             >  FINAL   a file to hand on: :export <file>, :render, and planes written\n\
+             >          to a file. The status cell is filled.\n\
              \n\
-             To export a draft, set STATUS to draft in the export dialog, or pass\n\
-             --draft to shapes --render.\n\
+             The export dialog opens with STATUS set to draft. To export a final\n\
+             sheet from it, set STATUS to final. shapes --render writes a final\n\
+             sheet; pass --draft for a draft.\n\
              \n\
              # :export — the dialog\n\
              \n\
@@ -1434,7 +1440,7 @@ fn build_pages() -> Vec<Page> {
              svg, pdf, html; the FILE, named after the tab; the ZOOM, with the width\n\
              and height it gives shown and typeable; a TRANSPARENT ground; the\n\
              APPEARANCE; the BORDER in cells; the GRID; the STATUS on the title\n\
-             block, final or draft; COLLATE, for a pdf. j/k, i to type, h/l to\n\
+             block, draft or final; COLLATE, for a pdf. j/k, i to type, h/l to\n\
              cycle, enter exports.\n\
              With the mouse: click a row to change it — a row that is typed opens\n\
              for typing, a row that is chosen turns to its next choice — turn the\n\

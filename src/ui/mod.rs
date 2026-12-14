@@ -11833,7 +11833,7 @@ mod tests {
     }
 
     #[test]
-    fn an_export_is_set_on_a_final_sheet_and_the_dialog_can_ask_for_a_draft() {
+    fn an_export_outright_is_final_and_the_dialog_opens_on_a_draft() {
         let mut a = app();
         two(&mut a);
         a.tabs[a.tab].block.project = "Cloud".into();
@@ -11855,8 +11855,11 @@ mod tests {
         // The status is the row over the last, which is a PDF's; from the top, k goes
         // round to them.
         a.run_excmd("export".into());
+        assert!(a.export.as_ref().unwrap().options.draft, "the dialog opens on draft");
         press(&mut a, "l");
         press(&mut a, "kkl");
+        assert!(!a.export.as_ref().unwrap().options.draft, "and the row turns it to final");
+        press(&mut a, "l");
         assert!(a.export.as_ref().unwrap().options.draft);
         press(&mut a, "jjji");
         for _ in 0..a.export.as_ref().unwrap().file.display().to_string().chars().count() {
@@ -15409,14 +15412,14 @@ mod tests {
         let r = at(&a, row(exportdlg::Field::Status));
         click(&mut a, r);
         let d = a.export.as_ref().unwrap();
-        assert_eq!((d.editing.is_none(), d.file.clone(), d.options.draft), (true, named.clone(), true), "kept, and the row clicked took the click");
+        assert_eq!((d.editing.is_none(), d.file.clone(), d.options.draft), (true, named.clone(), false), "kept, and the row clicked took the click: draft turned to final");
         // The button is enter: the sheet is written and the dialog goes.
         let r = at(&a, exportdlg::Hit::Go);
         click(&mut a, r);
         a.settle();
         assert!(a.export.is_none());
         let written = sheet_file(&a, &named);
-        assert!(std::fs::read_to_string(&written).unwrap().contains(">DRAFT<"), "{:?}", a.status);
+        assert!(std::fs::read_to_string(&written).unwrap().contains(">FINAL<"), "{:?}", a.status);
         std::fs::remove_file(&written).ok();
         // Cancel is esc, and so is a click off the dialog.
         a.run_excmd("export".into());

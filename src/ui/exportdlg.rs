@@ -86,7 +86,7 @@ impl Field {
             Field::Appearance => "light / dark / blueprint",
             Field::Border => "cells",
             Field::Grid => "yes / no",
-            Field::Status => "final / draft",
+            Field::Status => "draft / final",
             Field::Collate => "pdf — sheets in one file",
         }
     }
@@ -114,8 +114,10 @@ impl State {
     /// Opened for a tab: the file is the tab's name in `folder` — where renders go
     /// (`App::renders_folder`) — in the format's own extension.
     pub fn new(tab_name: &str, grid: bool, folder: &std::path::Path) -> State {
-        // The blueprint, as `V` shows it, final: on paper until dark is asked for.
-        let options = Options { grid, ..Options::blueprint() };
+        // The blueprint, as `V` shows it, on paper until dark is asked for. It opens on
+        // draft: a sheet is final when someone has said so, not because the row was
+        // passed over. `:export <file>` asks nothing and is still final.
+        let options = Options { grid, draft: true, ..Options::blueprint() };
         let mut s = State { options, file: PathBuf::new(), sel: 0, editing: None, drawn: Default::default(), portfolio: None, fallback: PathBuf::new() };
         s.file = folder.join(format!("{}.{}", slug(tab_name), s.options.format.extension()));
         s
@@ -124,7 +126,7 @@ impl State {
     /// Opened for a portfolio: `folder`'s `diagrams`, to be written into a folder of its
     /// name made in `into`.
     pub fn portfolio(folder: PathBuf, diagrams: usize, into: PathBuf) -> State {
-        State { options: Options::blueprint(), file: into.clone(), sel: 0, editing: None, drawn: Default::default(), portfolio: Some((folder, diagrams)), fallback: into }
+        State { options: Options { draft: true, ..Options::blueprint() }, file: into.clone(), sel: 0, editing: None, drawn: Default::default(), portfolio: Some((folder, diagrams)), fallback: into }
     }
 
     /// What is under the pointer that a click would take, and where it is.
