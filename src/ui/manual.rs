@@ -1185,6 +1185,27 @@ fn build_pages() -> Vec<Page> {
              >  gn                    rename this tab: the line opens on :tabrename\n\
              >  right click           on a tab's name: turn to it, and a menu — rename, close\n\
              \n\
+             # screens and journeys *journeys*\n\
+             \n\
+             A |screen| is one page or view of a user interface, on the application\n\
+             layer. A user journey is the steps a person takes across screens, on\n\
+             the business layer. Draw them so:\n\
+             \n\
+             >  the screens      :add screen on the application layer, one a page\n\
+             >  a route          a request from one screen to the next; c on the\n\
+             >                   line, then type the route in path — /orders/{id}\n\
+             >  what it calls    a request from the screen to an |api| or a |service|\n\
+             >  the journey      a |process| on the business layer, named for it\n\
+             >  its steps        a |task| each, joined by sequence in the order taken;\n\
+             >                   a |decision| where the way divides, the condition on\n\
+             >                   each line out; an |event| for what starts it\n\
+             >  who              a |role| — draw the tasks inside the lane\n\
+             >  step to screen   R on a task, enter on the screen: the task realizes it\n\
+             \n\
+             gs on a task lists the screen it realizes and the object types that screen\n\
+             applies. gf on a task makes a frame of it with its screens, each reference\n\
+             drawn as a line.\n\
+             \n\
              # the grid\n\
              \n\
              Faint dots mark the canvas. :grid toggles them; :grid on / off sets them.\n\

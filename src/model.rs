@@ -194,6 +194,9 @@ impl Default for Workspace {
 ///    infrastructure layer. Every file written before opens as it did, and nothing new is kept: what a
 ///    shape is inside is read off where it is drawn. No bump: a file with neither in it is
 ///    what it was, and an older build refuses one that has, by the name it does not know.
+/// 3 (amended): a shape may be a `screen` — a kind of the application layer. Every file
+///    written before opens as it did. No bump: a file with none in it is what it was, and
+///    an older build refuses one that has, by the name it does not know.
 /// 3 (amended): a `platform_application` is a box of the application layer, where 1.8.0
 ///    had it a shape of the infrastructure. The file names the kind and not its layer, so a
 ///    file that drew one on the infrastructure layer opens as it was saved: the shape is

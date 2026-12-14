@@ -13269,6 +13269,57 @@ mod tests {
     }
 
     #[test]
+    fn a_user_journey_is_tasks_in_sequence_each_realizing_the_screen_it_is_done_on() {
+        let (mut a, ..) = modelled();
+        // Two screens, the route from one to the other, and what the first applies.
+        a.run_excmd("view application".into());
+        for name in ["Order list", "Order detail"] {
+            a.run_excmd("add screen".into());
+            press(&mut a, name);
+            key(&mut a, KeyCode::Esc);
+        }
+        let screen = |a: &App, name: &str| a.doc.elements.iter().find(|e| e.label == name).unwrap().id;
+        let (list, detail) = (screen(&a, "Order list"), screen(&a, "Order detail"));
+        assert_eq!(a.doc.element(list).unwrap().kind, ShapeKind::Screen);
+        let route = a.doc.connect(RelationKind::Request, list, detail).unwrap();
+        a.doc.relation_mut(route).unwrap().facts.insert("path".into(), "/orders/{id}".into());
+        a.set_cursor(detail);
+        press(&mut a, "R");
+        let p = a.refpick.as_ref().unwrap();
+        assert_eq!(p.picked().map(|r| (r.name.as_str(), r.says)), Some(("Order", Ok("applies"))));
+        assert!(p.rows.iter().any(|r| r.name == "k8s" && r.says.is_err_and(|why| why.contains("not deployed on its own"))));
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Esc);
+        // The journey: its steps in order, and each step on its screen.
+        a.run_excmd("view business".into());
+        for name in ["Find the order", "Check the order"] {
+            a.run_excmd("add task".into());
+            press(&mut a, name);
+            key(&mut a, KeyCode::Esc);
+        }
+        let (find, check) = (screen(&a, "Find the order"), screen(&a, "Check the order"));
+        a.doc.connect(RelationKind::Sequence, find, check).unwrap();
+        for (task, on) in [(find, "Order list"), (check, "Order detail")] {
+            a.set_cursor(task);
+            press(&mut a, "R");
+            for _ in 0..8 {
+                if a.refpick.as_ref().unwrap().picked().map(|r| r.name.as_str()) == Some(on) {
+                    break;
+                }
+                press(&mut a, "j");
+            }
+            assert_eq!(a.refpick.as_ref().unwrap().picked().map(|r| (r.name.as_str(), r.says)), Some((on, Ok("realizes"))));
+            key(&mut a, KeyCode::Enter);
+            key(&mut a, KeyCode::Esc);
+        }
+        assert_eq!(a.problems(), 0, "{:?}", a.status);
+        let said = crate::planes::compose(&a.layer_docs()).listing();
+        assert!(said.contains("realizes Order list") && said.contains("realizes Order detail"), "{said}");
+        assert!(said.contains("concerns Order (ontology) — derived"), "the step is about the object type its screen applies: {said}");
+        assert!(said.contains("is realized by Check the order"), "and the screen says which step is done on it: {said}");
+    }
+
+    #[test]
     fn two_entities_relate_to_each_other_and_one_database_stores_them_both() {
         let (mut a, db, customer, order) = modelled();
         press(&mut a, "R");

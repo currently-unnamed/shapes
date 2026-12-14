@@ -25,7 +25,7 @@
 //! | **data** | entities and their attributes | relationships, with a cardinality at each end |
 //! | **infrastructure** | nodes, databases, stores, repositories, gateways, networks | network links and routes, with a bandwidth |
 //! | **ontology** | object types, interfaces, action types | link types and their semantics |
-//! | **application** | services, microservices, monoliths, serverless functions, micro UIs, APIs, topics, ontology applications and the platforms they run on | requests, events and streams |
+//! | **application** | services, microservices, monoliths, serverless functions, micro UIs, screens, APIs, topics, ontology applications and the platforms they run on | requests, events and streams |
 //! | **business** | processes, tasks, events, decisions | sequence and triggers |
 //!
 //! **The layers never connect.** A line joins two things on one layer, and a line from a
@@ -402,6 +402,10 @@ pub enum ShapeKind {
     /// A piece of the user interface that is built and deployed on its own — a micro
     /// front end.
     MicroUi,
+    /// One page or view a person sees and works in, at a route of its own — an order
+    /// list, a settings page. Not deployed on its own: it is part of the micro UI or the
+    /// application that shows it.
+    Screen,
     /// What a service offers to callers: a REST API, a gRPC service, a GraphQL endpoint.
     Api,
     /// Where events and messages wait: a topic, a queue, a stream.
@@ -471,11 +475,11 @@ use ShapeKind::*;
 impl ShapeKind {
     /// Palette order: layer by layer, and within a layer the thing the layer is named for
     /// first and the box around things last.
-    pub const ALL: [ShapeKind; 75] = [
+    pub const ALL: [ShapeKind; 76] = [
         Entity, Schema,
         Node, Database, Storage, Dataset, Artifact, Repository, Gateway, DataConnection, External, Transform, Network, Datacenter, Location, Account, Organization, Workspace, Project,
         ObjectType, Interface, ActionType, Function, SharedProperty, ValueType, ObjectTypeGroup,
-        Service, Microservice, Monolith, Serverless, MicroUi, Api, Topic, ExternalSystem, OntologyApplication, PlatformApplication, System,
+        Service, Microservice, Monolith, Serverless, MicroUi, Screen, Api, Topic, ExternalSystem, OntologyApplication, PlatformApplication, System,
         Process, Task, Event, Decision, Role,
         Grouping,
         Box, RoundedBox, Circle, Diamond, Cylinder, Cloud, Parallelogram, Hexagon, Text,
@@ -516,6 +520,7 @@ impl ShapeKind {
             Monolith => "Monolith",
             Serverless => "Serverless Function",
             MicroUi => "Micro UI",
+            Screen => "Screen",
             Api => "API",
             Topic => "Topic",
             ExternalSystem => "External System",
@@ -598,6 +603,7 @@ impl ShapeKind {
             Monolith => "monolith",
             Serverless => "serverless",
             MicroUi => "micro ui",
+            Screen => "screen",
             Api => "api",
             Topic => "topic",
             ExternalSystem => "external",
@@ -679,6 +685,7 @@ impl ShapeKind {
             Monolith => "monolith",
             Serverless => "serverless",
             MicroUi => "micro-ui",
+            Screen => "screen",
             Api => "api",
             Topic => "topic",
             ExternalSystem => "external-system",
@@ -752,7 +759,7 @@ impl ShapeKind {
             Entity | Schema => Layer::Data,
             Node | Database | Storage | Dataset | Artifact | Repository | Gateway | DataConnection | External | Transform | Network | Datacenter | Location | Account | Organization | Workspace | Project => Layer::Infrastructure,
             ObjectType | Interface | ActionType | Function | SharedProperty | ValueType | ObjectTypeGroup => Layer::Ontology,
-            Service | Microservice | Monolith | Serverless | MicroUi | Api | Topic | ExternalSystem | OntologyApplication | PlatformApplication | System => Layer::Application,
+            Service | Microservice | Monolith | Serverless | MicroUi | Screen | Api | Topic | ExternalSystem | OntologyApplication | PlatformApplication | System => Layer::Application,
             Process | Task | Event | Decision | Role => Layer::Business,
             Grouping => Layer::Sketch,
             Box | RoundedBox | Circle | Diamond | Cylinder | Cloud | Parallelogram | Hexagon | Text => Layer::Sketch,
@@ -762,7 +769,7 @@ impl ShapeKind {
 
     pub fn category(self) -> Category {
         match self {
-            Node | Gateway | DataConnection | External | Service | Microservice | Monolith | Serverless | MicroUi | ExternalSystem => Category::Active,
+            Node | Gateway | DataConnection | External | Service | Microservice | Monolith | Serverless | MicroUi | Screen | ExternalSystem => Category::Active,
             ActionType | Function | Transform | Process | Task | Event | Decision => Category::Behaviour,
             Entity | Database | Storage | Dataset | Artifact | Repository | ObjectType | Interface | SharedProperty | ValueType | Api | Topic => Category::Passive,
             Schema | Network | Datacenter | Location | Account | Organization | Workspace | Project | ObjectTypeGroup | OntologyApplication | PlatformApplication | System | Role | Grouping => Category::Composite,
@@ -818,6 +825,9 @@ impl ShapeKind {
             // ontology's function, which an API already is here.
             Serverless => Shape::Delay,
             MicroUi => Shape::Display,
+            // A screen is a window: a bar across its top and a rail down its left, which is
+            // what the ruled box is and nothing else on the layer.
+            Screen => Shape::InternalStorage,
             Api => Shape::RoundedRectangle,
             Topic => Shape::Parallelogram,
             ExternalSystem => Shape::PredefinedProcess,
@@ -985,6 +995,7 @@ impl ShapeKind {
             Monolith => "one application built and deployed whole — its UI and its API in it, on one host",
             Serverless => "code deployed on its own and run on demand — a Lambda, an Azure Function",
             MicroUi => "a piece of the user interface, built and deployed on its own — a micro front end",
+            Screen => "a page or view a person works in, at its own route — an order list, a settings page",
             Api => "what a service offers to callers — a REST API, a gRPC service, a GraphQL endpoint",
             Topic => "where events and messages wait — a topic, a queue, a stream",
             ExternalSystem => "software that is not yours — a SaaS product, a partner's system",
@@ -1066,6 +1077,7 @@ impl ShapeKind {
             Monolith => "One application that holds every capability — ordering, pricing, billing — together with its own user interface and its own API, in one codebase, built, deployed and scaled whole on one host. It does everything a service does: it answers and makes requests, publishes and subscribes to topics, holds streams open; and it refers to the node it runs on, the gateway it sits behind and the object types it applies. Its screens and its API are in it: draw a micro UI or an API beside it only for one that is deployed on its own. Drawn as a cube, to tell it from a service and a microservice. Use a service for a unit that is one of several, and a microservice for one that owns a single capability; a part that is deployed on its own is not in the monolith.",
             Microservice => "A service small enough to own one capability and nothing else — orders, pricing, notifications — deployed, scaled and replaced on its own, with its own data. It does everything a service does: it makes requests, publishes and subscribes to topics, holds streams open; and it refers to the node it runs on, the database it uses, the entities it reads and writes. Drawn as a hexagon, to tell it from a service. If two of them cannot be deployed apart, they are one service.",
             MicroUi => "A piece of the user interface that is built and deployed on its own and composed with others into what the person sees: a micro front end — the basket, the search box, an admin panel. It is where requests begin: it calls APIs and services, holds streams open for live updates, and loads other micro UIs; nothing calls it. It does not publish to a topic or read an entity itself — the service behind it does. It refers to the node or storage it is served from and to the object types and actions it uses, and on the business layer a task refers to the micro UI it is done in.",
+            Screen => "One page or view of a user interface, at a route of its own: an order list, an order's detail, a settings page. It is where a person does a task: on the business layer a task refers to the screen that realizes it. A request from one screen to another opens it — put the route in the request's path, /orders/{id} — and a request from a screen to a micro UI loads that piece into it. A screen calls APIs and services and holds streams open; nothing but a screen or a micro UI calls it, and it does not publish or subscribe. It refers to the object types, action types and functions it applies. It is not deployed on its own and refers to nothing on the infrastructure layer: the micro UI or the application it is part of does. Draw it inside the ontology application it belongs to. Use a micro UI for a piece of the interface that is built and deployed on its own.",
             Service => "A unit of software that is deployed, scaled and replaced as one: an application, a back end, a scheduled job. It makes requests, publishes and subscribes to topics, and holds streams open. A service refers to the node it runs on, the entities it reads and writes, and the object types it uses — none of which it is joined to by a line.",
             Api => "The promise a service makes to its callers, separate from the service that keeps it: a REST API, a gRPC service, a GraphQL endpoint. Callers request the API; the API's own request to a service says which service is behind it. Draw one when the contract matters — when it is versioned, shared, or fronted by a gateway — and leave it out when one service calls another directly.",
             Topic => "Where messages wait between the service that sends them and the services that want them: a topic, a queue, an event stream. Services publish to it and subscribe to it; the publisher does not know who is listening. A topic takes no request: where a message is sent and no answer is waited for, publish to the topic.",
@@ -2344,11 +2356,19 @@ fn allowed_application(rel: RelationKind, src: ShapeKind, dst: ShapeKind) -> Res
     // A micro UI is where a person's requests begin. It calls and is not called — except
     // by another micro UI, which loads it — and what it has to say to a topic, the service
     // behind it says.
-    if dst == MicroUi && src != MicroUi {
-        return Err("a micro UI is what a person uses — it makes the calls, it is not called; draw the line from it, or from the micro UI that loads it");
+    if dst == MicroUi && !matches!(src, MicroUi | Screen) {
+        return Err("a micro UI is what a person uses — it makes the calls, it is not called; draw the line from it, or from the micro UI or the screen that loads it");
     }
     if src == MicroUi && matches!(rel, Publishes | Subscribes) {
         return Err("a micro UI talks to the back end by requests and streams — the service behind it is what publishes and subscribes");
+    }
+    // A screen is the same, a page at a time: it is opened by another screen, or shown by
+    // a micro UI, and by nothing behind them.
+    if dst == Screen && !matches!(src, MicroUi | Screen) {
+        return Err("a screen is what a person sees — it makes the calls, it is not called; draw the line from it, or from the screen that opens it");
+    }
+    if src == Screen && matches!(rel, Publishes | Subscribes) {
+        return Err("a screen talks to the back end by requests and streams — the service behind it is what publishes and subscribes");
     }
     match rel {
         Request => match (src, dst) {
@@ -2465,12 +2485,14 @@ pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static s
     const APPLICATION: &str = "an ontology application has no direct access to data — refer to the database, the storage or the dataset that keeps it, on the infrastructure layer, or to the object type it applies; what it reads and writes is derived from that";
     // What is an ontology application's, asked for by other software.
     const OF_AN_APPLICATION: &str = "a repository is referred to by an ontology application or a platform application, as a whole — draw the application around this and refer from it; software on its own runs on a node and is packaged as an artifact";
+    const SCREEN: &str = "a screen refers to the object types, action types and functions it applies, on the ontology layer directly beneath — it is not deployed on its own, so the micro UI or the application it is part of refers to the infrastructure";
     const PLATFORM: &str = "a platform application refers to the infrastructure layer only — the node it runs on, the repository it is kept in, the database or dataset it uses; the ontology is applied by the ontology applications drawn inside it";
     if !src.layer().is_above(dst.layer()) {
         return Err(match src {
             Function => "a function refers to the node it runs on — the object type refers to the database or storage that embodies it",
             ObjectType => "an object type refers to the database or storage that embodies it or the transform that constructs it, on the infrastructure layer directly beneath — the entity that backs it is derived from that",
             Service | Microservice | Monolith | Serverless | Api | MicroUi => SOFTWARE,
+            Screen => SCREEN,
             OntologyApplication => APPLICATION,
             PlatformApplication => PLATFORM,
             _ => "a database or a storage service refers to the entities it stores, and a transform to the ones it outputs, on the data layer directly beneath — and to nothing above it",
@@ -2521,7 +2543,11 @@ pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static s
         (Service | Microservice | Monolith | Serverless | Api | MicroUi, Database | Storage | Dataset | Transform | External) => Err("software runs on a node and sits behind a gateway — refer to those; the database or storage it uses is derived from the object types it applies"),
         (Service | Microservice | Monolith | Serverless | Api | MicroUi, Entity) => Err(SOFTWARE),
         (Service | Microservice | Monolith | Serverless | Api | MicroUi, _) => Err("software applies the ontology's object types, action types and functions — an interface, a shared property or a value type is applied through the object type that has it"),
-        (Process | Task, Service | Microservice | Monolith | Serverless | MicroUi | Api | ExternalSystem | OntologyApplication) => Ok("realizes"),
+        // A screen shows the ontology and is where a task is done; where it is deployed is
+        // said of what it is part of.
+        (Screen, ObjectType | ActionType | Function) => Ok("applies"),
+        (Screen, _) => Err(SCREEN),
+        (Process | Task, Service | Microservice | Monolith | Serverless | MicroUi | Screen | Api | ExternalSystem | OntologyApplication) => Ok("realizes"),
         // Delivery is work: the process that builds and releases, and the task in it, say
         // what they make. Said straight to the infrastructure — nothing between could
         // bear it out, since the software an artifact carries is not what builds it.

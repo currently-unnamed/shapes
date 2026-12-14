@@ -57,7 +57,7 @@ fn slugs_are_unique_and_resolve_back_to_their_kind() {
 
 #[test]
 fn every_kind_lists_itself_exactly_once() {
-    assert_eq!(ShapeKind::ALL.len(), 75);
+    assert_eq!(ShapeKind::ALL.len(), 76);
     for (i, k) in ShapeKind::ALL.iter().enumerate() {
         assert!(!ShapeKind::ALL[i + 1..].contains(k), "{} appears twice", k.name());
     }
@@ -88,12 +88,12 @@ fn the_palette_is_limited_to_a_handful_of_kinds_a_layer() {
         // built thing that is deployed; seventeen with the repository an application is
         // kept in. The infrastructure is let past ten because seven of its kinds are
         // boxes: a thing is in several at once, and each says something different of it.
-        // The application layer is let one past, for the same reason: three of its eleven
+        // The application layer is let two past, for the same reason: three of its twelve
         // are boxes — a system, an ontology application, and the platform application an
-        // ontology application runs on.
+        // ontology application runs on. (Eleven, until it took the screen.)
         let most = match l {
             Layer::Infrastructure => 17,
-            Layer::Application => 11,
+            Layer::Application => 12,
             _ => 10,
         };
         assert!((2..=most).contains(&n), "{} has {n} kinds", l.name());
@@ -1188,4 +1188,36 @@ fn a_repository_is_on_the_network_and_refers_to_nothing() {
     assert!(allowed(Input, Repository, Transform).unwrap_err().contains("keeps source"));
     assert!(refers(Repository, Entity).unwrap_err().contains("keeps source"));
     assert!(refers(ObjectType, Repository).is_err());
+}
+
+#[test]
+fn a_screen_is_opened_by_a_screen_calls_the_back_end_and_is_where_a_task_is_done() {
+    assert_eq!((Screen.layer(), Screen.is_composite(), ShapeKind::parse("screen")), (Layer::Application, false, Some(Screen)));
+    // One screen opens another, and loads the micro UIs it is made of; a micro UI shows one.
+    ok(Request, Screen, Screen);
+    ok(Request, Screen, MicroUi);
+    ok(Request, MicroUi, Screen);
+    // It calls the back end, and nothing behind it calls it.
+    for callee in [Api, Service, Microservice, Monolith, Serverless, ExternalSystem] {
+        ok(Request, Screen, callee);
+        assert!(allowed(Request, callee, Screen).unwrap_err().contains("screen that opens it"), "{callee:?}");
+    }
+    ok(Stream, Screen, Service);
+    assert!(allowed(Publishes, Screen, Topic).unwrap_err().contains("service behind it"));
+    no(Subscribes, Screen, Topic);
+    assert_eq!(allowed_kinds(Screen, Screen), vec![Request, Stream, Link]);
+    assert!(Request.facts().iter().any(|f| f.key == "path"), "the route is the request's path");
+    // What it shows, and the work done on it.
+    for applied in [ObjectType, ActionType, Function] {
+        assert_eq!(refers(Screen, applied), Ok("applies"), "{applied:?}");
+    }
+    assert_eq!((refers(Task, Screen), refers(Process, Screen)), (Ok("realizes"), Ok("realizes")));
+    assert_eq!(says(Task, ObjectType), Ok(Said { verb: "concerns", derived: true }));
+    // It is not deployed on its own: nothing on the infrastructure, and the reason says who.
+    for k in [Node, Gateway, Artifact, Repository, Database] {
+        assert!(refers(Screen, k).unwrap_err().contains("not deployed on its own"), "{k:?}");
+    }
+    // It is part of the application it is drawn in.
+    assert_eq!(holds(OntologyApplication, Screen), Ok("is part of"));
+    assert_eq!(holds(System, Screen), Ok("is part of"));
 }
