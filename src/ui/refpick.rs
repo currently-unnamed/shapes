@@ -339,7 +339,7 @@ impl Widget for Picker<'_> {
 }
 
 fn clip(s: &str, room: usize) -> String {
-    if s.chars().count() <= room { s.to_string() } else { s.chars().take(room.saturating_sub(1)).chain(['…']).collect() }
+    super::chrome::fit(s, room)
 }
 
 #[cfg(test)]

@@ -302,7 +302,7 @@ impl Widget for Sheet<'_> {
                 _ => (f.value.clone(), if on { Style::new().fg(theme::t().bright).bold() } else { Style::new().fg(theme::t().ink) }),
             };
             let ns = if on { Style::new().fg(theme::t().inverse).bg(accent).bold() } else { Style::new().fg(theme::t().muted) };
-            let value: String = if value.chars().count() > value_w { value.chars().take(value_w.saturating_sub(1)).chain(['…']).collect() } else { value };
+            let value: String = chrome::fit(&value, value_w);
             buf.set_stringn(list.x.saturating_sub(1), y, format!("{}{:<w$}", chrome::marker(on), f.name, w = NAME_W), NAME_W + 1, ns);
             buf.set_stringn(list.x + NAME_W as u16 + 1, y, format!("{value:<value_w$}"), value_w, vs);
             drawn.push((Rect { y, height: 1, ..list }, Hit::Field(i)));

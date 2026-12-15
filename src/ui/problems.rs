@@ -112,10 +112,7 @@ fn across(width: u16) -> usize {
 
 /// `text` in `width` cells, ending in … where it is cut.
 fn clip(text: &str, width: usize) -> String {
-    match text.chars().count() > width {
-        true => text.chars().take(width.saturating_sub(1)).chain(['…']).collect(),
-        false => text.to_string(),
-    }
+    chrome::fit(text, width)
 }
 
 /// The picked problem, taken apart: what it is, each thing it names under its caption,

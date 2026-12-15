@@ -736,14 +736,13 @@ fn kind_marks(kinds: &[&'static str]) -> Vec<(&'static str, Color)> {
 
 /// A row cut to the room there is, the cut marked: a name is told apart by how it starts.
 fn fit(s: &str, room: usize) -> String {
-    if s.chars().count() <= room { s.to_string() } else { s.chars().take(room.saturating_sub(1)).chain(['…']).collect() }
+    super::chrome::fit(s, room)
 }
 
 /// The same, keeping the end: a path is told apart by its last folder, and what is being
 /// typed is typed at the end.
 fn fit_end(s: &str, room: usize) -> String {
-    let n = s.chars().count();
-    if n <= room { s.to_string() } else { ['…'].into_iter().chain(s.chars().skip(n + 1 - room.max(1))).collect() }
+    super::chrome::fit_end(s, room)
 }
 
 #[cfg(test)]

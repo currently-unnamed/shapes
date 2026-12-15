@@ -356,10 +356,7 @@ impl Scene<'_> {
             if e.label.is_empty() || room < 2 {
                 continue;
             }
-            let name: String = match e.label.chars().count() > room {
-                true => e.label.chars().take(room - 1).chain(['…']).collect(),
-                false => e.label.clone(),
-            };
+            let name: String = super::chrome::fit(&e.label, room);
             // A grouping's name on its top edge, at the left; a shape's in its middle — or
             // as near that as is on screen, as at full size ([`kept`]), here in screen cells.
             let (x, y) = match composite {
@@ -965,7 +962,7 @@ pub fn abbreviated(text: &str) -> std::borrow::Cow<'_, str> {
     if text.chars().count() <= LINE_LABEL {
         return text.into();
     }
-    text.chars().take(LINE_LABEL - 1).chain(['…']).collect::<String>().into()
+    super::chrome::fit(text, LINE_LABEL).into()
 }
 
 /// Where the words of a line's label start, given the node's `label_point` and how wide
@@ -1017,12 +1014,15 @@ pub fn label_lines(e: &Element, label: &str) -> Vec<(f64, f64, String)> {
     } else {
         // One line, cut short: what a label that must not wrap looks like in a small box.
         let one: String = label.split_whitespace().collect::<Vec<_>>().join(" ");
-        vec![if one.chars().count() > wrap_w { one.chars().take(wrap_w.saturating_sub(1)).chain(['…']).collect() } else { one }]
+        vec![super::chrome::fit(&one, wrap_w)]
     };
     if lines.len() > max_lines {
         lines.truncate(max_lines);
         if let Some(last) = lines.last_mut() {
             last.push('…');
+            // The rows that did not fit are the rest of the label: its last row is what
+            // says so, and the whole label is what the pointer resting there is shown.
+            super::chrome::cut_noted(last, label);
         }
     }
     let n = lines.len() as f64;

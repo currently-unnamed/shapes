@@ -91,12 +91,7 @@ fn rows(w: &Where, filter: &str) -> Vec<Row> {
 pub const WIDTH: u16 = 84;
 
 fn fit(s: &str, room: usize) -> String {
-    if s.chars().count() <= room {
-        return s.to_string();
-    }
-    let mut t: String = s.chars().take(room.saturating_sub(1)).collect();
-    t.push('…');
-    t
+    super::chrome::fit(s, room)
 }
 
 pub fn height(avail: u16) -> u16 {

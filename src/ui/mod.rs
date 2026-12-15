@@ -426,6 +426,18 @@ impl TabSlot {
 /// unsaved and what a draft is of are each said of one of these.
 type Home = Option<PathBuf>;
 
+/// How long the pointer rests on a string cut to fit before the whole of it is written.
+const TIP_AFTER: Duration = Duration::from_secs(1);
+
+/// A cut string under the pointer: where it is, what it was cut from, since when the
+/// pointer has been on it, and whether the whole of it is written yet.
+struct Tip {
+    at: Rect,
+    text: String,
+    since: Instant,
+    shown: bool,
+}
+
 /// What the mouse's pointer looks like (`App::pointer_shape`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pointer {
@@ -528,6 +540,14 @@ pub struct App {
     /// The kind picked up from the toolbox: the next click on the diagram places it.
     armed: Option<ShapeKind>,
     /// Where the toolbox was drawn — `None` when it is not on screen — and each kind in it.
+    /// The cut string the pointer rests on, if it is on one: what is written whole beside
+    /// it once it has rested long enough. `App::tip_seen` is the one place it is decided.
+    tip: Option<Tip>,
+    /// How long the pointer rests on a cut string before the whole of it is written.
+    pub tip_after: Duration,
+    /// A key or a press since the pointer last moved: nothing is written over the screen
+    /// for a pointer that was only left where it lay.
+    tip_quiet: bool,
     toolbox_at: std::cell::Cell<Option<Rect>>,
     /// Where the `+` that shows the palette again was drawn — `None` while the palette is
     /// shown, or there is no room for it. Written by the draw.
@@ -863,6 +883,9 @@ impl App {
             details: true,
             details_area: None,
             armed: None,
+            tip: None,
+            tip_after: TIP_AFTER,
+            tip_quiet: false,
             toolbox_at: Default::default(),
             tools_open_at: Default::default(),
             tools_at: Default::default(),
@@ -957,7 +980,22 @@ impl App {
     /// draft. The tabs and nothing else — which tab is in front is not in it, so turning
     /// to another tab is not a change to any file.
     fn held(&self) -> Vec<(Home, String)> {
-        self.files().into_iter().map(|(home, tabs)| (home, serde_json::to_string(&tabs).unwrap_or_default())).collect()
+        self.files().into_iter().map(|(home, mut tabs)| (home, Self::compared(&mut tabs))).collect()
+    }
+
+    /// A file's tabs as they are compared: as the file would hold them, but for which
+    /// layer of each is showing. That is where the reader is looking, as which tab is in
+    /// front is, and no undo puts it back: counted, a file looked through was unsaved,
+    /// and one edited and undone all the way stayed marked for the layer turned to on the
+    /// way. A save still writes it. The one place it is left out; the tabs are handed
+    /// back as they came.
+    fn compared(tabs: &mut [Tab]) -> String {
+        let showing: Vec<usize> = tabs.iter_mut().map(|t| std::mem::take(&mut t.layer)).collect();
+        let said = serde_json::to_string(&tabs).unwrap_or_default();
+        for (tab, layer) in tabs.iter_mut().zip(showing) {
+            tab.layer = layer;
+        }
+        said
     }
 
     /// The files that are not on disk as they are here.
@@ -977,7 +1015,8 @@ impl App {
         self.tabs
             .iter()
             .zip(self.workspace().tabs)
-            .map(|(slot, tab)| !saved.get(&slot.source).is_some_and(|tabs| tabs.contains(&said(&tab))))
+            // Without the layer showing, as the saved are held: see `compared`.
+            .map(|(slot, tab)| !saved.get(&slot.source).is_some_and(|tabs| tabs.contains(&said(&Tab { layer: 0, ..tab }))))
             .collect()
     }
 
@@ -7267,6 +7306,8 @@ impl App {
 
     fn mouse_event(&mut self, m: MouseEvent) {
         self.pointer = Some((m.column, m.row));
+        // The pointer moving is what asks for a cut string whole; a press puts it away.
+        self.tip_quiet = !matches!(m.kind, MouseEventKind::Moved);
         // A press of any button puts the command line away, as esc does: a hand that has
         // gone to the mouse is not typing a command, and a line left open took the next
         // keys for itself. The press then does what it does where it landed. The wheel
@@ -8112,6 +8153,7 @@ impl App {
     }
 
     fn key_pressed(&mut self, k: KeyEvent) {
+        self.tip_quiet = true;
         // A key is the keyboard taking over: the arrows the pointer left on a shape go.
         self.hover = None;
         // A run of moves is one carry: H J K L, by whichever chord the terminal sends, and
@@ -9930,8 +9972,8 @@ impl App {
         let Some(dir) = self.drafts.clone() else { return };
         let mut failed: Option<std::io::Error> = None;
         let mut unsaved: Vec<Home> = Vec::new();
-        for (home, tabs) in self.files() {
-            let held = serde_json::to_string(&tabs).unwrap_or_default();
+        for (home, mut tabs) in self.files() {
+            let held = Self::compared(&mut tabs);
             if self.saved.get(&home) == Some(&held) {
                 continue;
             }
@@ -11051,6 +11093,38 @@ impl App {
     // ─── drawing ────────────────────────────────────────────────────────────
 
     pub fn draw(&mut self, f: &mut Frame) {
+        // What this frame cuts to fit is what the pointer may be resting on.
+        chrome::cuts_forgotten();
+        self.draw_app(f);
+        self.tip_seen(f.buffer_mut());
+    }
+
+    /// The cut string under the pointer, written whole: everywhere a string ends in … for
+    /// want of room — a row of a list, a field of a dialog, a label on the diagram. After
+    /// the pointer has rested on it for `tip_after`; at once when it came straight off
+    /// another that was written whole, so a list is read down by moving through it. A key
+    /// or a press puts it away until the pointer moves again. Asked last, of the screen as
+    /// drawn, so whatever is in front is what is read.
+    fn tip_seen(&mut self, buf: &mut Buffer) {
+        let found = self.pointer.filter(|_| !self.tip_quiet).and_then(|(col, row)| chrome::cut_at(buf, col, row));
+        self.tip = match (found, self.tip.take()) {
+            (None, _) => None,
+            (Some((at, text)), Some(was)) if was.at == at && was.text == text => Some(Tip { shown: was.shown || was.since.elapsed() >= self.tip_after, ..was }),
+            (Some((at, text)), was) => Some(Tip { at, text, since: Instant::now(), shown: was.is_some_and(|was| was.shown) || self.tip_after.is_zero() }),
+        };
+        if let Some(tip) = self.tip.as_ref().filter(|tip| tip.shown) {
+            chrome::tooltip(buf, tip.at, &tip.text);
+        }
+    }
+
+    /// How long until a cut string the pointer rests on is due to be written whole —
+    /// `None` when the pointer is on none, or it is written already. The loop waits no
+    /// longer than this for a key, and draws.
+    pub fn tip_wait(&self) -> Option<Duration> {
+        self.tip.as_ref().filter(|tip| !tip.shown).map(|tip| self.tip_after.saturating_sub(tip.since.elapsed()))
+    }
+
+    fn draw_app(&mut self, f: &mut Frame) {
         // The app owns its ground: every cell starts as the palette's, so a light palette is
         // light everywhere and not light text on whatever the terminal had.
         let whole = f.area();
@@ -12473,6 +12547,27 @@ mod tests {
         assert!(a.dirty());
         press(&mut a, "u");
         assert!(!a.dirty(), "back to the saved state is clean");
+    }
+
+    #[test]
+    fn turning_to_another_layer_is_not_a_change_so_work_undone_on_any_layer_leaves_the_tab_unmarked() {
+        let mut a = app();
+        assert!(!a.dirty());
+        // Looking at another layer changes no file.
+        let start = a.tabs[a.tab].layer;
+        a.switch_layer((start + 1) % 5);
+        assert!(!a.dirty() && a.unsaved_tabs() == [false], "a layer turned to is where the reader is looking");
+        // Work on the layer turned to, undone all the way: as it was saved, and unmarked.
+        a.run_excmd("add service".into());
+        key(&mut a, KeyCode::Esc);
+        press(&mut a, "LL");
+        assert!(a.dirty() && a.unsaved_tabs() == [true]);
+        while !a.undo.is_empty() {
+            press(&mut a, "u");
+        }
+        assert!(!a.dirty() && a.unsaved_tabs() == [false], "undone to the start on a layer it did not open on");
+        // And a save still writes the layer that is showing.
+        assert_eq!(a.workspace().tabs[0].layer, (start + 1) % 5);
     }
 
     /// A folder to keep a test's drafts in, empty, and never the one beside the config.
@@ -19351,6 +19446,55 @@ mod tests {
         assert_eq!(a.doc.metadata.view, View::Application, "the saved one, of two with as many");
         a.open_path(wb.root.join("empty.json")).unwrap();
         assert_eq!(a.doc.metadata.view, View::Application);
+    }
+
+    #[test]
+    fn a_cut_string_is_written_whole_once_the_pointer_has_rested_on_it_and_at_once_on_the_next() {
+        let wb = bench("tip");
+        let long = ["a diagram with a name far too long for the panel one", "a diagram with a name far too long for the panel two"];
+        for name in long {
+            diagram_of(&wb.root.join(format!("{name}.json")), &["Customer"]);
+        }
+        diagram_of(&wb.root.join("short.json"), &["Customer"]);
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        let rows = rows_on_screen(&mut a, 120, 34);
+        let row_of = |rows: &[String], what: &str| rows.iter().position(|r| r.contains(what)).unwrap_or_else(|| panic!("no {what}: {rows:#?}")) as u16;
+        let (one, short) = (row_of(&rows, "a diagram with"), row_of(&rows, "short.json"));
+        assert!(rows[one as usize].contains('…') && !rows.iter().any(|r| r.contains(long[0])), "cut to the panel: {rows:#?}");
+        let col = rows[one as usize].find("diagram").unwrap() as u16;
+
+        // The pointer comes to rest on it: nothing yet, and the loop is told how long.
+        mouse(&mut a, MouseEventKind::Moved, col, one);
+        let rows = rows_on_screen(&mut a, 120, 34);
+        assert!(!rows.iter().any(|r| r.contains(long[0])), "not before it has rested: {rows:#?}");
+        assert!(a.tip_wait().is_some_and(|left| left <= TIP_AFTER), "the loop wakes to write it");
+        // A second later — the clock put back, as a test has no second to wait.
+        a.tip.as_mut().unwrap().since -= TIP_AFTER;
+        let rows = rows_on_screen(&mut a, 120, 34);
+        assert!(rows[one as usize + 1].contains(&format!("{}.json", long[0])), "whole, under the row: {rows:#?}");
+        assert!(a.tip_wait().is_none(), "written: nothing more to wake for");
+
+        // Straight onto the next cut row: whole at once, with no rest.
+        mouse(&mut a, MouseEventKind::Moved, col, one + 1);
+        let rows = rows_on_screen(&mut a, 120, 34);
+        assert!(rows[one as usize + 2].contains(&format!("{}.json", long[1])) && !rows.iter().any(|r| r.contains(&format!("{}.json", long[0]))), "{rows:#?}");
+
+        // Onto a row that is not cut, it goes — and coming back is resting again.
+        mouse(&mut a, MouseEventKind::Moved, col, short);
+        let rows = rows_on_screen(&mut a, 120, 34);
+        assert!(a.tip.is_none() && !rows.iter().any(|r| r.contains(long[1])), "{rows:#?}");
+        mouse(&mut a, MouseEventKind::Moved, col, one);
+        let rows = rows_on_screen(&mut a, 120, 34);
+        assert!(!rows.iter().any(|r| r.contains(long[0])), "{rows:#?}");
+
+        // A key puts it away, however long the pointer has lain there.
+        a.tip.as_mut().unwrap().since -= TIP_AFTER;
+        rows_on_screen(&mut a, 120, 34);
+        assert!(a.tip.as_ref().is_some_and(|tip| tip.shown));
+        press(&mut a, "j");
+        let rows = rows_on_screen(&mut a, 120, 34);
+        assert!(a.tip.is_none() && !rows.iter().any(|r| r.contains(long[0])), "{rows:#?}");
     }
 
     #[test]

@@ -33,7 +33,7 @@ impl Widget for Panel<'_> {
                 continue;
             }
             let room = (body.width as usize).saturating_sub(13);
-            let value: String = if value.chars().count() > room { format!("{}…", value.chars().take(room.saturating_sub(1)).collect::<String>()) } else { value.clone() };
+            let value: String = chrome::fit(value, room);
             lines.push(Line::from(vec![
                 Span::styled(format!("{name:<12}"), Style::new().fg(theme::t().purple)),
                 Span::styled(value, Style::new().fg(theme::t().ink)),

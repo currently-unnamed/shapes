@@ -561,7 +561,8 @@ impl Property {
         let ty = self.type_text();
         let name = if self.required { format!("{}*", self.name) } else { self.name.clone() };
         let room = width.saturating_sub(mark.chars().count() + ty.chars().count() + 1);
-        let name: String = if name.chars().count() > room { name.chars().take(room.saturating_sub(1)).chain(['…']).collect() } else { name };
+        // Cut by the app's one cut, which keeps the whole name for the pointer resting on it.
+        let name: String = crate::ui::chrome::fit(&name, room);
         format!("{mark}{name:<room$} {ty}", room = room)
     }
 }

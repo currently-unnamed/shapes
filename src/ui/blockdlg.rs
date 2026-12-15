@@ -162,7 +162,7 @@ impl Widget for Dialog<'_> {
             let ns = if on { Style::new().fg(theme::t().inverse).bg(theme::t().green).bold() } else { Style::new().fg(theme::t().green) };
             // A long description shows its end: that is where the typing is.
             let room = (body.width as usize).saturating_sub(13 + 2 + 26);
-            let value: String = if value.chars().count() > room { format!("…{}", value.chars().skip(value.chars().count() - room + 1).collect::<String>()) } else { value };
+            let value: String = chrome::fit_end(&value, room);
             let pad = room.saturating_sub(value.chars().count());
             lines.push(Line::from(vec![
                 Span::styled(name, ns),

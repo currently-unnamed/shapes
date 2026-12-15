@@ -457,10 +457,8 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
         // key only as long as the draft can wait, and writes it if none came. With nothing
         // to write it waits as it always did, for as long as it takes.
         let draft = app.draft_wait(std::time::Instant::now());
-        let wait = match (draft, tick) {
-            (Some(draft), Some(tick)) => Some(draft.min(tick)),
-            (draft, tick) => draft.or(tick),
-        };
+        // And no longer than a cut string under the pointer takes to be written whole.
+        let wait = [draft, tick, app.tip_wait()].into_iter().flatten().min();
         match waited(app, wait)? {
             Waited::Event => {}
             // Something to take: the next turn takes it, and draws it.

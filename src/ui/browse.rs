@@ -189,10 +189,7 @@ impl Folder {
 /// A path cut to the room there is, keeping its end: a folder is told apart by where it
 /// ends, and every path on the machine starts the same way.
 pub fn fit(s: &str, room: usize) -> String {
-    if s.chars().count() <= room {
-        return s.to_string();
-    }
-    format!("…{}", s.chars().skip(s.chars().count() - room.saturating_sub(1)).collect::<String>())
+    chrome::fit_end(s, room)
 }
 
 #[cfg(test)]

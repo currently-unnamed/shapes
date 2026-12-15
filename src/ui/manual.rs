@@ -522,6 +522,11 @@ fn build_pages() -> Vec<Page> {
              >                 corner shows it. :palette (or Palette on the View\n\
              >                 menu) does either; the choice is kept in the config\n\
              >                 file\n\
+             >  rest on …      a name, a path or a label cut to fit ends in … — rest\n\
+             >                 the pointer on it for a second and the whole of it is\n\
+             >                 written beside it. Move straight onto another cut\n\
+             >                 one and that is written at once. A key or a press\n\
+             >                 puts it away\n\
              >  any press      close the command line (: or /) if it is open, as esc\n\
              >                 does, and then do what the press does where it landed\n\
              >  click          stand on the shape or the line under the pointer (^o goes\n\
@@ -1178,7 +1183,9 @@ fn build_pages() -> Vec<Page> {
              diagram starts under them. A click on\n\
              a name turns to that tab. ● after a tab's name says that tab has unsaved\n\
              changes; :w writes its file. ● after the file's name says there is\n\
-             unsaved work in a file that is open.\n\
+             unsaved work in a file that is open. Undo back to the file as it was\n\
+             saved and the ● goes. Turning to another layer or another tab is not\n\
+             a change.\n\
              \n\
              The + after the last tab is a new diagram in a file of its own: a click\n\
              opens the dialog ^t opens — type a name, select a kind, press enter — and\n\

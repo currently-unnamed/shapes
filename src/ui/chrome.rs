@@ -25,6 +25,125 @@ pub fn hit<T: Copy>(drawn: &[(Rect, T)], col: u16, row: u16) -> Option<(Rect, T)
     drawn.iter().find(|(r, _)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom()).copied()
 }
 
+/// The most cuts kept from one draw. A screen has a few dozen; a picture rendered on a
+/// job's thread, which nothing clears, stops here.
+const CUTS: usize = 2048;
+
+thread_local! {
+    /// What was cut to fit since the last draw began, and what each was cut from: the
+    /// words as they were written, and whole. Only the draw knows what it cut, and it
+    /// cuts in a dozen modules with no place in hand — so the cut is noted here, and the
+    /// place is found afterwards by reading the screen for the words ([`cut_at`]).
+    static CUT: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A string cut to the room there is, keeping its start, the cut marked: the one place a
+/// string is cut so, for every list, dialog and label. What it was cut from is kept for
+/// the pointer resting on it ([`cut_at`]).
+pub fn fit(s: &str, room: usize) -> String {
+    if s.chars().count() <= room {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(room.saturating_sub(1)).chain(['…']).collect();
+    cut_noted(&cut, s);
+    cut
+}
+
+/// The same, keeping the end: a path is told apart by its last folder, and what is being
+/// typed is typed at the end.
+pub fn fit_end(s: &str, room: usize) -> String {
+    let n = s.chars().count();
+    if n <= room {
+        return s.to_string();
+    }
+    let cut: String = ['…'].into_iter().chain(s.chars().skip(n + 1 - room.max(1))).collect();
+    cut_noted(&cut, s);
+    cut
+}
+
+/// Note that `cut` was written in place of `full`. For a cut made anywhere but [`fit`]:
+/// a label wrapped to fewer rows than it has.
+pub fn cut_noted(cut: &str, full: &str) {
+    let (cut, full) = (cut.trim(), full.split_whitespace().collect::<Vec<_>>().join(" "));
+    // The mark alone says nothing of where it is: any … on the screen would be it.
+    if cut.chars().count() < 2 {
+        return;
+    }
+    CUT.with_borrow_mut(|all| {
+        if all.len() < CUTS && !all.iter().any(|(c, f)| c == cut && *f == full) {
+            all.push((cut.to_string(), full));
+        }
+    });
+}
+
+/// Forget what was cut: a draw is beginning, and what it cuts is what is on the screen.
+pub fn cuts_forgotten() {
+    CUT.with_borrow_mut(Vec::clear);
+}
+
+/// The cut string written at a screen cell, if the cell is on one: where it is, and what
+/// it was cut from. Read off the screen as drawn — the cells of that row are searched for
+/// the words of each cut noted since [`cuts_forgotten`], and the longest that lies under
+/// the cell is the one. Asked after everything is drawn and before anything is laid over
+/// the answer.
+pub fn cut_at(buf: &Buffer, col: u16, row: u16) -> Option<(Rect, String)> {
+    let area = buf.area;
+    if col < area.x || col >= area.right() || row < area.y || row >= area.bottom() {
+        return None;
+    }
+    let line = |y: u16| -> Vec<char> { (area.x..area.right()).map(|x| buf[(x, y)].symbol().chars().next().unwrap_or(' ')).collect() };
+    let cells = line(row);
+    let at = (col - area.x) as usize;
+    CUT.with_borrow(|all| {
+        // The longest of the cuts whose words lie under the cell.
+        let mut best: Option<(usize, &str)> = None;
+        for (cut, _) in all {
+            let n = cut.chars().count();
+            if n > cells.len() || best.is_some_and(|(_, b)| b.chars().count() >= n) {
+                continue;
+            }
+            // Only where the cell is among the words: a start from `at - n + 1` to `at`.
+            let found = (at.saturating_sub(n - 1)..=at.min(cells.len() - n)).find(|&from| cells[from..from + n].iter().copied().eq(cut.chars()));
+            if let Some(from) = found {
+                best = Some((from, cut));
+            }
+        }
+        let (from, cut) = best?;
+        let words: Vec<char> = cut.chars().collect();
+        // Two rows of a list cut to the same words — two long names that start alike —
+        // were cut from different ones. They were noted in the order they were drawn,
+        // which is the order they are read in: this is the nth on the screen, so the nth.
+        let from_these: Vec<&String> = all.iter().filter(|(c, _)| c == cut).map(|(_, full)| full).collect();
+        let nth = if from_these.len() < 2 {
+            0
+        } else {
+            let count = |cells: &[char], upto: usize| (0..upto.min(cells.len().saturating_sub(words.len() - 1))).filter(|&i| cells[i..i + words.len()] == words[..]).count();
+            (area.y..row).map(|y| count(&line(y), usize::MAX)).sum::<usize>() + count(&cells, from)
+        };
+        let full = from_these[nth.min(from_these.len() - 1)].clone();
+        Some((Rect { x: area.x + from as u16, y: row, width: words.len() as u16, height: 1 }, full))
+    })
+}
+
+/// What a cut string was cut from, written whole over the screen by the string: under it
+/// where there is room, else over it, as wide as its longest row and no wider than the
+/// screen, a cell of ground either side. Wrapped where the screen is narrower than it.
+pub fn tooltip(buf: &mut Buffer, by: Rect, text: &str) {
+    let area = buf.area;
+    if area.width < 4 || area.height < 2 {
+        return;
+    }
+    let lines = wrap(text, area.width as usize - 2);
+    let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as u16 + 2;
+    let height = (lines.len() as u16).min(area.height - 1);
+    let x = by.x.saturating_sub(1).min(area.right() - width).max(area.x);
+    let y = if by.bottom() + height <= area.bottom() { by.bottom() } else { by.y.saturating_sub(height).max(area.y) };
+    let style = Style::new().fg(theme::t().inverse).bg(theme::t().yellow);
+    for (k, line) in lines.iter().take(height as usize).enumerate() {
+        buf.set_string(x, y + k as u16, format!(" {line:<w$} ", w = width as usize - 2), style);
+    }
+}
+
 /// How far what lies under the app's menu is faded toward the ground, in parts of 100:
 /// enough that the menu is plainly the thing in front, and little enough that the diagram
 /// behind it can still be read — the menu is often opened to do something to what is there.

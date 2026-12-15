@@ -178,11 +178,7 @@ impl Widget for Picker<'_> {
                             Style::new().fg(theme::t().dim)
                         };
                         let room = cols.saturating_sub(head.chars().count() + 4);
-                        let why: String = if why.chars().count() > room {
-                            why.chars().take(room.saturating_sub(1)).chain(['…']).collect()
-                        } else {
-                            why.to_string()
-                        };
+                        let why: String = chrome::fit(why, room);
                         Line::from(vec![
                             Span::styled(head, hs),
                             Span::styled(format!("  · {why}"), Style::new().fg(theme::t().dim).italic()),
