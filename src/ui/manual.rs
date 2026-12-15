@@ -1174,8 +1174,9 @@ fn build_pages() -> Vec<Page> {
              lists them, numbered; the one you are on is the solid block. Tabs that\n\
              do not fit go onto a second row of the header, and a third, and the\n\
              diagram starts under them. A click on\n\
-             a name turns to that tab. ● after the file's name says there is unsaved\n\
-             work.\n\
+             a name turns to that tab. ● after a tab's name says that tab has unsaved\n\
+             changes; :w writes its file. ● after the file's name says there is\n\
+             unsaved work in a file that is open.\n\
              \n\
              The + after the last tab is a new diagram in a file of its own: a click\n\
              opens the dialog ^t opens — type a name, select a kind, press enter — and\n\

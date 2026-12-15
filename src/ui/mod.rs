@@ -945,6 +945,22 @@ impl App {
         self.held().into_iter().filter(|(home, held)| self.saved.get(home) != Some(held)).map(|(home, _)| home).collect()
     }
 
+    /// Which tabs are not on disk as they are here, a flag a tab: the tab's own dot. A
+    /// tab is unsaved when its file, as last opened or saved, has no tab that reads as it
+    /// does — so a change marks the tab it was made on and not the file's others, and a
+    /// tab made since is marked until it is written. A tab closed or moved marks none of
+    /// those left: that is the file's change, and the dot after the file's name says it.
+    fn unsaved_tabs(&self) -> Vec<bool> {
+        let said = |tab: &Tab| serde_json::to_value(tab).unwrap_or_default();
+        let saved: BTreeMap<&Home, Vec<serde_json::Value>> =
+            self.saved.iter().map(|(home, held)| (home, serde_json::from_str(held).unwrap_or_default())).collect();
+        self.tabs
+            .iter()
+            .zip(self.workspace().tabs)
+            .map(|(slot, tab)| !saved.get(&slot.source).is_some_and(|tabs| tabs.contains(&said(&tab))))
+            .collect()
+    }
+
     /// Every open file is as its file holds it — opened just now, or saved.
     fn all_saved(&mut self) {
         self.saved = self.held().into_iter().collect();
@@ -11554,10 +11570,14 @@ impl App {
         let mut tabs = Vec::with_capacity(self.tabs.len());
         // With nothing open there is no tab to name: the `+` stands alone.
         let open = if self.vacant() { &[][..] } else { &self.tabs[..] };
+        // Asked only where there is something unsaved: every tab is read to answer it.
+        let unsaved = if self.dirty() { self.unsaved_tabs() } else { Vec::new() };
         for (i, t) in open.iter().enumerate() {
             // Each ends in the ✕ that closes it, as a markdown tab does: the same mark,
-            // in the same place, for the same thing.
-            let text = format!(" {} {} {} ", i + 1, t.name, markdown::CLOSE);
+            // in the same place, for the same thing — and before it the dot of a tab with
+            // unsaved changes, as a page's tab wears it.
+            let dot = if unsaved.get(i).copied().unwrap_or(false) { " ●" } else { "" };
+            let text = format!(" {} {}{dot} {} ", i + 1, t.name, markdown::CLOSE);
             let at = place(0, Span::raw(text.as_str()).width() as u16);
             let style = if i == self.tab {
                 Style::new().fg(theme::t().inverse).bg(theme::t().ink).bold()
@@ -12436,6 +12456,26 @@ mod tests {
     /// How many shapes the tabs of a file hold, as they are open in `a`.
     fn shapes_of(a: &App, file: &Path) -> usize {
         a.files().into_iter().find(|(home, _)| home.as_deref() == Some(file)).map_or(0, |(_, tabs)| tabs.iter().flat_map(|t| &t.layers).map(|d| d.elements.len()).sum())
+    }
+
+    #[test]
+    fn a_tab_with_unsaved_changes_wears_a_dot_before_its_close_mark_until_it_is_written() {
+        let mut a = app();
+        let (_orders, _billing) = two_files_unsaved(&mut a, "tab-dot");
+        // The tab the app started on has nothing drawn and no dot; the two files' have.
+        let dots = |a: &mut App| drawn(a).chars().take(280).collect::<String>().matches("● ✕").count();
+        let of_files = |a: &App| a.tabs.iter().zip(a.unsaved_tabs()).filter(|(t, _)| t.source.is_some()).map(|(_, dot)| dot).collect::<Vec<_>>();
+        assert_eq!(of_files(&a), [true, true]);
+        assert_eq!(dots(&mut a), 2, "{}", drawn(&mut a));
+        // :w writes the file on screen — the second — and its tab's dot goes; the other's stays.
+        a.run_excmd("w".into());
+        assert_eq!(of_files(&a), [true, false], "{:?}", a.status);
+        assert_eq!(dots(&mut a), 1);
+        // Undoing back to what is on disk takes the dot as well.
+        press(&mut a, "gT");
+        press(&mut a, "u");
+        assert_eq!(of_files(&a), [false, false]);
+        assert_eq!(dots(&mut a), 0);
     }
 
     #[test]
@@ -15258,10 +15298,11 @@ mod tests {
         assert!(tabs.iter().all(|t| t.y >= 1), "{tabs:?}");
         assert!(tabs.iter().filter(|t| t.y == 1).all(|t| t.right() < layer), "{tabs:?} / {layer}");
         // Every name is written whole, and is where a click finds it.
+        // None of them is written yet: each has its dot.
         for (i, t) in a.tabs.iter().enumerate() {
             let at = tabs[i];
             let shown: String = (at.x..at.right()).map(|x| buf[(x, at.y)].symbol().to_string()).collect();
-            assert_eq!(shown, format!(" {} {} ✕ ", i + 1, t.name));
+            assert_eq!(shown, format!(" {} {} ● ✕ ", i + 1, t.name));
         }
         let plus = a.new_at.get().unwrap();
         assert_eq!(buf[(plus.x + 1, plus.y)].symbol(), "+", "the + follows the last of them, wherever that is");
@@ -19679,7 +19720,8 @@ mod tests {
         a.run_excmd("tabnew freeform second".into());
         a.run_excmd("tabnew freeform third".into());
         let shown = rows_on_screen(&mut a, 120, 30);
-        assert!(shown[1].contains(" 2 second ✕ ") && shown[1].contains(" 3 third ✕ "), "{:?}", shown[1]);
+        // Neither is written yet, so each wears its dot before the mark.
+        assert!(shown[1].contains(" 2 second ● ✕ ") && shown[1].contains(" 3 third ● ✕ "), "{:?}", shown[1]);
         // On a tab's name, a click turns to it and no more.
         let tabs = a.tabs_at.borrow().clone();
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), tabs[1].x + 3, tabs[1].y);
