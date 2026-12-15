@@ -8715,7 +8715,7 @@ impl App {
                 }
             }
             // A key that belongs to the other layer's rows says so, before anything opens.
-            KeyCode::Char(c @ ('v' | 'a')) if self.doc.element(target).and_then(|e| props::refuses(e, c)).is_some() => {
+            KeyCode::Char(c @ ('v' | 'a' | 'c' | '=')) if self.doc.element(target).and_then(|e| props::refuses(e, c)).is_some() => {
                 let why = self.doc.element(target).and_then(|e| props::refuses(e, c)).unwrap_or_default();
                 self.say(why, Tone::Bad);
             }
@@ -8726,6 +8726,16 @@ impl App {
             KeyCode::Char('a') => {
                 let api = self.doc.element(target).and_then(|e| e.properties.get(st.sel)).and_then(|p| p.api_name.clone()).unwrap_or_default();
                 st.editing = Some((props::Typing::ApiName, api));
+            }
+            // An entity's attribute, as its database has it: the column's own type, and
+            // what it holds when none is given.
+            KeyCode::Char('c') => {
+                let ty = self.doc.element(target).and_then(|e| e.properties.get(st.sel)).and_then(|p| p.column_type.clone()).unwrap_or_default();
+                st.editing = Some((props::Typing::ColumnType, ty));
+            }
+            KeyCode::Char('=') => {
+                let d = self.doc.element(target).and_then(|e| e.properties.get(st.sel)).and_then(|p| p.default.clone()).unwrap_or_default();
+                st.editing = Some((props::Typing::Default, d));
             }
             KeyCode::Char('J') | KeyCode::Char('K') => {
                 // J moves the row down, K up.
@@ -13196,6 +13206,37 @@ mod tests {
             }
             None => panic!("render said nothing"),
         }
+    }
+
+    #[test]
+    fn a_database_s_engine_is_chosen_on_its_sheet_and_written_in_its_tag() {
+        let mut a = app();
+        on_layer(&mut a, View::Infrastructure);
+        let db = a.doc.add(Database, "orders", 2.0, 2.0);
+        a.set_cursor(db);
+        press(&mut a, "c");
+        key(&mut a, KeyCode::Tab);
+        press(&mut a, "j");
+        assert_eq!((a.sheet.as_ref().unwrap().tab, a.sheet.as_ref().unwrap().field().unwrap().name), (form::Tab::Text, "engine"));
+        // l chooses the next of the list, and h from the first is back to not said.
+        press(&mut a, "l");
+        assert_eq!(a.doc.element(db).unwrap().facts.get("engine").map(String::as_str), Some("postgresql"));
+        assert_eq!(a.doc.element(db).unwrap().tag(), "postgresql");
+        press(&mut a, "h");
+        assert!(a.doc.element(db).unwrap().facts.is_empty());
+        press(&mut a, "ll");
+        assert_eq!(a.doc.element(db).unwrap().facts["engine"], "mysql");
+        // A typed one: version, two rows down.
+        press(&mut a, "jj");
+        assert_eq!(a.sheet.as_ref().unwrap().field().unwrap().name, "version");
+        press(&mut a, "i8.4");
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.doc.element(db).unwrap().facts["version"], "8.4");
+        key(&mut a, KeyCode::Esc);
+        // It is drawn in the tag, and each change is an undo step.
+        assert!(screen(&mut a).contains("mysql"));
+        press(&mut a, "u");
+        assert!(!a.doc.element(db).unwrap().facts.contains_key("version"));
     }
 
     #[test]

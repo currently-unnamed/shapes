@@ -65,7 +65,7 @@ src/
 
 ### Five layers, each with its own lines
 
-An enterprise is looked at five ways, and each way is a **layer**: **data** (what is stored), **infrastructure** (what it runs on), **ontology** (what it means), **application** (what the software does), **business** (what the organisation does). A layer is a small vocabulary — two to seven kinds of thing, one of them a box to draw around the others — and, more to the point, its own kinds of *line*. Relationships with a cardinality on the data layer. Network links with a bandwidth and routes with a port on the infrastructure. Link types on the ontology. Requests, publishing and subscribing on the application layer. Sequence and trigger on the business layer. A layer is what its lines can say.
+An enterprise is looked at five ways, and each way is a **layer**: **data** (what is stored), **infrastructure** (what it runs on), **ontology** (what it means), **application** (what the software does), **business** (what the organisation does). A layer is a small vocabulary — a handful of kinds of thing, one or more of them a box to draw around the others — and, more to the point, its own kinds of *line*. Relationships with a cardinality on the data layer. Network links with a bandwidth and routes with a port on the infrastructure. Link types on the ontology. Requests, publishing and subscribing on the application layer. Sequence and trigger on the business layer. A layer is what its lines can say.
 
 Thirty-nine kinds across the five, and thirty-three plain shapes beside them for a freeform tab. Each kind has a full name, a slug you type, a short tag drawn inside its box, a shape, a layer, a category, a one-line tagline and a paragraph. **A kind with any of those missing does not build**: the tests walk `ShapeKind::ALL` and refuse silence. A test also refuses a layer that grows past eight kinds — the palette is limited on purpose, and a layer that has become a catalogue has stopped being a vocabulary.
 
@@ -92,6 +92,18 @@ A reference is data on the element that makes it (`Element.refs`, each a layer a
 They are advisory in the same way. A reference the table refuses is kept and marked. So is one whose target has been deleted: deleting a database does not reach into the data layer to remove the references to it, because that layer has its own undo, and a reference that vanished silently would be worse than one that says it is broken. `Document::referred` looks every reference up and judges it, and the chips, `:lint`, the header's count and `--check` all read that one function.
 
 This is what the user's own example asked for — *two entities connect to each other, and both refer to one database* — and it is what makes five diagrams one model. Ask what breaks if this database goes, and the answer is a walk along references.
+
+### What a shape carries
+
+A shape has the same thing a line has: `ShapeKind::facts()` declares, per kind, what a thing is like beside its name — a database's engine, type, version and instance type; a node's CPU and memory; a topic's retention; a task's duration — and the element holds them in a sorted map. The sheet lists exactly the declared ones after the label, each kind's page in the manual lists them, and `--ontology` emits them under `carries`. It is where what is read out of Terraform, Bicep or CloudFormation goes, and the declared list is what keeps that from being every attribute a provider has.
+
+Three things are not facts, because the model already has a way to say each and a second would disagree with the first. Where a thing is — region, network, account, security group — is a box it is drawn inside. What may reach it is a route. What it is called where it was defined is its `rid`. A test refuses a fact named for any of them.
+
+A fact may be chosen from a list (`Fact::choices`): a database's engine and type are. The list is advisory, as every rule is — a value that is not on it is kept and `:lint` says so — and it is what a picture can pick a mark by. One fact per kind may be written in the shape's tag in place of the kind's word (`Element::fact_said`).
+
+Tags are the exception: a sorted map of names and values that no table declares, because they are whoever provisioned the thing's to choose.
+
+An entity's attribute carries its `column_type` — `varchar(255)` — and its `default`, beside the base type: what DDL is read into.
 
 ### What a line carries
 

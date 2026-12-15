@@ -53,6 +53,10 @@ pub enum Typing {
     Type,
     ValueType,
     ApiName,
+    /// An entity's attribute's type as its database has it.
+    ColumnType,
+    /// What an entity's attribute holds when none is given.
+    Default,
 }
 
 pub struct State {
@@ -116,7 +120,9 @@ impl Widget for Browser<'_> {
             Some((Typing::Type, _)) => " a base type: string, integer, date… — enter, or esc",
             Some((Typing::ValueType, _)) => " the value type it adopts, blank for none — enter, or esc",
             Some((Typing::ApiName, _)) => " the API name, blank for none — enter, or esc",
-            None if e.kind == ShapeKind::Entity => " j/k  n new  r rename  t/T type  p key  f foreign  u unique  * not null  J/K move  d delete  esc",
+            Some((Typing::ColumnType, _)) => " the column's type in the database: varchar(255) — blank for none — enter, or esc",
+            Some((Typing::Default, _)) => " the default value, blank for none — enter, or esc",
+            None if e.kind == ShapeKind::Entity => " j/k  n new  r rename  t/T type  c column  = default  p key  f fk  u unique  * not null  J/K  d delete  esc",
             None => " j/k  n new  r rename  t/T type  p key  l title  s shared  [ array  * req  v value  a api  J/K  d del  esc",
         };
         let body = chrome::hint(buf, inner, hint);
@@ -155,6 +161,8 @@ impl Widget for Browser<'_> {
                 Some((Typing::Type, t)) if on => format!(" {}  → {t}█", p.row(body.width as usize - 4)),
                 Some((Typing::ValueType, t)) if on => format!(" {}  ‹{t}█›", p.row(body.width as usize - 4)),
                 Some((Typing::ApiName, t)) if on => format!(" {}  api {t}█", p.row(body.width as usize - 4)),
+                Some((Typing::ColumnType, t)) if on => format!(" {}  → {t}█", p.row(body.width as usize - 4)),
+                Some((Typing::Default, t)) if on => format!(" {}  = {t}█", p.row(body.width as usize - 4)),
                 _ => format!(" {}", p.row(body.width as usize - 2)),
             };
             let style = if on { Style::new().fg(theme::t().inverse).bg(theme::layer_color(e.kind.layer())).bold() } else { Style::new().fg(theme::t().ink) };
@@ -189,8 +197,9 @@ fn fit(s: &str, room: usize) -> String {
 pub fn refuses(e: &Element, key: char) -> Option<&'static str> {
     let entity = e.kind == ShapeKind::Entity;
     match key {
-        'l' | 's' | 'v' | 'a' | '[' if entity => Some("that is an ontology property's — an attribute has a type, p a key, f a foreign key, u unique, * not null"),
+        'l' | 's' | 'v' | 'a' | '[' if entity => Some("that is an ontology property's — an attribute has a type, c a column type, = a default, p a key, f a foreign key, u unique, * not null"),
         'f' | 'u' if !entity => Some("a foreign key and a unique constraint are an entity's — on the data layer; here p is the key and l the title"),
+        'c' | '=' if !entity => Some("a column type and a default are an entity's attribute's — on the data layer; here t is the base type and v the value type"),
         _ => None,
     }
 }
@@ -267,6 +276,8 @@ pub fn typed(e: &mut Element, sel: usize, what: Typing, text: &str) -> Result<us
                 Typing::Type => p.base_type = BaseType::parse(text).ok_or_else(|| format!("no base type called {text:?} — {}", BaseType::ALL.iter().map(|b| b.name()).collect::<Vec<_>>().join(", ")))?,
                 Typing::ValueType => p.value_type = if text.is_empty() { None } else { Some(text.to_string()) },
                 Typing::ApiName => p.api_name = if text.is_empty() { None } else { Some(text.to_string()) },
+                Typing::ColumnType => p.column_type = if text.is_empty() { None } else { Some(text.to_string()) },
+                Typing::Default => p.default = if text.is_empty() { None } else { Some(text.to_string()) },
                 Typing::New => unreachable!(),
             }
             Ok(i)
@@ -297,6 +308,19 @@ mod tests {
         apply(e, 2, 'f').unwrap();
         apply(e, 3, 'u').unwrap();
         apply(e, 2, '*').unwrap();
+        // An attribute's type as the database has it is written in the base type's place,
+        // and its default after it; neither is an ontology property's.
+        typed(e, 3, Typing::ColumnType, "varchar(32)").unwrap();
+        typed(e, 3, Typing::Default, "'none'").unwrap();
+        assert!(e.properties[3].row(40).ends_with(" varchar(32) = 'none' uq"), "{:?}", e.properties[3].row(40));
+        typed(e, 3, Typing::Default, "").unwrap();
+        assert_eq!(e.properties[3].default, None, "blank takes it away");
+        assert!(refuses(e, 'c').is_none() && refuses(e, '=').is_none());
+        typed(e, 3, Typing::ColumnType, "").unwrap();
+        let mut object = Document::default();
+        let o = object.add(ShapeKind::ObjectType, "Order", 0.0, 0.0);
+        assert!(refuses(object.element(o).unwrap(), 'c').unwrap().contains("entity's attribute's"));
+        let e = doc.element_mut(id).unwrap();
         assert!(e.properties[0].row(30).starts_with("⚿ order_id") && e.properties[0].row(30).ends_with(" string fk"), "a key that is also foreign: {:?}", e.properties[0].row(30));
         assert!(e.properties[2].row(30).starts_with("⇢ product_id*"), "{:?}", e.properties[2].row(30));
         assert!(e.properties[3].row(30).ends_with(" string uq"), "{:?}", e.properties[3].row(30));

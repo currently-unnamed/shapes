@@ -936,7 +936,7 @@ mod tests {
 
     fn entry(kind: ShapeKind, name: &str, seen_in: usize) -> Entry {
         let key = Key { kind, ident: Ident::Name(name.into()) };
-        Entry { key, name: name.into(), rid: None, api_name: None, properties: Vec::new(), status: Status::Active, seen_in, seen_paths: Vec::new() }
+        Entry { key, name: name.into(), rid: None, api_name: None, properties: Vec::new(), status: Status::Active, facts: Default::default(), tags: Default::default(), seen_in, seen_paths: Vec::new() }
     }
 
     fn known() -> Registry {

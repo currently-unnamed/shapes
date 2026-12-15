@@ -64,6 +64,8 @@ pub enum Unit {
     Status,
     /// Prominent, normal or hidden.
     Visibility,
+    /// One of a list the ontology declares for a fact — a database's engine — or blank.
+    Choice(&'static [&'static str]),
 }
 
 impl Unit {
@@ -96,6 +98,7 @@ impl Unit {
             Unit::GridStyle => "auto (dots here, ruled on paper) / dots / lines",
             Unit::Status => "active / experimental / deprecated",
             Unit::Visibility => "prominent / normal / hidden",
+            Unit::Choice(_) => "one of a list — h / l choose, blank for none",
         }
     }
 
@@ -125,6 +128,8 @@ impl Unit {
             Unit::GridStyle => GridStyle::ALL.iter().map(|g| g.name().to_string()).collect(),
             Unit::Status => Status::ALL.iter().map(|v| v.name().to_string()).collect(),
             Unit::Visibility => Visibility::ALL.iter().map(|v| v.name().to_string()).collect(),
+            // Blank first, so cycling back lands on "not said".
+            Unit::Choice(of) => std::iter::once(String::new()).chain(of.iter().map(|c| c.to_string())).collect(),
             // Layers are the document's, so the sheet asks for them with `layer_choices`.
             _ => return None,
         })
@@ -498,9 +503,27 @@ pub fn node_field(node: Node) -> &'static str {
     }
 }
 
+/// How a fact is typed on the sheet: chosen from its list where it has one.
+fn fact_unit(fact: &crate::ontology::Fact) -> Unit {
+    if fact.choices.is_empty() { Unit::Text } else { Unit::Choice(fact.choices) }
+}
+
 fn element_fields(e: &Element) -> Vec<Field> {
     let f = |tab, name, unit, value: String| Field { name, unit, value, tab, mixed: false };
     use Tab::*;
+    // What a shape of this kind carries beside its name — a database's engine, a node's
+    // instance type — then what it is in words, what it is where it was defined, and its
+    // tags. The ontology declares the facts per kind; the sheet only lists what is
+    // declared. A plain shape is a picture and has none of them. An ontology type's
+    // description and RID are among Foundry's own fields, below.
+    let mut carried: Vec<Field> = e.kind.facts().iter().map(|fact| f(Text, fact.key, fact_unit(fact), e.facts.get(fact.key).cloned().unwrap_or_default())).collect();
+    if !e.kind.is_sketch() && e.kind.layer() != crate::ontology::Layer::Ontology {
+        carried.push(f(Text, "description", Unit::Text, e.description.clone().unwrap_or_default()));
+        carried.push(f(Text, "rid", Unit::Text, e.rid.clone().unwrap_or_default()));
+    }
+    if !e.kind.is_sketch() {
+        carried.push(f(Text, "tags", Unit::Text, e.tags_said()));
+    }
     // An ontology type carries Foundry's own metadata too; the rows have a browser (P).
     let mut ontology = Vec::new();
     if e.kind.layer() == crate::ontology::Layer::Ontology {
@@ -549,6 +572,10 @@ fn element_fields(e: &Element) -> Vec<Field> {
         f(Arrange, "skew x", Unit::Cells, format!("{}", e.skew.round() as i64)),
         f(Arrange, "skew y", Unit::Cells, format!("{}", e.skew_y.round() as i64)),
     ];
+    // Straight after the label, as a line's are after its three: what the thing is like
+    // is read before how its name is set.
+    let after_label = v.iter().position(|x| x.name == "label").map_or(v.len(), |i| i + 1);
+    v.splice(after_label..after_label, carried);
     v.append(&mut ontology);
     v
 }
@@ -610,7 +637,7 @@ fn relation_fields(r: &Relation) -> Vec<Field> {
     // them per kind; the sheet only lists what is declared.
     let after_labels = fields.iter().position(|x| x.name == "head label").map_or(fields.len(), |i| i + 1);
     for (i, fact) in r.kind.facts().iter().enumerate() {
-        fields.insert(after_labels + i, f(Text, fact.key, Unit::Text, r.facts.get(fact.key).cloned().unwrap_or_default()));
+        fields.insert(after_labels + i, f(Text, fact.key, fact_unit(fact), r.facts.get(fact.key).cloned().unwrap_or_default()));
     }
     fields
 }
@@ -686,6 +713,10 @@ pub fn apply(doc: &mut Document, target: Target, name: &str, value: &str) -> Res
             let e = doc.element_mut(id).ok_or("no such shape")?;
             match name {
                 "label" => e.label = value.to_string(),
+                // One of the things a shape of this kind carries; blank takes it away. A
+                // value its list does not have is kept: `:lint` lists it.
+                fact if e.kind.facts().iter().any(|f| f.key == fact) => e.set_fact(fact, value),
+                "tags" => e.set_tags(value),
                 "api name" => e.api_name = if value.is_empty() { None } else { Some(value.to_string()) },
                 "rid" => e.rid = if value.trim().is_empty() { None } else { Some(value.trim().to_string()) },
                 "plural" => e.plural = if value.is_empty() { None } else { Some(value.to_string()) },
@@ -910,7 +941,7 @@ mod tests {
         let fs = fields(&doc, Target::Element(id)).unwrap();
         let by = |t: Tab| fs.iter().filter(|f| f.tab == t).map(|f| f.name).collect::<Vec<_>>();
         assert_eq!(by(Tab::Style), ["look", "fill", "outline", "colour", "line", "stroke", "opacity"]);
-        assert_eq!(by(Tab::Text), ["label", "font", "size", "bold", "italic", "underline", "text colour", "label band", "wrap", "label width", "padding", "align", "valign"]);
+        assert_eq!(by(Tab::Text), ["label", "type", "instance type", "cpu", "memory", "os", "count", "provider", "resource", "description", "rid", "tags", "font", "size", "bold", "italic", "underline", "text colour", "label band", "wrap", "label width", "padding", "align", "valign"]);
         assert_eq!(by(Tab::Arrange), ["kind", "x", "y", "width", "height", "skew x", "skew y", "snap to grid", "to front", "to back", "bring forward", "send backward", "layer", "locked"]);
         assert_eq!(fs.iter().find(|f| f.name == "kind").unwrap().value, "node");
         assert_eq!(fs.iter().find(|f| f.name == "width").unwrap().unit, Unit::Cells);
@@ -1067,6 +1098,66 @@ mod tests {
         doc.element_mut(id).unwrap().w = 4.0;
         let below = Unit::Cells.step("4", -1).unwrap();
         assert!(apply(&mut doc, Target::Element(id), "width", &below).unwrap_err().contains("less than 4"));
+    }
+
+    #[test]
+    fn a_shape_s_facts_are_fields_of_its_sheet_and_no_field_of_any_kind_s_is_named_twice() {
+        // The sheet finds a fact by its key, so a key that is also a field — `kind`,
+        // `size`, `line` — would write the look in place of the fact, silently.
+        for kind in ShapeKind::ALL {
+            let mut doc = Document::default();
+            let id = doc.add(kind, "x", 0.0, 0.0);
+            let names: Vec<&str> = fields(&doc, Target::Element(id)).unwrap().into_iter().map(|f| f.name).collect();
+            for (i, n) in names.iter().enumerate() {
+                assert!(!names[i + 1..].contains(n), "{}: {n:?} is two fields of the sheet", kind.name());
+            }
+            for fact in kind.facts() {
+                apply(&mut doc, Target::Element(id), fact.key, fact.example).unwrap();
+                assert_eq!(doc.element(id).unwrap().facts.get(fact.key).map(String::as_str), Some(fact.example), "{}: {}", kind.name(), fact.key);
+            }
+            // A picture has no facts, no description and no tags; everything else has tags.
+            assert_eq!(names.contains(&"tags"), !kind.is_sketch(), "{}", kind.name());
+        }
+        let mut doc = Document::default();
+        let id = doc.add(ShapeKind::Database, "orders", 0.0, 0.0);
+        let t = Target::Element(id);
+        let field = |doc: &Document, name: &str| fields(doc, t).unwrap().into_iter().find(|f| f.name == name).unwrap();
+        // Chosen from the ontology's list, blank first: h from the first is "not said".
+        let engine = field(&doc, "engine");
+        assert_eq!((engine.tab, engine.unit), (Tab::Text, Unit::Choice(crate::ontology::DATABASE_ENGINES)));
+        assert_eq!(engine.unit.choices().unwrap()[..2], ["", "postgresql"]);
+        assert_eq!(field(&doc, "type").unit, Unit::Choice(crate::ontology::DATABASE_TYPES));
+        assert_eq!(field(&doc, "version").unit, Unit::Text);
+        apply(&mut doc, t, "engine", "postgresql").unwrap();
+        apply(&mut doc, t, "version", " 16.3 ").unwrap();
+        assert_eq!(field(&doc, "engine").value, "postgresql");
+        assert_eq!(doc.element(id).unwrap().facts.get("version").map(String::as_str), Some("16.3"));
+        // The tag says the engine in place of the kind's word; the outline says database.
+        assert_eq!(doc.element(id).unwrap().tag(), "postgresql");
+        assert!(crate::ontology::doc::check(&doc).is_empty());
+        // A value the list does not have is kept, and said.
+        apply(&mut doc, t, "engine", "postgres").unwrap();
+        assert_eq!(doc.element(id).unwrap().facts["engine"], "postgres");
+        let said = crate::ontology::doc::check(&doc);
+        assert!(said.iter().any(|s| s.contains("the engine of orders is \"postgres\"") && s.contains("postgresql")), "{said:?}");
+        // Tags: a name and a value each, in order; a name alone is a tag too.
+        apply(&mut doc, t, "tags", "env = prod, owner=data ,critical,").unwrap();
+        assert_eq!(field(&doc, "tags").value, "critical, env=prod, owner=data");
+        // Sorted in the file, and absent from it when there are none.
+        let json = serde_json::to_string(&doc).unwrap();
+        assert!(json.contains("\"facts\":{\"engine\":\"postgres\",\"version\":\"16.3\"}"), "{json}");
+        assert!(json.contains("\"tags\":{\"critical\":\"\",\"env\":\"prod\",\"owner\":\"data\"}"), "{json}");
+        let back: Document = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.element(id).unwrap().facts, doc.element(id).unwrap().facts);
+        let none = serde_json::to_string(&Document::default()).unwrap();
+        assert!(!none.contains("facts") && !none.contains("tags"));
+        // Blank takes one away; a fact of the kind it used to be says nothing on the next.
+        apply(&mut doc, t, "tags", "").unwrap();
+        apply(&mut doc, t, "version", "").unwrap();
+        assert!(doc.element(id).unwrap().tags.is_empty() && !doc.element(id).unwrap().facts.contains_key("version"));
+        apply(&mut doc, t, "kind", "node").unwrap();
+        assert_eq!(doc.element(id).unwrap().tag(), "node");
+        assert!(crate::ontology::doc::check(&doc).is_empty(), "a node has no engine to be wrong");
     }
 
     #[test]

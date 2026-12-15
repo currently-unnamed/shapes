@@ -18,6 +18,50 @@ use super::{idiom, ShapeKind, Layer, RelationKind, View, RULES};
 use crate::model::Document;
 use serde_json::{json, Map, Value};
 
+/// The fields of a shape in a saved diagram that say something of the thing it is — what
+/// whoever writes a file from a description of a system has to fill in. Not its look: a
+/// shape with none of that is drawn as its kind is. The names are the file's own, and a
+/// test holds every one to what an `Element` is written as, so this cannot name a field
+/// the file does not have; the words beside each are the only part written by hand.
+pub const FILE_ELEMENT: &[(&str, &str)] = &[
+    ("id", "a number of its own on its layer; a relation and a reference name it by this"),
+    ("kind", "its kind, by the name given as file under elements"),
+    ("label", "its name"),
+    ("x", "its left edge, in cells; a shape wholly inside a box is in that box"),
+    ("y", "its top edge, in cells"),
+    ("w", "its width, in cells"),
+    ("h", "its height, in cells"),
+    ("facts", "what it carries: an object of the keys its kind lists under carries, each with a value as text"),
+    ("tags", "its tags: an object of names, each with a value as text, or an empty text for a name alone"),
+    ("rid", "what it is called where it was defined: an ARN, a resource ID, an address in the code that builds it, a Foundry RID"),
+    ("description", "what it is, in a sentence"),
+    ("properties", "the rows of an entity, an object type, an interface or an action type: a list of attributes"),
+    ("refs", "what it refers to on a layer beneath: a list, each with the layer's name and the id of the thing there"),
+];
+
+/// The same for a row of a shape that has rows: an entity's attribute.
+pub const FILE_ATTRIBUTE: &[(&str, &str)] = &[
+    ("name", "its name"),
+    ("type", "its base type"),
+    ("column_type", "an entity's attribute's type as the database has it: varchar(255)"),
+    ("default", "what an entity's attribute holds when none is given"),
+    ("primary_key", "true where it is the key, or part of it"),
+    ("foreign_key", "true where it holds another entity's key"),
+    ("unique", "true where no two rows share it"),
+    ("required", "true where it may not be empty"),
+    ("description", "what it is, in a sentence"),
+];
+
+/// And for a line.
+pub const FILE_RELATION: &[(&str, &str)] = &[
+    ("id", "a number of its own on its layer"),
+    ("kind", "its kind, by the name given as file under relations"),
+    ("from", "the id of the shape it starts at"),
+    ("to", "the id of the shape it ends at"),
+    ("label", "its name, where it has one"),
+    ("facts", "what it carries: an object of the keys its kind lists under carries, each with a value as text"),
+];
+
 pub fn spec() -> Value {
     let mut top = Map::new();
     top.insert("format".into(), Value::from(1));
@@ -89,6 +133,13 @@ pub fn spec() -> Value {
     position.insert("across".into(), Value::Object(across));
     top.insert("position".into(), Value::Object(position));
     top.insert("rules".into(), RULES.iter().map(|r| json!(r)).collect());
+    // Where each thing the rules speak of is written in a saved diagram: the field's name
+    // and what goes in it.
+    let mut file = Map::new();
+    for (of, fields) in [("element", FILE_ELEMENT), ("attribute", FILE_ATTRIBUTE), ("relation", FILE_RELATION)] {
+        file.insert(of.into(), Value::Object(fields.iter().map(|(name, what)| (name.to_string(), json!(what))).collect()));
+    }
+    top.insert("file".into(), Value::Object(file));
     top.insert(
         "idioms".into(),
         idiom::IDIOMS
@@ -148,18 +199,40 @@ pub fn spec() -> Value {
 fn element(k: ShapeKind) -> Value {
     let mut m = Map::new();
     m.insert("kind".into(), json!(k.slug()));
+    // What a saved diagram writes for the kind — asked of the serializer, since it is
+    // not always the name above: a file reads `micro_ui`, and `routes` for a route.
+    m.insert("file".into(), json!(k));
     m.insert("name".into(), json!(k.name()));
     m.insert("layer".into(), json!(k.layer().name()));
     m.insert("category".into(), json!(k.category().name()));
     m.insert("shape".into(), json!(k.shape().name()));
     m.insert("tagline".into(), json!(k.tagline()));
     m.insert("summary".into(), json!(k.summary()));
+    // What a shape of this kind carries beside its name — a database's engine, a node's
+    // instance type — in the order the sheet lists it.
+    m.insert("carries".into(), k.facts().iter().map(|f| Value::Object(carried(f))).collect());
     Value::Object(m)
+}
+
+/// A fact as the spec says it: its key, what it is, what one looks like, whether it is
+/// written where the thing is drawn — along a line, in a shape's tag — and the list it is
+/// chosen from, where it has one.
+fn carried(f: &super::Fact) -> Map<String, Value> {
+    let mut c = Map::new();
+    c.insert("key".into(), json!(f.key));
+    c.insert("what".into(), json!(f.what));
+    c.insert("example".into(), json!(f.example));
+    c.insert("on_line".into(), json!(f.on_line));
+    if !f.choices.is_empty() {
+        c.insert("choices".into(), json!(f.choices));
+    }
+    c
 }
 
 fn relation(r: RelationKind) -> Value {
     let mut m = Map::new();
     m.insert("kind".into(), json!(r.name()));
+    m.insert("file".into(), json!(r));
     m.insert("verb".into(), json!(r.verb()));
     m.insert("family".into(), json!(r.family().name()));
     m.insert("tagline".into(), json!(r.tagline()));
@@ -171,12 +244,9 @@ fn relation(r: RelationKind) -> Value {
         r.facts()
             .iter()
             .map(|f| {
-                let mut c = Map::new();
-                c.insert("key".into(), json!(f.key));
-                c.insert("what".into(), json!(f.what));
-                c.insert("example".into(), json!(f.example));
-                // Whether an unlabelled line is labelled by it; one that is not is on the sheet only.
-                c.insert("on_line".into(), json!(f.on_line));
+                // `on_line`: whether an unlabelled line is labelled by it; one that is not
+                // is on the sheet only.
+                let mut c = carried(f);
                 c.insert("essential".into(), json!(r.essential().is_some_and(|e| e.key == f.key)));
                 Value::Object(c)
             })

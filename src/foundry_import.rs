@@ -1153,6 +1153,8 @@ fn properties_from(props: &[RawProperty], primary_keys: &[String], title: &Optio
             value_type: None,
             status: p.status,
             description: p.description.clone(),
+            column_type: None,
+            default: None,
         })
         .collect()
 }
@@ -1176,6 +1178,8 @@ fn properties_from_parameters(params: &[RawParameter]) -> Vec<Property> {
             value_type: None,
             status: Status::Active,
             description: p.description.clone(),
+            column_type: None,
+            default: None,
         })
         .collect()
 }

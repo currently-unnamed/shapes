@@ -57,7 +57,7 @@ fn slugs_are_unique_and_resolve_back_to_their_kind() {
 
 #[test]
 fn every_kind_lists_itself_exactly_once() {
-    assert_eq!(ShapeKind::ALL.len(), 76);
+    assert_eq!(ShapeKind::ALL.len(), 77);
     for (i, k) in ShapeKind::ALL.iter().enumerate() {
         assert!(!ShapeKind::ALL[i + 1..].contains(k), "{} appears twice", k.name());
     }
@@ -86,13 +86,14 @@ fn the_palette_is_limited_to_a_handful_of_kinds_a_layer() {
         // and the data connection a source system is read through; fifteen with the
         // dataset, which is not the storage it sits in; sixteen with the artifact, the
         // built thing that is deployed; seventeen with the repository an application is
-        // kept in. The infrastructure is let past ten because seven of its kinds are
+        // kept in; eighteen with the security group, the one box of the layer a thing is
+        // in several of. The infrastructure is let past ten because eight of its kinds are
         // boxes: a thing is in several at once, and each says something different of it.
         // The application layer is let two past, for the same reason: three of its twelve
         // are boxes — a system, an ontology application, and the platform application an
         // ontology application runs on. (Eleven, until it took the screen.)
         let most = match l {
-            Layer::Infrastructure => 17,
+            Layer::Infrastructure => 18,
             Layer::Application => 12,
             _ => 10,
         };
@@ -108,7 +109,9 @@ fn the_palette_is_limited_to_a_handful_of_kinds_a_layer() {
         // ontology application and the platform application it runs on are boxes and
         // things as well (`ShapeKind::is_thing`).
         let expected = match l {
-            Layer::Infrastructure => 7,
+            // Eight with the security group: what guards a thing is one more thing to be
+            // inside, and the one a thing is inside several of.
+            Layer::Infrastructure => 8,
             Layer::Application => 3,
             _ => 1,
         };
@@ -590,6 +593,13 @@ fn the_spec_tabulates_the_same_rules_the_app_enforces() {
     assert_eq!(link["carries"][0]["key"], "bandwidth");
     assert_eq!(link["carries"][0]["essential"], true);
     assert!(rels.iter().find(|r| r["kind"] == "identifying").unwrap()["carries"].as_array().unwrap().is_empty());
+    // And what a shape carries, with the list where it is chosen from one.
+    let kinds = spec["elements"].as_array().unwrap();
+    let database = kinds.iter().find(|k| k["kind"] == "database").unwrap();
+    assert_eq!(database["carries"][0]["key"], "engine");
+    assert!(database["carries"][0]["choices"].as_array().unwrap().iter().any(|c| c == "postgresql"));
+    assert!(database["carries"][2].get("choices").is_none(), "a typed fact has no list");
+    assert!(kinds.iter().find(|k| k["kind"] == "object_type").unwrap()["carries"].as_array().unwrap().is_empty());
     // The references too: the other half of the grammar, by the same function the app asks.
     assert_eq!(spec["references"]["database"]["entity"], "stores");
     assert_eq!(spec["references"]["task"]["api"], "realizes");
@@ -654,6 +664,132 @@ fn the_check_report_names_what_is_wrong() {
     let link = idiom::IDIOMS.iter().find(|i| i.name == "object-link").unwrap();
     let started = emit::report(&idiom::built(link));
     assert!(started.contains("ontology: Airport has no properties"), "{started}");
+}
+
+#[test]
+fn a_shape_s_facts_are_declared_by_its_kind_and_a_database_s_are_chosen_from_a_list() {
+    for k in ShapeKind::ALL {
+        let facts = k.facts();
+        for (i, f) in facts.iter().enumerate() {
+            assert!(!facts[i + 1..].iter().any(|o| o.key == f.key), "{}: {:?} twice", k.name(), f.key);
+            assert!(!f.what.is_empty() && !f.example.is_empty(), "{}: {:?} is not described", k.name(), f.key);
+            assert_eq!(f.key, f.key.to_ascii_lowercase());
+            // What identifies a thing where it was defined is its rid, and its tags are
+            // its tags: a fact of either name would be a second home for one.
+            assert!(!["rid", "id", "arn", "tags", "description"].contains(&f.key), "{}: {:?} has a field already", k.name(), f.key);
+            for (j, c) in f.choices.iter().enumerate() {
+                assert!(!f.choices[j + 1..].contains(c), "{}: {:?} lists {c:?} twice", k.name(), f.key);
+                assert_eq!(*c, c.to_ascii_lowercase(), "a choice is lowercase, so a reader of a file has one spelling to write");
+            }
+        }
+        // A plain shape is a picture; an ontology type's metadata are Foundry's own fields.
+        if k.is_sketch() || k.layer() == Layer::Ontology {
+            assert!(facts.is_empty(), "{} carries nothing by a key", k.name());
+        } else {
+            assert!(!facts.is_empty(), "{} has nothing to say of itself", k.name());
+        }
+    }
+    let of = |k: ShapeKind, key: &str| *k.facts().iter().find(|f| f.key == key).unwrap();
+    assert_eq!(of(Database, "type").choices, DATABASE_TYPES);
+    assert_eq!(of(Database, "engine").choices, DATABASE_ENGINES);
+    assert!(of(Database, "engine").takes("postgresql") && !of(Database, "engine").takes("postgres"), "one spelling an engine");
+    assert!(of(Database, "version").takes("anything at all"), "a typed fact takes what is typed");
+    assert_eq!(Database.facts()[0].key, "engine", "what a database's tag says first");
+    // Where a thing is, is a box; what may reach it, a route. Neither is a fact as well.
+    for k in ShapeKind::ALL {
+        for said_elsewhere in ["region", "zone", "network", "subnet", "vpc", "account", "security group", "ingress", "egress"] {
+            assert!(!k.facts().iter().any(|f| f.key == said_elsewhere), "{}: {said_elsewhere:?} is said by a box or a route", k.name());
+        }
+    }
+}
+
+#[test]
+fn the_rules_say_where_what_is_read_about_a_thing_is_written() {
+    // The spec is what a model is given to build a diagram from a description of
+    // infrastructure, so the rule has to name each place a thing's details go — and the
+    // spelling it uses has to be one the list has.
+    let rule = RULES.iter().find(|r| r.starts_with("WHAT A THING IS LIKE IS A FACT")).expect("the rule is there");
+    for home in ["facts", "a box", "a route", "source", "rid", "tags", "resource fact"] {
+        assert!(rule.contains(home), "the rule does not say {home:?}");
+    }
+    assert!(rule.contains("postgresql") && DATABASE_ENGINES.contains(&"postgresql"));
+    for fact in ["engine", "type", "version", "resource"] {
+        assert!(Database.facts().iter().any(|f| f.key == fact), "the rule names a database's {fact}");
+    }
+    assert!(Node.facts().iter().any(|f| f.key == "instance type") && Topic.facts().iter().any(|f| f.key == "retention"));
+    assert!(Routes.facts().iter().any(|f| f.key == "source"));
+    assert!(emit::spec()["rules"].as_array().unwrap().iter().any(|r| r == rule));
+}
+
+#[test]
+fn the_spec_names_a_file_s_fields_as_the_file_writes_them() {
+    use crate::model::{Document, Property, Ref};
+    // A shape and a line with everything said, written as a file writes them.
+    let mut doc = Document::default();
+    let a = doc.add(Entity, "order", 0.0, 0.0);
+    let b = doc.add(Entity, "line", 40.0, 0.0);
+    let r = doc.connect(Identifying, a, b).unwrap();
+    {
+        let e = doc.element_mut(a).unwrap();
+        e.set_fact("table", "sales.orders");
+        e.set_tags("env=prod");
+        e.rid = Some("ri.example".into());
+        e.description = Some("an order".into());
+        e.refs = vec![Ref { layer: Layer::Data, id: b }];
+        e.properties = vec![Property { column_type: Some("varchar(32)".into()), default: Some("''".into()), primary_key: true, foreign_key: true, unique: true, required: true, description: Some("the key".into()), ..Property::new("id") }];
+    }
+    {
+        let line = doc.relation_mut(r).unwrap();
+        line.label = Some("has".into());
+        line.set_fact("anything", "kept");
+    }
+    let written = serde_json::to_value(&doc).unwrap();
+    let (shape, line) = (&written["elements"][0], &written["relations"][0]);
+    let spec = emit::spec();
+    for (of, fields, as_written) in [("element", emit::FILE_ELEMENT, shape), ("attribute", emit::FILE_ATTRIBUTE, &shape["properties"][0]), ("relation", emit::FILE_RELATION, line)] {
+        for (name, what) in fields {
+            assert!(as_written.get(name).is_some(), "the file has no {name:?} on its {of}: {as_written}");
+            assert_eq!(spec["file"][of][name], *what);
+        }
+    }
+    assert_eq!(shape["facts"]["table"], "sales.orders");
+    assert_eq!(shape["tags"]["env"], "prod");
+    // A kind's name in a file is not always its name here — a route is written `routes` —
+    // so the spec gives each one's, and a file written with it opens as that kind.
+    assert!(shape["kind"] == "entity" && line["kind"] == "identifying");
+    let route = spec["relations"].as_array().unwrap().iter().find(|r| r["kind"] == "route").unwrap();
+    assert_eq!(route["file"], "routes");
+    for e in spec["elements"].as_array().unwrap() {
+        let back: ShapeKind = serde_json::from_value(e["file"].clone()).unwrap();
+        assert_eq!(back.slug(), e["kind"]);
+    }
+    for r in spec["relations"].as_array().unwrap() {
+        let back: RelationKind = serde_json::from_value(r["file"].clone()).unwrap();
+        assert_eq!(back.name(), r["kind"]);
+    }
+}
+
+#[test]
+fn a_security_group_is_a_box_a_thing_is_in_several_of_and_its_rules_are_routes() {
+    assert_eq!((SecurityGroup.layer(), SecurityGroup.is_composite(), SecurityGroup.is_thing()), (Layer::Infrastructure, true, false));
+    for guarded in [Node, Database, Storage, Gateway, DataConnection] {
+        assert_eq!(holds(SecurityGroup, guarded), Ok("is guarded by"), "{guarded:?}");
+    }
+    assert!(holds(SecurityGroup, SecurityGroup).unwrap_err().contains("over each other"));
+    assert!(holds(SecurityGroup, Network).unwrap_err().contains("inside the network"));
+    assert!(holds(SecurityGroup, Dataset).is_err() && holds(SecurityGroup, Transform).is_err() && holds(SecurityGroup, Account).is_err());
+    assert_eq!(holds(Network, SecurityGroup), Ok("is defined in"));
+    assert_eq!(holds(Account, SecurityGroup), Ok("is provisioned in"));
+    assert_eq!(spans(SecurityGroup, Network), Some("spans"));
+    // A node is on one network and in as many security groups as are attached to it.
+    assert!(holds_alone(Network) && !holds_alone(SecurityGroup));
+    // It takes no line: what it lets through is a route between the things in it.
+    for line in [NetworkLink, Routes, Input, Output, Deploys] {
+        assert!(allowed(line, Node, SecurityGroup).is_err() && allowed(line, SecurityGroup, Node).is_err(), "{line:?}");
+    }
+    assert!(allowed(Routes, Node, SecurityGroup).unwrap_err().contains("a security group"));
+    assert!(allowed(Routes, Gateway, Node).is_ok());
+    assert_eq!(Routes.facts().iter().map(|f| f.key).collect::<Vec<_>>(), ["protocol", "port", "source"]);
 }
 
 #[test]

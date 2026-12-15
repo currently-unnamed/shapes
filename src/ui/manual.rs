@@ -1019,6 +1019,26 @@ fn build_pages() -> Vec<Page> {
              order, layer and lock. Each field left is one undo step, and the diagram\n\
              changes at once.\n\
              \n\
+             # what a shape carries\n\
+             \n\
+             A shape of a layer carries facts by its kind: a |database| its ENGINE, TYPE,\n\
+             VERSION and INSTANCE TYPE, a |node| its CPU and MEMORY, a |topic| its\n\
+             RETENTION. They are fields on the text tab of its properties (c), straight\n\
+             after its label, and each kind's page lists its own. Type a value, or leave\n\
+             it blank. A database's ENGINE and TYPE are chosen from a list: h / l choose,\n\
+             and blank is none. A typed value that is not on the list is kept, and :lint\n\
+             lists it. One fact is written in the shape's tag in place of its kind's\n\
+             word: a database with an engine is tagged postgresql.\n\
+             \n\
+             After the facts: DESCRIPTION, what it is in a sentence; RID, what it is\n\
+             called where it was defined — an ARN, a resource ID, an address in the code\n\
+             that builds it; and TAGS, as name=value pairs between commas — env=prod,\n\
+             owner=data — or a name alone. A plain shape has none of these.\n\
+             \n\
+             What a thing is in — its location, its |network|, its |account|, its\n\
+             |security_group| — is not a field: draw it inside that box.\n\
+             What may reach it is a |route|.\n\
+             \n\
              # the diagram's own properties\n\
              \n\
              :diagram (or c on an empty diagram) opens the dialog on the DIAGRAM itself,\n\
@@ -2183,6 +2203,16 @@ fn build_pages() -> Vec<Page> {
             t.push_str(&l);
             t.push('\n');
         }
+        // What it carries, read from the table the sheet reads.
+        if !k.facts().is_empty() {
+            t.push_str("\n# what it carries — fields on its properties (c), after its label\n\n");
+            for f in k.facts() {
+                let _ = writeln!(t, ">  {:<14} {} — {}", f.key, f.what, if f.choices.is_empty() { f.example } else { "one of:" });
+                for l in chrome::wrap(&f.choices.join(", "), 58) {
+                    let _ = writeln!(t, ">  {:<14} {l}", "");
+                }
+            }
+        }
         t.push_str("\n# relations it can start\n\n");
         for r in RelationKind::ALL {
             if r == RelationKind::Link {
@@ -2454,7 +2484,9 @@ fn build_pages() -> Vec<Page> {
          a mark, the name, the base type. ⚿ the primary key, ✎ the title, ✱ shared, [] an\n\
          array, ‹Email› a value type, * a required parameter, a red ✗ deprecated. P (or :props)\n\
          on an object type, an interface or an action type opens the PROPERTY BROWSER\n\
-         (on an |entity|, the same browser edits its attributes, with keys of its own),\n\
+         (on an |entity|, the same browser edits its attributes, with keys of its own:\n\
+         f a foreign key, u unique, * not null, c the column's type in the database —\n\
+         varchar(255) — which the row shows in place of the base type, and = its default),\n\
          docked down the right; the box grows to hold its rows.\n\
          \n\
          >  j/k          the row\n\

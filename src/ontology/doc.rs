@@ -307,6 +307,12 @@ pub fn check(doc: &Document) -> Vec<String> {
     let mut out = Vec::new();
     for e in doc.elements_in_order() {
         let who = e.display();
+        // A fact chosen from a list, with a value the list does not have: kept, and said.
+        for fact in e.kind.facts() {
+            if let Some(value) = e.facts.get(fact.key).filter(|v| !fact.takes(v)) {
+                out.push(format!("the {} of {who} is {value:?}, which is not on the list — c on it, then h / l on {}: {}", fact.key, fact.key, fact.choices.join(", ")));
+            }
+        }
         match e.kind {
             ShapeKind::Entity => {
                 if e.properties.is_empty() {

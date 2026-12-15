@@ -347,6 +347,9 @@ pub enum ShapeKind {
     Transform,
     /// A network of your own — a subnet, a VLAN, a VPC: a box around what is on it.
     Network,
+    /// What decides which traffic reaches the things it is attached to — a cloud security
+    /// group, a network security group, a firewall policy: a box around what it guards.
+    SecurityGroup,
     /// A building that houses infrastructure — a datacenter, a colocation hall, a server
     /// room: a box around what is hosted in it.
     Datacenter,
@@ -475,9 +478,9 @@ use ShapeKind::*;
 impl ShapeKind {
     /// Palette order: layer by layer, and within a layer the thing the layer is named for
     /// first and the box around things last.
-    pub const ALL: [ShapeKind; 76] = [
+    pub const ALL: [ShapeKind; 77] = [
         Entity, Schema,
-        Node, Database, Storage, Dataset, Artifact, Repository, Gateway, DataConnection, External, Transform, Network, Datacenter, Location, Account, Organization, Workspace, Project,
+        Node, Database, Storage, Dataset, Artifact, Repository, Gateway, DataConnection, External, Transform, Network, SecurityGroup, Datacenter, Location, Account, Organization, Workspace, Project,
         ObjectType, Interface, ActionType, Function, SharedProperty, ValueType, ObjectTypeGroup,
         Service, Microservice, Monolith, Serverless, MicroUi, Screen, Api, Topic, ExternalSystem, OntologyApplication, PlatformApplication, System,
         Process, Task, Event, Decision, Role,
@@ -502,6 +505,7 @@ impl ShapeKind {
             Transform => "Transform",
             External => "External Network",
             Network => "Network",
+            SecurityGroup => "Security Group",
             Datacenter => "Datacenter",
             Location => "Location",
             Account => "Account",
@@ -585,6 +589,7 @@ impl ShapeKind {
             Transform => "transform",
             External => "external",
             Network => "network",
+            SecurityGroup => "sec group",
             Datacenter => "datacenter",
             Location => "location",
             Account => "account",
@@ -667,6 +672,7 @@ impl ShapeKind {
             Transform => "transform",
             External => "external",
             Network => "network",
+            SecurityGroup => "security_group",
             Datacenter => "datacenter",
             Location => "location",
             Account => "account",
@@ -757,7 +763,7 @@ impl ShapeKind {
     pub fn layer(self) -> Layer {
         match self {
             Entity | Schema => Layer::Data,
-            Node | Database | Storage | Dataset | Artifact | Repository | Gateway | DataConnection | External | Transform | Network | Datacenter | Location | Account | Organization | Workspace | Project => Layer::Infrastructure,
+            Node | Database | Storage | Dataset | Artifact | Repository | Gateway | DataConnection | External | Transform | Network | SecurityGroup | Datacenter | Location | Account | Organization | Workspace | Project => Layer::Infrastructure,
             ObjectType | Interface | ActionType | Function | SharedProperty | ValueType | ObjectTypeGroup => Layer::Ontology,
             Service | Microservice | Monolith | Serverless | MicroUi | Screen | Api | Topic | ExternalSystem | OntologyApplication | PlatformApplication | System => Layer::Application,
             Process | Task | Event | Decision | Role => Layer::Business,
@@ -772,7 +778,7 @@ impl ShapeKind {
             Node | Gateway | DataConnection | External | Service | Microservice | Monolith | Serverless | MicroUi | Screen | ExternalSystem => Category::Active,
             ActionType | Function | Transform | Process | Task | Event | Decision => Category::Behaviour,
             Entity | Database | Storage | Dataset | Artifact | Repository | ObjectType | Interface | SharedProperty | ValueType | Api | Topic => Category::Passive,
-            Schema | Network | Datacenter | Location | Account | Organization | Workspace | Project | ObjectTypeGroup | OntologyApplication | PlatformApplication | System | Role | Grouping => Category::Composite,
+            Schema | Network | SecurityGroup | Datacenter | Location | Account | Organization | Workspace | Project | ObjectTypeGroup | OntologyApplication | PlatformApplication | System | Role | Grouping => Category::Composite,
             Box | RoundedBox | Circle | Diamond | Cylinder | Cloud | Parallelogram | Hexagon | Text => Category::Shape,
             Square | Ellipse | Triangle | PredefinedProcess | Document | InternalStorage | Cube | Step | Trapezoid | Tape | Note | Card | Callout | StickFigure | DataStorage | Delay | Display | ManualInput | OffPage | BlockArrow | DoubleArrow | And | Or => Category::Shape,
         }
@@ -838,7 +844,7 @@ impl ShapeKind {
             Event => Shape::Ellipse,
             Decision => Shape::Diamond,
             // Every box around things is dashed and open, on every layer.
-            Schema | Network | Datacenter | Location | Account | Organization | Workspace | Project | ObjectTypeGroup | OntologyApplication | PlatformApplication | System | Role | Grouping => Shape::Dashed,
+            Schema | Network | SecurityGroup | Datacenter | Location | Account | Organization | Workspace | Project | ObjectTypeGroup | OntologyApplication | PlatformApplication | System | Role | Grouping => Shape::Dashed,
             // The plain shapes are their own outline, and nothing else.
             Box => Shape::Rectangle,
             RoundedBox => Shape::RoundedRectangle,
@@ -883,7 +889,7 @@ impl ShapeKind {
     pub fn default_size(self) -> (f64, f64) {
         match self {
             Grouping => (30.0, 12.0),
-            Schema | Network | Datacenter | Location | Account | Organization | Workspace | Project | ObjectTypeGroup | OntologyApplication | System => (36.0, 14.0),
+            Schema | Network | SecurityGroup | Datacenter | Location | Account | Organization | Workspace | Project | ObjectTypeGroup | OntologyApplication | System => (36.0, 14.0),
             Role => (60.0, 10.0),
             SharedProperty | ValueType => (16.0, 4.0),
             Database | Storage | Dataset | Artifact => (14.0, 5.0),
@@ -977,6 +983,7 @@ impl ShapeKind {
             Transform => "code that builds data from data — a transform, a step of a pipeline",
             External => "a network that is not yours — the internet, a partner, a provider",
             Network => "a network of your own — a subnet, a VLAN, a VPC — a box around what is on it",
+            SecurityGroup => "a security group — what lets traffic reach the things in it — a box around them",
             Datacenter => "a building that houses infrastructure — a datacenter, a colo hall — a box around it",
             Location => "a place — a city, a region, an availability zone — a box around what is there",
             Account => "an account, a subscription, an enrollment — a box around what is provisioned in it",
@@ -1060,6 +1067,7 @@ impl ShapeKind {
             Transform => "Code that builds data from data: Foundry's transform, the step a pipeline is made of. It is on the infrastructure layer. Its inputs come to it along input lines, from the database or storage that keeps the raw data or from the transform before it; the dataset it writes is the entity it outputs, on the data layer beneath; and the object type it builds refers to it, on the ontology layer above — the transform constructs the object type. An object type that is only ever edited has a transform and no dataset: draw the transform, and let it output nothing.",
             External => "A network you do not run: the public internet, a partner's network, a cloud provider's backbone. Drawn as a cloud; what is inside it is not drawn. It is where routes from outside begin and where routes to third parties end.",
             Network => "A network of your own — a subnet, a VLAN, a VPC, a site's LAN. A dashed box: what is drawn inside it is on that network and moves with it, and a network drawn inside it is part of it. A network drawn partly over a location or an account spans it. Network links between two networks say how they are joined and how much the join can carry.",
+            SecurityGroup => "What decides which traffic reaches the things it is attached to: an AWS security group, an Azure network security group, a firewall policy. A dashed box — a node, a database, a storage, a gateway or a data connection drawn inside it is guarded by it and moves with it. A thing may be in several: draw the boxes over each other where they share it. Its rules are the routes drawn to and from the things inside it, each with its protocol and port. Draw it inside the network it is defined in, or partly over each network it spans. It takes no lines of its own.",
             Datacenter => "A building that houses infrastructure: a datacenter of your own, a colocation hall, a server room. A dashed box — what is drawn inside it is hosted in it and moves with it, and a datacenter drawn inside it is part of it. Draw it inside the location it stands in, and outside any account. A network drawn partly over it spans it. It takes no lines of its own: link the networks and gateways inside it.",
             Location => "A place: a city, a cloud region, an availability zone. A dashed box — what is drawn inside it is located there and moves with it, and a location drawn inside it is part of it. A datacenter is drawn inside the location it stands in. Drawn inside an account, it is a location the account uses. It takes no lines of its own: link the networks and gateways inside it.",
             Account => "What a provider bills and administers as one: an AWS account, an Azure subscription, a Google Cloud project — or the organization that holds several. A dashed box — what is drawn inside it is provisioned in it and moves with it. Drawn partly over a location, it spans that location. It takes no lines of its own: link the networks and gateways inside it.",
@@ -2050,8 +2058,56 @@ pub struct Fact {
     /// Whether it is printed along a line that has no label. A bandwidth is; a description
     /// is not — an export's runs to a sentence, and a sentence in the middle of a line
     /// covers the shapes either side of it. Such a fact is read on the sheet.
+    ///
+    /// On a shape ([`ShapeKind::facts`]) it is whether the fact is written in the shape's
+    /// tag, in place of the kind's own word: a database's engine is, its backup is not.
     pub on_line: bool,
+    /// What it may be, where that is a list and not anything typed: a database's kind.
+    /// Empty for a fact that is typed. A list is advisory like every rule here — a value
+    /// that is not on it is kept and listed by `:lint` — and it is what a picture can
+    /// choose a mark by, which a typed word is not.
+    pub choices: &'static [&'static str],
 }
+
+impl Fact {
+    /// A fact that is typed.
+    const fn typed(key: &'static str, what: &'static str, example: &'static str) -> Fact {
+        Fact { key, what, example, on_line: false, choices: &[] }
+    }
+
+    /// The same, written where the thing is drawn: along the line, or in the shape's tag.
+    const fn shown(key: &'static str, what: &'static str, example: &'static str) -> Fact {
+        Fact { key, what, example, on_line: true, choices: &[] }
+    }
+
+    /// A fact chosen from a list, and written where the thing is drawn.
+    const fn chosen(key: &'static str, what: &'static str, choices: &'static [&'static str]) -> Fact {
+        Fact { key, what, example: choices[0], on_line: true, choices }
+    }
+
+    /// Whether a value is one this fact may be: anything, for a fact that is typed.
+    pub fn takes(&self, value: &str) -> bool {
+        self.choices.is_empty() || self.choices.contains(&value)
+    }
+}
+
+/// What a database is, by how it keeps what is in it. The list a database's `type` is
+/// chosen from.
+pub const DATABASE_TYPES: &[&str] = &["relational", "document", "key-value", "wide-column", "graph", "time-series", "search", "vector", "warehouse", "ledger"];
+
+/// The engines a database's `engine` is chosen from: what the cloud providers' managed
+/// services and the infrastructure-as-code resources for them name, by the engine's own
+/// name and not the service's — an RDS instance of PostgreSQL is `postgresql`.
+pub const DATABASE_ENGINES: &[&str] = &[
+    "postgresql", "mysql", "mariadb", "sql server", "oracle", "db2", "sqlite", "aurora", "cockroachdb", "spanner",
+    "mongodb", "cosmos db", "couchbase", "firestore",
+    "dynamodb", "redis", "memcached",
+    "cassandra", "hbase", "bigtable",
+    "neo4j", "neptune",
+    "influxdb", "timescaledb",
+    "elasticsearch", "opensearch",
+    "snowflake", "bigquery", "redshift", "synapse", "databricks sql", "clickhouse",
+];
 
 impl RelationKind {
     /// Whether this kind's two ends are a cardinality — one, many, at least one — and so are
@@ -2067,27 +2123,30 @@ impl RelationKind {
     /// type's are what a Foundry export says of one beside its two API names, which are its
     /// end labels: none of them is written along the line.
     pub fn facts(self) -> &'static [Fact] {
-        const BANDWIDTH: Fact = Fact { key: "bandwidth", what: "how much can pass", example: "10 Gbps", on_line: true };
-        const MEDIUM: Fact = Fact { key: "medium", what: "what carries it", example: "fibre, VPN, peering", on_line: true };
-        const PROTOCOL: Fact = Fact { key: "protocol", what: "what is spoken", example: "HTTPS, gRPC, TCP", on_line: true };
-        const PORT: Fact = Fact { key: "port", what: "the port it is allowed on", example: "443", on_line: true };
-        const METHOD: Fact = Fact { key: "method", what: "the verb, where there is one", example: "GET", on_line: true };
-        const PATH: Fact = Fact { key: "path", what: "what is asked for", example: "/orders/{id}", on_line: true };
-        const MESSAGE: Fact = Fact { key: "message", what: "the event or command carried", example: "order.placed", on_line: true };
-        const SCHEMA: Fact = Fact { key: "schema", what: "the format it is written in", example: "Avro, JSON", on_line: true };
-        const CONDITION: Fact = Fact { key: "condition", what: "when this way is taken", example: "approved", on_line: true };
-        const DESCRIPTION: Fact = Fact { key: "description", what: "what the link means", example: "the orders a customer placed", on_line: false };
-        const FOREIGN_KEY: Fact = Fact { key: "foreign key", what: "the property on the many side that holds the key", example: "customerId", on_line: false };
-        const RID: Fact = Fact { key: "rid", what: "what it is in Foundry", example: "ri.ontology.main.relation.0a1b", on_line: false };
+        const BANDWIDTH: Fact = Fact::shown("bandwidth", "how much can pass", "10 Gbps");
+        const MEDIUM: Fact = Fact::shown("medium", "what carries it", "fibre, VPN, peering");
+        const PROTOCOL: Fact = Fact::shown("protocol", "what is spoken", "HTTPS, gRPC, TCP");
+        const PORT: Fact = Fact::shown("port", "the port it is allowed on", "443");
+        const METHOD: Fact = Fact::shown("method", "the verb, where there is one", "GET");
+        const PATH: Fact = Fact::shown("path", "what is asked for", "/orders/{id}");
+        const MESSAGE: Fact = Fact::shown("message", "the event or command carried", "order.placed");
+        const SCHEMA: Fact = Fact::shown("schema", "the format it is written in", "Avro, JSON");
+        const CONDITION: Fact = Fact::shown("condition", "when this way is taken", "approved");
+        const DESCRIPTION: Fact = Fact::typed("description", "what the link means", "the orders a customer placed");
+        const FOREIGN_KEY: Fact = Fact::typed("foreign key", "the property on the many side that holds the key", "customerId");
+        const SOURCE: Fact = Fact::typed("source", "the addresses it is allowed from, where that is a range", "10.0.0.0/16");
+        const ENVIRONMENT: Fact = Fact::shown("environment", "which environment it is deployed to", "production");
+        const RID: Fact = Fact::typed("rid", "what it is in Foundry", "ri.ontology.main.relation.0a1b");
         match self {
             NetworkLink => &[BANDWIDTH, MEDIUM],
-            Routes => &[PROTOCOL, PORT],
+            Routes => &[PROTOCOL, PORT, SOURCE],
             Request => &[PROTOCOL, METHOD, PATH],
             Publishes | Subscribes => &[MESSAGE, SCHEMA],
             Stream => &[PROTOCOL],
             Sequence => &[CONDITION],
             LinkType => &[DESCRIPTION, FOREIGN_KEY, RID],
-            Input | Output | Deploys | Identifying | NonIdentifying | Implements | Extends | Creates | Modifies | Deletes | Links | Unlinks | Calls | Uses | Trigger | Refers | Derived | Link => &[],
+            Deploys => &[ENVIRONMENT],
+            Input | Output | Identifying | NonIdentifying | Implements | Extends | Creates | Modifies | Deletes | Links | Unlinks | Calls | Uses | Trigger | Refers | Derived | Link => &[],
         }
     }
 
@@ -2098,6 +2157,227 @@ impl RelationKind {
         match self {
             NetworkLink => self.facts().first().copied(),
             _ => None,
+        }
+    }
+}
+
+impl ShapeKind {
+    /// What a shape of this kind carries beside its name, in the order the sheet lists it:
+    /// a database's engine, a node's instance type, a topic's retention. The shape's half
+    /// of what [`RelationKind::facts`] is for a line — what a thing *is like*, which no
+    /// line, reference or box says — declared here per kind and kept on the element by
+    /// key (`Element.facts`). It is what a reader of Terraform, Bicep or CloudFormation
+    /// has to put somewhere, and the list is what keeps that from being every attribute a
+    /// provider has: a new thing worth knowing is a new entry here.
+    ///
+    /// Three things are deliberately not facts. What a thing is *in* — its region, its
+    /// network, its account, its security group — is a box it is drawn inside ([`holds`]);
+    /// what may reach it is a route; and what it is called where it was defined — an ARN,
+    /// a resource ID, a Terraform address — is its `rid`. A fact that repeated one of those
+    /// would be a second answer. An ontology type has none: Foundry's own metadata are
+    /// fields of the element. What a team wants to say that is not here is a tag.
+    ///
+    /// No key is the name of a field every shape's sheet has (`kind`, `size`, `line`): a
+    /// test in `ui/form.rs` holds that, since the sheet finds a fact by its key.
+    pub fn facts(self) -> &'static [Fact] {
+        const PROVIDER: Fact = Fact::typed("provider", "whose service it is", "AWS, Azure, on-premises");
+        const RESOURCE: Fact = Fact::typed("resource", "what it is declared as, in the code that builds it", "aws_db_instance");
+        const ENVIRONMENT: Fact = Fact::typed("environment", "what it is used for", "production, staging");
+        const OWNER: Fact = Fact::typed("owner", "who answers for it", "the payments team");
+        const VERSION: Fact = Fact::typed("version", "which release of it", "16.3");
+        const ENCRYPTION: Fact = Fact::typed("encryption", "how what it keeps is encrypted", "at rest, customer-managed key");
+        const ACCESS: Fact = Fact::typed("access", "whether it can be reached from outside", "private, public");
+        const INSTANCE: Fact = Fact::typed("instance type", "the size it is rented or built at", "t3.large, Standard_D4s_v5");
+        const SCHEDULE: Fact = Fact::typed("schedule", "when it runs", "hourly, when an input changes");
+        const RETENTION: Fact = Fact::typed("retention", "how long what is in it is kept", "7 days");
+        const DURATION: Fact = Fact::typed("duration", "how long it takes, or may take", "2 working days");
+        match self {
+            // ── data ──
+            Entity => const {
+                &[
+                    Fact::typed("table", "what the table is called in the database", "sales.orders"),
+                    Fact::typed("classification", "how sensitive what it holds is", "personal data, confidential"),
+                    RETENTION,
+                    OWNER,
+                ]
+            },
+            Schema => const { &[OWNER] },
+            // ── infrastructure ──
+            Node => const {
+                &[
+                    Fact::shown("type", "what sort of computer it is", "virtual machine, cluster, container host"),
+                    INSTANCE,
+                    Fact::typed("cpu", "how many processors", "4 vCPU"),
+                    Fact::typed("memory", "how much memory", "16 GiB"),
+                    Fact::typed("os", "the operating system or image it runs", "Ubuntu 24.04"),
+                    Fact::typed("count", "how many of it there are, or between how many", "3, 2 to 6"),
+                    PROVIDER,
+                    RESOURCE,
+                ]
+            },
+            Database => const {
+                &[
+                    Fact::chosen("engine", "the database software", DATABASE_ENGINES),
+                    Fact::chosen("type", "how it keeps what is in it", DATABASE_TYPES),
+                    VERSION,
+                    INSTANCE,
+                    Fact::typed("storage", "how much it can keep", "500 GiB"),
+                    Fact::typed("availability", "what it survives the loss of", "multi-zone, single zone"),
+                    Fact::typed("replicas", "the copies that are read from", "2 read replicas"),
+                    ENCRYPTION,
+                    Fact::typed("backup", "how long backups are kept", "7 days"),
+                    ACCESS,
+                    Fact::typed("endpoint", "the address and port it answers on", "orders.db.example.internal:5432"),
+                    PROVIDER,
+                    RESOURCE,
+                ]
+            },
+            Storage => const {
+                &[
+                    Fact::shown("type", "what is kept in it", "object, file, block"),
+                    Fact::typed("tier", "how quickly what is in it can be read", "standard, cool, archive"),
+                    Fact::typed("capacity", "how much it can keep", "2 TiB"),
+                    Fact::typed("versioning", "whether earlier versions are kept", "on"),
+                    ENCRYPTION,
+                    ACCESS,
+                    Fact::typed("lifecycle", "what becomes of what is in it over time", "archive after 90 days"),
+                    PROVIDER,
+                    RESOURCE,
+                ]
+            },
+            Dataset => const {
+                &[
+                    Fact::typed("format", "what it is written as", "Parquet, Delta, CSV"),
+                    Fact::typed("partitioning", "what it is divided by", "by day"),
+                    RETENTION,
+                    PROVIDER,
+                    RESOURCE,
+                ]
+            },
+            Artifact => const {
+                &[
+                    Fact::shown("type", "what was built", "container image, package, product version"),
+                    VERSION,
+                    Fact::typed("digest", "the hash that identifies the build", "sha256:0a1b…"),
+                    Fact::typed("registry", "where it is kept until it is deployed", "registry.example.internal/orders"),
+                    PROVIDER,
+                    RESOURCE,
+                ]
+            },
+            Repository => const {
+                &[
+                    Fact::typed("host", "the service it is kept on", "GitHub, GitLab, Foundry"),
+                    Fact::typed("url", "where it is cloned from", "https://git.example.internal/orders.git"),
+                    Fact::typed("branch", "the branch that is released", "main"),
+                    PROVIDER,
+                    RESOURCE,
+                ]
+            },
+            Gateway => const {
+                &[
+                    Fact::shown("type", "what it does to traffic", "load balancer, firewall, NAT, VPN, API gateway"),
+                    Fact::typed("scheme", "which side it faces", "internet-facing, internal"),
+                    Fact::typed("listeners", "the ports and protocols it takes traffic on", "443 HTTPS"),
+                    Fact::typed("tls", "the least version of TLS it accepts", "TLS 1.2"),
+                    Fact::typed("waf", "whether a web application firewall is on it", "on"),
+                    PROVIDER,
+                    RESOURCE,
+                ]
+            },
+            DataConnection => const {
+                &[
+                    Fact::shown("source", "the sort of system it reads", "PostgreSQL, SAP, S3"),
+                    Fact::typed("sync", "how what it reads is brought in", "batch, streaming, change data capture"),
+                    SCHEDULE,
+                    PROVIDER,
+                    RESOURCE,
+                ]
+            },
+            External => const { &[OWNER] },
+            Transform => const {
+                &[
+                    Fact::typed("language", "what it is written in", "Python, SQL"),
+                    Fact::typed("mode", "how much it builds at a run", "batch, incremental, streaming"),
+                    SCHEDULE,
+                    PROVIDER,
+                    RESOURCE,
+                ]
+            },
+            Network => const {
+                &[
+                    Fact::shown("type", "what sort of network it is", "VPC, subnet, VLAN"),
+                    Fact::typed("cidr", "the addresses in it", "10.0.0.0/16"),
+                    Fact::typed("tier", "whether it has a way out to the internet", "public, private"),
+                    PROVIDER,
+                    RESOURCE,
+                ]
+            },
+            SecurityGroup => const { &[PROVIDER, RESOURCE] },
+            Datacenter => const {
+                &[
+                    Fact::typed("operator", "who runs the building", "a colocation provider"),
+                    Fact::typed("tier", "the availability it is built for", "Tier III"),
+                ]
+            },
+            Location => const {
+                &[
+                    Fact::shown("type", "what sort of place it is", "region, availability zone, city"),
+                    Fact::typed("code", "what the provider calls it", "us-east-1, westeurope"),
+                    PROVIDER,
+                ]
+            },
+            Account | Workspace | Project => const { &[ENVIRONMENT, OWNER, PROVIDER, RESOURCE] },
+            Organization => const { &[OWNER, PROVIDER, RESOURCE] },
+            // ── ontology: Foundry's metadata are the element's own fields ──
+            ObjectType | Interface | ActionType | Function | SharedProperty | ValueType | ObjectTypeGroup => &[],
+            // ── application ──
+            Service | Microservice | Monolith => const {
+                &[
+                    Fact::typed("language", "what it is written in", "Go, Java 21"),
+                    Fact::typed("runtime", "what it runs in", "a container, the JVM"),
+                    VERSION,
+                    OWNER,
+                ]
+            },
+            Serverless => const {
+                &[
+                    Fact::typed("runtime", "what it runs in", "python3.12, nodejs22"),
+                    Fact::typed("memory", "how much memory a run is given", "512 MB"),
+                    Fact::typed("timeout", "how long a run may take", "30 s"),
+                    OWNER,
+                ]
+            },
+            MicroUi => const { &[Fact::typed("framework", "what it is built with", "React, Angular"), VERSION, OWNER] },
+            Screen => const { &[OWNER] },
+            Api => const {
+                &[
+                    Fact::shown("style", "how it is called", "REST, gRPC, GraphQL"),
+                    VERSION,
+                    Fact::typed("auth", "how a caller proves who it is", "OAuth 2.0, mutual TLS"),
+                    OWNER,
+                ]
+            },
+            Topic => const {
+                &[
+                    Fact::shown("type", "how messages wait in it", "topic, queue, stream"),
+                    Fact::typed("broker", "what it is kept on", "Kafka, SQS, Service Bus"),
+                    Fact::typed("partitions", "how many it is divided into", "12"),
+                    RETENTION,
+                    Fact::typed("ordering", "what order messages are given out in", "first in first out, by key"),
+                    OWNER,
+                ]
+            },
+            ExternalSystem => const { &[Fact::typed("vendor", "whose it is", "a payment provider"), OWNER] },
+            OntologyApplication | System => const { &[VERSION, OWNER] },
+            PlatformApplication => const { &[Fact::typed("vendor", "whose it is", "Palantir, ServiceNow"), VERSION, OWNER] },
+            // ── business ──
+            Process => const { &[OWNER, Fact::typed("frequency", "how often it is done", "daily, 200 a week"), DURATION] },
+            Task => const { &[Fact::shown("type", "who or what does it", "manual, automated"), DURATION] },
+            Event => const { &[Fact::shown("type", "what sort of happening it is", "start, end, timer, message")] },
+            Decision => const { &[Fact::typed("question", "what is asked at it", "is the order over the limit?")] },
+            Role => const { &[Fact::shown("type", "what does the work", "person, team, system, outside party")] },
+            // ── plain shapes: pictures, with nothing to say ──
+            _ => &[],
         }
     }
 }
@@ -2264,8 +2544,8 @@ fn allowed_infrastructure(rel: RelationKind, src: ShapeKind, dst: ShapeKind) -> 
     // A datacenter, a location and an account are where things are, and whose: none is on
     // the network, so neither end of a link or a route can be one. A network is the one
     // boundary that is also a thing.
-    const NOT_A_THING: &str = "a datacenter, a location, an account, an organization, a workspace or a project is a box around what is in it, not a thing on the network — draw the line to the network, the gateway or the dataset inside it";
-    let boxed = |k: ShapeKind| matches!(k, Datacenter | Location | Account | Organization | Workspace | Project);
+    const NOT_A_THING: &str = "a security group, a datacenter, a location, an account, an organization, a workspace or a project is a box around what is in it, not a thing on the network — draw the line to the network, the gateway or the dataset inside it";
+    let boxed = |k: ShapeKind| matches!(k, SecurityGroup | Datacenter | Location | Account | Organization | Workspace | Project);
     match rel {
         // Asked before the boxes are refused: a deploy into a project is the one line that
         // ends on one.
@@ -2561,11 +2841,12 @@ pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static s
 /// Whether a thing is in one box of this kind and no other — so that two diagrams which
 /// draw it in two of them cannot both be right. A task is one role's, a node is on one
 /// network, a network is provisioned in one account. A type group is the exception: a type
-/// is filed in as many groups as want it. A plain grouping says nothing, so it cannot be
+/// is filed in as many groups as want it — and a security group, which a thing has as many
+/// of as are attached to it. A plain grouping says nothing, so it cannot be
 /// contradicted. One box inside another of its kind is not two boxes — a task in a role in
 /// a role is in both — and whoever asks this allows for that.
 pub fn holds_alone(boundary: ShapeKind) -> bool {
-    boundary.is_composite() && !boundary.is_sketch() && boundary != ObjectTypeGroup
+    boundary.is_composite() && !boundary.is_sketch() && !matches!(boundary, ObjectTypeGroup | SecurityGroup)
 }
 
 /// What a thing of kind `inside` says of a box of kind `boundary` it is drawn wholly inside,
@@ -2580,8 +2861,8 @@ pub fn holds_alone(boundary: ShapeKind) -> bool {
 ///
 /// The verb comes from the two kinds, never from a label: a box called "AWS Account" that
 /// is a network says *is part of*, because a network is what it is. That is why the
-/// infrastructure layer has seven boxes where every other layer has one — a network, a
-/// building, a place, and an account, an organization, a workspace and a project are
+/// infrastructure layer has eight boxes where every other layer has one — a network, a
+/// security group, a building, a place, and an account, an organization, a workspace and a project are
 /// different things to be inside, and a thing is inside several of them at once. The
 /// application layer has three for the same reason: a function in an ontology application
 /// is part of something that is kept in a repository, an application in a platform
@@ -2592,7 +2873,7 @@ pub fn holds_alone(boundary: ShapeKind) -> bool {
 pub fn holds(boundary: ShapeKind, inside: ShapeKind) -> Result<&'static str, &'static str> {
     const NOT_YOURS: &str = "a network that is not yours is drawn outside your own boxes — join it to what is inside them with a network link or a route";
     if !boundary.is_composite() {
-        return Err("only a box around things has anything inside it — a schema, a network, a datacenter, a location, an account, an organization, a workspace, a project, a group, an ontology application, a platform application, a system or a role");
+        return Err("only a box around things has anything inside it — a schema, a network, a security group, a datacenter, a location, an account, an organization, a workspace, a project, a group, an ontology application, a platform application, a system or a role");
     }
     if boundary.is_sketch() || inside.is_sketch() {
         return Err("a plain grouping or a plain shape has no kind, so being inside says nothing — give both a kind from this layer");
@@ -2604,6 +2885,14 @@ pub fn holds(boundary: ShapeKind, inside: ShapeKind) -> Result<&'static str, &'s
         (Schema, Entity) => Ok("belongs to"),
         (Schema | Network | Datacenter | Location | Account | Organization | Workspace | Project | OntologyApplication | PlatformApplication | System | Role, k) if k == boundary => Ok("is part of"),
         (_, External) => Err(NOT_YOURS),
+        // What a security group guards is what takes traffic. It is the one box of the
+        // layer a thing is in several of, so two of them are drawn over each other and
+        // neither is part of the other.
+        (SecurityGroup, Node | Database | Storage | Gateway | DataConnection) => Ok("is guarded by"),
+        (SecurityGroup, SecurityGroup) => Err("a security group has no other inside it — draw the two side by side, or over each other where a thing is in both"),
+        (SecurityGroup, Network) => Err("a security group is defined in a network, not around one — draw the security group inside the network, or partly over each network it spans"),
+        (SecurityGroup, _) => Err("a security group guards what takes traffic — a node, a database, a storage, a gateway or a data connection; draw this outside it"),
+        (Network, SecurityGroup) => Ok("is defined in"),
         (Network, Node | Database | Storage | Repository | Gateway | DataConnection) => Ok("is on"),
         (Network, Artifact) => Err("an artifact is not on the network — it is a built thing, kept in a project or an account; draw it inside that, and outside the network"),
         (Network, Dataset) => Err("a dataset is not on the network — it is data, kept in a project or an account; draw it inside that, and outside the network"),
@@ -2658,7 +2947,7 @@ pub fn holds(boundary: ShapeKind, inside: ShapeKind) -> Result<&'static str, &'s
 /// it is drawn over.
 pub fn spans(over: ShapeKind, under: ShapeKind) -> Option<&'static str> {
     match (over, under) {
-        (Network, Datacenter | Location | Account | Organization | Workspace | Project) | (Account | Organization | Workspace | Project, Location) => Some("spans"),
+        (Network, Datacenter | Location | Account | Organization | Workspace | Project) | (Account | Organization | Workspace | Project, Location) | (SecurityGroup, Network) => Some("spans"),
         _ => None,
     }
 }
@@ -3074,16 +3363,30 @@ pub static RULES: &[&str] = &[
      true of that part. A PLATFORM APPLICATION is a box too, on the same layer: draw the \
      ontology application inside the platform it runs on. The platform refers to the \
      infrastructure layer only — the node it runs on, the database it uses.",
-    "WHERE A THING IS DRAWN SAYS WHERE IT IS. The infrastructure layer has seven boxes: a \
-     network, a datacenter, a location, and the four that say whose a thing is and who is \
+    "WHERE A THING IS DRAWN SAYS WHERE IT IS. The infrastructure layer has eight boxes: a \
+     network, a security group, a datacenter, a location, and the four that say whose a thing is and who is \
      given access to it — an account, an organization, a workspace and a project, each \
      drawn inside the one it belongs to. A shape drawn wholly inside one says \
      so by the two kinds — a network is provisioned in an account, is hosted in a \
-     datacenter, is located in a location, a node is on a network, a dataset is \
+     datacenter, is located in a location, a node is on a network and is guarded by a security group, a dataset is \
      provisioned in a project — and a network drawn \
      partly over two locations spans both. Nothing is \
      stored for it and no line is drawn for it: move the shape and the statement moves. \
      Give a box the kind of the thing it is; a network labelled as an account is a network.",
+    "WHAT A THING IS LIKE IS A FACT, AND ONLY THAT. Each kind lists what it carries: a \
+     database its engine, type and version, a node its instance type, a topic its retention. \
+     Write each under the kind's own key, in the shape's facts, and leave out what the \
+     source does not say. Where a fact has a list of choices, write one of them as the list \
+     spells it — an engine named aurora-postgresql is postgresql — and where none fits, \
+     write the source's own word. Keep the type a thing is declared as in its resource fact. \
+     Four things are written somewhere else. Where a thing is — its region, its network, its \
+     account, its security group — is a box: draw the shape inside it. What traffic may \
+     reach it is a route from what sends the traffic, with its protocol, its port and, for \
+     an address range, its source; a rule of a security group is a route to or from a thing \
+     inside the group. What the thing is called where it was defined — an ARN, a resource \
+     ID, its address in the code that builds it — is its rid. The tags it was given are its \
+     tags, a name and a value each. What depends on what is a line or a reference, in the \
+     pairs this ontology names, and nothing else.",
     "A PLAIN SHAPE IS A PICTURE, AND THAT IS ALLOWED. A freeform diagram is a whiteboard — \
      box, circle, diamond, cylinder, cloud, text — for brainstorming before anything has a \
      kind. The rules do not apply to it: a cylinder labelled 'customers' is not a \

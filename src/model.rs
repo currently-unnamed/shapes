@@ -212,6 +212,16 @@ impl Default for Workspace {
 /// 3 (amended): a shape may be a `monolith` or a `serverless` — kinds of the application
 ///    layer. Every file written before opens as it did. No bump: a file with neither in it
 ///    is what it was, and an older build refuses one that has, by the name it does not know.
+/// 3 (amended): a shape may carry `facts` — what its kind declares it has beside its name,
+///    a database's engine, a node's instance type — and `tags`, and a shape may be a
+///    `security_group`, a box of the infrastructure layer. A route may carry `source` and
+///    a deploy `environment`. Each map is absent from the file
+///    when empty, so a file with none is byte for byte what it was, and an older file opens
+///    with none. No bump: an older build reads the file and drops the maps, and refuses a
+///    file with a security group in it by the name it does not know.
+/// 3 (amended): an entity's attribute may carry `column_type` — its type as the database
+///    has it — and `default`. Absent when not set; an older file opens with neither, and
+///    an older build drops them. No bump.
 /// 3 (amended): a shape may carry `description` and `aliases` — what an ontology type is, and
 ///    the other names it is found by — and a link type the facts `description`, `foreign key`
 ///    and `rid`. Each is absent from the file when empty, and an older file opens with none.
@@ -461,6 +471,14 @@ pub struct Property {
     pub status: Status,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// An entity's attribute's type as its database has it — `varchar(255)`,
+    /// `numeric(12,2)` — where the base type says only that it is a string or a decimal.
+    /// The row prints it in the base type's place. What DDL is read into.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_type: Option<String>,
+    /// What an entity's attribute holds when a row is written without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
 }
 
 impl Property {
@@ -479,6 +497,8 @@ impl Property {
             value_type: None,
             status: Status::Active,
             description: None,
+            column_type: None,
+            default: None,
         }
     }
 
@@ -506,9 +526,13 @@ impl Property {
         }
     }
 
-    /// The type, as the row prints it: the base type, `[]` for an array, the value type.
+    /// The type, as the row prints it: the base type — or, on an entity's attribute that
+    /// has one, the column's own type, and its default — `[]` for an array, the value type.
     pub fn type_text(&self) -> String {
-        let mut ty = self.base_type.name().to_string();
+        let mut ty = self.column_type.clone().unwrap_or_else(|| self.base_type.name().to_string());
+        if let Some(d) = &self.default {
+            ty.push_str(&format!(" = {d}"));
+        }
         if self.array {
             ty.push_str("[]");
         }
@@ -775,10 +799,49 @@ impl Element {
 
     /// The same, with a letter for the mark where the face may not have the symbol.
     pub fn tag_marked(&self, plain: bool) -> String {
+        let word = self.fact_said().unwrap_or(self.kind.short());
         match self.status.mark(plain) {
-            Some(m) => format!("{} {m}", self.kind.short()),
-            None => self.kind.short().to_string(),
+            Some(m) => format!("{word} {m}"),
+            None => word.to_string(),
         }
+    }
+
+    /// What the shape's tag says in place of its kind's word: the first of the facts its
+    /// kind writes there (`Fact::on_line`) that it has — `postgresql` on a database,
+    /// `load balancer` on a gateway. The outline already says which kind it is; the tag
+    /// has room for one word, and this is the one that tells two of a kind apart. A fact
+    /// left over from a kind it used to be says nothing.
+    pub fn fact_said(&self) -> Option<&str> {
+        self.kind.facts().iter().filter(|f| f.on_line).find_map(|f| self.facts.get(f.key)).map(String::as_str)
+    }
+
+    /// Set what the shape carries under `key`; an empty value takes it away.
+    pub fn set_fact(&mut self, key: &str, value: &str) {
+        match value.trim() {
+            "" => {
+                self.facts.remove(key);
+            }
+            v => {
+                self.facts.insert(key.to_string(), v.to_string());
+            }
+        }
+    }
+
+    /// The tags as the sheet shows and takes them: `env=prod, owner=data`, in order.
+    pub fn tags_said(&self) -> String {
+        self.tags.iter().map(|(k, v)| if v.is_empty() { k.clone() } else { format!("{k}={v}") }).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Replace the tags with what was typed: `name=value` pairs between commas, a name
+    /// alone for a tag with no value. Blank takes them all away.
+    pub fn set_tags(&mut self, typed: &str) {
+        self.tags = typed
+            .split(',')
+            .filter_map(|pair| {
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                (!k.trim().is_empty()).then(|| (k.trim().to_string(), v.trim().to_string()))
+            })
+            .collect();
     }
 }
 
@@ -1046,7 +1109,9 @@ pub struct Element {
     /// Other names an object type is found by.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
-    /// What this is where it was defined: a Foundry resource's RID. It is the thing's
+    /// What this is where it was defined: a Foundry resource's RID — or, for a thing of
+    /// the infrastructure, its ARN, its resource ID, or its address in the code that
+    /// builds it, whichever the source it was read from knows it by. It is the thing's
     /// identity there, and so the only thing an ontology export is ever matched by — `e`
     /// finds its connections by it, an import brings it up to date by it, and `:lint` says
     /// by it that the export no longer defines it. Never guessed from a name: an API name
@@ -1070,6 +1135,15 @@ pub struct Element {
     /// [`ontology::refers`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refs: Vec<Ref>,
+    /// What the shape carries beside its name — a database's engine, a node's instance
+    /// type — by the key its kind declares ([`ShapeKind::facts`]). Sorted, so a file is
+    /// the same bytes every time it is written.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub facts: std::collections::BTreeMap<String, String>,
+    /// The tags it wears where it is provisioned, and any a team gives it here: a name
+    /// and a value each, anybody's to choose. The one thing on a shape no table declares.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tags: std::collections::BTreeMap<String, String>,
 }
 
 /// A reference to an element on another layer of the same tab: which layer, and which
@@ -2033,6 +2107,8 @@ impl Document {
             layer,
             locked: false,
             refs: Vec::new(),
+            facts: Default::default(),
+            tags: Default::default(),
         });
         id
     }

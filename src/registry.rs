@@ -105,6 +105,10 @@ pub struct Entry {
     pub api_name: Option<String>,
     pub properties: Vec<Property>,
     pub status: Status,
+    /// What the shape carries by its kind's keys, and its tags: every diagram's put
+    /// together, the first to say a key keeping it — as silently as the properties are.
+    pub facts: std::collections::BTreeMap<String, String>,
+    pub tags: std::collections::BTreeMap<String, String>,
     pub seen_in: usize,
     pub seen_paths: Vec<PathBuf>,
 }
@@ -301,6 +305,8 @@ impl Registry {
             el.rid = entry.rid.clone();
             el.api_name = entry.api_name.clone();
             el.status = entry.status;
+            el.facts = entry.facts.clone();
+            el.tags = entry.tags.clone();
         }
         id
     }
@@ -392,6 +398,8 @@ impl Registry {
                 api_name: Some(d.api_name),
                 properties: d.properties,
                 status: d.status,
+                facts: Default::default(),
+                tags: Default::default(),
                 seen_in: 0,
                 seen_paths: Vec::new(),
             });
@@ -565,6 +573,12 @@ pub fn build(root: &Path) -> Registry {
                                 existing.properties = e.properties.clone();
                                 existing.status = e.status;
                             }
+                            for (k, v) in &e.facts {
+                                existing.facts.entry(k.clone()).or_insert_with(|| v.clone());
+                            }
+                            for (k, v) in &e.tags {
+                                existing.tags.entry(k.clone()).or_insert_with(|| v.clone());
+                            }
                             existing.seen_in += 1;
                             if !existing.seen_paths.contains(&path) {
                                 existing.seen_paths.push(path.clone());
@@ -580,6 +594,8 @@ pub fn build(root: &Path) -> Registry {
                                     api_name: e.api_name.clone(),
                                     properties: e.properties.clone(),
                                     status: e.status,
+                                    facts: e.facts.clone(),
+                                    tags: e.tags.clone(),
                                     seen_in: 1,
                                     seen_paths: vec![path.clone()],
                                 },
@@ -786,6 +802,8 @@ mod tests {
             api_name: Some("cust".into()),
             properties: vec![Property { api_name: Some("orderId".into()), ..Property::new("Order Id") }],
             status: Status::Active,
+            facts: Default::default(),
+            tags: Default::default(),
             seen_in: 1,
             seen_paths: Vec::new(),
         };
