@@ -382,6 +382,22 @@ impl TabSlot {
         TabSlot { name: tab.name, layers: tab.layers.into_iter().map(|doc| Parked { doc, ..Default::default() }).collect(), layer, source: None, frame, block: tab.block }
     }
 
+    /// A file being opened shows, on each tab, the layer with the most shapes on it — not
+    /// the one that was showing when it was saved, which is often an empty one somebody
+    /// turned to last, and a file opened on an empty layer looks as if it had nothing in
+    /// it. Between layers with as many, the saved one if it is among them, else the
+    /// topmost; a tab with nothing drawn stays on the layer it was saved on. Only for a
+    /// file opened: a draft restored comes back where the work was left.
+    fn fullest_first(ws: &mut Workspace) {
+        for tab in &mut ws.tabs {
+            let most = tab.layers.iter().map(|d| d.elements.len()).max().unwrap_or(0);
+            let saved = tab.layer.min(tab.layers.len().saturating_sub(1));
+            if most > 0 && tab.layers[saved].elements.len() < most {
+                tab.layer = tab.layers.iter().position(|d| d.elements.len() == most).unwrap_or(saved);
+            }
+        }
+    }
+
     /// A workspace's tabs, as the app keeps them — whether they are about to be all the
     /// tabs there are (`:open`) or more beside the ones already here (the workbench).
     fn all_of(ws: Workspace) -> Vec<TabSlot> {
@@ -2727,7 +2743,8 @@ impl App {
     }
 
     pub fn open_path(&mut self, path: PathBuf) -> Result<(), String> {
-        let (ws, converted) = persistence::load_noting(&path).map_err(|e| e.to_string())?;
+        let (mut ws, converted) = persistence::load_noting(&path).map_err(|e| e.to_string())?;
+        TabSlot::fullest_first(&mut ws);
         self.load_workspace(ws);
         self.path = Some(path.clone());
         self.all_saved();
@@ -4929,10 +4946,11 @@ impl App {
             self.switch_tab(i);
             self.say(format!("{} — already open", path.display()), Tone::Note);
         } else {
-            let (ws, converted) = match persistence::load_noting(&path) {
+            let (mut ws, converted) = match persistence::load_noting(&path) {
                 Ok(read) => read,
                 Err(e) => return self.say(e.to_string(), Tone::Bad),
             };
+            TabSlot::fullest_first(&mut ws);
             // A file of one tab is named after the file, whatever name it carries inside:
             // `new_diagram` writes that name anyway, and a file made elsewhere might not.
             let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string());
@@ -19298,6 +19316,43 @@ mod tests {
 
     /// A shape could be placed with the mouse — a right click on the empty canvas — and
     /// nothing on the screen said so.
+    #[test]
+    fn a_file_opens_on_the_layer_with_the_most_shapes_whichever_was_showing_when_it_was_saved() {
+        let wb = bench("fullest");
+        let at = |ws: &Workspace, view: View| ws.tabs[0].layers.iter().position(|d| d.metadata.view == view).unwrap();
+        // Saved showing an empty layer; one shape on the ontology, two on the application.
+        let mut ws = Workspace::new();
+        let (onto, apps, data) = (at(&ws, View::Ontology), at(&ws, View::Application), at(&ws, View::Data));
+        ws.tabs[0].layers[onto].add(ObjectType, "Customer", 0.0, 0.0);
+        ws.tabs[0].layers[apps].add(Service, "billing", 0.0, 0.0);
+        ws.tabs[0].layers[apps].add(Service, "ledger", 30.0, 0.0);
+        ws.tabs[0].layer = data;
+        persistence::save(&ws, &wb.root.join("full.json")).unwrap();
+        // As many on two layers, and saved on one of them: it stays there.
+        ws.tabs[0].layers[onto].add(ObjectType, "Order", 30.0, 0.0);
+        ws.tabs[0].layer = apps;
+        persistence::save(&ws, &wb.root.join("tied.json")).unwrap();
+        // Nothing drawn: the layer it was saved on.
+        let mut empty = Workspace::new();
+        empty.tabs[0].layer = apps;
+        persistence::save(&empty, &wb.root.join("empty.json")).unwrap();
+
+        // From the workbench, and by :open — the two ways a file is opened.
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        walk_to(&mut a, "full.json");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!((a.doc.metadata.view, a.doc.elements.len()), (View::Application, 2));
+        assert!(!a.dirty(), "turning to it is not a change to the file");
+        let mut a = app();
+        a.open_path(wb.root.join("full.json")).unwrap();
+        assert_eq!(a.doc.metadata.view, View::Application);
+        a.open_path(wb.root.join("tied.json")).unwrap();
+        assert_eq!(a.doc.metadata.view, View::Application, "the saved one, of two with as many");
+        a.open_path(wb.root.join("empty.json")).unwrap();
+        assert_eq!(a.doc.metadata.view, View::Application);
+    }
+
     #[test]
     fn the_palette_s_x_hides_it_and_the_plus_at_the_diagram_s_corner_shows_it_again() {
         let wb = bench("toolbox-close");

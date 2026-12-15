@@ -1835,7 +1835,9 @@ fn build_pages() -> Vec<Page> {
              One row is one file — this app's own, exactly what :w writes — so a row can\n\
              hold several |tabs|, and every layer of each. Enter on it adds every tab in\n\
              it to the ones already open, lands on the one that was showing when it was\n\
-             saved, and closes the panel. Nothing you had open is replaced,\n\
+             saved, and closes the panel. An architecture tab opens on the layer with\n\
+             the most shapes — of layers with as many, the one it was saved on, else\n\
+             the topmost; :open does the same. Nothing you had open is replaced,\n\
              and nothing is asked about unsaved work. (The\n\
              empty tab a session starts with gives way to the first thing opened.) A\n\
              file of one tab is named after the file. Enter on a file that is already\n\
