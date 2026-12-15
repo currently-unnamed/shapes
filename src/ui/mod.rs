@@ -513,6 +513,9 @@ pub struct App {
     armed: Option<ShapeKind>,
     /// Where the toolbox was drawn — `None` when it is not on screen — and each kind in it.
     toolbox_at: std::cell::Cell<Option<Rect>>,
+    /// Where the `+` that shows the palette again was drawn — `None` while the palette is
+    /// shown, or there is no room for it. Written by the draw.
+    tools_open_at: std::cell::Cell<Option<Rect>>,
     tools_at: std::cell::RefCell<Vec<(Rect, ShapeKind)>>,
     tools_scroll: chrome::Scroll,
     /// The markdown pages open — the second group of tabs, in a pane of their own down
@@ -845,6 +848,7 @@ impl App {
             details_area: None,
             armed: None,
             toolbox_at: Default::default(),
+            tools_open_at: Default::default(),
             tools_at: Default::default(),
             tools_scroll: Default::default(),
             pages: Vec::new(),
@@ -4953,6 +4957,33 @@ impl App {
         }
     }
 
+    /// `enter` on one of a shape's diagrams: the file opened as its row opens it, and then
+    /// the tab, the layer and the cursor turned to the shape — the tab the file lands on
+    /// asked first, then its others. The file as it is open here is what is searched, so
+    /// one changed since it was saved may no longer draw the shape, and that is said.
+    fn workbench_open_at(&mut self, path: PathBuf, key: &crate::registry::Key) {
+        self.workbench_open_diagram(path.clone());
+        let here = self.tab;
+        let of_file: Vec<usize> = std::iter::once(here).chain((0..self.tabs.len()).filter(|&i| i != here)).filter(|&i| self.tabs[i].source.as_deref() == Some(path.as_path())).collect();
+        // Not opened: the reading failed, and that has been said.
+        if of_file.is_empty() {
+            return;
+        }
+        let found = of_file.into_iter().find_map(|i| {
+            let docs: Vec<&Document> = if i == here { self.layer_docs() } else { self.tabs[i].layers.iter().map(|p| &p.doc).collect() };
+            docs.iter().enumerate().find_map(|(layer, doc)| doc.elements.iter().find(|e| crate::registry::Key::of(e) == *key).map(|e| (i, layer, e.id)))
+        });
+        match found {
+            Some((tab, layer, id)) => {
+                self.switch_tab(tab);
+                self.switch_layer(layer);
+                self.set_cursor(id);
+                self.follow_camera();
+            }
+            None => self.say(format!("{} as it is open here does not draw the shape — it was changed after it was saved", path.display()), Tone::Note),
+        }
+    }
+
     /// `d`, answered yes: a real `rm`, and the panel reads the folder again.
     fn workbench_delete(&mut self, entry: crate::workbench::Entry) {
         let name = entry.name.clone();
@@ -5049,7 +5080,8 @@ impl App {
     /// The button at a screen cell, if the cell is on one — where the button is. The one
     /// place it is decided what is a button: the answers of a question, a dialog's own
     /// (OK, Expand all, Cancel; Refer, Go there, Close; Export; Set them), the manual's
-    /// strip, the ✕ of a tab of either group, and the header's `+` and workbench button.
+    /// strip, the ✕ of a tab of either group, the header's `+` and workbench button, and
+    /// the palette's ✕ and the `+` that shows it again.
     /// A row of a list, a box to tick, a tab's name, a word of the menu bar and a kind in
     /// the toolbox are not: those are picked, and picking is done by the press.
     ///
@@ -5096,7 +5128,7 @@ impl App {
             return None;
         }
         let on = |r: &Rect| r.contains((col, row).into());
-        self.close_at(col, row).or_else(|| [self.new_at.get(), self.bench_at.get()].into_iter().flatten().find(on))
+        self.close_at(col, row).or_else(|| [self.new_at.get(), self.bench_at.get(), self.toolbox_at.get().map(toolbox::close), self.tools_open_at.get()].into_iter().flatten().find(on))
     }
 
     /// The ✕ of a tab at a screen cell, where it is drawn — a diagram's tab or a page's:
@@ -5145,13 +5177,19 @@ impl App {
 
     /// The toolbox's mouse, for an event over its column. Whether the event was its.
     fn toolbox_mouse(&mut self, m: &MouseEvent) -> bool {
-        let over = self.toolbox_at.get().is_some_and(|a| m.column >= a.x && m.column < a.right() && m.row >= a.y && m.row < a.bottom());
+        let on = |r: Rect| r.contains((m.column, m.row).into());
+        // Hidden, all of it there is is the `+` at the diagram's corner.
+        let open = self.tools_open_at.get().is_some_and(on);
+        let over = open || self.toolbox_at.get().is_some_and(on);
         if !over || self.modal() || self.confirm.is_some() || self.manual.is_some() || self.insert.is_some() {
             return false;
         }
         match m.kind {
             MouseEventKind::ScrollDown => self.tools_scroll.wheel(true),
             MouseEventKind::ScrollUp => self.tools_scroll.wheel(false),
+            // The ✕ at the end of its strip hides it and the `+` shows it: `:palette`,
+            // by that command's own path. Each is a button, so this is the button let go.
+            MouseEventKind::Down(MouseButton::Left) if open || self.toolbox_at.get().map(toolbox::close).is_some_and(on) => self.toggle_toolbox(),
             MouseEventKind::Down(MouseButton::Left) => {
                 let kind = chrome::hit(&self.tools_at.borrow(), m.column, m.row).map(|(_, kind)| kind);
                 self.hover = None;
@@ -5175,7 +5213,7 @@ impl App {
         match (on, kept) {
             (_, Some(why)) => self.say(format!("palette {} for this run — not kept: {why}", if on { "shown" } else { "hidden" }), Tone::Bad),
             (true, None) => self.say("palette shown — click a kind, then click the diagram where it goes", Tone::Note),
-            (false, None) => self.say("palette hidden — :palette shows it", Tone::Note),
+            (false, None) => self.say("palette hidden — click + at the diagram's top left, or :palette, to show it", Tone::Note),
         }
     }
 
@@ -5496,7 +5534,11 @@ impl App {
             ),
             Some((K::Page, name)) => (name, [("Open", "enter", enter), ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), ("Delete…", "d", ch('d'))].into_iter().chain(promote).chain(new).collect()),
             Some((K::Folder { .. }, name)) => (name, new.into_iter().chain([("Export portfolio…", "E", ch('E')), listed, ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), ("Delete…", "d", ch('d'))]).chain(promote).chain([rest]).collect()),
-            Some((K::Element { .. }, name)) => (name, vec![("Open in a tab of its own", "enter", enter), ("Put in the diagram open", "i", ch('i'))]),
+            Some((K::Element { key, .. }, name)) => {
+                let listed = st.lists(&workbench::GroupId::Drawn(key.token()));
+                (name, vec![("Open in a tab of its own", "enter", enter), ("Put in the diagram open", "i", ch('i')), (if listed { "Hide its diagrams" } else { "List its diagrams" }, "o", ch('o'))])
+            }
+            Some((K::Sighting { .. }, name)) => (name, vec![("Open at the shape", "enter", enter), ("Hide its diagrams", "o", ch('o'))]),
             _ => ("workbench".into(), new.into_iter().chain([("Export portfolio…", "E", ch('E')), rest]).collect()),
         };
         let entries = wanted.into_iter().map(|(label, keys, key)| ctxmenu::Entry { label: label.into(), act: ctxmenu::Act::Bench { keys, key }, avail: Avail::Yes }).collect();
@@ -5616,7 +5658,7 @@ impl App {
         // out of the diagrams that draw it, and is nothing to rename, move or delete.
         let on_disk = sel.as_ref().and_then(|row| row.entry());
         let among_elements = sel.is_some() && on_disk.is_none();
-        const NOT_A_FILE: &str = "a shape is not a file — enter opens it in a tab of its own, i puts it in this one, g/ finds the diagrams it is in";
+        const NOT_A_FILE: &str = "a shape is not a file — enter opens it in a tab of its own, i puts it in this one, o lists the diagrams it is in";
         match k.code {
             // Esc backs off one step at a time: a row in hand is let go, then a search left
             // narrowing the tree is cleared, and only then does it mean "leave".
@@ -5640,6 +5682,29 @@ impl App {
                     self.leave_workbench();
                 }
                 _ => self.say("i puts a shape in the diagram already open — stand on one under shapes, below the files", Tone::Bad),
+            },
+            // The diagrams that draw the shape, listed under its row, or put away again.
+            KeyCode::Char('o') => match sel.map(|row| row.kind) {
+                Some(workbench::RowKind::Element { key, .. } | workbench::RowKind::Sighting { key }) => {
+                    let drawn = registry.and_then(|r| r.entries.get(&key)).map_or(0, |e| e.seen_paths.len());
+                    if drawn == 0 {
+                        return self.say("no diagram draws this shape — enter opens it in a tab of its own", Tone::Note);
+                    }
+                    // From one of the diagrams the list goes from under the cursor: back to
+                    // the shape they were listed under, the nearest above.
+                    let rows = st.rows(registry);
+                    let shape = (0..=st.sel.min(rows.len().saturating_sub(1))).rev().find(|&i| matches!(&rows[i].kind, workbench::RowKind::Element { key: k, .. } if *k == key));
+                    st.toggle_group(workbench::GroupId::Drawn(key.token()));
+                    let listed = st.lists(&workbench::GroupId::Drawn(key.token()));
+                    if let (false, Some(at)) = (listed, shape) {
+                        st.sel = at;
+                    }
+                    st.keep_in_range(registry);
+                    if listed {
+                        self.say(format!("drawn in {drawn} diagram{} — enter on one opens it at the shape; o hides them", if drawn == 1 { "" } else { "s" }), Tone::Note);
+                    }
+                }
+                _ => self.say("o lists the diagrams a shape is drawn in — stand on one under shapes, below the files", Tone::Bad),
             },
             KeyCode::Right => match sel.map(|row| (row.kind, row.path)) {
                 Some((workbench::RowKind::Folder { expanded: false }, path)) => st.expand(&path),
@@ -5742,6 +5807,10 @@ impl App {
                 self.open_registry_resource(&key);
                 self.leave_workbench();
             }
+            workbench::RowKind::Sighting { key } => {
+                self.workbench_open_at(row.path, &key);
+                self.leave_workbench();
+            }
             workbench::RowKind::Gap => {}
         }
     }
@@ -5789,6 +5858,10 @@ impl App {
                         Some(workbench::RowKind::Element { .. }) if ctrl => self.workbench_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
                         Some(workbench::RowKind::Element { .. }) if double => self.workbench_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE)),
                         Some(workbench::RowKind::Element { .. }) => {}
+                        // One of a shape's diagrams is brought in as a diagram is: by
+                        // the second click, or ctrl held.
+                        Some(workbench::RowKind::Sighting { .. }) if double || ctrl => self.workbench_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                        Some(workbench::RowKind::Sighting { .. }) => {}
                         _ => self.workbench_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
                     }
                 }
@@ -11051,6 +11124,7 @@ impl App {
         }
         let tools = (self.toolbox && full.width >= toolbox::WIDTH + toolbox::LEAVES).then_some(Rect { width: toolbox::WIDTH, ..full });
         self.toolbox_at.set(tools);
+        self.tools_open_at.set(None);
         let full = tools.map_or(full, |t| Rect { x: t.right(), width: full.width - t.width, ..full });
         let docked = self.layers.is_some() && full.width >= sheet::DOCK_MIN;
         let body = if docked { Rect { width: full.width - sheet::DOCK_WIDTH, ..full } } else { full };
@@ -11125,6 +11199,13 @@ impl App {
             },
             body,
         );
+        // The palette hidden: a `+` at the diagram's corner, where its column would start,
+        // shows it again. Only where there would be room for the column.
+        if !self.toolbox && body.width >= toolbox::WIDTH + toolbox::LEAVES && body.height > 0 {
+            let at = Rect { width: toolbox::BUTTON, height: 1, ..body };
+            toolbox::draw_open(f.buffer_mut(), at);
+            self.tools_open_at.set(Some(at));
+        }
         // The shape under the pointer wears an arrow off each side: click one for a new
         // shape that way, already related, or pull it to another shape to join the two.
         if let Some(id) = self.hover.filter(|_| self.mode() == Mode::Normal && !self.modal() && !matches!(self.drag, Some(Drag::Arrow { moved: true, .. }))) {
@@ -19218,6 +19299,45 @@ mod tests {
     /// A shape could be placed with the mouse — a right click on the empty canvas — and
     /// nothing on the screen said so.
     #[test]
+    fn the_palette_s_x_hides_it_and_the_plus_at_the_diagram_s_corner_shows_it_again() {
+        let wb = bench("toolbox-close");
+        let config = wb.root.join("config.json");
+        let mut a = app();
+        a.config_file = Some(config.clone());
+        let (down, up) = (MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left));
+        // Hidden, as an app is made: the plus between its two edges, at the diagram's corner.
+        let rows = rows_on_screen(&mut a, 120, 30);
+        assert!(rows[2].starts_with("▌+▐"), "{:?}", rows[2]);
+        let plus = a.tools_open_at.get().expect("drawn");
+        assert_eq!((plus.x, plus.y, plus.width), (0, 2, toolbox::BUTTON));
+        // A button: held, nothing yet; let go on it, the palette is shown and that is kept.
+        mouse(&mut a, down, 1, 2);
+        assert!(!a.toolbox && a.doc.elements.is_empty(), "the press only takes hold of it");
+        mouse(&mut a, up, 1, 2);
+        assert!(a.toolbox);
+        assert_eq!(crate::config::load_from(&config).toolbox, Some(true));
+        let rows = rows_on_screen(&mut a, 120, 30);
+        let area = a.toolbox_at.get().expect("shown");
+        assert!(a.tools_open_at.get().is_none(), "no plus while the palette is up");
+        let strip: String = rows[2].chars().take(toolbox::WIDTH as usize).collect();
+        assert!(strip.starts_with(" palette") && strip.ends_with("✕ "), "{strip:?}");
+        // Let go somewhere else, the ✕ did nothing; let go on it, the palette is hidden.
+        let x = area.right() - 2;
+        mouse(&mut a, down, x, 2);
+        mouse(&mut a, up, x, 6);
+        assert!(a.toolbox && a.armed.is_none(), "slid off: nothing hidden, and no kind picked up");
+        mouse(&mut a, down, x, 2);
+        mouse(&mut a, up, x, 2);
+        assert!(!a.toolbox);
+        assert_eq!(crate::config::load_from(&config).toolbox, Some(false));
+        let rows = rows_on_screen(&mut a, 120, 30);
+        assert!(rows[2].starts_with("▌+▐") && a.toolbox_at.get().is_none(), "{:?}", rows[2]);
+        // Too narrow for the column, there is no plus to ask for it.
+        rows_on_screen(&mut a, toolbox::WIDTH + toolbox::LEAVES - 1, 30);
+        assert!(a.tools_open_at.get().is_none());
+    }
+
+    #[test]
     fn a_kind_clicked_in_the_toolbox_is_placed_by_the_next_click_on_the_diagram() {
         let wb = bench("toolbox");
         let config = wb.root.join("config.json");
@@ -21631,6 +21751,56 @@ mod tests {
         assert!(a.grep.is_none(), "picking a hit closes the search");
         assert!(a.workbench.is_none(), "and the workbench it was searching");
         assert_eq!(a.tab_name(), "a", "the first of the two files this one shape is seen in");
+    }
+
+    #[test]
+    fn o_on_a_shape_lists_the_diagrams_that_draw_it_and_enter_on_one_opens_it_at_the_shape() {
+        let wb = bench("drawn-in");
+        std::fs::create_dir_all(wb.root.join("billing")).unwrap();
+        // The second file draws it on the ontology layer of an architecture tab, which is
+        // not the layer the file was saved showing, and not the first shape there.
+        diagram_of(&wb.root.join("a.json"), &["Customer"]);
+        let mut ws = Workspace::new();
+        let at = ws.tabs[0].layers.iter().position(|d| d.metadata.view == View::Ontology).unwrap();
+        ws.tabs[0].layers[at].add(ObjectType, "Order", 0.0, 0.0);
+        let id = ws.tabs[0].layers[at].add(ObjectType, "Customer", 400.0, 300.0);
+        persistence::save(&ws, &wb.root.join("billing/b.json")).unwrap();
+        diagram_of(&wb.root.join("c.json"), &["Invoice"]);
+
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        for id in [workbench::GroupId::Root, workbench::GroupId::Layer(crate::ontology::Layer::Ontology), workbench::GroupId::Kind(ObjectType)] {
+            a.workbench.as_mut().unwrap().expand_group(id);
+        }
+        let names = |a: &App| a.workbench.as_ref().unwrap().rows(a.registry.as_ref()).into_iter().map(|r| r.name).collect::<Vec<_>>();
+        let sightings = |a: &App| a.workbench.as_ref().unwrap().rows(a.registry.as_ref()).into_iter().filter(|r| matches!(r.kind, workbench::RowKind::Sighting { .. })).map(|r| r.name).collect::<Vec<_>>();
+
+        walk_to(&mut a, "Customer");
+        assert!(sightings(&a).is_empty(), "not listed until asked for");
+        press(&mut a, "o");
+        let mut listed = sightings(&a);
+        listed.sort();
+        assert_eq!(listed, ["a.json".to_string(), std::path::Path::new("billing").join("b.json").display().to_string()], "the two files that draw it, named from the folder down: {:?}", names(&a));
+        assert!(a.workbench.is_some(), "the panel stays up");
+
+        // o from one of them puts them away and stands on the shape again.
+        press(&mut a, "jo");
+        assert!(sightings(&a).is_empty());
+        assert!(a.workbench.as_ref().unwrap().selected(a.registry.as_ref()).is_some_and(|r| r.name == "Customer"));
+
+        press(&mut a, "o");
+        walk_to(&mut a, &std::path::Path::new("billing").join("b.json").display().to_string());
+        key(&mut a, KeyCode::Enter);
+        assert!(a.workbench.is_none(), "opening one goes to look at it");
+        assert_eq!(a.tab_name(), "b");
+        assert_eq!(a.doc.metadata.view, View::Ontology, "on the layer that draws it");
+        assert_eq!(a.cursor, Some(id), "and on the shape");
+
+        // A shape nothing draws has nothing to list, and a file's row is not a shape.
+        press(&mut a, "W");
+        walk_to(&mut a, "c.json");
+        press(&mut a, "o");
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("stand on one under shapes")), "{:?}", a.status);
     }
 
     #[test]

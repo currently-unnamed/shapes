@@ -517,9 +517,11 @@ fn build_pages() -> Vec<Page> {
              >                 and its name — then click the diagram where it goes,\n\
              >                 and type its label. Click the kind again, or press\n\
              >                 esc, to put it back. Turn the wheel over it to see\n\
-             >                 the kinds that do not fit. :palette (or Palette on\n\
-             >                 the View menu) hides it and shows it; the choice is\n\
-             >                 kept in the config file\n\
+             >                 the kinds that do not fit. The ✕ at the end of its\n\
+             >                 title hides it; hidden, a + at the diagram's top left\n\
+             >                 corner shows it. :palette (or Palette on the View\n\
+             >                 menu) does either; the choice is kept in the config\n\
+             >                 file\n\
              >  any press      close the command line (: or /) if it is open, as esc\n\
              >                 does, and then do what the press does where it landed\n\
              >  click          stand on the shape or the line under the pointer (^o goes\n\
@@ -1856,6 +1858,8 @@ fn build_pages() -> Vec<Page> {
              >                 on a shape, a fresh tab holding only it (below)  \n\
              >  i              on a shape, put it in the tab already open instead —\n\
              >                 with the lines it has to what is already drawn there\n\
+             >  o              on a shape, list the diagrams that draw it under its row,\n\
+             >                 or hide them; enter on one opens it at the shape\n\
              >  → / ←          unfold / fold a folder, a group of the shapes, or the  \n\
              >                 actions under an object type\n\
              >  n / N          a new diagram (its name and kind are asked) / a new folder\n\
@@ -1879,13 +1883,15 @@ fn build_pages() -> Vec<Page> {
              >                 shape is put in the diagram that is open, as i does,\n\
              >                 joined to what it belongs with there. Ctrl+click opens\n\
              >                 a shape in a tab of its own, as enter does. A folder\n\
-             >                 or a group folds on the click\n\
+             >                 or a group folds on the click. A double click on a\n\
+             >                 diagram listed under a shape opens it at the shape\n\
              >  drag           a diagram's row onto a folder moves it there (onto a\n\
              >                 diagram: into that one's folder; below the rows: into\n\
              >                 the workbench's own). Let go off the panel, it stays put\n\
              >  right click    a menu for the row: on a diagram open, rename, move,\n\
              >                 deprecate, delete, and new here; on a folder new, rename,\n\
-             >                 move, delete; on a shape open or put in this diagram\n\
+             >                 move, delete; on a shape open, put in this diagram, or\n\
+             >                 list its diagrams\n\
              >  P              pin the panel, or let it go — as the circle at the end of\n\
              >                 its title does (below)\n\
              >  drag the edge  the panel's right edge, under its title: drag it left or\n\
@@ -1955,7 +1961,10 @@ fn build_pages() -> Vec<Page> {
              same name are two. A RID is never matched to a name: a Customer drawn by\n\
              hand and the export's Customer are two rows until the first is given the\n\
              RID. A count in parentheses after a name says more than one diagram draws\n\
-             it. Where two diagrams disagree about a\n\
+             it. o on a shape lists the files that draw it under its row, each\n\
+             named from the workbench's folder down; o again hides them. Enter on\n\
+             one opens the file as its own row does, and puts the cursor on the\n\
+             shape, on the tab and the layer that draw it. Where two diagrams disagree about a\n\
              thing's properties, the one that has the most is taken, without asking.\n\
              (Only a Foundry import that says a thing differently from how it is drawn\n\
              asks — |conflicts|.)\n\

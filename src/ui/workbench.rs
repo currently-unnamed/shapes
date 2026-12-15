@@ -70,6 +70,10 @@ pub enum GroupId {
     /// type it manages, so it is there until it is folded away, where a group is opened to
     /// be looked into.
     Actions(String),
+    /// The diagrams that draw a shape, by the shape's token: in the set they are listed
+    /// under its row (`o`). Shut until asked for — most shapes are in one diagram, and the
+    /// list under every row would bury the shapes.
+    Drawn(String),
 }
 
 pub struct State {
@@ -157,7 +161,7 @@ impl State {
         let filter = self.filter.trim().to_ascii_lowercase();
         let mut out = rows(&self.nodes, &self.expanded, &filter, &|folder| self.show_all || self.portfolio.has(folder));
         if let Some(reg) = registry {
-            let elements = element_rows(reg, &self.groups, &filter);
+            let elements = element_rows(reg, &self.groups, &filter, self.root.as_deref());
             // A gap between the two, when there are two.
             if !out.is_empty() && !elements.is_empty() {
                 out.push(Row { path: PathBuf::new(), depth: 0, name: String::new(), kind: RowKind::Gap });
@@ -203,6 +207,11 @@ impl State {
         }
     }
 
+    /// Whether a fold is in the set: open, for all but an object type's actions.
+    pub fn lists(&self, id: &GroupId) -> bool {
+        self.groups.contains(id)
+    }
+
     pub fn expand_group(&mut self, id: GroupId) {
         self.groups.insert(id);
     }
@@ -238,6 +247,7 @@ impl State {
             (RowKind::Folder { .. }, RowKind::Folder { .. }) | (RowKind::Diagram, RowKind::Diagram) | (RowKind::Page, RowKind::Page) => row.path == was.path,
             (RowKind::Group { id: a, .. }, RowKind::Group { id: b, .. }) => a == b,
             (RowKind::Element { key: a, .. }, RowKind::Element { key: b, .. }) => a == b && row.depth == was.depth,
+            (RowKind::Sighting { key: a }, RowKind::Sighting { key: b }) => a == b && row.path == was.path && row.depth == was.depth,
             _ => false,
         };
         if let Some(at) = was.and_then(|was| self.rows(registry).iter().position(|row| same(row, was))) {
@@ -314,7 +324,9 @@ impl Row {
             RowKind::Folder { .. } => wb::NodeKind::Folder,
             RowKind::Diagram => wb::NodeKind::Diagram,
             RowKind::Page => wb::NodeKind::Page,
-            RowKind::Gap | RowKind::Group { .. } | RowKind::Element { .. } => return None,
+            // A sighting has a file's path and is still no file to rename or delete from
+            // here: it is the shape's row, said of one diagram.
+            RowKind::Gap | RowKind::Group { .. } | RowKind::Element { .. } | RowKind::Sighting { .. } => return None,
         };
         Some(wb::Entry { path: self.path.clone(), name: self.name.clone(), kind })
     }
@@ -336,6 +348,9 @@ pub enum RowKind {
     /// One distinct element, and how many diagrams draw it. `actions` is an object type's:
     /// `None` when no action manages it, else whether they are showing under it.
     Element { key: registry::Key, seen_in: usize, actions: Option<bool> },
+    /// A diagram that draws the shape above it — the row's `path` is the file, its name
+    /// the file from the workbench's folder down. `enter` opens it on the shape.
+    Sighting { key: registry::Key },
 }
 
 /// The tree's rows, folded as `expanded` has them — or, while `filter` (already lowercased
@@ -408,7 +423,11 @@ fn by_name(mut entries: Vec<&registry::Entry>) -> Vec<&registry::Entry> {
 /// action is under each object type it manages, and not under "Action Type" as well: only
 /// one that manages nothing listed is left there. A search finds an action where it is, so
 /// an object type one of whose actions matches is shown for it.
-fn element_rows(reg: &Registry, open: &HashSet<GroupId>, filter: &str) -> Vec<Row> {
+///
+/// Under a shape whose diagrams are asked for (`GroupId::Drawn`), a row for each file that
+/// draws it, before its actions. A search does not open these: it is of names, and a
+/// file's name is found among the files above.
+fn element_rows(reg: &Registry, open: &HashSet<GroupId>, filter: &str, root: Option<&Path>) -> Vec<Row> {
     let matches = |e: &registry::Entry| filter.is_empty() || e.name.to_ascii_lowercase().contains(filter);
     // An object type's actions that would be listed under it, by name.
     let actions_of = |object: &registry::Entry| by_name(reg.actions_of(&object.key).into_iter().filter(|a| matches(a)).collect());
@@ -436,14 +455,28 @@ fn element_rows(reg: &Registry, open: &HashSet<GroupId>, filter: &str) -> Vec<Ro
         let expanded = open.contains(&id) || !filter.is_empty();
         (expanded, Row { path: PathBuf::new(), depth, name: name.to_string(), kind: RowKind::Group { id, expanded } })
     };
+    // The diagrams that draw an element, when they are asked for: a row a file.
+    let sightings = |e: &registry::Entry, depth: usize, out: &mut Vec<Row>| {
+        if !open.contains(&GroupId::Drawn(e.key.token())) {
+            return;
+        }
+        for path in &e.seen_paths {
+            let name = root.and_then(|root| path.strip_prefix(root).ok()).unwrap_or(path).display().to_string();
+            out.push(Row { path: path.clone(), depth, name, kind: RowKind::Sighting { key: e.key.clone() } });
+        }
+    };
     // An element, and under an object type its actions unless they are folded away.
     let element = |e: &registry::Entry, depth: usize, out: &mut Vec<Row>| {
         let under = if e.key.kind == ShapeKind::ObjectType { actions_of(e) } else { Vec::new() };
         let showing = under.is_empty() || !filter.is_empty() || !open.contains(&GroupId::Actions(e.key.token()));
         let actions = (!under.is_empty()).then_some(showing);
         out.push(Row { path: PathBuf::new(), depth, name: e.name.clone(), kind: RowKind::Element { key: e.key.clone(), seen_in: e.seen_in, actions } });
+        sightings(e, depth + 1, out);
         if showing {
-            out.extend(under.into_iter().map(|a| Row { path: PathBuf::new(), depth: depth + 1, name: a.name.clone(), kind: RowKind::Element { key: a.key.clone(), seen_in: a.seen_in, actions: None } }));
+            for a in under {
+                out.push(Row { path: PathBuf::new(), depth: depth + 1, name: a.name.clone(), kind: RowKind::Element { key: a.key.clone(), seen_in: a.seen_in, actions: None } });
+                sightings(a, depth + 2, out);
+            }
         }
     };
     let (root_open, root) = group(GroupId::Root, "shapes", 0);
@@ -612,12 +645,13 @@ impl Widget for Browser<'_> {
                 continue;
             }
             s.drawn.borrow_mut().push((Rect { y: list.y + k as u16, height: 1, ..list }, i));
-            let grabbed = s.grabbed.as_ref().is_some_and(|g| g.path == row.path);
+            // A sighting has its diagram's path, and is not the row that was taken hold of.
+            let grabbed = s.grabbed.as_ref().is_some_and(|g| g.path == row.path) && !matches!(row.kind, RowKind::Sighting { .. });
             let indent = "  ".repeat(row.depth);
             let glyph = match row.kind {
                 RowKind::Folder { expanded: true } | RowKind::Group { expanded: true, .. } => "▾",
                 RowKind::Folder { expanded: false } | RowKind::Group { expanded: false, .. } => "▸",
-                RowKind::Diagram => "▪",
+                RowKind::Diagram | RowKind::Sighting { .. } => "▪",
                 // A page is a file too, and not a diagram: the same square, hollow.
                 RowKind::Page => "▫",
                 // An object type with actions under it says so, and which way it is folded.
@@ -644,6 +678,7 @@ impl Widget for Browser<'_> {
             let base = match row.kind {
                 RowKind::Folder { .. } if outside => theme::t().dim,
                 RowKind::Folder { .. } | RowKind::Group { .. } => theme::t().yellow,
+                RowKind::Sighting { .. } => theme::t().muted,
                 RowKind::Diagram | RowKind::Page | RowKind::Element { .. } | RowKind::Gap => theme::t().ink,
             };
             let style = match (on, grabbed) {

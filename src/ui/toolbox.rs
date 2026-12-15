@@ -37,6 +37,28 @@ const ICON: u16 = 9;
 /// What stands for the plain text kind, which has no outline.
 const WORDS: &str = "Abc";
 
+/// How wide the ✕ at the end of the title strip is, and the `+` that brings the column
+/// back: the mark and a cell either side of it, as a tab's ✕ is.
+pub const BUTTON: u16 = 3;
+
+/// Where the ✕ that hides the column is, in a column drawn at `area`: the end of its
+/// title strip. One function, so the draw and a press cannot disagree.
+pub fn close(area: Rect) -> Rect {
+    Rect { x: area.right().saturating_sub(BUTTON), y: area.y, width: BUTTON.min(area.width), height: 1.min(area.height) }
+}
+
+/// The `+` drawn at the diagram's top left corner while the column is hidden: a press
+/// on it shows the column again. The plus between two green edges, on the panel's ground.
+pub fn draw_open(buf: &mut Buffer, at: Rect) {
+    if at.width < BUTTON || at.height == 0 {
+        return;
+    }
+    let edge = Style::new().fg(theme::t().green).bg(theme::t().panel);
+    buf.set_string(at.x, at.y, "▌", edge);
+    buf.set_string(at.x + 1, at.y, "+", Style::new().fg(theme::t().green).bg(theme::t().panel).bold());
+    buf.set_string(at.x + 2, at.y, "▐", edge);
+}
+
 /// The kinds a view's palette lists: what its add dialog offers, in the same order.
 pub fn kinds(view: View) -> Vec<ShapeKind> {
     ShapeKind::ALL.into_iter().filter(|k| view.shows(*k)).collect()
@@ -61,6 +83,11 @@ impl Widget for Toolbox<'_> {
         let mut drawn = self.drawn.borrow_mut();
         drawn.clear();
         let inner = chrome::panel(buf, area, "palette", self.accent);
+        // The ✕ that hides the column, at the end of the strip and in the strip's own style.
+        let close = close(area);
+        if close.width == BUTTON && close.height == 1 {
+            buf[(close.x + 1, close.y)].set_symbol(super::markdown::CLOSE);
+        }
         // Whole tiles only: half a picture is not a shape.
         let view = (inner.height / TILE) as usize;
         if view == 0 {
@@ -129,7 +156,7 @@ mod tests {
             assert!(!kinds.is_empty() && kinds.iter().all(|k| view.shows(*k)), "{}", view.name());
             let (buf, drawn) = draw(&kinds, None, kinds.len() as u16 * TILE + 1);
             let rows = rows(&buf);
-            assert!(rows[0].starts_with(" palette"), "{rows:#?}");
+            assert!(rows[0].starts_with(" palette") && rows[0].ends_with("✕ "), "{rows:#?}");
             assert_eq!(drawn.iter().map(|(_, k)| *k).collect::<Vec<_>>(), kinds, "every kind, in the add dialog's order");
             for (at, kind) in &drawn {
                 assert_eq!((at.x, at.width, at.height), (0, WIDTH, TILE), "the whole tile is the kind's to click");
