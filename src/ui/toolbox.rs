@@ -1,6 +1,6 @@
 //! The palette down the left of the diagram — the kinds of shape of the layer on screen,
-//! each with its picture, for a hand on the mouse: click one, then click the diagram where
-//! it goes. On screen it is called the palette; in the code it is the toolbox, since
+//! each with its picture, for a hand on the mouse: click one and it is on the diagram, or
+//! drag it there and let go where it goes. On screen it is called the palette; in the code it is the toolbox, since
 //! `palette` is the dialog `a` raises, which this is not.
 //!
 //! A shape could be placed with the mouse before this — a right click on the empty
@@ -8,9 +8,12 @@
 //! that does not know the keys looks for the shapes, to pick one up. It is not a second
 //! list: what it shows is what the add dialog lists (`View::shows`, which is the one place
 //! a layer's kinds are decided), in that order, drawn by the same picture
-//! (`palette::picture`), and what a click on the diagram then does is `a`'s own adding, by
-//! `App::add_kind`. It only shows the kinds and says which was clicked; which is in hand,
-//! and what a click on the diagram does with it, are the app's.
+//! (`palette::picture`), and what letting go of one does is `a`'s own adding, by
+//! `App::add_kind`. It only shows the kinds and says which was pressed; which is in hand,
+//! and what letting go does with it, are the app's.
+//!
+//! (A kind was picked up by one click and placed by a second, on the diagram, until that
+//! was found to be one click more than anyone expected: nothing happened on the first.)
 //!
 //! A kind is a tile: its outline in braille, as the new tab's dialog draws a kind of
 //! diagram, and its name beside it. It was a line of text once — a mark and a name — and a
@@ -64,9 +67,74 @@ pub fn kinds(view: View) -> Vec<ShapeKind> {
     ShapeKind::ALL.into_iter().filter(|k| view.shows(*k)).collect()
 }
 
+/// One kind as a tile at `at`: its picture, and its short name beside it. `held` is the
+/// one in hand, which stands on its own ground, as the kind chosen for a new tab does; the
+/// one under the pointer is tinted, as whatever a click would take is. The one place a
+/// tile is drawn — the column's, and the three an arrow offers.
+pub fn tile(buf: &mut Buffer, at: Rect, kind: ShapeKind, held: bool, pointer: Option<(u16, u16)>) {
+    let colour = theme::layer_color(kind.layer());
+    if held {
+        for y in at.y..at.bottom() {
+            for x in at.x..at.right() {
+                buf[(x, y)].set_bg(theme::t().grid);
+            }
+        }
+    }
+    super::palette::picture(kind, ICON, TILE).render(Rect { x: at.x + 1, width: ICON.min(at.width.saturating_sub(1)), ..at }, buf);
+    // Text has no outline to draw — it is words on the diagram and nothing round
+    // them — so its picture is some.
+    if kind == ShapeKind::Text {
+        buf.set_stringn(at.x + 1 + (ICON - WORDS.len() as u16) / 2, at.y + TILE / 2, WORDS, ICON as usize, Style::new().fg(colour).italic());
+    }
+    let text_x = at.x + ICON + 2;
+    let room = at.right().saturating_sub(text_x) as usize;
+    let name = format!("{}{}", chrome::marker(held), kind.short());
+    let style = if held { Style::new().fg(colour).bold() } else { Style::new().fg(theme::t().ink) };
+    buf.set_stringn(text_x, at.y + TILE / 2, name, room, style);
+    if !held && pointer.is_some_and(|(col, row)| col >= at.x && col < at.right() && row >= at.y && row < at.bottom()) {
+        chrome::hover(buf, at);
+    }
+}
+
+/// What the pointer resting on a hovered shape's arrow is offered: a few kinds
+/// (`ontology::neighbours`), a tile to each, in a panel beside the arrow. A click on one
+/// is a new shape of that kind out of that side, already connected — `o`, with the kind
+/// chosen. It only shows the kinds and says which was clicked.
+pub struct Offer<'a> {
+    pub kinds: &'a [ShapeKind],
+    pub pointer: Option<(u16, u16)>,
+    pub accent: Color,
+    /// Where each kind was drawn, for a click to find it: written by this draw.
+    pub drawn: &'a std::cell::RefCell<Vec<(Rect, ShapeKind)>>,
+}
+
+/// The title of the panel an arrow offers its kinds in.
+pub const OFFER: &str = "new connected shape";
+
+/// How big the panel is that offers `n` kinds: the column's width, a strip and a tile each.
+pub fn offer_size(n: usize) -> (u16, u16) {
+    (WIDTH, 1 + n as u16 * TILE)
+}
+
+impl Widget for Offer<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let mut drawn = self.drawn.borrow_mut();
+        drawn.clear();
+        let inner = chrome::panel(buf, area, OFFER, self.accent);
+        for (n, kind) in self.kinds.iter().enumerate() {
+            let at = Rect { x: area.x, y: inner.y + n as u16 * TILE, width: area.width, height: TILE };
+            if at.bottom() > area.bottom() {
+                break;
+            }
+            tile(buf, at, *kind, false, self.pointer);
+            drawn.push((at, *kind));
+        }
+    }
+}
+
 pub struct Toolbox<'a> {
     pub kinds: &'a [ShapeKind],
-    /// The kind in hand, to be placed by the next click on the diagram.
+    /// The kind in hand: pressed, and not yet let go.
     pub armed: Option<ShapeKind>,
     /// How far the tiles are scrolled: the wheel's to move.
     pub scroll: &'a chrome::Scroll,
@@ -97,33 +165,9 @@ impl Widget for Toolbox<'_> {
         // selected, so there is nothing for them to follow.
         let off = self.scroll.offset(0, self.kinds.len(), view);
         for (n, kind) in self.kinds.iter().skip(off).take(view).enumerate() {
-            let tile = Rect { x: area.x, y: inner.y + n as u16 * TILE, width: area.width, height: TILE };
-            let colour = theme::layer_color(kind.layer());
-            let held = self.armed == Some(*kind);
-            // The one in hand stands on its own ground, as the kind chosen for a new tab
-            // does; the one under the pointer is tinted, as whatever a click would take is.
-            if held {
-                for y in tile.y..tile.bottom() {
-                    for x in tile.x..tile.right() {
-                        buf[(x, y)].set_bg(theme::t().grid);
-                    }
-                }
-            }
-            super::palette::picture(*kind, ICON, TILE).render(Rect { x: tile.x + 1, width: ICON.min(tile.width.saturating_sub(1)), ..tile }, buf);
-            // Text has no outline to draw — it is words on the diagram and nothing round
-            // them — so its picture is some.
-            if *kind == ShapeKind::Text {
-                buf.set_stringn(tile.x + 1 + (ICON - WORDS.len() as u16) / 2, tile.y + TILE / 2, WORDS, ICON as usize, Style::new().fg(colour).italic());
-            }
-            let text_x = tile.x + ICON + 2;
-            let room = tile.right().saturating_sub(text_x) as usize;
-            let name = format!("{}{}", chrome::marker(held), kind.short());
-            let style = if held { Style::new().fg(colour).bold() } else { Style::new().fg(theme::t().ink) };
-            buf.set_stringn(text_x, tile.y + TILE / 2, name, room, style);
-            if !held && self.pointer.is_some_and(|(col, row)| col >= tile.x && col < tile.right() && row >= tile.y && row < tile.bottom()) {
-                chrome::hover(buf, tile);
-            }
-            drawn.push((tile, *kind));
+            let at = Rect { x: area.x, y: inner.y + n as u16 * TILE, width: area.width, height: TILE };
+            tile(buf, at, *kind, self.armed == Some(*kind), self.pointer);
+            drawn.push((at, *kind));
         }
         // More than fit: said at the foot, where the next ones would be.
         let left = self.kinds.len().saturating_sub(off + view);

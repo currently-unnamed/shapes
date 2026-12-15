@@ -539,6 +539,12 @@ pub struct App {
     details_area: Option<Rect>,
     /// The kind picked up from the toolbox: the next click on the diagram places it.
     armed: Option<ShapeKind>,
+    /// The arrow of the hovered shape the pointer is resting on — the shape and the side —
+    /// which is offered a few kinds to open that way. Read through [`App::offered`], which
+    /// is where it is decided that the offer still stands.
+    offer: Option<(ElementId, usize)>,
+    /// Where each offered kind was drawn, for a click to find it: written by the draw.
+    offer_at: std::cell::RefCell<Vec<(Rect, ShapeKind)>>,
     /// Where the toolbox was drawn — `None` when it is not on screen — and each kind in it.
     /// The cut string the pointer rests on, if it is on one: what is written whole beside
     /// it once it has rested long enough. `App::tip_seen` is the one place it is decided.
@@ -552,6 +558,9 @@ pub struct App {
     /// Where the `+` that shows the palette again was drawn — `None` while the palette is
     /// shown, or there is no room for it. Written by the draw.
     tools_open_at: std::cell::Cell<Option<Rect>>,
+    /// Where the button that switches between the two workbenches was drawn, at the
+    /// diagram's top right corner: written by the draw.
+    swap_at: std::cell::Cell<Option<Rect>>,
     tools_at: std::cell::RefCell<Vec<(Rect, ShapeKind)>>,
     tools_scroll: chrome::Scroll,
     /// The markdown pages open — the second group of tabs, in a pane of their own down
@@ -883,11 +892,14 @@ impl App {
             details: true,
             details_area: None,
             armed: None,
+            offer: None,
+            offer_at: Default::default(),
             tip: None,
             tip_after: TIP_AFTER,
             tip_quiet: false,
             toolbox_at: Default::default(),
             tools_open_at: Default::default(),
+            swap_at: Default::default(),
             tools_at: Default::default(),
             tools_scroll: Default::default(),
             pages: Vec::new(),
@@ -5139,8 +5151,9 @@ impl App {
     /// (OK, Expand all, Cancel; Refer, Go there, Close; Export; Set them), the manual's
     /// strip, the ✕ of a tab of either group, the header's `+` and workbench button, and
     /// the palette's ✕ and the `+` that shows it again.
-    /// A row of a list, a box to tick, a tab's name, a word of the menu bar and a kind in
-    /// the toolbox are not: those are picked, and picking is done by the press.
+    /// A row of a list, a box to tick, a tab's name and a word of the menu bar are not:
+    /// those are picked, and picking is done by the press. A kind in the toolbox is not
+    /// either: it is taken in hand by the press, to be dragged, and placed where it is let go.
     ///
     /// Asked in the order the mouse is given to what is up: whatever is over the rest is
     /// the only thing that has buttons. The planes exporter holds its own, as it did
@@ -5185,7 +5198,7 @@ impl App {
             return None;
         }
         let on = |r: &Rect| r.contains((col, row).into());
-        self.close_at(col, row).or_else(|| [self.new_at.get(), self.bench_at.get(), self.toolbox_at.get().map(toolbox::close), self.tools_open_at.get()].into_iter().flatten().find(on))
+        self.close_at(col, row).or_else(|| [self.new_at.get(), self.bench_at.get(), self.toolbox_at.get().map(toolbox::close), self.tools_open_at.get(), self.swap_at.get()].into_iter().flatten().find(on))
     }
 
     /// The ✕ of a tab at a screen cell, where it is drawn — a diagram's tab or a page's:
@@ -5250,8 +5263,9 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 let kind = chrome::hit(&self.tools_at.borrow(), m.column, m.row).map(|(_, kind)| kind);
                 self.hover = None;
-                // The one in hand, clicked again, is put back.
-                self.armed = kind.filter(|k| self.armed != Some(*k));
+                // Taken in hand by the press; where the button comes up says what is
+                // done with it ([`App::let_go_of_kind`]).
+                self.armed = kind;
             }
             _ => {}
         }
@@ -5269,7 +5283,7 @@ impl App {
         };
         match (on, kept) {
             (_, Some(why)) => self.say(format!("palette {} for this run — not kept: {why}", if on { "shown" } else { "hidden" }), Tone::Bad),
-            (true, None) => self.say("palette shown — click a kind, then click the diagram where it goes", Tone::Note),
+            (true, None) => self.say("palette shown — click a kind to add it, or drag it onto the diagram", Tone::Note),
             (false, None) => self.say("palette hidden — click + at the diagram's top left, or :palette, to show it", Tone::Note),
         }
     }
@@ -5705,8 +5719,11 @@ impl App {
         // diagram's own prefixes do with a key that names nothing.
         if st.pending_g {
             st.pending_g = false;
-            if k.code == KeyCode::Char('/') {
-                self.grep = Some(grep::State::new());
+            match k.code {
+                KeyCode::Char('/') => self.grep = Some(grep::State::new()),
+                // `gw` here as on the diagram: the other of the two workbenches.
+                KeyCode::Char('w') => self.swap_workbench(),
+                _ => {}
             }
             return;
         }
@@ -6420,6 +6437,77 @@ impl App {
             .map(|(r, _)| r)
             // On the diagram, the box that turns the details on and off.
             .or(self.details_area.filter(|r| self.sheet.is_none() && self.mode() == Mode::Normal && r.contains((col, row).into())))
+    }
+
+    /// The arrow whose kinds are on offer, as the shape and the side — while its shape is
+    /// still the one hovered, nothing is in hand and no dialog is up. The one place it is
+    /// decided that the offer stands: the draw, the pointer and a click all ask it, so
+    /// nothing takes a click that is not seen. Whatever takes the arrows off a shape
+    /// (`hover`) takes the offer with them.
+    fn offered(&self) -> Option<(ElementId, usize)> {
+        self.offer.filter(|(id, _)| self.hover == Some(*id) && self.drag.is_none() && self.armed.is_none() && self.mode() == Mode::Normal && !self.modal())
+    }
+
+    /// The offered kind drawn at a screen cell.
+    fn offered_at(&self, col: u16, row: u16) -> Option<ShapeKind> {
+        chrome::hit(&self.offer_at.borrow(), col, row).map(|(_, kind)| kind)
+    }
+
+    /// Where the panel of an arrow's kinds goes, on the screen: beside the arrow, on the
+    /// side away from its shape, a cell clear of it — the arrow is still there to click
+    /// for the whole add dialog — and inside `body`, the diagram's part of the screen.
+    /// `None` where the arrow is not on screen or the diagram is too small for the panel.
+    fn offer_area(&self, id: ElementId, dir: usize, n: usize, body: Rect) -> Option<Rect> {
+        let (_, at, _) = self.hover_arrows(id).into_iter().find(|(d, ..)| *d == dir)?;
+        let (col, row) = ((at.0 - self.camera.0) as i32 + body.x as i32, (at.1 - self.camera.1) as i32 + body.y as i32);
+        let (w, h) = toolbox::offer_size(n);
+        let (w, h) = (w as i32, h as i32);
+        let (left, top, right, bottom) = (body.x as i32, body.y as i32, body.right() as i32, body.bottom() as i32);
+        if n == 0 || col < left || col >= right || row < top || row >= bottom || w > right - left || h > bottom - top {
+            return None;
+        }
+        let (x, y) = match dir {
+            3 => (col + 2, row - h / 2),
+            7 => (col - 1 - w, row - h / 2),
+            1 => (col - w / 2, row - h),
+            _ => (col - w / 2, row + 1),
+        };
+        Some(Rect { x: x.clamp(left, right - w) as u16, y: y.clamp(top, bottom - h) as u16, width: w as u16, height: h as u16 })
+    }
+
+    /// The button came up with a kind in hand from the palette. On the diagram, one is put
+    /// there, its middle under the pointer; on the tile it was pressed on — a click — one
+    /// is put where there is room: by the cursor's shape, or with the cursor on nothing in
+    /// the middle of the view if that is clear. Anywhere else it is put back. Either way it
+    /// is `a` with the kind chosen — `a`'s own adding, refused where `a` is, with its reason.
+    fn let_go_of_kind(&mut self, kind: ShapeKind, m: &MouseEvent) {
+        let on_tile = chrome::hit(&self.tools_at.borrow(), m.column, m.row).is_some_and(|(_, k)| k == kind);
+        let at = self.world_at(m.column, m.row);
+        if at.is_none() && !on_tile {
+            return;
+        }
+        self.drag = None;
+        match keymap::COMMANDS.iter().find(|c| c.keys == "a").map(|c| (c.avail)(&self.whereami())) {
+            Some(Avail::No(why)) => self.say(why, Tone::Bad),
+            _ => {
+                let at = at.or_else(|| self.clear_middle(kind));
+                self.add_kind(kind, at);
+            }
+        }
+    }
+
+    /// The middle of the view, if a shape of `kind` put there would be clear of every other
+    /// and the cursor is on nothing — where a kind clicked in the palette goes when there
+    /// is no shape to put it beside. With the cursor on a shape it goes by that shape, as
+    /// `a` puts it ([`App::free_spot`]).
+    fn clear_middle(&self, kind: ShapeKind) -> Option<(f64, f64)> {
+        if self.cursor.is_some() {
+            return None;
+        }
+        let (w, h) = kind.default_size();
+        let mid = (self.camera.0 + (self.view_size.0 / 2) as f64 * self.z(), self.camera.1 + (self.view_size.1 / 2) as f64 * self.z());
+        let (x, y) = ((mid.0 - w / 2.0).round(), (mid.1 - h / 2.0).round());
+        (!self.overlaps_any(x, y, w, h, &[])).then_some(mid)
     }
 
     /// The pointer moved with no button down: which shape it is over. A shape stays hovered
@@ -7314,6 +7402,9 @@ impl App {
         // and the pointer moving leave what is being typed alone.
         if matches!(m.kind, MouseEventKind::Down(_)) {
             self.cmdline = None;
+            // And a kind still in hand from the palette is put back: the button came up
+            // somewhere the terminal did not see, and this press is not that one's end.
+            self.armed = None;
         }
         // A button is pressed and let go, not clicked: it is held while the mouse's button
         // is down on it — drawn grey, while the pointer is still over it — and does what it
@@ -7369,6 +7460,12 @@ impl App {
             && let Some((entry, _, moved)) = self.bench_drag.take()
         {
             return self.bench_released(entry, moved, &m);
+        }
+        // A kind in hand from the palette is let go: placed, or put back.
+        if m.kind == MouseEventKind::Up(MouseButton::Left)
+            && let Some(kind) = self.armed.take()
+        {
+            return self.let_go_of_kind(kind, &m);
         }
         // The button coming up lets go, wherever and whenever.
         if m.kind == MouseEventKind::Up(MouseButton::Left) {
@@ -7843,18 +7940,27 @@ impl App {
             self.hover = None;
             return;
         }
-        // A kind in hand from the toolbox: a click on the diagram puts one there, and the
-        // hand is empty again. It is `a`, with the kind and the place chosen — by `a`'s own
-        // adding, and refused where `a` is, with its reason.
+        // One of the kinds an arrow offers, clicked: a new shape of that kind out of that
+        // side, already connected. It is `o` with the kind chosen — by `o`'s own finish, so
+        // a freeform tab links it at once and any other asks which line — and is refused
+        // where `o` is, with its reason.
         if left
-            && let Some(kind) = self.armed
-            && let Some(at) = self.world_at(m.column, m.row)
+            && let Some((from, dir)) = self.offered()
+            && let Some(kind) = self.offered_at(m.column, m.row)
         {
-            self.armed = None;
+            self.offer = None;
+            self.hover = None;
             self.drag = None;
-            return match keymap::COMMANDS.iter().find(|c| c.keys == "a").map(|c| (c.avail)(&self.whereami())) {
+            if self.cursor != Some(from) || self.focus != 0 {
+                self.push_jump();
+                self.set_cursor(from);
+            }
+            return match keymap::COMMANDS.iter().find(|c| c.keys == "o").map(|c| (c.avail)(&self.whereami())) {
                 Some(Avail::No(why)) => self.say(why, Tone::Bad),
-                _ => self.add_kind(kind, Some(at)),
+                _ => {
+                    self.pending_port = Some(dir);
+                    self.open_off_finish(from, kind, None);
+                }
             };
         }
         // While shapes are being picked the mouse picks, moves what is picked and moves
@@ -7890,6 +7996,16 @@ impl App {
             }
             return;
         }
+        // A click on the button at the diagram's top right corner is `gw`: by that key's
+        // path, gated by the table.
+        if left && self.swap_at.get().is_some_and(|r| r.contains((m.column, m.row).into())) {
+            self.hover = None;
+            if let Some(cmd) = keymap::COMMANDS.iter().find(|c| c.keys == "gw") {
+                let avail = (cmd.avail)(&self.whereami());
+                self.run_cmd(cmd, avail);
+            }
+            return;
+        }
         // A click on the `+` after the tabs asks what `^t` asks, on the same dialog — a
         // name and a kind — and makes a diagram in a file of its own.
         if left && self.new_at.get().is_some_and(|r| m.row == r.y && m.column >= r.x && m.column < r.right()) {
@@ -7922,8 +8038,19 @@ impl App {
         }
         match m.kind {
             MouseEventKind::Moved => {
+                // Over the kinds an arrow offers, the offer stands: the panel is beside the
+                // arrow and outside the shape's reach, and may lie over another shape.
+                if self.offered().is_some() && self.offered_at(m.column, m.row).is_some() {
+                    return;
+                }
                 let at = self.world_at(m.column, m.row);
                 self.hovered(at);
+                // Resting on one of its arrows: that arrow's kinds are offered.
+                let on = at.and_then(|at| self.arrow_at(at));
+                if on != self.offer {
+                    self.offer_at.borrow_mut().clear();
+                }
+                self.offer = on;
             }
             // The wheel moves the view — two fingers on a trackpad: a row a notch up or down,
             // two columns across (a cell is half as wide as it is tall), and with shift the
@@ -8512,6 +8639,7 @@ impl App {
                 }
             }
             (Some(Prefix::G), KeyCode::Char('u')) => self.dissolve_group(),
+            (Some(Prefix::G), KeyCode::Char('w')) => self.swap_workbench(),
             (Some(Prefix::G), KeyCode::Char(']')) => self.order(Order::Front),
             (Some(Prefix::G), KeyCode::Char('[')) => self.order(Order::Back),
             (_, KeyCode::Char(']')) => self.order(Order::Forward),
@@ -9753,6 +9881,19 @@ impl App {
             Some(path) => self.open_workbench(path),
             None => self.say(format!("no {name} workbench is set — select one in :preferences"), Tone::Bad),
         }
+    }
+
+    /// Which of the two workbenches `gw` switches to, as whether it is the personal one:
+    /// home from personal, and personal from home — or from any other folder, or none,
+    /// home first. The one place that is decided: the key, the panel's chord and the
+    /// button at the diagram's corner, which is labelled by it, all ask here.
+    fn swaps_to_personal(&self) -> bool {
+        self.workbench_root.as_deref().and_then(|root| self.which_workbench(root)) == Some("home")
+    }
+
+    /// `gw`: switch to the other of the two workbenches, by `:home`'s and `:personal`'s path.
+    fn swap_workbench(&mut self) {
+        self.go_workbench(self.swaps_to_personal());
     }
 
     /// `U` on a row of the personal workbench: promote it into home — the diagram, or the
@@ -11298,6 +11439,23 @@ impl App {
             toolbox::draw_open(f.buffer_mut(), at);
             self.tools_open_at.set(Some(at));
         }
+        // At the diagram's top right corner, the other of the two workbenches by name: a
+        // button that switches to it, as `gw` does. Drawn as the palette's `+` is, and only
+        // where both are set and there is room beside that `+`.
+        self.swap_at.set(None);
+        if self.home_workbench().is_some() && self.personal_workbench().is_some() && !self.present {
+            let label = if self.swaps_to_personal() { "→ personal" } else { "→ home" };
+            let wide = label.chars().count() as u16 + 2;
+            if body.width > wide + toolbox::BUTTON && body.height > 0 {
+                let at = Rect { x: body.right() - wide, y: body.y, width: wide, height: 1 };
+                let edge = Style::new().fg(theme::t().green).bg(theme::t().panel);
+                let buf = f.buffer_mut();
+                buf.set_string(at.x, at.y, "▌", edge);
+                buf.set_string(at.x + 1, at.y, label, edge.bold());
+                buf.set_string(at.right() - 1, at.y, "▐", edge);
+                self.swap_at.set(Some(at));
+            }
+        }
         // The shape under the pointer wears an arrow off each side: click one for a new
         // shape that way, already related, or pull it to another shape to join the two.
         if let Some(id) = self.hover.filter(|_| self.mode() == Mode::Normal && !self.modal() && !matches!(self.drag, Some(Drag::Arrow { moved: true, .. }))) {
@@ -11305,6 +11463,33 @@ impl App {
                 let (col, row) = (at.0 - self.camera.0 + body.x as f64, at.1 - self.camera.1 + body.y as f64);
                 if col >= body.x as f64 && row >= body.y as f64 && col < body.right() as f64 && row < body.bottom() as f64 {
                     f.buffer_mut().set_string(col as u16, row as u16, glyph, Style::new().fg(theme::t().aqua).bold());
+                }
+            }
+        }
+        // The pointer resting on one of those arrows: the kinds most worth opening that
+        // way, beside it — click one for a shape of that kind, already connected.
+        let offered = self.offered().and_then(|(id, dir)| {
+            let kinds = crate::ontology::neighbours(self.doc.element(id)?.kind, self.doc.metadata.view);
+            Some((self.offer_area(id, dir, kinds.len(), body)?, kinds))
+        });
+        match offered {
+            Some((area, kinds)) => f.render_widget(toolbox::Offer { kinds: &kinds, pointer: self.pointer, accent: self.bar_colour(), drawn: &self.offer_at }, area),
+            // Not drawn, there is nothing there to click.
+            None => self.offer_at.borrow_mut().clear(),
+        }
+        // A kind in hand from the palette, over the diagram: where it would go if it were
+        // let go now, tinted — its middle under the pointer, as it is placed.
+        if let Some(kind) = self.armed
+            && let Some(at) = self.pointer.and_then(|(col, row)| self.world_at(col, row))
+        {
+            let (w, h) = kind.default_size();
+            let (x, y) = ((at.0 - w / 2.0).round(), (at.1 - h / 2.0).round());
+            for row in body.y..body.bottom() {
+                for col in body.x..body.right() {
+                    let (cx, cy) = (self.camera.0 + (col - body.x) as f64 * self.z(), self.camera.1 + (row - body.y) as f64 * self.z());
+                    if cx >= x && cx <= x + w && cy >= y && cy <= y + h {
+                        f.buffer_mut()[(col, row)].set_bg(theme::t().hover);
+                    }
                 }
             }
         }
@@ -11862,7 +12047,7 @@ impl App {
             strip(" MARKDOWN has the keys   esc, or a click on the diagram: the diagram   tab: the next page ".into(), theme::t().muted)
         } else if let Some(kind) = self.armed.filter(|_| self.cmdline.is_none() && self.insert.is_none()) {
             // What is in hand, and what to do with it, in the colour of its layer.
-            strip(format!(" PLACING {}   click the diagram where it goes   esc: put it back ", kind.name()), theme::layer_color(kind.layer()))
+            strip(format!(" PLACING {}   let go here: add it   drag onto the diagram and let go: add it there ", kind.name()), theme::layer_color(kind.layer()))
         } else if let Some(cl) = &self.cmdline {
             Line::from(vec![
                 Span::styled(format!("{}{}", cl.prompt, cl.buf), Style::new().fg(theme::t().ink)),
@@ -15081,6 +15266,50 @@ mod tests {
     }
 
     #[test]
+    fn gw_and_the_button_at_the_diagram_s_corner_switch_between_home_and_personal() {
+        let wb = bench("swap");
+        let (home, personal) = (wb.root.join("team"), wb.root.join("mine"));
+        let mut a = app();
+        // With the two not set there is no button, and the key says what to do.
+        rows_on_screen(&mut a, 120, 30);
+        assert!(a.swap_at.get().is_none());
+        press(&mut a, "gw");
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains(":preferences")), "{:?}", a.status);
+        a.set_workbenches(&home.display().to_string(), &personal.display().to_string()).unwrap();
+        let (home, personal) = (home.canonicalize().unwrap(), personal.canonicalize().unwrap());
+        // From neither, gw is home; from home, personal; and back.
+        press(&mut a, "gw");
+        assert_eq!(a.workbench_root.as_deref(), Some(home.as_path()));
+        // The panel is up and has the keys: the chord is its own there, and does the same.
+        assert!(a.workbench.is_some());
+        press(&mut a, "gw");
+        assert_eq!(a.workbench_root.as_deref(), Some(personal.as_path()));
+        press(&mut a, "gw");
+        assert_eq!(a.workbench_root.as_deref(), Some(home.as_path()));
+        // On the diagram, the button at its top right corner names the other one.
+        if a.workbench.is_some() {
+            press(&mut a, "W");
+        }
+        let rows = rows_on_screen(&mut a, 120, 30);
+        let at = a.swap_at.get().expect("drawn");
+        assert_eq!((at.right(), at.y), (120, 2));
+        assert!(rows[2].ends_with("▌→ personal▐"), "{:?}", rows[2]);
+        // A button: held, nothing yet; slid off, nothing; let go on it, the other workbench.
+        let (down, up) = (MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left));
+        mouse(&mut a, down, at.x + 2, at.y);
+        mouse(&mut a, up, at.x + 2, at.y + 5);
+        assert_eq!(a.workbench_root.as_deref(), Some(home.as_path()));
+        mouse(&mut a, down, at.x + 2, at.y);
+        mouse(&mut a, up, at.x + 2, at.y);
+        assert_eq!(a.workbench_root.as_deref(), Some(personal.as_path()));
+        if a.workbench.is_some() {
+            press(&mut a, "W");
+        }
+        let rows = rows_on_screen(&mut a, 120, 30);
+        assert!(rows[2].ends_with("▌→ home▐"), "{:?}", rows[2]);
+    }
+
+    #[test]
     fn the_personal_workbench_is_switched_to_and_a_diagram_promoted_from_it_into_home() {
         let wb = bench("promote");
         let (home, personal) = (wb.root.join("team"), wb.root.join("mine"));
@@ -17535,6 +17764,95 @@ mod tests {
     }
 
     #[test]
+    fn resting_on_an_arrow_offers_three_kinds_and_a_click_on_one_opens_it_and_asks_which_line() {
+        let mut a = app();
+        let (x, _) = two(&mut a);
+        let down = MouseEventKind::Down(MouseButton::Left);
+        // Over the shape: its arrows, and nothing offered until the pointer is on one.
+        mouse(&mut a, MouseEventKind::Moved, 6, 6);
+        let rows = rows_on_screen(&mut a, 100, 30);
+        assert!(a.offered().is_none() && !rows.iter().any(|r| r.contains(toolbox::OFFER)), "{rows:#?}");
+        // On the right arrow: a panel beside it, a tile to each of the kinds the rules
+        // say are most worth opening off a service, the arrow still in sight.
+        mouse(&mut a, MouseEventKind::Moved, 20, 6);
+        assert_eq!(a.offered(), Some((x, 3)));
+        let rows = rows_on_screen(&mut a, 100, 30);
+        let kinds = crate::ontology::neighbours(Service, View::Application);
+        assert_eq!(a.offer_at.borrow().iter().map(|(_, k)| *k).collect::<Vec<_>>(), kinds);
+        assert_eq!(kinds.len(), crate::ontology::NEIGHBOURS);
+        let tiles: Vec<Rect> = a.offer_at.borrow().iter().map(|(r, _)| *r).collect();
+        assert!(tiles.iter().all(|r| r.x == 22), "to the right of the arrow, a cell clear of it: {tiles:?}");
+        assert!(rows[tiles[0].y as usize - 1].contains(toolbox::OFFER), "{rows:#?}");
+        assert_eq!(rows[6].chars().nth(20), Some('▶'));
+        for (r, k) in a.offer_at.borrow().iter() {
+            assert!(rows[r.y as usize + 1].contains(k.short()), "{}: {rows:#?}", k.short());
+        }
+        // The pointer on the panel, the offer stands — it is outside the shape's reach.
+        let pick = tiles[1];
+        mouse(&mut a, MouseEventKind::Moved, pick.x + 12, pick.y + 1);
+        assert_eq!((a.hover, a.offered()), (Some(x), Some((x, 3))));
+        // A click on a kind: a shape of that kind out of that side, and the picker asks
+        // which line — o, with the kind chosen.
+        mouse(&mut a, down, pick.x + 12, pick.y + 1);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), pick.x + 12, pick.y + 1);
+        assert!(a.palette.is_none() && a.offered().is_none());
+        let new = a.doc.elements.last().unwrap().clone();
+        assert_eq!(new.kind, kinds[1]);
+        assert!(new.x > a.doc.element(x).unwrap().right(), "to the right");
+        let p = a.relpick.as_ref().expect("which line");
+        assert_eq!((p.from, p.to), (x, new.id));
+        key(&mut a, KeyCode::Enter);
+        let r = a.doc.relations.iter().find(|r| r.from == x && r.to == new.id).expect("related from the shape hovered");
+        assert_eq!((r.from_port, r.to_port), (Some(Port::Handle(3)), Some(Port::Handle(7))), "out of its right side");
+        assert!(a.doc.lint().is_empty() && a.insert.is_some(), "and its label is next");
+        key(&mut a, KeyCode::Esc);
+        // Undone as o's is: the line, and then the shape.
+        press(&mut a, "uu");
+        assert!(a.doc.element(new.id).is_none() && a.doc.relations.is_empty());
+        // Off the arrow and off the panel, the offer goes; a key takes it with the arrows.
+        a.last_click = None;
+        mouse(&mut a, MouseEventKind::Moved, 6, 6);
+        mouse(&mut a, MouseEventKind::Moved, 20, 6);
+        mouse(&mut a, MouseEventKind::Moved, 6, 6);
+        assert!(a.offered().is_none());
+        mouse(&mut a, MouseEventKind::Moved, 20, 6);
+        press(&mut a, "j");
+        assert!(a.offered().is_none());
+        let rows = rows_on_screen(&mut a, 100, 30);
+        assert!(!rows.iter().any(|r| r.contains(toolbox::OFFER)) && a.offer_at.borrow().is_empty(), "nothing drawn, nothing to click");
+    }
+
+    #[test]
+    fn on_a_freeform_tab_an_offered_kind_is_linked_at_once() {
+        let mut a = app();
+        a.run_excmd("tabnew freeform sketch".into());
+        assert_eq!(a.doc.metadata.view, View::Freeform);
+        let x = a.doc.add(ShapeKind::Box, "one", 2.0, 2.0);
+        a.set_cursor(x);
+        rows_on_screen(&mut a, 100, 30);
+        let e = a.doc.element(x).unwrap().clone();
+        // Onto the shape, then onto the arrow under it.
+        let (c, r) = cell(&a, (e.x + 2.0, e.y + 2.0));
+        mouse(&mut a, MouseEventKind::Moved, c, r);
+        let below = a.hover_arrows(x).into_iter().find(|(d, ..)| *d == 5).unwrap().1;
+        let (c, r) = cell(&a, below);
+        mouse(&mut a, MouseEventKind::Moved, c, r);
+        assert_eq!(a.offered(), Some((x, 5)));
+        rows_on_screen(&mut a, 100, 30);
+        // Another of the same first, as a sketch most often goes on.
+        let (at, kind) = a.offer_at.borrow()[0];
+        assert_eq!(kind, ShapeKind::Box);
+        assert!(at.y as f64 > r as f64, "under the arrow");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 3, at.y + 1);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), at.x + 3, at.y + 1);
+        // No picker: a plain link, out of the side the arrow was on, and the label next.
+        assert!(a.relpick.is_none() && a.palette.is_none() && a.insert.is_some());
+        let new = a.doc.elements.last().unwrap().clone();
+        assert!(new.kind == ShapeKind::Box && new.y > e.bottom());
+        assert_eq!(a.doc.relations.iter().map(|r| (r.kind, r.from, r.to, r.from_port)).collect::<Vec<_>>(), [(RelationKind::Link, x, new.id, Some(Port::Handle(5)))]);
+    }
+
+    #[test]
     fn a_line_pulled_from_anywhere_on_an_outline_to_anywhere_on_another_is_attached_at_both() {
         use ratatui::{backend::TestBackend, Terminal};
         let mut a = app();
@@ -19537,7 +19855,7 @@ mod tests {
     }
 
     #[test]
-    fn a_kind_clicked_in_the_toolbox_is_placed_by_the_next_click_on_the_diagram() {
+    fn a_kind_clicked_in_the_palette_is_on_the_diagram_and_one_dragged_is_put_where_it_is_let_go() {
         let wb = bench("toolbox");
         let config = wb.root.join("config.json");
         let mut a = app();
@@ -19560,41 +19878,68 @@ mod tests {
         assert!(shown.iter().any(|r| r.chars().take(toolbox::WIDTH as usize).any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))), "each with its picture: {shown:#?}");
         assert_eq!(crate::config::load_from(&config).toolbox, Some(true));
         let row = |a: &App, kind: ShapeKind| a.tools_at.borrow().iter().find(|(_, k)| *k == kind).map(|(r, _)| *r).unwrap_or_else(|| panic!("{}", kind.name()));
-        // A click on a kind picks it up: its row is lit, the footer says what to do, and
-        // nothing is on the diagram yet.
+        let (down, up, pull) = (MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left), MouseEventKind::Drag(MouseButton::Left));
+        // The press takes the kind in hand: its tile is lit, the footer says what letting
+        // go does, and nothing is on the diagram yet.
         let at = row(&a, Service);
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 4, at.y);
+        mouse(&mut a, down, at.x + 4, at.y);
         assert_eq!((a.armed, a.doc.elements.len()), (Some(Service), 0));
         let shown = rows_on_screen(&mut a, 120, 30);
-        assert!(shown[29].contains("PLACING Service") && shown[29].contains("click the diagram where it goes"), "{:?}", shown[29]);
-        // A click on the diagram puts one there, its middle under the pointer, and its
-        // label is being typed — as a adds one. The hand is empty again.
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 70, 14);
-        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 70, 14);
+        assert!(shown[29].contains("PLACING Service") && shown[29].contains("let go here: add it"), "{:?}", shown[29]);
+        // Let go where it was pressed — a click, and the only one: it is on the diagram, in
+        // the middle of the view with the cursor on nothing, and its label is being typed,
+        // as a adds one. The hand is empty again.
+        mouse(&mut a, up, at.x + 4, at.y);
         assert!(a.armed.is_none() && a.doc.elements.len() == 1 && a.insert.is_some());
         let e = a.doc.elements[0].clone();
-        let under = a.world_at(70, 14).unwrap();
-        assert!(e.kind == Service && e.x <= under.0 && under.0 <= e.right() && e.y <= under.1 && under.1 <= e.bottom(), "{e:?} / {under:?}");
+        let mid = a.world_at(a.view_origin.0 + a.view_size.0 / 2, a.view_origin.1 + a.view_size.1 / 2).unwrap();
+        assert!(e.kind == Service && e.x <= mid.0 && mid.0 <= e.right() && e.y <= mid.1 && mid.1 <= e.bottom(), "{e:?} / {mid:?}");
         press(&mut a, "Billing");
         key(&mut a, KeyCode::Enter);
         assert_eq!(a.doc.elements[0].label, "Billing");
-        // Undone as one added by a is: its label, and then the shape.
-        press(&mut a, "uu");
-        assert!(a.doc.elements.is_empty());
-        // The one in hand clicked again is put back; so is one by esc, or by any key —
-        // and a click on the diagram then places nothing.
+        // The next one clicked goes beside the shape the cursor is on, as a puts it.
         let at = row(&a, Api);
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 4, at.y);
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 4, at.y);
-        assert!(a.armed.is_none());
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 4, at.y);
+        mouse(&mut a, down, at.x + 4, at.y);
+        mouse(&mut a, up, at.x + 4, at.y);
+        key(&mut a, KeyCode::Esc);
+        let (first, second) = (a.doc.elements[0].clone(), a.doc.elements[1].clone());
+        assert!(second.kind == Api && second.x > first.right() && second.y == first.y, "{first:?} / {second:?}");
+        // Undone as one added by a is.
+        press(&mut a, "u");
+        assert_eq!(a.doc.elements.len(), 1);
+        // Dragged onto the diagram and let go: there, its middle under the pointer. On
+        // the way the cells it would take are tinted.
+        mouse(&mut a, down, at.x + 4, at.y);
+        mouse(&mut a, pull, 100, 8);
+        {
+            use ratatui::{backend::TestBackend, Terminal};
+            let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            assert_eq!(term.backend().buffer()[(100, 8)].bg, theme::t().hover, "where it would go");
+        }
+        mouse(&mut a, up, 100, 8);
+        assert!(a.armed.is_none() && a.doc.elements.len() == 2 && a.insert.is_some());
+        let e = a.doc.elements[1].clone();
+        let under = a.world_at(100, 8).unwrap();
+        assert!(e.kind == Api && e.x <= under.0 && under.0 <= e.right() && e.y <= under.1 && under.1 <= e.bottom(), "{e:?} / {under:?}");
+        key(&mut a, KeyCode::Esc);
+        // Let go anywhere else — the header, another tile — it is put back; so is one by
+        // esc, or by any key — and a click on the diagram then places nothing.
+        mouse(&mut a, down, at.x + 4, at.y);
+        mouse(&mut a, up, 60, 0);
+        assert!(a.armed.is_none() && a.doc.elements.len() == 2);
+        let other = row(&a, Service);
+        mouse(&mut a, down, at.x + 4, at.y);
+        mouse(&mut a, up, other.x + 4, other.y);
+        assert!(a.armed.is_none() && a.doc.elements.len() == 2);
+        mouse(&mut a, down, at.x + 4, at.y);
         key(&mut a, KeyCode::Esc);
         assert!(a.armed.is_none());
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 70, 14);
-        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 70, 14);
-        assert!(a.doc.elements.is_empty());
+        mouse(&mut a, down, 70, 20);
+        mouse(&mut a, up, 70, 20);
+        assert_eq!(a.doc.elements.len(), 2);
         // Another layer has other kinds, and one in hand that it does not have is put back.
-        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 4, at.y);
+        mouse(&mut a, down, at.x + 4, at.y);
         on_layer(&mut a, View::Data);
         rows_on_screen(&mut a, 120, 30);
         assert!(a.armed.is_none());

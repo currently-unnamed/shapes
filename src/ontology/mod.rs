@@ -2468,6 +2468,38 @@ pub fn suggestions(from: ShapeKind, view: View) -> Vec<(RelationKind, ShapeKind)
     out
 }
 
+/// How many kinds an arrow on a hovered shape offers: what fits beside the arrow, each with
+/// its picture, and few enough to take in without reading. The add dialog has the rest.
+pub const NEIGHBOURS: usize = 3;
+
+/// The kinds most worth opening off a shape of kind `from`, on a diagram of `view` — at most
+/// [`NEIGHBOURS`], most likely first. What the pointer resting on a hovered shape's arrow
+/// is offered.
+///
+/// It is the grammar asked three times, and no list of its own: first the kinds the
+/// suggested lines reach ([`suggestions`]) — an object type's link type, a service's
+/// topic; then any kind a specific line may reach from here; then another of the same
+/// kind, and the view's kinds in palette order — which is all a freeform tab or a plain
+/// shape has, the rules having nothing to say of either. Never a box around things, which
+/// takes no line, and never a note or a caption.
+pub fn neighbours(from: ShapeKind, view: View) -> Vec<ShapeKind> {
+    let shown: Vec<ShapeKind> = ShapeKind::ALL.into_iter().filter(|k| view.shows(*k) && !k.is_composite() && !k.is_annotation()).collect();
+    let specific = |k: &ShapeKind| RelationKind::ALL.into_iter().any(|r| r.is_specific() && allowed(r, from, *k).is_ok());
+    let mut out: Vec<ShapeKind> = Vec::new();
+    let ranked = suggestions(from, view)
+        .into_iter()
+        .map(|(_, k)| k)
+        .chain(shown.iter().copied().filter(specific))
+        .chain(std::iter::once(from).filter(|k| !k.is_composite() && !k.is_annotation()))
+        .chain(shown.iter().copied());
+    for k in ranked {
+        if out.len() < NEIGHBOURS && !out.contains(&k) {
+            out.push(k);
+        }
+    }
+    out
+}
+
 // ─── the rules ──────────────────────────────────────────────────────────────
 
 /// Whether `rel` may join `src` to `dst` — and if not, why not.

@@ -1314,6 +1314,16 @@ pub static COMMANDS: &[Cmd] = &[
         run: &[Stroke::k(' '), Stroke::k('w')],
     },
     Cmd {
+        keys: "gw",
+        short: "",
+        what: |_| "switch between the two workbenches: from home to personal, from personal to home — as :personal and :home; the button at the diagram's top right corner does the same",
+        section: Section::File,
+        on: &[Stroke::k('w')],
+        prefix: Some(Prefix::G),
+        avail: |w| need(w.normal(), ONLY_NORMAL),
+        run: &[Stroke::k('g'), Stroke::k('w')],
+    },
+    Cmd {
         keys: "gm",
         short: "",
         what: |_| "the markdown pane, to the right of the diagram: give it the keys — esc there gives them back; a .md row of the workbench, or :markdown <file>, opens a page in it",

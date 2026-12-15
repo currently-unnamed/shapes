@@ -513,10 +513,13 @@ fn build_pages() -> Vec<Page> {
              >                 page's; red while pressed. Let go on it to close the tab\n\
              >  the palette    the column down the left of the diagram: the kinds of\n\
              >                 shape of the layer on screen, each with its picture.\n\
-             >                 Click a kind to pick it up — the footer shows PLACING\n\
-             >                 and its name — then click the diagram where it goes,\n\
-             >                 and type its label. Click the kind again, or press\n\
-             >                 esc, to put it back. Turn the wheel over it to see\n\
+             >                 Click a kind to add one: beside the shape the cursor\n\
+             >                 is on, or in the middle of the view with the cursor on\n\
+             >                 nothing. Or drag a kind onto the diagram and let go\n\
+             >                 where it goes. Then type its label. While the button\n\
+             >                 is down the footer shows PLACING and the kind's name;\n\
+             >                 let go off the diagram, or press esc, to put it back.\n\
+             >                 Turn the wheel over it to see\n\
              >                 the kinds that do not fit. The ✕ at the end of its\n\
              >                 title hides it; hidden, a + at the diagram's top left\n\
              >                 corner shows it. :palette (or Palette on the View\n\
@@ -556,7 +559,12 @@ fn build_pages() -> Vec<Page> {
              >                 empty canvas, take the cursor off everything — every shape\n\
              >                 is its own colour again, and the next key brings it back\n\
              >  hover          a shape under the pointer wears an arrow off each side\n\
-             >  click an arrow a NEW shape that way, already related — as o does\n\
+             >  rest on an arrow  three kinds of shape are offered beside it. Click\n\
+             >                 one: a NEW shape of that kind that way. On a freeform\n\
+             >                 tab it is joined by a plain link; on any other the\n\
+             >                 picker asks which kind of line. Then type its label\n\
+             >  click an arrow a NEW shape that way, already related — as o does:\n\
+             >                 the add dialog lists every kind\n\
              >  drag an arrow  a line in hand, following the pointer: let go on another\n\
              >                 shape to join the two (the picker asks which kind). The\n\
              >                 line shown while it is pulled is the line that is made\n\
@@ -1806,6 +1814,10 @@ fn build_pages() -> Vec<Page> {
              \n\
              >  :home        switch to the home workbench (Home, on the Workbench menu)\n\
              >  :personal    switch to the personal one (Personal, on the same menu)\n\
+             >  gw           switch to the other of the two: personal from home, home\n\
+             >               from personal. On the diagram and in this panel\n\
+             >  → personal   the button at the diagram's top right corner, named for\n\
+             >  → home       the workbench it switches to: click it, as gw\n\
              >  E            EXPORT the folder the cursor is in as a portfolio — see |render|\n\
              >  U            on a row of the personal workbench: PROMOTE it into home —\n\
              >               the diagram, or the folder and all in it, moved to the same\n\

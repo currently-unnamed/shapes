@@ -1357,3 +1357,30 @@ fn a_screen_is_opened_by_a_screen_calls_the_back_end_and_is_where_a_task_is_done
     assert_eq!(holds(OntologyApplication, Screen), Ok("is part of"));
     assert_eq!(holds(System, Screen), Ok("is part of"));
 }
+
+#[test]
+fn an_arrow_offers_at_most_three_kinds_the_suggested_first_and_never_a_box_or_a_note() {
+    let views = View::FIVE.into_iter().chain([View::Freeform, View::Frame]);
+    for view in views {
+        for from in ShapeKind::ALL.into_iter().filter(|k| view.shows(*k) && !k.is_composite()) {
+            let offered = neighbours(from, view);
+            let room = ShapeKind::ALL.into_iter().filter(|k| view.shows(*k) && !k.is_composite() && !k.is_annotation()).count();
+            assert_eq!(offered.len(), NEIGHBOURS.min(room), "{from:?} on {}: as many as there are to offer", view.name());
+            for (i, k) in offered.iter().enumerate() {
+                assert!(view.shows(*k) && !k.is_composite() && !k.is_annotation(), "{from:?} on {} offers {k:?}", view.name());
+                assert!(!offered[..i].contains(k), "{from:?} on {} offers {k:?} twice", view.name());
+            }
+            // What the add dialog suggests off this kind is what is offered first.
+            let mut suggested: Vec<ShapeKind> = Vec::new();
+            for (_, k) in suggestions(from, view) {
+                if !suggested.contains(&k) {
+                    suggested.push(k);
+                }
+            }
+            let n = suggested.len().min(offered.len());
+            assert_eq!(offered[..n], suggested[..n], "{from:?} on {}", view.name());
+        }
+    }
+    // A plain shape goes on as it began: another of the same.
+    assert_eq!(neighbours(ShapeKind::Box, View::Freeform)[0], ShapeKind::Box);
+}
