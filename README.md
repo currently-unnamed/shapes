@@ -23,6 +23,32 @@ cargo install --path .
 
 Run `shapes` to start, and `:help` inside it for the manual.
 
+## Gallery
+
+One diagram, a notional multi-account cloud landing zone, on the infrastructure layer:
+in the terminal, and exported three ways.
+
+![The landing zone open in shapes in a terminal](assets/screenshot-tui-diagram.png)
+
+The diagram in the terminal, where it is drawn and edited. The menu bar is in the
+colour of the layer on screen, and the panel at the bottom right lists the five
+architecture layers with the infrastructure layer selected.
+
+![The landing zone exported on a light sheet](assets/notional-landing-zone-light-infrastructure.png)
+
+The same diagram exported on a light sheet. Organizations, accounts and networks are
+dashed boxes, and what is drawn inside one is in it. The title block along the bottom
+carries the title, description, project, revision, date, workbench, file, layer and
+sheet number. A preview is stamped DRAFT.
+
+![The landing zone exported on a dark sheet](assets/notional-landing-zone-dark-infrastructure.png)
+
+The dark sheet: the same layout and title block on a dark ground.
+
+![The landing zone exported as a blueprint](assets/notional-landing-zone-blueprint-infrastructure.png)
+
+The blueprint: the same sheet in white on blue.
+
 ## Licence
 
 Copyright (c) 2026 Jesse Anderson
