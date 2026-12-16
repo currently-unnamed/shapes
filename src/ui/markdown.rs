@@ -1028,6 +1028,45 @@ fn ruled(line: &str) -> bool {
     line.contains('-') && line.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
 }
 
+/// What is between two columns of a table.
+const BETWEEN: &str = "   ";
+
+/// The narrowest a table's column is made, where the page has room for that: a word or
+/// so. A table with more columns than the page has room for at this width runs off its
+/// edge, as it always did.
+const NARROWEST: usize = 6;
+
+/// How wide each column of a table is set, for columns `natural` cells wide in `room`
+/// cells: as wide as its widest cell where they all fit, and otherwise the widest are
+/// narrowed to one width — the widest at which they fit — and the narrow ones are left
+/// alone, so a column of short words is not broken to spare a column of sentences.
+fn fitted(natural: &[usize], room: usize) -> Vec<usize> {
+    let most = natural.iter().copied().max().unwrap_or(0);
+    let cap = (NARROWEST.min(most)..=most).rev().find(|cap| natural.iter().map(|w| *w.min(cap)).sum::<usize>() <= room).unwrap_or(NARROWEST.min(most));
+    natural.iter().map(|w| *w.min(&cap)).collect()
+}
+
+/// Pieces with every word wider than `width` cut into stretches that are not: `wrapped`
+/// breaks on spaces only, and a path or an address in a table's cell has none.
+fn chopped(pieces: &[Piece], width: usize) -> Vec<Piece> {
+    let width = width.max(1);
+    let cut = |word: &str| {
+        let mut parts = vec![String::new()];
+        let mut used = 0;
+        for c in word.chars() {
+            let w = Span::raw(c.to_string()).width();
+            if used + w > width && used > 0 {
+                parts.push(String::new());
+                used = 0;
+            }
+            parts.last_mut().expect("one at least").push(c);
+            used += w;
+        }
+        parts.join(" ")
+    };
+    pieces.iter().map(|(text, style)| (text.split(' ').map(cut).collect::<Vec<_>>().join(" "), *style)).collect()
+}
+
 /// The source set as a page `width` cells wide.
 fn set(source: &[String], width: usize) -> Vec<Row> {
     let width = width.max(8);
@@ -1094,16 +1133,40 @@ fn set(source: &[String], width: usize) -> Vec<Row> {
                 }
                 i += 1;
             }
+            // Each cell is set as a paragraph's words are — its marks styles — and is as
+            // wide as what is read, not as what was typed.
+            let table: Vec<(usize, Vec<Vec<Piece>>)> = table.into_iter().map(|(from, row)| (from, row.iter().map(|cell| inline(cell, if from == start { Style::new().fg(theme::t().bright).bold() } else { ink() })).collect())).collect();
+            let across = |cell: &[Piece]| cell.iter().map(|(text, _)| Span::raw(text.as_str()).width()).sum::<usize>();
             let columns = table.iter().map(|(_, row)| row.len()).max().unwrap_or(0);
-            let wide: Vec<usize> = (0..columns).map(|c| table.iter().filter_map(|(_, row)| row.get(c)).map(|cell| cell.chars().count()).max().unwrap_or(0)).collect();
-            for (from, row) in table {
-                let head = from == start;
-                let text: String = wide.iter().enumerate().map(|(c, w)| format!("{:<w$}", row.get(c).map_or("", String::as_str))).collect::<Vec<_>>().join("   ");
-                let shown: String = text.chars().take(width).collect();
-                rows.push(Row { line: plain(&shown, if head { Style::new().fg(theme::t().bright).bold() } else { ink() }), from });
-                if head {
-                    let rule: String = wide.iter().map(|w| "─".repeat(*w)).collect::<Vec<_>>().join("   ").chars().take(width).collect();
+            let natural: Vec<usize> = (0..columns).map(|c| table.iter().filter_map(|(_, row)| row.get(c)).map(|cell| across(cell)).max().unwrap_or(0)).collect();
+            let wide = fitted(&natural, width.saturating_sub(BETWEEN.len() * columns.saturating_sub(1)));
+            // A table too wide for the page has its widest columns narrowed and their
+            // cells wrapped, a row of the table then several of the page. (A row was cut
+            // at the page's edge, and what was past it could not be read at all.) Its
+            // rows are then set a line apart, so that it is seen where each ends.
+            let set: Vec<(usize, Vec<Vec<Line<'static>>>)> = table.iter().map(|(from, row)| (*from, wide.iter().enumerate().map(|(c, w)| wrapped(&chopped(row.get(c).map_or(&[][..], Vec::as_slice), *w), *w, none(), none())).collect())).collect();
+            let apart = set.iter().any(|(_, cells)| cells.iter().any(|lines| lines.len() > 1));
+            let last = set.last().map(|(from, _)| *from);
+            for (from, cells) in set {
+                let tall = cells.iter().map(Vec::len).max().unwrap_or(0);
+                for n in 0..tall {
+                    let mut spans: Vec<Span<'static>> = Vec::new();
+                    for (c, lines) in cells.iter().enumerate() {
+                        let line = lines.get(n).cloned().unwrap_or_default();
+                        // Filled out to the column, but for the last: nothing is after it.
+                        let fill = if c + 1 < cells.len() { wide[c].saturating_sub(line.width()) + BETWEEN.len() } else { 0 };
+                        spans.extend(line.spans);
+                        if fill > 0 {
+                            spans.push(Span::raw(" ".repeat(fill)));
+                        }
+                    }
+                    rows.push(Row { line: Line::from(spans), from });
+                }
+                if from == start {
+                    let rule = wide.iter().map(|w| "─".repeat(*w)).collect::<Vec<_>>().join(BETWEEN);
                     rows.push(Row { line: plain(&rule, Style::new().fg(theme::t().dim)), from });
+                } else if apart && Some(from) != last {
+                    rows.push(Row { line: Line::raw(""), from });
                 }
             }
             continue;
@@ -1378,6 +1441,34 @@ mod tests {
         let narrow = set(&st.lines, 24);
         assert!(narrow.iter().all(|r| r.line.width() <= 24), "{:?}", narrow.iter().map(|r| r.line.width()).collect::<Vec<_>>());
         assert_eq!(narrow.iter().filter(|r| r.from == 2).count(), 3, "the paragraph on three rows, all from its line");
+    }
+
+    /// A row of a table was cut at the page's edge, and what was past it was not shown.
+    #[test]
+    fn a_table_wider_than_the_page_wraps_its_cells_and_cuts_nothing() {
+        let source: Vec<String> = "| kind | what it is for |\n|---|---|\n| node | a machine that software **runs on**, real or virtual |\n| api | `https://example.test/a/very/long/address/with/no/space` |\n".lines().map(String::from).collect();
+        let text = |rows: &[Row]| rows.iter().map(|r| r.line.spans.iter().map(|s| s.content.as_ref()).collect::<String>().trim_end().to_string()).collect::<Vec<_>>();
+        // Wide enough, it is a row a row and nothing between them.
+        let wide = text(&set(&source, 100));
+        assert_eq!(wide.len(), 4, "{wide:#?}");
+        assert_eq!(wide[2], "node   a machine that software runs on, real or virtual");
+        // Narrow, no row is wider than the page, and every word is still there.
+        let rows = set(&source, 30);
+        assert!(rows.iter().all(|r| r.line.width() <= 30), "{:#?}", text(&rows));
+        let narrow = text(&rows);
+        let said: String = narrow.iter().flat_map(|r| r.split_whitespace()).collect();
+        for want in ["kind", "whatitisfor", "amachinethatsoftwarerunson,realorvirtual", "https://example.test/a/very/long/address/with/no/space"] {
+            assert!(said.contains(want), "{want:?} in {narrow:#?}");
+        }
+        // The short column is left as wide as it was, and a wrapped cell's lines stand
+        // under its first, in its own column.
+        assert_eq!(narrow[2], "node   a machine that software");
+        assert_eq!(narrow[3], "       runs on, real or");
+        // Its rows are a line apart once one of them is several, and a row knows its line.
+        assert!(narrow.iter().any(String::is_empty) && rows.iter().filter(|r| r.from == 2).count() >= 3, "{narrow:#?}");
+        // The marks in a cell are styles, as in a paragraph.
+        let bold = rows.iter().flat_map(|r| r.line.spans.iter()).find(|s| s.content == "runs").expect("set");
+        assert!(bold.style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]

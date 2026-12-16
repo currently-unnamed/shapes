@@ -360,7 +360,9 @@ macro_rules! text_or_object {
         }
         impl Serialize for $of {
             fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                if *self == $of::from(self.says.as_str()) {
+                // Only its words: every other field as it is made. Asked field by field
+                // — and not by `self == "…"`, which in a test is the words alone.
+                if [$(self.$field == <$ty>::default()),*].iter().all(|as_made| *as_made) {
                     return s.serialize_str(&self.says);
                 }
                 $whole { says: self.says.clone(), $($field: self.$field.clone(),)* }.serialize(s)
