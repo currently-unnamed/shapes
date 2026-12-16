@@ -182,7 +182,7 @@ impl State {
     pub fn rows(&self, registry: Option<&Registry>) -> Vec<Row> {
         let filter = self.filter.trim().to_ascii_lowercase();
         let shown = |folder: &Path| self.show_all || self.portfolio.has(folder);
-        let named = |path: &Path| self.root.as_deref().and_then(|root| path.strip_prefix(root).ok()).unwrap_or(path).display().to_string();
+        let named = |path: &Path| named_from(self.root.as_deref(), path);
         // Filed by where each is in being reviewed: a section a state, in the order a
         // diagram goes through them, only the states some diagram is in; the pages
         // after them, which are not reviewed; and then the shapes. No folders — a file
@@ -509,6 +509,17 @@ fn any_match(nodes: &[wb::Node], filter: &str, shown: &dyn Fn(&Path) -> bool) ->
 
 /// By what it is known as after its name: two of one name (an API name apart) would
 /// otherwise come out in whichever order the map held them this run.
+/// A file's name where it is named by its path: from the workbench's folder, with `/`
+/// between its parts on every system. `Path::display` writes the system's own separator,
+/// so on Windows a row read `billing\begun.json` beside folders whose rows end in `/`.
+fn named_from(root: Option<&Path>, path: &Path) -> String {
+    let rel = root.and_then(|root| path.strip_prefix(root).ok()).unwrap_or(path);
+    if rel.is_absolute() {
+        return rel.display().to_string();
+    }
+    rel.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/")
+}
+
 fn by_name(mut entries: Vec<&registry::Entry>) -> Vec<&registry::Entry> {
     entries.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.key.token().cmp(&b.key.token())));
     entries
@@ -575,7 +586,7 @@ fn element_rows(reg: &Registry, open: &HashSet<GroupId>, filter: &str, root: Opt
             return;
         }
         for path in &e.seen_paths {
-            let name = root.and_then(|root| path.strip_prefix(root).ok()).unwrap_or(path).display().to_string();
+            let name = named_from(root, path);
             out.push(Row { path: path.clone(), depth, name, kind: RowKind::Sighting { key: e.key.clone() } });
         }
     };
