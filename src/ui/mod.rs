@@ -25182,8 +25182,10 @@ mod tests {
         }
         a.rescan_workbench();
         press(&mut a, "W");
+        // Named folder by folder with a `/`: a path shown as it is has the machine's own
+        // mark between them, and on Windows that is not the one written below.
         let picked = |a: &App| {
-            let mut names: Vec<String> = a.workbench.as_ref().unwrap().picked.iter().map(|e| e.path.strip_prefix(&wb.root).unwrap().display().to_string()).collect();
+            let mut names: Vec<String> = a.workbench.as_ref().unwrap().picked.iter().map(|e| e.path.strip_prefix(&wb.root).unwrap().iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/")).collect();
             names.sort();
             names
         };
