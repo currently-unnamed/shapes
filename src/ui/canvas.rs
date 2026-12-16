@@ -49,6 +49,11 @@ pub struct Scene<'a> {
     /// A note's words are being edited: where its cursor is — a line of what is typed,
     /// and a character of that line — and whether it is typing (INSERT) or moving (NORMAL).
     pub caret: Option<((usize, usize), bool)>,
+    /// The stretch of those words marked with the mouse, both ends counted: tinted, and
+    /// what is typed takes its place.
+    pub marked: Option<((usize, usize), (usize, usize))>,
+    /// Whether a cursor is on just now: it blinks (`input::blink`).
+    pub blink: bool,
     /// The whole of what is being typed is selected — a double click on a label — and
     /// the next character typed takes its place: it is drawn as a selection is, with no
     /// caret after it.
@@ -744,8 +749,10 @@ impl Scene<'_> {
             let composite = e.kind.is_composite();
             let typing = matches!(self.insert, Some((Target::Element(id), _)) if id == e.id);
             let label = match self.insert {
+                // As it is typed: its cursor is the editor's, drawn on it below. Handed
+                // words with no editor's cursor, the cursor is a block after them.
                 Some((Target::Element(id), s)) if id == e.id && (self.selected || self.caret.is_some()) => s.to_string(),
-                Some((Target::Element(id), s)) if id == e.id => format!("{s}█"),
+                Some((Target::Element(id), s)) if id == e.id => format!("{s}{}", if self.blink { '█' } else { ' ' }),
                 _ => e.label.clone(),
             };
             // The cursor's shape is INVERSE: its inside tinted, its label black on yellow. An
@@ -858,23 +865,51 @@ impl Scene<'_> {
                     }
                     // The cursor: a block on the character it is on — green while typing,
                     // yellow while moving, as the page's modes are.
-                    if let (Some((cx, cy)), Some((_, typing))) = (caret, editing) {
-                        let under = lines.iter().find(|(x, y, l)| *y == cy && cx >= *x && cx < *x + l.chars().count() as f64).and_then(|(x, _, l)| l.chars().nth((cx - x) as usize)).unwrap_or(' ');
-                        let ground = if typing { theme::t().green } else { theme::t().yellow };
-                        put(buf, cx + dx, cy + dy, &under.to_string(), Style::new().fg(theme::t().inverse).bg(ground).bold());
+                    if let (Some(stretch), Some(_)) = (self.marked, editing) {
+                        for (x, y, c) in edit_marked(e, &label, stretch) {
+                            put(buf, x + dx, y + dy, &c.to_string(), Style::new().fg(theme::t().inverse).bg(theme::t().aqua));
+                        }
+                    } else if let (Some((cx, cy)), Some((_, typing)), true) = (caret, editing, self.blink) {
+                        let under = lines.iter().find(|(x, y, l)| *y == cy && cx >= *x && cx < *x + l.chars().count() as f64).and_then(|(x, _, l)| l.chars().nth((cx - x) as usize));
+                        // While typing the block is the brightest ink: the words being
+                        // typed are on the typing's own green, and a green block on them
+                        // was the same colour as what it stood on — there, and not seen.
+                        // Yellow while moving, as the page's NORMAL is.
+                        let ground = if typing { theme::t().bright } else { theme::t().yellow };
+                        match under.filter(|c| *c != ' ') {
+                            Some(c) => put(buf, cx + dx, cy + dy, &c.to_string(), Style::new().fg(theme::t().inverse).bg(ground).bold()),
+                            // After the last letter, or on a space: a block of its own.
+                            None => put(buf, cx + dx, cy + dy, "█", Style::new().fg(ground)),
+                        }
                     }
                 }
             }
             // On a frame, the layer the shape is of: a chip in the layer's colour on its top
             // edge — in the middle, where every outline has its top, and after a boundary's
             // tag. The colour says it too, and the chip says what the colour means.
-            if let Some(layer) = self.doc.layer_mark(e) {
-                let chip = format!(" {} ", layer.tag());
-                let x = match composite {
-                    true => e.x + 5.0 + e.kind.short().chars().count() as f64,
-                    false => e.x + ((e.w - chip.chars().count() as f64) / 2.0).floor(),
-                };
-                put(buf, x, e.y, &chip, Style::new().fg(theme::t().inverse).bg(theme::fade(theme::layer_color(layer), e.drawn_opacity(), self.ground())).bold());
+            //
+            // A shape too small to wear its kind inside wears it there too (`edge_tag`):
+            // in the middle of its top edge, always, where it was only said when the
+            // pointer rested on the shape. With the layer's chip the two are set side by
+            // side as one run, the kind first and a cell of the edge between them, and
+            // the run is what is centred.
+            let chip = self.doc.layer_mark(e).map(|layer| (format!(" {} ", layer.tag()), layer));
+            let edge = self.doc.edge_tag(e);
+            let (tw, cw) = (edge.as_ref().map_or(0, |t| t.chars().count()), chip.as_ref().map_or(0, |(c, _)| c.chars().count()));
+            let gap = if tw > 0 && cw > 0 { crate::model::EDGE_GAP } else { 0 };
+            let mut x = match composite {
+                true => e.x + 5.0 + e.kind.short().chars().count() as f64,
+                false => e.x + ((e.w - (tw + gap + cw) as f64) / 2.0).floor(),
+            };
+            if let Some(tag) = &edge {
+                put(buf, x, e.y, tag, tag_style);
+                if let Some(m) = e.status.mark(false) {
+                    put(buf, x + tw as f64 - 2.0, e.y, m, tag_style.fg(theme::t().red));
+                }
+                x += (tw + gap) as f64;
+            }
+            if let Some((chip, layer)) = &chip {
+                put(buf, x, e.y, chip, Style::new().fg(theme::t().inverse).bg(theme::fade(theme::layer_color(*layer), e.drawn_opacity(), self.ground())).bold());
             }
             if let Some(letters) = self.letters
                 && let Some((_, c)) = letters.iter().find(|(id, _)| *id == e.id)
@@ -925,8 +960,8 @@ impl Scene<'_> {
                 // picture a render or an export makes has every word.
                 let typed = matches!(self.insert, Some((Target::Relation(id, n), _)) if id == r.id && n == node);
                 let text = match self.insert {
-                    Some((Target::Relation(id, n), s)) if id == r.id && n == node && self.selected => Some(s.to_string()),
-                    Some((Target::Relation(id, n), s)) if id == r.id && n == node => Some(format!("{s}█")),
+                    // As it is typed, its cursor in it where the cursor is (`Input::shown`).
+                    Some((Target::Relation(id, n), s)) if id == r.id && n == node => Some(s.to_string()),
                     _ if self.labels => self.doc.caption(r, node).map(|t| abbreviated(&t).into_owned()),
                     _ => self.doc.caption(r, node),
                 };
@@ -1070,10 +1105,33 @@ pub fn label_rows(e: &Element, label: &str) -> usize {
 /// set label drops it, so that `at`, a line of the text and a character of that line, is
 /// a place on a row. And none is cut: what is typed past the shape's foot is shown there.
 pub fn edit_lines(e: &Element, text: &str, at: (usize, usize)) -> (Lines, (f64, f64)) {
+    let rows = edit_rows(e, text);
+    let caret = rows.iter().enumerate().rev().find(|(_, (n, start, _))| *n == at.0 && at.1 >= *start).map_or((0, 0), |(row, (_, start, _))| (row, at.1 - start));
+    let lines = placed(e, rows.into_iter().map(|(_, _, row)| row).collect());
+    let (x, y) = lines.get(caret.0).map_or((e.x + 1.0, e.y + 1.0), |l| (l.0, l.1));
+    (lines, (x + caret.1 as f64, y))
+}
+
+/// A box to edit text in that is no shape of a diagram: `width` cells of text from
+/// (`x`, `y`), wrapped, set to the left and from the top. What a dialog's textarea asks
+/// [`edit_lines`], [`edit_place`] and [`edit_marked`] with, so that words typed in a
+/// dialog wrap, show their cursor and take a click by the one layout a note's do.
+pub fn text_box(x: f64, y: f64, width: usize) -> Element {
+    let mut scratch = Document::default();
+    let id = scratch.add(crate::ontology::ShapeKind::Note, "", x - 1.0, y - 1.0);
+    let mut e = scratch.element(id).cloned().expect("just added");
+    (e.w, e.h) = (width as f64 + 2.0, 10_000.0);
+    e.text = crate::model::TextStyle { align: Align::Left, valign: VAlign::Top, padding: 0, wrap: true, width: None, ..Default::default() };
+    e
+}
+
+/// The rows a note's words are edited on: each with the line of the text it is of and
+/// the character of that line it starts at. The one place they are broken — the draw,
+/// the cursor and a click all read these.
+fn edit_rows(e: &Element, text: &str) -> Vec<(usize, usize, String)> {
     let inner_w = (e.w as usize).saturating_sub(2 + 2 * e.text.padding as usize).max(1);
     let wrap_w = e.text.width.map_or(inner_w, |w| w.max(1) as usize);
-    let mut rows: Vec<String> = Vec::new();
-    let mut caret = (0, 0);
+    let mut rows = Vec::new();
     for (n, line) in text.split('\n').enumerate() {
         let chars: Vec<char> = line.chars().collect();
         let mut start = 0;
@@ -1084,20 +1142,49 @@ pub fn edit_lines(e: &Element, text: &str, at: (usize, usize)) -> (Lines, (f64, 
             {
                 end = start + space + 1;
             }
-            let last = end == chars.len();
-            if n == at.0 && at.1 >= start && (at.1 < end || last) {
-                caret = (rows.len(), at.1 - start);
-            }
-            rows.push(chars[start..end].iter().collect());
-            if last {
+            rows.push((n, start, chars[start..end].iter().collect()));
+            if end == chars.len() {
                 break;
             }
             start = end;
         }
     }
-    let lines = placed(e, rows);
-    let (x, y) = lines.get(caret.0).map_or((e.x + 1.0, e.y + 1.0), |l| (l.0, l.1));
-    (lines, (x + caret.1 as f64, y))
+    rows
+}
+
+/// The place in a note's words under a place on the diagram, while they are edited: a
+/// line of the text and a character of it — [`edit_lines`] asked the other way. A place
+/// over or under the words is on the first or the last row, and one beside a row is at
+/// that row's start or just past its end, as a click beside a line is in any editor.
+pub fn edit_place(e: &Element, text: &str, (x, y): (f64, f64)) -> (usize, usize) {
+    let rows = edit_rows(e, text);
+    let lines = placed(e, rows.iter().map(|(_, _, row)| row.clone()).collect());
+    let Some(top) = lines.first().map(|l| l.1) else { return (0, 0) };
+    // A row set half way between two cells is drawn on the nearer, so that is where it
+    // is clicked: the rows' own places are rounded as the draw rounds them.
+    let row = ((y.floor() - top.round()).max(0.0) as usize).min(rows.len() - 1);
+    let (n, start, words) = &rows[row];
+    // A row broken at a space keeps the space; past it is the next row's first letter,
+    // so the end of such a row is on the space.
+    let broken = rows.get(row + 1).is_some_and(|next| next.0 == *n);
+    let last = words.chars().count().saturating_sub(broken as usize);
+    (*n, start + ((x.floor() - lines[row].0.round()).max(0.0) as usize).min(last))
+}
+
+/// The cells of a note's words that a marked stretch covers, both ends counted, as
+/// places on the diagram, each with its character: what the draw tints.
+pub fn edit_marked(e: &Element, text: &str, (from, to): ((usize, usize), (usize, usize))) -> Vec<(f64, f64, char)> {
+    let rows = edit_rows(e, text);
+    let lines = placed(e, rows.iter().map(|(_, _, row)| row.clone()).collect());
+    let mut cells = Vec::new();
+    for ((n, start, words), (x, y, _)) in rows.iter().zip(&lines) {
+        for (i, c) in words.chars().enumerate() {
+            if (from..=to).contains(&(*n, start + i)) {
+                cells.push((x + i as f64, *y, c));
+            }
+        }
+    }
+    cells
 }
 
 /// Rows of a label, put where the shape's alignment has them.
@@ -1229,7 +1316,7 @@ mod page_tests {
         let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
         term.draw(|f| {
             f.render_widget(
-                Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, caret: None, selected: false, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None, details: None, fills: false },
+                Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, caret: None, marked: None, blink: true, selected: false, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None, details: None, fills: false },
                 f.area(),
             )
         })
@@ -1285,7 +1372,7 @@ mod page_tests {
             let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
             term.draw(|f| {
                 f.render_widget(
-                    Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, caret: None, selected: false, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None, details: None, fills: false },
+                    Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, caret: None, marked: None, blink: true, selected: false, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None, details: None, fills: false },
                     f.area(),
                 )
             })
@@ -1364,7 +1451,7 @@ mod tests {
             picked: &[],
             zoom: 1.0, camera: (0.0, 0.0),
             letters: None,
-            insert: None, caret: None,
+            insert: None, caret: None, marked: None, blink: true,
             selected: false,
             refused: &[],
             reshape: None,
@@ -1518,7 +1605,7 @@ mod tests {
                 picked: &[],
                 zoom: 1.0, camera: (0.0, 0.0),
                 letters: None,
-                insert: None, caret: None,
+                insert: None, caret: None, marked: None, blink: true,
                 selected: false,
                 refused: &[],
                 reshape: None,
@@ -1556,7 +1643,7 @@ mod tests {
             picked: &[],
             zoom: 1.0, camera: (0.0, 0.0),
             letters: None,
-            insert: None, caret: None,
+            insert: None, caret: None, marked: None, blink: true,
             selected: false,
             refused: &[],
             reshape: None,
@@ -1712,7 +1799,7 @@ mod tests {
                 picked: &[],
                 zoom: 1.0, camera: (0.0, 0.0),
                 letters: None,
-                insert: None, caret: None,
+                insert: None, caret: None, marked: None, blink: true,
                 selected: false,
                 refused: &[],
                 reshape: None,
@@ -1857,6 +1944,8 @@ mod tests {
             letters: None,
             insert,
             caret: None,
+            marked: None,
+            blink: true,
             selected: false,
             refused: &[],
             reshape: None,

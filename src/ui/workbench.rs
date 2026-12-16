@@ -61,6 +61,15 @@ pub enum Typing {
 /// fold is kept by.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum GroupId {
+    /// The diagrams a review did not approve: their section, between the files and the
+    /// shapes, where the diagrams are listed as files. Shut until asked for.
+    NotApproved,
+    /// The diagrams at one place in being reviewed: a section of the panel where they
+    /// are filed by that. Kept the other way round, as an object type's actions are: in
+    /// the set it is *shut* — these are the files, and are there until folded away.
+    Review(crate::model::ReviewState),
+    /// The markdown pages, where the diagrams are filed by review: the same way round.
+    Pages,
     Root,
     Layer(Layer),
     Kind(ShapeKind),
@@ -91,6 +100,11 @@ pub struct State {
     /// `.`: the folders that are not in the portfolio are rows too, to be added. Off, they
     /// are not listed — which is how the panel opens.
     pub show_all: bool,
+    /// `v`: the diagrams are listed as files, in their folders, each row marked with
+    /// where it is in being reviewed. Off, they are filed by that — no review, in
+    /// progress, approved, not approved — and the folders are not shown. The app's to
+    /// set (`App.bench_files`, kept in the config): a panel is made listing files.
+    pub as_files: bool,
     /// Every workbench opened before, most recent first — the rows, while `root` is `None`.
     pub recents: Vec<PathBuf>,
     /// Folders open, by path. A folder just renamed or moved loses its fold, which is not
@@ -132,9 +146,17 @@ pub struct State {
     pub pin_at: std::cell::Cell<Option<Rect>>,
 }
 
+impl GroupId {
+    /// Whether the fold is kept the other way round: in the set it is shut. The
+    /// sections the diagrams are filed in are open until they are folded away.
+    fn shut_in_the_set(&self) -> bool {
+        matches!(self, GroupId::Review(_) | GroupId::Pages)
+    }
+}
+
 impl State {
     pub fn recents(recents: Vec<PathBuf>) -> State {
-        State { root: None, which: None, nodes: Vec::new(), portfolio: Default::default(), show_all: false, recents, expanded: HashSet::new(), groups: HashSet::new(), sel: 0, editing: None, grabbed: None, filter: String::new(), filtering: false, pending_g: false, drawn: Default::default(), scroll: Default::default(), pinned: false, blurred: false, pin_at: Default::default() }
+        State { root: None, which: None, nodes: Vec::new(), portfolio: Default::default(), show_all: false, as_files: true, recents, expanded: HashSet::new(), groups: HashSet::new(), sel: 0, editing: None, grabbed: None, filter: String::new(), filtering: false, pending_g: false, drawn: Default::default(), scroll: Default::default(), pinned: false, blurred: false, pin_at: Default::default() }
     }
 
     pub fn opened(root: PathBuf) -> State {
@@ -159,7 +181,69 @@ impl State {
     /// reaches the whole list and not only what was already open.
     pub fn rows(&self, registry: Option<&Registry>) -> Vec<Row> {
         let filter = self.filter.trim().to_ascii_lowercase();
-        let mut out = rows(&self.nodes, &self.expanded, &filter, &|folder| self.show_all || self.portfolio.has(folder));
+        let shown = |folder: &Path| self.show_all || self.portfolio.has(folder);
+        let named = |path: &Path| self.root.as_deref().and_then(|root| path.strip_prefix(root).ok()).unwrap_or(path).display().to_string();
+        // Filed by where each is in being reviewed: a section a state, in the order a
+        // diagram goes through them, only the states some diagram is in; the pages
+        // after them, which are not reviewed; and then the shapes. No folders — a file
+        // is named by its path from the workbench's folder.
+        if let (false, Some(reg)) = (self.as_files, registry) {
+            let mut files = Vec::new();
+            listed(&self.nodes, &shown, &mut files);
+            let found = |page: bool, state: Option<crate::model::ReviewState>| {
+                let mut held: Vec<(String, PathBuf)> = files
+                    .iter()
+                    .filter(|(path, is_page)| *is_page == page && (page || reg.reviews.get(path).copied().unwrap_or(crate::model::ReviewState::NoReview) == state.unwrap_or(crate::model::ReviewState::NoReview)))
+                    .map(|(path, _)| (named(path), path.clone()))
+                    .filter(|(name, _)| filter.is_empty() || name.to_ascii_lowercase().contains(&filter))
+                    .collect();
+                held.sort();
+                held
+            };
+            let mut out: Vec<Row> = Vec::new();
+            let section = |id: GroupId, name: &str, kind: RowKind, held: Vec<(String, PathBuf)>, out: &mut Vec<Row>| {
+                if held.is_empty() {
+                    return;
+                }
+                if !out.is_empty() {
+                    out.push(Row { path: PathBuf::new(), depth: 0, name: String::new(), kind: RowKind::Gap });
+                }
+                let expanded = !self.groups.contains(&id) || !filter.is_empty();
+                out.push(Row { path: PathBuf::new(), depth: 0, name: name.to_string(), kind: RowKind::Group { id, expanded, count: held.len() } });
+                if expanded {
+                    out.extend(held.into_iter().map(|(name, path)| Row { path, depth: 1, name, kind: kind.clone() }));
+                }
+            };
+            for state in crate::model::ReviewState::ALL {
+                section(GroupId::Review(state), state.name(), RowKind::Diagram, found(false, Some(state)), &mut out);
+            }
+            section(GroupId::Pages, "pages", RowKind::Page, found(true, None), &mut out);
+            let elements = element_rows(reg, &self.groups, &filter, self.root.as_deref());
+            if !out.is_empty() && !elements.is_empty() {
+                out.push(Row { path: PathBuf::new(), depth: 0, name: String::new(), kind: RowKind::Gap });
+            }
+            out.extend(elements);
+            return out;
+        }
+        let mut out = rows(&self.nodes, &self.expanded, &filter, &shown);
+        // The diagrams a review did not approve are not among the workbench's files:
+        // they are a section of their own, between the files and the shapes, folded to
+        // its one row until it is asked for. A file each, by its path from the root.
+        if let Some(reg) = registry.filter(|reg| !reg.not_approved.is_empty()) {
+            out.retain(|row| !(row.kind == RowKind::Diagram && reg.not_approved.contains(&row.path)));
+            let mut held: Vec<(String, &PathBuf)> = reg.not_approved.iter().map(|path| (named(path), path)).filter(|(name, _)| filter.is_empty() || name.to_ascii_lowercase().contains(&filter)).collect();
+            held.sort();
+            if !held.is_empty() {
+                if !out.is_empty() {
+                    out.push(Row { path: PathBuf::new(), depth: 0, name: String::new(), kind: RowKind::Gap });
+                }
+                let expanded = self.groups.contains(&GroupId::NotApproved) || !filter.is_empty();
+                out.push(Row { path: PathBuf::new(), depth: 0, name: NOT_APPROVED.into(), kind: RowKind::Group { id: GroupId::NotApproved, expanded, count: held.len() } });
+                if expanded {
+                    out.extend(held.into_iter().map(|(name, path)| Row { path: path.clone(), depth: 1, name, kind: RowKind::Diagram }));
+                }
+            }
+        }
         if let Some(reg) = registry {
             let elements = element_rows(reg, &self.groups, &filter, self.root.as_deref());
             // A gap between the two, when there are two.
@@ -213,7 +297,10 @@ impl State {
     }
 
     pub fn expand_group(&mut self, id: GroupId) {
-        self.groups.insert(id);
+        match id.shut_in_the_set() {
+            true => drop(self.groups.remove(&id)),
+            false => drop(self.groups.insert(id)),
+        }
     }
 
     pub fn move_by(&mut self, delta: isize, registry: Option<&Registry>) {
@@ -343,8 +430,10 @@ pub enum RowKind {
     /// The empty line between the files and the elements. Spacing carries the structure
     /// here, as everywhere in the app's chrome: no rule is drawn.
     Gap,
-    /// "shapes", a layer under it, or a kind under that.
-    Group { id: GroupId, expanded: bool },
+    /// "shapes", a layer under it, or a kind under that — and how many of the
+    /// workbench's shapes are in it: every shape, of that layer, of that kind, in that
+    /// type group. Of those a search finds, while one is typed.
+    Group { id: GroupId, expanded: bool, count: usize },
     /// One distinct element, and how many diagrams draw it. `actions` is an object type's:
     /// `None` when no action manages it, else whether they are showing under it.
     Element { key: registry::Key, seen_in: usize, actions: Option<bool> },
@@ -395,6 +484,22 @@ fn walk(nodes: &[wb::Node], depth: usize, expanded: &HashSet<PathBuf>, filter: &
     }
 }
 
+/// Every diagram and page under the folders `shown` says yes to, each with whether it is
+/// a page: the files, out of their folders, for a panel that files them another way.
+fn listed(nodes: &[wb::Node], shown: &dyn Fn(&Path) -> bool, out: &mut Vec<(PathBuf, bool)>) {
+    for n in nodes {
+        match n {
+            wb::Node::Folder { path, children, .. } => {
+                if shown(path) {
+                    listed(children, shown, out);
+                }
+            }
+            wb::Node::Diagram { path, .. } => out.push((path.clone(), false)),
+            wb::Node::Page { path, .. } => out.push((path.clone(), true)),
+        }
+    }
+}
+
 fn any_match(nodes: &[wb::Node], filter: &str, shown: &dyn Fn(&Path) -> bool) -> bool {
     nodes.iter().any(|n| match n {
         wb::Node::Folder { path, name, children } => shown(path) && (name.to_ascii_lowercase().contains(filter) || any_match(children, filter, shown)),
@@ -435,7 +540,14 @@ fn element_rows(reg: &Registry, open: &HashSet<GroupId>, filter: &str, root: Opt
     // worked out in one pass over the entries, and asked of from here on. This runs on
     // every frame the panel is drawn, so nothing below goes back over the entries.
     let mut listed: std::collections::HashMap<ShapeKind, Vec<&registry::Entry>> = std::collections::HashMap::new();
+    // How many shapes there are of each kind: every one, an action listed under its
+    // object type as much as one listed by itself — a count is of what the workbench
+    // has, not of the rows that happen to be under a heading.
+    let mut counted: std::collections::HashMap<ShapeKind, usize> = std::collections::HashMap::new();
     for e in reg.entries.values() {
+        if matches(e) {
+            *counted.entry(e.key.kind).or_default() += 1;
+        }
         let lists = match e.key.kind {
             // With no search every object type is listed; with one, one of whose actions
             // matches is listed for it.
@@ -451,10 +563,12 @@ fn element_rows(reg: &Registry, open: &HashSet<GroupId>, filter: &str, root: Opt
     if listed.is_empty() {
         return out;
     }
-    let group = |id: GroupId, name: &str, depth: usize| {
+    let group = |id: GroupId, name: &str, depth: usize, count: usize| {
         let expanded = open.contains(&id) || !filter.is_empty();
-        (expanded, Row { path: PathBuf::new(), depth, name: name.to_string(), kind: RowKind::Group { id, expanded } })
+        (expanded, Row { path: PathBuf::new(), depth, name: name.to_string(), kind: RowKind::Group { id, expanded, count } })
     };
+    let of_kind = |k: ShapeKind| counted.get(&k).copied().unwrap_or(0);
+    let of_layer = |l: Layer| ShapeKind::ALL.into_iter().filter(|k| k.layer() == l).map(of_kind).sum::<usize>();
     // The diagrams that draw an element, when they are asked for: a row a file.
     let sightings = |e: &registry::Entry, depth: usize, out: &mut Vec<Row>| {
         if !open.contains(&GroupId::Drawn(e.key.token())) {
@@ -479,7 +593,7 @@ fn element_rows(reg: &Registry, open: &HashSet<GroupId>, filter: &str, root: Opt
             }
         }
     };
-    let (root_open, root) = group(GroupId::Root, "shapes", 0);
+    let (root_open, root) = group(GroupId::Root, "shapes", 0, counted.values().sum());
     out.push(root);
     if !root_open {
         return out;
@@ -489,13 +603,13 @@ fn element_rows(reg: &Registry, open: &HashSet<GroupId>, filter: &str, root: Opt
         if kinds.is_empty() {
             continue;
         }
-        let (layer_open, row) = group(GroupId::Layer(layer), layer.name(), 1);
+        let (layer_open, row) = group(GroupId::Layer(layer), layer.name(), 1, of_layer(layer));
         out.push(row);
         if !layer_open {
             continue;
         }
         for kind in kinds {
-            let (kind_open, row) = group(GroupId::Kind(kind), kind.name(), 2);
+            let (kind_open, row) = group(GroupId::Kind(kind), kind.name(), 2, of_kind(kind));
             out.push(row);
             if !kind_open {
                 continue;
@@ -533,7 +647,7 @@ fn element_rows(reg: &Registry, open: &HashSet<GroupId>, filter: &str, root: Opt
                 if held.is_empty() {
                     continue;
                 }
-                let (shelf_open, row) = group(GroupId::TypeGroup(name.to_string()), name, 3);
+                let (shelf_open, row) = group(GroupId::TypeGroup(name.to_string()), name, 3, held.len());
                 out.push(row);
                 if shelf_open {
                     for e in held {
@@ -545,6 +659,9 @@ fn element_rows(reg: &Registry, open: &HashSet<GroupId>, filter: &str, root: Opt
     }
     out
 }
+
+/// The heading of the diagrams a review did not approve: the decision's own words.
+pub const NOT_APPROVED: &str = "not approved";
 
 /// What the title strip says before the folder.
 const TITLE: &str = "workbench — ";
@@ -696,8 +813,32 @@ impl Widget for Browser<'_> {
                 (false, ..) | (true, Some((Typing::Rename, _)), true) => Vec::new(),
                 _ => kind_marks(self.registry.and_then(|r| r.kinds.get(&row.path)).map_or(&[][..], Vec::as_slice)),
             };
-            let marked: usize = marks.iter().map(|(word, _)| word.chars().count() + 1).sum();
+            // And where the file is in being reviewed, where the files are not filed by
+            // it: a tick, a cross, a pencil or a dash at the row's end, in its colour.
+            let mut marks = marks;
+            let renaming = on && matches!(s.editing, Some((Typing::Rename, _)));
+            if let (true, RowKind::Diagram, false, Some(state)) = (s.as_files, &row.kind, renaming, self.registry.and_then(|r| r.reviews.get(&row.path))) {
+                use crate::model::ReviewState as R;
+                marks.push((state.mark(), match state {
+                    R::Approved => theme::t().green,
+                    R::NotApproved => theme::t().red,
+                    R::InProgress => theme::t().yellow,
+                    R::NoReview => theme::t().dim,
+                }));
+            }
             let room = list.width as usize;
+            // A heading of the shapes ends in how many shapes are under it, set to the
+            // right-hand edge so the numbers of a level read down as a column.
+            if let RowKind::Group { count, .. } = row.kind {
+                let count = format!("{count} ");
+                if room >= count.chars().count() + 8 {
+                    let name = fit(&text, room - count.chars().count() - 1);
+                    let pad = " ".repeat(room - count.chars().count() - name.chars().count());
+                    lines.push(Line::from(vec![Span::styled(name, style), Span::styled(pad, if on { selected } else { Style::new() }), Span::styled(count, if on { selected } else { Style::new().fg(theme::t().muted) })]));
+                    continue;
+                }
+            }
+            let marked: usize = marks.iter().map(|(word, _)| word.chars().count() + 1).sum();
             if marks.is_empty() || room < marked + 8 {
                 lines.push(Line::styled(fit(&text, room), style));
                 continue;
@@ -1004,6 +1145,30 @@ mod tests {
         assert_eq!(st.rows(Some(&Registry { entries: Default::default(), edges: Vec::new(), ..Default::default() })).len(), 2);
         st.nodes = Vec::new();
         assert_eq!(names(&st.rows(Some(&reg)))[0], "shapes", "nothing above it, so nothing to set it apart from");
+    }
+
+    #[test]
+    fn every_heading_of_the_shapes_says_how_many_are_under_it_at_its_row_s_end() {
+        let mut st = on_sample();
+        let reg = known();
+        let counts = |st: &State| st.rows(Some(&reg)).into_iter().filter_map(|r| match r.kind { RowKind::Group { count, .. } => Some((r.name, count)), _ => None }).collect::<Vec<_>>();
+        // Folded to its one row, the total: every shape the workbench has.
+        assert_eq!(counts(&st), [("shapes".to_string(), 3)]);
+        st.expand_group(GroupId::Root);
+        st.expand_group(GroupId::Layer(Layer::Ontology));
+        assert_eq!(counts(&st), [("shapes".to_string(), 3), ("infrastructure".to_string(), 1), ("ontology".to_string(), 2), ("Object Type".to_string(), 2)]);
+        // A search counts what it finds.
+        st.filter = "ord".into();
+        assert_eq!(counts(&st), [("shapes".to_string(), 1), ("ontology".to_string(), 1), ("Object Type".to_string(), 1)]);
+        st.filter.clear();
+        // Drawn: the number at the right-hand end of the heading's row.
+        let area = Rect::new(0, 0, 40, 20);
+        let mut buf = Buffer::empty(area);
+        Browser { state: &st, registry: Some(&reg) }.render(area, &mut buf);
+        let rows: Vec<String> = (0..area.height).map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect()).collect();
+        let row = |name: &str| rows.iter().find(|r| r.contains(name)).unwrap_or_else(|| panic!("{name}: {rows:#?}")).trim_end().to_string();
+        assert!(row("shapes").ends_with(" 3") && row("infrastructure").ends_with(" 1") && row("ontology").ends_with(" 2") && row("Object Type").ends_with(" 2"), "{rows:#?}");
+        assert_eq!(row("shapes").chars().count(), row("ontology").chars().count(), "in a column");
     }
 
     /// What an export leaves in the registry: Customer in CRM, Order in Billing, and two

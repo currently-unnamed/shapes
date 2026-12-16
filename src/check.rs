@@ -73,7 +73,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
     real(a) == real(b)
 }
 
-fn check_file(path: &Path, shown: String) -> File {
+fn check_file(path: &Path, shown: String, registry: Option<&registry::Registry>) -> File {
     let mut file = File { path: path.to_path_buf(), shown, error: None, tabs: Vec::new(), party_to: Vec::new() };
     let ws = match persistence::load(path) {
         Ok(ws) => ws,
@@ -99,7 +99,21 @@ fn check_file(path: &Path, shown: String) -> File {
             let refs = emit::reference_findings(d, &all);
             let mut findings = emit::findings(d);
             findings.extend(refs);
-            tab.layers.push(Layer { name: d.metadata.view.name().to_string(), lines: format!("{}{}", emit::report(d), emit::references(d, &all)), findings });
+            // And, in a workbench, an external system that is an API the workbench has:
+            // a line each, after the diagram's own.
+            let own: Vec<emit::Finding> = registry
+                .map(|reg| registry::own_apis(reg, d))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(id, api, says)| {
+                    let name = d.element(id).map(|e| e.display()).unwrap_or_default();
+                    let files = api.seen_paths.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect::<Vec<_>>().join(", ");
+                    emit::Finding { kind: "own api", line: format!("own api: {name} is the API {} ({files}) — {says}", api.name) }
+                })
+                .collect();
+            let said: String = own.iter().map(|f| format!("{}\n", f.line)).collect();
+            findings.extend(own);
+            tab.layers.push(Layer { name: d.metadata.view.name().to_string(), lines: format!("{}{}{said}", emit::report(d), emit::references(d, &all)), findings });
         }
         tab.layered &= !none;
         file.tabs.push(tab);
@@ -115,14 +129,18 @@ pub fn run(path: &Path, workbench: Option<&Path>) -> Result<Checked, String> {
         if workbench.is_some() {
             return Err(format!("{} is a folder and is checked as a workbench — give --workbench with a file", path.display()));
         }
-        let mut files: Vec<File> = registry::diagram_files(path).iter().map(|f| check_file(f, f.strip_prefix(path).unwrap_or(f).display().to_string())).collect();
-        let found = registry::build(path).disagreements();
+        let built = registry::build(path);
+        let mut files: Vec<File> = registry::diagram_files(path).iter().map(|f| check_file(f, f.strip_prefix(path).unwrap_or(f).display().to_string(), Some(&built))).collect();
+        let found = built.disagreements();
         for f in &mut files {
             f.party_to = found.iter().filter(|d| d.places.iter().any(|p| p.path == f.path)).map(|d| d.thing.clone()).collect();
         }
         return Ok(Checked { asked: path.to_path_buf(), folder: true, files, between: Some((path.to_path_buf(), found)) });
     }
-    let mut file = check_file(path, path.display().to_string());
+    // In a workbench the file is read against what the workbench has; alone, against
+    // nothing.
+    let built = workbench.filter(|root| root.is_dir()).map(registry::build);
+    let mut file = check_file(path, path.display().to_string(), built.as_ref());
     let between = match workbench {
         None => None,
         Some(root) => {
@@ -133,7 +151,7 @@ pub fn run(path: &Path, workbench: Option<&Path>) -> Result<Checked, String> {
                 return Err(format!("{} is not a diagram of the workbench {} — give the folder it is in, or check the file without --workbench", path.display(), root.display()));
             }
             // Only what this file is party to: the rest is another file's to put right.
-            let found: Vec<Disagreement> = registry::build(root).disagreements().into_iter().filter(|d| d.places.iter().any(|p| same_file(&p.path, path))).collect();
+            let found: Vec<Disagreement> = built.as_ref().map(|reg| reg.disagreements()).unwrap_or_default().into_iter().filter(|d| d.places.iter().any(|p| same_file(&p.path, path))).collect();
             file.party_to = found.iter().map(|d| d.thing.clone()).collect();
             Some((root.to_path_buf(), found))
         }

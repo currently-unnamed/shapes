@@ -50,6 +50,10 @@ pub fn diagrams(folder: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     // Of the folders in the workbench's portfolio: one taken out of it is not exported.
     walk(&workbench::scan_portfolio(folder), &mut out);
+    // Nor is a diagram a review did not approve: it is listed apart in the workbench, and
+    // is no part of what the workbench puts forward. A file that will not open is left
+    // in, to be said to be unread where it is exported.
+    out.retain(|path| !crate::persistence::load(path).is_ok_and(|ws| ws.not_approved()));
     out
 }
 

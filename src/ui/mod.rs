@@ -24,6 +24,7 @@ pub mod form;
 pub mod grep;
 pub mod help;
 pub mod importdlg;
+pub mod input;
 pub mod job;
 pub mod keymap;
 pub mod layers;
@@ -40,6 +41,7 @@ pub mod splash;
 pub mod start;
 pub mod prefs;
 pub mod tabpick;
+pub mod texttools;
 pub mod toolbox;
 pub mod trace;
 pub mod tree;
@@ -157,6 +159,10 @@ enum Confirm {
     /// or with `merge`, its `m`: what this one and the others say between them. It writes
     /// files that are not open. `back` is the list's row, to come back to.
     Spread { id: ElementId, back: usize, merge: bool },
+    /// `d` in the review dialog, on a finding (`finding`) or a recommendation: take the
+    /// one at this place out of its list. Nothing puts it back — a review is the tab's,
+    /// and is no undo step.
+    RemoveFromReview { finding: bool, n: usize },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -198,12 +204,37 @@ struct Insert {
     /// typed takes its place, as anywhere text is selected and typed over. Any other key
     /// lets the selection go and keeps the words.
     all: bool,
-    /// A note's or a text's words are edited as text is anywhere: over several lines,
-    /// with a cursor that NORMAL's keys move (`App::note_key`). `buf` is kept as what it
-    /// holds, for the draw and for `commit_insert`. None for every other label, which is
-    /// a name: one line, typed at its end.
+    /// A shape's words are edited by the markdown page's own editor, laid out in the
+    /// shape as they wrap: a cursor that the arrows and the mouse move, a stretch marked
+    /// and typed over. A note's or a text's over several lines, with NORMAL's keys to
+    /// move by (`App::note_key`); a name's on one, where `enter` and `esc` end it
+    /// (`App::name_key`). `buf` is kept as what it holds, for the draw and for
+    /// `commit_insert`. None for a line's label and the diagram's title (`line`).
     editor: Option<markdown::State>,
+    /// A line's label or the diagram's title is typed as a field is: one line, with a
+    /// cursor in it (`input::Input`). `buf` is kept as what it holds. None for a shape,
+    /// whose words are the editor's.
+    line: Option<input::Input>,
+    /// The button went down in those words and is still down: a drag from there marks a
+    /// stretch of them. Let go, or pressed anywhere else, it is over.
+    marking: bool,
+    /// The row of the model's shapes offered under a name being typed on a frame that
+    /// `tab` has stood on (`App::completions`): `enter` takes it. None until `tab`, and
+    /// again after anything typed — `enter` then keeps the name as typed.
+    lit: Option<usize>,
+    /// How far each of the model's things is from what the frame draws, for the order
+    /// they are offered in: worked out the first time it is asked (`App::near`).
+    near: std::cell::OnceCell<std::collections::HashMap<String, usize>>,
 }
+
+/// How wide the back and forward buttons are together: two buttons and the cell between.
+const NAV_WIDE: u16 = 2 * toolbox::BUTTON + 1;
+
+/// What a tab says after its name while its review is in progress.
+const REVIEWING: &str = " ✎";
+
+/// The most of the model's shapes offered under a name being typed.
+const COMPLETIONS: usize = 8;
 
 /// A workbench as it was read, kept while the session is in the other one: what is drawn
 /// under it, its ontology export, its panel as it was left, and the watch that goes on
@@ -218,6 +249,38 @@ struct KeptBench {
     watch: Option<crate::watch::Watch>,
     /// None for one read ahead and not yet come to.
     panel: Option<workbench::State>,
+}
+
+/// A key while a stretch of a shape's words is marked with the mouse: what is typed
+/// takes its place, as in any editor — every letter, `d` and `y` among them, which is
+/// why the page's VISUAL keys are not asked. backspace takes it out, `esc` lets it go,
+/// and a key that moves lets it go and moves. `lines`: whether `enter` is a new line (a
+/// note's words) or not this editor's to take (a name). Whether a stretch was marked.
+fn type_over_marked(ed: &mut markdown::State, k: KeyEvent, lines: bool) -> bool {
+    if ed.mode() != markdown::Mode::Visual {
+        return false;
+    }
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    match k.code {
+        KeyCode::Char(c) if !ctrl => ed.type_over(c.encode_utf8(&mut [0; 4])),
+        KeyCode::Enter if lines => ed.type_over("\n"),
+        KeyCode::Backspace | KeyCode::Delete => ed.type_over(""),
+        KeyCode::Esc => ed.unmark(markdown::Mode::Normal),
+        KeyCode::Tab | KeyCode::BackTab if !lines => {}
+        _ => {
+            ed.unmark(markdown::Mode::Insert);
+            ed.key(k);
+        }
+    }
+    true
+}
+
+/// What the mouse did in the words of a note being edited (`App::text_mouse`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextMouse {
+    Click,
+    Word,
+    Drag,
 }
 
 /// A stop on the walk: a shape, or a relation.
@@ -593,6 +656,16 @@ pub struct App {
     offer_since: Instant,
     /// Where each offered kind was drawn, for a click to find it: written by the draw.
     offer_at: std::cell::RefCell<Vec<(Rect, ShapeKind)>>,
+    /// Where the whole of that panel was drawn, its title strip with its kinds — `None`
+    /// when it is not on screen. Written by the draw: the pointer anywhere on it keeps
+    /// the offer standing.
+    offer_panel_at: std::cell::Cell<Option<Rect>>,
+    /// Where each button of the strip over a note being edited was drawn, for a press to
+    /// find it: written by the draw, and read only through [`App::text_tool_at`].
+    text_tools_at: std::cell::RefCell<Vec<(Rect, texttools::Tool)>>,
+    /// Where each of the model's shapes offered under a name being typed was drawn, with
+    /// its place in [`App::completions`]: written by the draw, read by `completion_at`.
+    complete_at: std::cell::RefCell<Vec<(Rect, usize)>>,
     /// Where the toolbox was drawn — `None` when it is not on screen — and each kind in it.
     /// The cut string the pointer rests on, if it is on one: what is written whole beside
     /// it once it has rested long enough. `App::tip_seen` is the one place it is decided.
@@ -606,9 +679,19 @@ pub struct App {
     /// Where the `+` that shows the palette again was drawn — `None` while the palette is
     /// shown, or there is no room for it. Written by the draw.
     tools_open_at: std::cell::Cell<Option<Rect>>,
+    /// When the app was made: what the `+`'s glow is timed from.
+    began: Instant,
+    /// Whether the workbench's panel lists the diagrams as files, in their folders, and
+    /// not filed by where each is in being reviewed: `v` in the panel, kept in the config
+    /// as `workbench_files`. On unless the config says otherwise. Handed to whichever panel is up before each
+    /// draw (`workbench::State.as_files`).
+    pub bench_files: bool,
     /// Where the button that switches between the two workbenches was drawn, at the
     /// diagram's top right corner: written by the draw.
     swap_at: std::cell::Cell<Option<Rect>>,
+    /// Where the back and forward buttons were drawn, at the diagram's top left corner:
+    /// written by the draw, `None` where there was no room for them.
+    nav_at: std::cell::Cell<Option<[Rect; 2]>>,
     tools_at: std::cell::RefCell<Vec<(Rect, ShapeKind)>>,
     tools_scroll: chrome::Scroll,
     /// The markdown pages open — the second group of tabs, in a pane of their own down
@@ -965,12 +1048,18 @@ impl App {
             offer: None,
             offer_since: Instant::now(),
             offer_at: Default::default(),
+            offer_panel_at: Default::default(),
+            text_tools_at: Default::default(),
+            complete_at: Default::default(),
             tip: None,
             tip_after: TIP_AFTER,
             tip_quiet: false,
             toolbox_at: Default::default(),
             tools_open_at: Default::default(),
+            began: Instant::now(),
+            bench_files: true,
             swap_at: Default::default(),
+            nav_at: Default::default(),
             tools_at: Default::default(),
             tools_scroll: Default::default(),
             pages: Vec::new(),
@@ -1316,6 +1405,12 @@ impl App {
                 let facts = vec![("shape", called(id)), ("differs in", o.differs_in.join(", ")), ("existing in", files.clone())];
                 out.push(problems::Row { at, layer, what: problems::What::Thing(id), title: called(id), who: format!("{} — drawn differently in {files}", called(id)), kind: "drawn differently".into(), facts, why: crate::registry::DRAWN_OTHERWISE, differs: o.differences.clone(), fixes: vec![problems::Fix::Convert, problems::Fix::Merge, problems::Fix::Spread] });
             }
+            for (id, api, why) in self.registry.as_ref().map(|reg| crate::registry::own_apis(reg, d)).unwrap_or_default() {
+                let files = api.seen_paths.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).collect::<Vec<_>>().join(", ");
+                let url = d.element(id).and_then(|e| e.facts.get("base url")).cloned().unwrap_or_default();
+                let facts = vec![("shape", called(id)), ("base url", url), ("is the API", api.name.clone()), ("drawn in", files)];
+                out.push(problems::Row { at, layer, what: problems::What::Thing(id), title: called(id), who: format!("{} — the workbench's API {}", called(id), api.name), kind: "your own API".into(), facts, why, differs: Vec::new(), fixes: vec![problems::Fix::Convert] });
+            }
             for (id, who, facts) in self.contradicted(d, own) {
                 out.push(problems::Row { at, layer, what: problems::What::Thing(id), title: called(id), who, kind: "another diagram".into(), facts, why: crate::registry::CONTRADICTED, differs: Vec::new(), fixes: Vec::new() });
             }
@@ -1390,6 +1485,16 @@ impl App {
             return;
         };
         let (id, name) = (e.id, e.display());
+        // An external system that is an API the workbench has: it becomes that API, and
+        // the requests to it are requests to the API.
+        let own = self.registry.as_ref().and_then(|reg| reg.own_api(e, &crate::registry::routes_asked(&self.doc, id))).cloned();
+        if let Some(api) = own {
+            self.checkpoint();
+            if let Some(e) = self.doc.element_mut(id) {
+                crate::registry::make_own_api(&api, e);
+            }
+            return self.say(format!("{name} is now the API {} — its requests are kept; u undoes", api.name), Tone::Good);
+        }
         let Some((_, o)) = self.drawn_otherwise(&self.doc).into_iter().find(|(at, _)| *at == id) else {
             self.say(format!("{name} is drawn as the workbench has it — nothing to convert"), Tone::Good);
             return;
@@ -2393,6 +2498,8 @@ impl App {
         if let Some(e) = self.doc.element_mut(new_id) {
             (e.x, e.y) = (x, y);
         }
+        // In the box the model has it in, if that box is here.
+        self.set_in_its_box(new_id, &key.token());
         self.set_cursor(new_id);
         self.follow_camera();
         // What it is really joined to, of what is already drawn here, is drawn with it: the
@@ -2812,10 +2919,15 @@ impl App {
     }
 
     /// Move `thing` — and, if it is a box, what is in it — to a place inside `boundary`
-    /// that nothing else in the box is on: the first there is, reading across and down.
-    /// With no room, it goes under what the box holds and the box is made taller, and wider
-    /// if the thing is. A thing just drawn (`fresh`) has nothing in it yet, whatever lies
-    /// where it was put down.
+    /// that nothing else in the box is on: the one nearest where it is now, so a shape a
+    /// line has just brought in stays by the shape it was reached from, and one already
+    /// in the box and clear of the rest is not moved at all. With no room, it goes under
+    /// what the box holds and the box is made taller, and wider if the thing is. A thing
+    /// just drawn (`fresh`) has nothing in it yet, whatever lies where it was put down.
+    ///
+    /// (It was the first clear place reading across and down from the box's corner: a
+    /// shape reached from the far end of a wide box was set down at the other end of it,
+    /// its line across everything between.)
     fn put_inside(&mut self, thing: ElementId, boundary: ElementId, fresh: bool) {
         let (Some(t), Some(b)) = (self.doc.element(thing).cloned(), self.doc.element(boundary).cloned()) else { return };
         let mut moved = vec![thing];
@@ -2833,14 +2945,15 @@ impl App {
         let clear = |x: f64, y: f64| !taken.iter().any(|&(l, top, r, bot)| x < r && l < x + t.w && y < bot && top < y + t.h);
         let (x0, y0) = (b.x + NEST_PAD.0, b.y + NEST_TOP);
         let (x1, y1) = (b.right() - NEST_PAD.0 - t.w, b.bottom() - NEST_PAD.1 - t.h);
-        let mut spot = None;
+        // Nearest as it looks: a cell is half as wide as it is tall.
+        let far = |x: f64, y: f64| ((x - t.x) / 2.0).powi(2) + (y - t.y).powi(2);
+        let mut spot: Option<(f64, f64)> = None;
         let mut y = y0;
-        'rows: while y <= y1 {
+        while y <= y1 {
             let mut x = x0;
             while x <= x1 {
-                if clear(x, y) {
+                if clear(x, y) && spot.is_none_or(|(sx, sy)| far(x, y) < far(sx, sy)) {
                     spot = Some((x, y));
-                    break 'rows;
                 }
                 x += 1.0;
             }
@@ -2896,8 +3009,12 @@ impl App {
                 if !self.doc.relations.iter().any(|r| r.kind == kind && r.from == from && r.to == to) {
                     let _ = self.doc.connect(kind, from, to);
                 }
-                // Under what it rests on, over what rests on it — the way the stack is read.
+                // Under what it rests on, over what rests on it — the way the stack is read
+                // — and then in the box the model has it in, or clear of every box: it was
+                // left where the gutter fell, which under a shape in a box is across the
+                // box's foot.
                 self.place_expanded(source, other, true);
+                self.settle_by_the_model(other, other_raw, true);
                 Some(other)
             }
             Via::Reference => {
@@ -2987,6 +3104,99 @@ impl App {
         }
     }
 
+    /// Put a shape just brought onto the diagram into the nearest box the workbench's
+    /// diagrams draw it in that is on this diagram — where it is already, if it is in
+    /// that box and clear — and make room for the box if it had to grow. Whether there
+    /// was such a box. The one place a shape is set in its box by the model: `e`, a
+    /// frame's completion and `i` in the workbench all end here.
+    fn set_in_its_box(&mut self, thing: ElementId, raw: &str) -> bool {
+        let said = self.registry.as_ref().map(|r| r.boxes_of(raw)).unwrap_or_default();
+        let Some(boundary) = said.iter().find_map(|b| self.placed_as(b)).filter(|b| *b != thing) else { return false };
+        let Some(was) = self.doc.element(boundary).map(|b| (b.right(), b.bottom())) else { return false };
+        let around = self.boxes_around(boundary);
+        self.put_inside(thing, boundary, true);
+        self.make_room(boundary, was, &around);
+        self.grow_to_hold(&around, boundary);
+        true
+    }
+
+    /// A box has grown to the right or down — its right edge and its foot were at `was` —
+    /// and lies over what was beside it or under it: everything from its old edge on is
+    /// moved along by as much as it grew, and each of the boxes `around` it is made that
+    /// much larger. Rows and columns put in, so nothing that was clear of anything else
+    /// is brought onto it. Nothing is moved if the box as it now is lies on nothing.
+    ///
+    /// A box grew over its neighbours before this: a shape brought into a full lane
+    /// made the lane taller, and the lane under it then had the first one's foot and its
+    /// newest task lying across its head.
+    fn make_room(&mut self, boundary: ElementId, was: (f64, f64), around: &[ElementId]) {
+        let Some(b) = self.doc.element(boundary).cloned() else { return };
+        let (dw, dh) = (b.right() - was.0, b.bottom() - was.1);
+        if dw <= 0.0 && dh <= 0.0 {
+            return;
+        }
+        let beside = |e: &Element| e.id != boundary && !around.contains(&e.id) && !e.inside(&b);
+        let on = |e: &Element| e.x < b.right() + NEST_GAP.0 && b.x - NEST_GAP.0 < e.right() && e.y < b.bottom() + NEST_GAP.1 && b.y - NEST_GAP.1 < e.bottom();
+        if !self.doc.elements.iter().any(|e| beside(e) && on(e)) {
+            return;
+        }
+        for (grew, down) in [(dh, true), (dw, false)] {
+            if grew <= 0.0 {
+                continue;
+            }
+            let edge = if down { was.1 } else { was.0 };
+            let start = |e: &Element| if down { e.y } else { e.x };
+            // A shape in a box that stays where it is stays in it.
+            let stays = |e: &Element| self.doc.elements.iter().any(|c| c.kind.is_composite() && c.id != boundary && !around.contains(&c.id) && start(c) < edge && e.inside(c));
+            let moved: Vec<ElementId> = self.doc.elements.iter().filter(|e| beside(e) && start(e) >= edge && !stays(e)).map(|e| e.id).collect();
+            self.shift(&moved, if down { 0.0 } else { grew }, if down { grew } else { 0.0 });
+            for id in around {
+                if let Some(o) = self.doc.element_mut(*id) {
+                    match down {
+                        true if o.bottom() >= edge => o.h += grew,
+                        false if o.right() >= edge => o.w += grew,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// A move of these shapes by `dx`, `dy`, cut to what a frame allows: a shape the
+    /// model draws in a box, drawn in that box on a frame, stays in it. Where a shape is
+    /// drawn is a statement (`holds`), and a frame draws the model's statements — it does
+    /// not make its own. A move that takes the box along is not cut, and neither is one
+    /// on any other kind of tab, where position is how a thing comes to be in a box at
+    /// all. Says what was cut, and why, if anything was. The one place it is decided: a
+    /// key's move and a drag both ask it.
+    fn kept_in_its_box(&self, ids: &[ElementId], dx: f64, dy: f64) -> ((f64, f64), Option<String>) {
+        let mut by = (dx, dy);
+        let mut why = None;
+        let Some(registry) = self.registry.as_ref().filter(|_| self.doc.metadata.view.is_frame()) else { return (by, why) };
+        for e in ids.iter().filter_map(|id| self.doc.element(*id)).filter(|e| !e.kind.is_sketch()) {
+            for token in registry.boxes_of(&known(e)) {
+                let Some(b) = self.placed_as(&token).and_then(|id| self.doc.element(id)) else { continue };
+                if ids.contains(&b.id) || !e.inside(b) {
+                    continue;
+                }
+                let cut = (by.0.clamp(b.x - e.x, b.right() - e.right()), by.1.clamp(b.y - e.y, b.bottom() - e.bottom()));
+                if cut != by {
+                    why.get_or_insert_with(|| format!("{} is in {} in the model and stays in it on a frame — move {}, or change where it is on its layer", e.display(), b.display(), b.display()));
+                    by = cut;
+                }
+            }
+        }
+        (by, why)
+    }
+
+    /// Whether a shape of this kind on the diagram on screen has to be one of the
+    /// model's: on a frame, in a workbench, anything but a note, a text or a plain
+    /// grouping. A frame draws part of a model; a shape named there by hand is a second
+    /// copy of nothing. With no workbench there is no model to hold it to.
+    fn frame_keeps_to_the_model(&self, kind: ShapeKind) -> bool {
+        self.doc.metadata.view.is_frame() && self.registry.is_some() && !kind.is_sketch()
+    }
+
     /// Where a shape a line has just brought in belongs, by what the workbench's diagrams
     /// say: inside the nearest box they draw it in that is on this diagram, and otherwise
     /// on no box at all.
@@ -2999,11 +3209,7 @@ impl App {
     /// nothing anyone could read. So the model is asked, and a shape it puts in no box here
     /// is moved off every box: to be in none is to say nothing, which is always true.
     fn settle_by_the_model(&mut self, new_el: ElementId, raw: &str, vertical: bool) {
-        let said = self.registry.as_ref().map(|r| r.boxes_of(raw)).unwrap_or_default();
-        if let Some(boundary) = said.iter().find_map(|b| self.placed_as(b)) {
-            let around = self.boxes_around(boundary);
-            self.put_inside(new_el, boundary, true);
-            self.grow_to_hold(&around, boundary);
+        if self.set_in_its_box(new_el, raw) {
             return;
         }
         // Past the boxes it lies on — on along the way it was going — and then down past
@@ -4179,14 +4385,25 @@ impl App {
             Target::Diagram => self.doc.metadata.title.clone().unwrap_or_default(),
             Target::Picked => String::new(),
         };
-        let annotation = matches!(target, Target::Element(id) if self.doc.element(id).is_some_and(|e| e.kind.is_annotation()));
-        let editor = annotation.then(|| markdown::State::editing(&buf));
-        self.insert = Some(Insert { target, buf, all: false, editor });
+        // A shape's words — a note's and a name alike — are the editor's; anything else
+        // typed on the diagram is one line with a cursor in it.
+        let shape = matches!(target, Target::Element(_));
+        let editor = shape.then(|| markdown::State::editing(&buf));
+        let line = (!shape).then(|| input::Input::new(buf.clone()));
+        self.insert = Some(Insert { target, buf, all: false, editor, line, marking: false, lit: None, near: Default::default() });
     }
 
     fn commit_insert(&mut self) {
         let Some(ins) = self.insert.take() else { return };
         let text = ins.buf.trim().to_string();
+        // On a frame a shape is one of the model's, and its name is how it is said which.
+        if let Target::Element(id) = ins.target
+            && let Some((kind, was)) = self.doc.element(id).map(|e| (e.kind, e.label.clone()))
+            && self.frame_keeps_to_the_model(kind)
+            && (was.is_empty() || was != text)
+        {
+            return self.name_on_a_frame(id, kind, &was, &text);
+        }
         let unchanged = match ins.target {
             Target::Element(id) => self.doc.element(id).is_some_and(|e| e.label == text),
             Target::Relation(id, node) => self.doc.relation(id).is_some_and(|r| r.label_at(node).unwrap_or("") == text),
@@ -4217,6 +4434,38 @@ impl App {
             Target::Diagram => self.doc.metadata.title = if text.is_empty() { None } else { Some(text) },
             Target::Picked => {}
         }
+    }
+
+    /// A name kept for a shape on a frame that has to be one of the model's
+    /// (`frame_keeps_to_the_model`): the workbench's shape of that kind and that name, and
+    /// the shape becomes it. A name the model has no shape for is not kept — a shape just
+    /// drawn, which has no name yet, is taken off again, and one that had a name keeps
+    /// it — and it is said what to do instead.
+    ///
+    /// This is a refusal, where every other rule here marks and draws. A frame is not
+    /// where a thing comes to be: it is a picture of what the layers hold, and a shape
+    /// only it has is the duplicate the frame is there to do away with.
+    fn name_on_a_frame(&mut self, id: ElementId, kind: ShapeKind, was: &str, text: &str) {
+        let named = text.to_lowercase();
+        let mut found: Vec<&crate::registry::Entry> =
+            self.registry.iter().flat_map(|r| r.entries.values()).filter(|entry| entry.key.kind == kind && !named.is_empty() && entry.name.to_lowercase() == named).collect();
+        found.sort_by(|a, b| a.rid.cmp(&b.rid));
+        if let Some(entry) = found.first().map(|e| (*e).clone()) {
+            return self.become_model_shape(id, &entry);
+        }
+        let why = match text.is_empty() {
+            true => format!("a {} on a frame is one the workbench's model has — type its name and pick it from the list", kind.name()),
+            false => format!("the workbench's model has no {} named {text:?} — pick one from the list, or draw it on its layer and save that diagram first", kind.name()),
+        };
+        if was.is_empty() {
+            self.doc.remove_element(id);
+            self.after_document_change();
+            // Drawn and taken off again: nothing to undo.
+            if self.undo.last() == Some(&self.doc) {
+                self.undo.pop();
+            }
+        }
+        self.say(why, Tone::Bad);
     }
 
     /// `o`: a new shape off the cursor's, related to it. The palette asks the kind of shape;
@@ -4481,6 +4730,13 @@ impl App {
             if self.cursor.is_some_and(|id| self.doc.element_locked(id)) {
                 self.say(form::LOCKED, Tone::Bad);
             }
+            return;
+        }
+        let ((dx, dy), why) = self.kept_in_its_box(&ids, dx, dy);
+        if let Some(why) = why {
+            self.say(why, Tone::Bad);
+        }
+        if dx == 0.0 && dy == 0.0 {
             return;
         }
         self.checkpoint();
@@ -5708,7 +5964,7 @@ impl App {
             return among(&d.drawn.borrow(), col, row, |hit| !matches!(hit, exportdlg::Hit::Row(_)));
         }
         if let Some(d) = &self.titleblock {
-            return among(&d.drawn.borrow(), col, row, |hit| matches!(hit, blockdlg::Hit::Go | blockdlg::Hit::New));
+            return among(&d.drawn.borrow(), col, row, |hit| matches!(hit, blockdlg::Hit::Go | blockdlg::Hit::New | blockdlg::Hit::Save | blockdlg::Hit::Remove(_)));
         }
         if let Some(d) = &self.prefs {
             return among(&d.drawn.borrow(), col, row, |hit| hit == prefs::Hit::Save);
@@ -5722,7 +5978,202 @@ impl App {
             return None;
         }
         let on = |r: &Rect| r.contains((col, row).into());
-        self.close_at(col, row).or_else(|| [self.new_at.get(), self.bench_at.get(), self.toolbox_at.get().map(toolbox::close), self.tools_open_at.get(), self.swap_at.get()].into_iter().flatten().find(on))
+        if let Some((button, _)) = self.text_tool_at(col, row) {
+            return Some(button);
+        }
+        let [back, forward] = self.nav().map_or([None, None], |[b, f]| [Some(b), Some(f)]);
+        self.close_at(col, row).or_else(|| [self.new_at.get(), self.bench_at.get(), self.toolbox_at.get().map(toolbox::close), self.tools_open_at.get(), self.swap_at.get(), back, forward].into_iter().flatten().find(on))
+    }
+
+    /// The shapes of the model a name being typed on a frame could be: the workbench's
+    /// shapes of the kind being named that are not on the frame already, nearest first —
+    /// by how many lines, nestings and references of the model lie between each and the
+    /// nearest shape the frame draws (`App::near`) — then those whose name begins with
+    /// what is typed, then by name; no more than `COMPLETIONS`. With something typed,
+    /// those with it in their name, however far; with nothing typed yet, those joined to
+    /// what is drawn by some path, so a frame begun round one shape is offered its
+    /// neighbours before a letter. The one place it is decided what is offered: the draw,
+    /// the keys and a click ask it.
+    ///
+    /// Only on a frame, which draws part of a model that is already there: a shape named
+    /// there by hand is a second copy of one the layers have, with none of what they say
+    /// of it. On a layer a name typed is how a thing comes to be in the model at all.
+    /// Nothing for a note or a text, which names nothing. The workbench's shapes are the
+    /// registry's — what its files say, and its export — so a shape drawn in a tab and
+    /// not yet saved is not offered.
+    fn completions(&self) -> Vec<&crate::registry::Entry> {
+        let Some(ins) = self.insert.as_ref().filter(|i| !i.all) else { return Vec::new() };
+        let Target::Element(id) = ins.target else { return Vec::new() };
+        let typed = ins.buf.trim().to_lowercase();
+        let (Some(e), Some(registry)) = (self.doc.element(id), self.registry.as_ref()) else { return Vec::new() };
+        if !self.doc.metadata.view.is_frame() || e.kind.is_annotation() {
+            return Vec::new();
+        }
+        let near = ins.near.get_or_init(|| self.near(id));
+        let mut found: Vec<(usize, bool, String, &crate::registry::Entry)> = registry
+            .entries
+            .values()
+            .filter(|entry| entry.key.kind == e.kind)
+            .filter_map(|entry| {
+                let name = entry.name.to_lowercase();
+                let steps = near.get(&entry.key.token()).copied();
+                // On the frame already, or neither named by what is typed nor near.
+                if steps == Some(0) || !name.contains(&typed) || (typed.is_empty() && steps.is_none()) {
+                    return None;
+                }
+                Some((steps.unwrap_or(usize::MAX), !name.starts_with(&typed), name, entry))
+            })
+            .collect();
+        found.sort_by(|a, b| (a.0, a.1, &a.2, &a.3.rid).cmp(&(b.0, b.1, &b.2, &b.3.rid)));
+        found.into_iter().take(COMPLETIONS).map(|(_, _, _, entry)| entry).collect()
+    }
+
+    /// How many steps of the model each of its things is from the nearest shape on the
+    /// diagram, but for `but` — the one being named, which is nothing yet. The model's
+    /// steps are the registry's edges and the export's: every line, nesting and reference
+    /// the workbench has. Asked once for a name being typed (`Insert.near`): the shapes
+    /// on the diagram do not change under it, and the walk is of every edge.
+    fn near(&self, but: ElementId) -> std::collections::HashMap<String, usize> {
+        let drawn = self.doc.elements.iter().filter(|e| e.id != but && !e.kind.is_annotation()).map(known);
+        let registry = self.registry.iter().flat_map(|r| r.edges.iter());
+        let export = self.ontology.iter().flat_map(|index| index.edges().iter());
+        crate::registry::steps_from(registry.chain(export), drawn)
+    }
+
+    /// The offered shape at a screen cell, where the last draw put it, as its place in
+    /// [`App::completions`]. Nothing while a dialog is over the diagram.
+    fn completion_at(&self, col: u16, row: u16) -> Option<(Rect, usize)> {
+        if self.insert.is_none() || self.modal() {
+            return None;
+        }
+        chrome::hit(&self.complete_at.borrow(), col, row)
+    }
+
+    /// An offered shape taken — `enter` on the row `tab` stands on, or a click on a row:
+    /// the shape being named is that shape of the model, with its name and all the
+    /// workbench says of it (`registry::Entry::put_on`), and the lines it has to what is
+    /// already here are drawn, as `i` in the workbench draws them. One undo step.
+    fn take_completion(&mut self, i: usize) {
+        let Some(entry) = self.completions().get(i).map(|e| (*e).clone()) else { return };
+        let Some(Target::Element(id)) = self.insert.take().map(|i| i.target) else { return };
+        self.become_model_shape(id, &entry);
+    }
+
+    /// The shape is this shape of the model: its name and all the workbench says of it,
+    /// in the box the model has it in if that box is here, and joined to what is here as
+    /// the model joins it. One undo step. A completion taken and a name typed in full on
+    /// a frame both end here.
+    fn become_model_shape(&mut self, id: ElementId, entry: &crate::registry::Entry) {
+        self.checkpoint();
+        if let Some(e) = self.doc.element_mut(id) {
+            entry.put_on(e);
+        }
+        self.set_in_its_box(id, &entry.key.token());
+        match self.link_to_what_is_here(id) {
+            0 => self.say(format!("{} — taken from the model; e to expand what it connects to", entry.name), Tone::Good),
+            n => self.say(format!("{} — taken from the model, joined to {n} shape{} already here; e for the rest it connects to", entry.name, if n == 1 { "" } else { "s" }), Tone::Good),
+        }
+    }
+
+    /// The model's shapes offered under the name being typed, drawn: a strip that says
+    /// what they are and a row to each, under the shape — over it where there is no room
+    /// under. Says where each row was put, for a click.
+    fn draw_completions(&self, f: &mut Frame, body: Rect) {
+        let mut drawn = self.complete_at.borrow_mut();
+        drawn.clear();
+        let names: Vec<String> = self.completions().iter().map(|e| e.name.clone()).collect();
+        let Some(ins) = self.insert.as_ref().filter(|_| !names.is_empty()) else { return };
+        let Some(shape) = self.on_screen(Some(ins.target), body) else { return };
+        const TITLE: &str = " in the model ";
+        let wide = (names.iter().map(|n| n.chars().count()).max().unwrap_or(0) + 2).max(TITLE.chars().count()) as u16;
+        let tall = names.len() as u16 + 1;
+        if wide > body.width || tall > body.height {
+            return;
+        }
+        let x = shape.x.min(body.right() - wide);
+        let y = if shape.bottom() + tall <= body.bottom() { shape.bottom() } else { shape.y.saturating_sub(tall).max(body.y) };
+        let buf = f.buffer_mut();
+        let pad = wide as usize;
+        buf.set_string(x, y, format!("{TITLE:<pad$}"), Style::new().fg(theme::t().panel).bg(theme::t().dim));
+        for (i, name) in names.iter().enumerate() {
+            let at = Rect { x, y: y + 1 + i as u16, width: wide, height: 1 };
+            let style = match ins.lit == Some(i) {
+                true => Style::new().fg(theme::t().inverse).bg(theme::t().aqua).add_modifier(Modifier::BOLD),
+                false => Style::new().fg(theme::t().ink).bg(theme::t().panel),
+            };
+            buf.set_string(at.x, at.y, format!("{:<pad$}", format!(" {name}")), style);
+            drawn.push((at, i));
+        }
+    }
+
+    /// The note or the text whose words are being edited — the one shape that wears the
+    /// strip of text settings (`texttools`). The one place that is decided: the draw, a
+    /// press and the keys all ask it.
+    fn text_edited(&self) -> Option<ElementId> {
+        self.edited_shape().filter(|id| self.doc.element(*id).is_some_and(|e| e.kind.is_annotation()))
+    }
+
+    /// The shape whose words are being edited, a name's as much as a note's: the one the
+    /// editor's cursor is in, and the mouse works the words of.
+    fn edited_shape(&self) -> Option<ElementId> {
+        match self.insert.as_ref().filter(|i| i.editor.is_some())?.target {
+            Target::Element(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The field being typed into, in whichever dialog has one stepped into: the one
+    /// place it is decided, so that a click on it and the blink of its cursor are not
+    /// each dialog's to remember.
+    fn typed_field(&mut self) -> Option<&mut input::Input> {
+        if let Some(field) = self.titleblock.as_mut().and_then(|d| d.editing.as_mut()) {
+            return Some(field);
+        }
+        if let Some(field) = self.export.as_mut().and_then(|d| d.editing.as_mut()) {
+            return Some(field);
+        }
+        if let Some(field) = self.sheet.as_mut().and_then(|d| d.editing.as_mut()) {
+            return Some(field);
+        }
+        self.insert.as_mut().and_then(|i| i.line.as_mut())
+    }
+
+    /// How long the loop may wait before a cursor has to be drawn again: until it next
+    /// turns on or off, while there is one — a label, a note or a field being typed.
+    /// `None` otherwise, so an app with nothing being typed is as idle as it was.
+    pub fn caret_wait(&self) -> Option<Duration> {
+        let field = self.titleblock.as_ref().is_some_and(|d| d.typing()) || self.export.as_ref().is_some_and(|d| d.editing.is_some()) || self.sheet.as_ref().is_some_and(|d| d.editing.is_some());
+        (self.insert.is_some() || field).then(input::blink_wait)
+    }
+
+    /// The button of that strip at a screen cell, where the last draw put it. Nothing
+    /// while no note is being edited or a dialog is over the diagram: what the list holds
+    /// then is from a draw before.
+    fn text_tool_at(&self, col: u16, row: u16) -> Option<(Rect, texttools::Tool)> {
+        self.text_edited().filter(|_| !self.modal())?;
+        chrome::hit(&self.text_tools_at.borrow(), col, row)
+    }
+
+    /// A button of the strip let go, or its key: the words of the note being edited are
+    /// set there. Written through the form, as the properties' text tab writes it, and one
+    /// undo step of its own — the words still being typed are another, when they are kept.
+    fn set_text_tool(&mut self, tool: texttools::Tool) {
+        let Some(id) = self.text_edited() else { return };
+        if self.doc.element(id).is_none_or(|e| tool.set(&e.text)) {
+            return;
+        }
+        let (field, value) = tool.field();
+        self.checkpoint();
+        if let Err(why) = form::apply(&mut self.doc, Target::Element(id), field, value) {
+            self.undo.pop();
+            self.say(why, Tone::Bad);
+        }
+    }
+
+    /// The back and forward buttons, where the last draw put them — and nothing while
+    /// presenting, which draws no buttons and leaves what the draw before it wrote.
+    fn nav(&self) -> Option<[Rect; 2]> {
+        self.nav_at.get().filter(|_| !self.present)
     }
 
     /// The ✕ of a tab at a screen cell, where it is drawn — a diagram's tab or a page's:
@@ -5782,6 +6233,11 @@ impl App {
         if !over || self.over_the_bench() || bench_busy || self.confirm.is_some() || self.manual.is_some() {
             return false;
         }
+        // What is drawn over the `+` is what a press there is for: the strip over a note
+        // being edited by the diagram's corner, or the model's shapes offered under a name.
+        if self.text_tool_at(m.column, m.row).is_some() || self.completion_at(m.column, m.row).is_some() {
+            return false;
+        }
         // A label still being typed is kept, and the press is the palette's all the same.
         // The palette refused it once, so the press only ended the typing: every shape
         // put down leaves its label open, and the press for the next one — the first of
@@ -5818,7 +6274,7 @@ impl App {
         };
         match (on, kept) {
             (_, Some(why)) => self.say(format!("palette {} for this run — not kept: {why}", if on { "shown" } else { "hidden" }), Tone::Bad),
-            (true, None) => self.say("palette shown — click a kind to add it, or drag it onto the diagram", Tone::Note),
+            (true, None) => self.say("palette shown — drag a kind onto the diagram and let go where it goes", Tone::Note),
             (false, None) => self.say("palette hidden — click + at the diagram's top left, or :palette, to show it", Tone::Note),
         }
     }
@@ -6152,6 +6608,10 @@ impl App {
             Some((K::Sighting { .. }, name)) => (name, vec![("Open at the shape", "enter", enter), ("Hide its diagrams", "o", ch('o'))]),
             _ => ("workbench".into(), new.into_iter().chain([("Export portfolio…", "E", ch('E')), rest]).collect()),
         };
+        // And on every row's menu, the other way of listing the diagrams: a hand that
+        // turned to one view by this menu turns back by it, whatever row it is on.
+        let mut wanted = wanted;
+        wanted.push((if st.as_files { "View by review" } else { "View as files" }, "v", ch('v')));
         let entries = wanted.into_iter().map(|(label, keys, key)| ctxmenu::Entry { label: label.into(), act: ctxmenu::Act::Bench { keys, key }, avail: Avail::Yes }).collect();
         self.ctx = Some(ctxmenu::State::new(title, theme::t().aqua, at, entries));
     }
@@ -6322,17 +6782,31 @@ impl App {
             },
             KeyCode::Right => match sel.map(|row| (row.kind, row.path)) {
                 Some((workbench::RowKind::Folder { expanded: false }, path)) => st.expand(&path),
-                Some((workbench::RowKind::Group { id, expanded: false }, _)) => st.expand_group(id),
+                Some((workbench::RowKind::Group { id, expanded: false, .. }, _)) => st.expand_group(id),
                 Some((workbench::RowKind::Element { key, actions: Some(false), .. }, _)) => st.toggle_group(workbench::GroupId::Actions(key.token())),
                 _ => {}
             },
             KeyCode::Left => match sel.map(|row| (row.kind, row.path)) {
                 Some((workbench::RowKind::Folder { expanded: true }, path)) => st.toggle_expanded(&path),
-                Some((workbench::RowKind::Group { id, expanded: true }, _)) => st.toggle_group(id),
+                Some((workbench::RowKind::Group { id, expanded: true, .. }, _)) => st.toggle_group(id),
                 Some((workbench::RowKind::Element { key, actions: Some(true), .. }, _)) => st.toggle_group(workbench::GroupId::Actions(key.token())),
                 _ => {}
             },
             KeyCode::Char('n' | 'N' | 'F' | 'r' | 'm' | 'd' | 'U' | '+' | '-') if among_elements => self.say(NOT_A_FILE, Tone::Bad),
+            // The diagrams as files in their folders, or filed by where each is in being
+            // reviewed: the other of the two, and kept.
+            KeyCode::Char('v') => {
+                st.as_files = !st.as_files;
+                let files = st.as_files;
+                st.stay_on(sel.as_ref(), registry);
+                self.bench_files = files;
+                let kept = self.config_file.as_ref().and_then(|file| crate::config::save_to(file, |c| c.workbench_files = Some(files)).err());
+                match (files, kept) {
+                    (_, Some(why)) => self.say(format!("the view is changed for this run — not kept: {why}"), Tone::Bad),
+                    (true, None) => self.say("diagrams as files, in their folders — each row ends in its review: ✓ approved, ✗ not approved, ✎ in progress, – none; v files them by review", Tone::Note),
+                    (false, None) => self.say("diagrams filed by review — no review, in progress, approved, not approved; v lists them as files", Tone::Note),
+                }
+            }
             // The folders that are not in the portfolio, shown to be added, or put away again.
             KeyCode::Char('.') => {
                 st.show_all = !st.show_all;
@@ -6510,8 +6984,8 @@ impl App {
             if let Some(down) = wheel {
                 return st.scroll.wheel(down);
             }
-            // A click on a row stands on it — or, ctrl or shift held, picks — and adds
-            // nothing: the buttons under the rows are what add, and what cancel.
+            // A click on a row picks it, or puts it back, and adds nothing: the buttons
+            // under the rows are what add, and what cancel.
             if click {
                 let outcome = st.click(m.column, m.row, m.modifiers);
                 self.expand_decided(outcome);
@@ -6982,7 +7456,10 @@ impl App {
             .as_ref()
             .and_then(|sh| sh.hovered(col, row))
             .map(|(r, _)| r)
-            // On the diagram, the box that turns the details on and off.
+            // On the diagram, a button of the strip over a note being edited, and the box
+            // that turns the details on and off.
+            .or(self.text_tool_at(col, row).map(|(r, _)| r))
+            .or(self.completion_at(col, row).map(|(r, _)| r))
             .or(self.details_area.filter(|r| self.sheet.is_none() && self.mode() == Mode::Normal && r.contains((col, row).into())))
     }
 
@@ -7024,16 +7501,16 @@ impl App {
     }
 
     /// The button came up with a kind in hand from the palette. On the diagram, one is put
-    /// there, its middle under the pointer; on the tile it was pressed on — a click — one
-    /// is put where there is room: by the cursor's shape, or with the cursor on nothing in
-    /// the middle of the view if that is clear. Anywhere else it is put back. Either way it
-    /// is `a` with the kind chosen — `a`'s own adding, refused where `a` is, with its reason.
+    /// there, its middle under the pointer. Anywhere else — on the palette, the tile it
+    /// was pressed on among it — it is put back and nothing is added: a shape is on the
+    /// diagram because it was let go there. It is `a` with the kind and the place chosen —
+    /// `a`'s own adding, refused where `a` is, with its reason.
+    ///
+    /// (Let go on its own tile — a click — it was once added beside the cursor's shape or
+    /// in the middle of the view. A shape then appeared somewhere nobody had pointed at,
+    /// and a press that was thought better of had no way back but esc.)
     fn let_go_of_kind(&mut self, kind: ShapeKind, m: &MouseEvent) {
-        let on_tile = chrome::hit(&self.tools_at.borrow(), m.column, m.row).is_some_and(|(_, k)| k == kind);
-        let at = self.world_at(m.column, m.row);
-        if at.is_none() && !on_tile {
-            return;
-        }
+        let Some(at) = self.world_at(m.column, m.row) else { return };
         self.drag = None;
         // A shape is about to be put on the diagram and named: the hand has gone from the
         // workbench's panel to the diagram, as with a click there. Until here the panel
@@ -7043,25 +7520,8 @@ impl App {
         }
         match keymap::COMMANDS.iter().find(|c| c.keys == "a").map(|c| (c.avail)(&self.whereami())) {
             Some(Avail::No(why)) => self.say(why, Tone::Bad),
-            _ => {
-                let at = at.or_else(|| self.clear_middle(kind));
-                self.add_kind(kind, at);
-            }
+            _ => self.add_kind(kind, Some(at)),
         }
-    }
-
-    /// The middle of the view, if a shape of `kind` put there would be clear of every other
-    /// and the cursor is on nothing — where a kind clicked in the palette goes when there
-    /// is no shape to put it beside. With the cursor on a shape it goes by that shape, as
-    /// `a` puts it ([`App::free_spot`]).
-    fn clear_middle(&self, kind: ShapeKind) -> Option<(f64, f64)> {
-        if self.cursor.is_some() {
-            return None;
-        }
-        let (w, h) = kind.default_size();
-        let mid = (self.camera.0 + (self.view_size.0 / 2) as f64 * self.z(), self.camera.1 + (self.view_size.1 / 2) as f64 * self.z());
-        let (x, y) = ((mid.0 - w / 2.0).round(), (mid.1 - h / 2.0).round());
-        (!self.overlaps_any(x, y, w, h, &[])).then_some(mid)
     }
 
     /// The pointer moved with no button down: which shape it is over. A shape stays hovered
@@ -7309,8 +7769,19 @@ impl App {
         let Some(&i) = self.tabs_of_the_workbench().get(at) else { return false };
         // The one you are on is left alone: parking it and taking it out again would drop
         // what is held.
-        if i != self.tab {
+        let turned = i != self.tab;
+        if turned {
             self.switch_tab(i);
+        }
+        // Turned to by a click on its name: the hand has gone to that diagram, so the
+        // workbench's panel goes as it does for a click on the diagram — hidden if it is
+        // not pinned, left beside the diagram with the keys handed over if it is. Not for
+        // its ✕ or its menu, which are about the tab and leave the panel to be gone on
+        // with. (The panel stayed up over the tab just turned to, and had to be put away
+        // by a second click before the diagram asked for could be seen.)
+        let closes = self.tabs_at.borrow().get(at).is_some_and(|r| m.column + TAB_CLOSE >= r.right());
+        if turned && left && !closes && self.workbench.is_some() {
+            self.leave_workbench();
         }
         if right {
             // The menu of what can be done to a tab: rename it, close it, close the others.
@@ -7547,9 +8018,38 @@ impl App {
             Some(Avail::No(why)) => self.say(why, Tone::Bad),
             _ => self.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE)),
         }
-        // By the mouse the label comes up selected: typing replaces it, where `t` — a
+        // A note's or a text's words are text: the cursor goes on the letter clicked, as
+        // in any editor, and nothing is selected.
+        if self.text_edited().is_some() {
+            if let Some((col, row)) = self.pointer {
+                self.text_mouse(col, row, TextMouse::Click);
+            }
+            return;
+        }
+        // By the mouse a name comes up selected: typing replaces it, where `t` — a
         // hand already on the keys — adds to its end.
         self.select_typed();
+    }
+
+    /// The mouse in the words of the note being edited, at a screen cell: a click puts
+    /// the cursor on the letter there, a double click marks the word, and a drag marks
+    /// from where the button went down. The editor is the page's own and does each
+    /// (`markdown::State::put_cursor`, `mark_word`, `mark_to`); this only says which
+    /// letter the cell is, by the layout the words are drawn with (`canvas::edit_place`).
+    /// A cell off the diagram is no letter and does nothing.
+    fn text_mouse(&mut self, col: u16, row: u16, what: TextMouse) {
+        let Some(at) = self.world_at(col, row) else { return };
+        let Some(e) = self.edited_shape().and_then(|id| self.doc.element(id)) else { return };
+        let Some(ins) = &mut self.insert else { return };
+        let Some(ed) = &mut ins.editor else { return };
+        let place = canvas::edit_place(e, &ins.buf, at);
+        match what {
+            TextMouse::Click => ed.put_cursor(place),
+            TextMouse::Word => ed.mark_word(place),
+            TextMouse::Drag => ed.mark_to(place),
+        }
+        ins.all = false;
+        ins.marking = what != TextMouse::Word;
     }
 
     /// Select all of the label being typed, if there is any of it.
@@ -7601,6 +8101,16 @@ impl App {
                 if ids.is_empty() || self.cursor.is_some_and(|id| self.doc.element_locked(id)) {
                     self.say(form::LOCKED, Tone::Bad);
                     self.drag = None;
+                    return;
+                }
+                // On a frame a shape stays in the box the model has it in: the move is cut
+                // to that, and the pointer is followed again once it is back over where
+                // the shape can go.
+                let ((dx, dy), why) = self.kept_in_its_box(&ids, dx, dy);
+                if let Some(why) = why {
+                    self.say(why, Tone::Bad);
+                }
+                if dx == 0.0 && dy == 0.0 {
                     return;
                 }
                 if !moved {
@@ -7944,6 +8454,11 @@ impl App {
 
 
     pub fn on_mouse(&mut self, m: MouseEvent) {
+        // The hand is here: a cursor is on, and its blink begins again. Not for the
+        // pointer only moving, which would hold every cursor on while it did.
+        if !matches!(m.kind, MouseEventKind::Moved) {
+            input::touch();
+        }
         self.mouse_event(m);
         self.settle_zoom();
     }
@@ -7992,6 +8507,30 @@ impl App {
         }
         let left = m.kind == MouseEventKind::Down(MouseButton::Left);
         let double = left && self.double_click(&m);
+        // A click on the field being typed into, in whichever dialog it is: the cursor
+        // goes on the letter clicked, and a double click marks the word there. Before the
+        // dialog is asked, which would take a click on its row for the end of the typing.
+        if left && self.confirm.is_none() && self.typed_field().is_some_and(|field| field.click(m.column, m.row, double)) {
+            return;
+        }
+        // And in the summary's textarea of the review: a click puts the cursor on a
+        // letter, a double click marks the word, and a drag marks from the letter pressed.
+        if self.confirm.is_none()
+            && let Some(d) = self.titleblock.as_mut().filter(|d| d.area.is_some())
+        {
+            match m.kind {
+                MouseEventKind::Down(MouseButton::Left) if d.area_mouse(m.column, m.row, if double { blockdlg::AreaMouse::Word } else { blockdlg::AreaMouse::Click }) => return,
+                MouseEventKind::Drag(MouseButton::Left) if d.area_marking => {
+                    d.area_mouse(m.column, m.row, blockdlg::AreaMouse::Drag);
+                    return;
+                }
+                MouseEventKind::Up(MouseButton::Left) if d.area_marking => {
+                    d.area_marking = false;
+                    return;
+                }
+                _ => {}
+            }
+        }
         // A button of the planes exporter is done when the mouse's button comes up on it:
         // held until then, pushed in, so that it can be slid off and thought better of.
         if m.kind == MouseEventKind::Up(MouseButton::Left)
@@ -8350,9 +8889,10 @@ impl App {
                 }
                 return;
             }
-            // And a tab: turned to, closed by its ✕, or its menu raised, with the panel
-            // left where it is. A press there was nothing while the panel was up, and a
-            // tab could not be closed until the panel had been put away.
+            // And a tab: turned to, closed by its ✕, or its menu raised. A press there
+            // was nothing while the panel was up, and a tab could not be closed until the
+            // panel had been put away. Turning to another tab puts the panel away
+            // (`tab_mouse`); its ✕ and its menu leave it up.
             if !typing && self.confirm.is_none() && self.tab_mouse(&m) {
                 return;
             }
@@ -8482,6 +9022,30 @@ impl App {
             }
             return;
         }
+        // A button of the strip over a note being edited: the words are set there, and the
+        // typing goes on. Before the click is asked whether it is off the note — the strip
+        // is beside the shape, not on it.
+        if left && let Some((_, tool)) = self.text_tool_at(m.column, m.row) {
+            return self.set_text_tool(tool);
+        }
+        // One of the model's shapes offered under a name being typed: the shape is that
+        // one. A row, so the press picks it.
+        if left && let Some((_, i)) = self.completion_at(m.column, m.row) {
+            return self.take_completion(i);
+        }
+        // The button down in a note's words and the pointer moved: a stretch is marked,
+        // from the letter pressed to the one under the pointer. Let go, it stays marked.
+        if self.insert.as_ref().is_some_and(|i| i.marking) {
+            match m.kind {
+                MouseEventKind::Drag(MouseButton::Left) => return self.text_mouse(m.column, m.row, TextMouse::Drag),
+                MouseEventKind::Up(MouseButton::Left) | MouseEventKind::Down(_) => {
+                    if let Some(ins) = &mut self.insert {
+                        ins.marking = false;
+                    }
+                }
+                _ => {}
+            }
+        }
         // A label being typed: a click off what it is on is done with it — what was typed
         // is kept, as enter keeps it — and then is a click. A line's label is "on" its line
         // and on the words themselves, which may have been dragged well away from it. A title is on nothing, so any click ends it.
@@ -8497,6 +9061,10 @@ impl App {
                 Target::Picked => return,
             };
             // On it: the typing goes on — and a double click there selects what is typed.
+            // A note's words are text, and the mouse works them as an editor's does.
+            if on_it && ins.editor.is_some() {
+                return self.text_mouse(m.column, m.row, if double { TextMouse::Word } else { TextMouse::Click });
+            }
             if on_it {
                 if double {
                     self.select_typed();
@@ -8565,6 +9133,20 @@ impl App {
             }
             return;
         }
+        // A click on back or forward, at the diagram's top left corner: `^o` or `^i`, by
+        // that key's path. With nowhere to go that way it says so and does nothing.
+        if left && let Some(at) = self.nav().and_then(|nav| nav.iter().position(|r| r.contains((m.column, m.row).into()))) {
+            self.hover = None;
+            self.drag = None;
+            let (key, there, why) = match at {
+                0 => ('o', !self.back.is_empty(), "nowhere to go back to yet — a jump, a click or a turn to another layer or tab is somewhere to come back from"),
+                _ => ('i', !self.forward.is_empty(), "nowhere to go forward to — forward retraces what back came over"),
+            };
+            return match there {
+                true => self.on_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL)),
+                false => self.say(why, Tone::Note),
+            };
+        }
         // A click on the button at the diagram's top right corner is `gw`: by that key's
         // path, gated by the table.
         if left && self.swap_at.get().is_some_and(|r| r.contains((m.column, m.row).into())) {
@@ -8607,9 +9189,14 @@ impl App {
         }
         match m.kind {
             MouseEventKind::Moved => {
-                // Over the kinds an arrow offers, the offer stands: the panel is beside the
-                // arrow and outside the shape's reach, and may lie over another shape.
-                if self.offered().is_some() && self.offered_at(m.column, m.row).is_some() {
+                // Over the panel an arrow offers its kinds in, the offer stands: the panel
+                // is beside the arrow and outside the shape's reach, and may lie over
+                // another shape. The whole panel, its title strip too. It was the kinds
+                // only, and the panel under the down arrow has its strip nearest the
+                // arrow: the pointer coming down to the kinds crossed the strip, which
+                // was nothing, and the panel went from under it. The other three arrows
+                // meet a kind first, so only that one never stayed up.
+                if self.offered().is_some() && self.offer_panel_at.get().is_some_and(|r| r.contains((m.column, m.row).into())) {
                     return;
                 }
                 let at = self.world_at(m.column, m.row);
@@ -8845,6 +9432,8 @@ impl App {
     }
 
     pub fn on_key(&mut self, k: KeyEvent) {
+        // The hand is here: a cursor is on, and its blink begins again.
+        input::touch();
         self.key_pressed(k);
         self.say_drawn_otherwise();
         self.settle_zoom();
@@ -9030,7 +9619,13 @@ impl App {
             return;
         }
         if self.titleblock.is_some() {
-            self.titleblock_key(k);
+            // `d` on a finding raises its question while the dialog stays up: answered
+            // here, since this branch is reached before the one that would.
+            if self.confirm.is_some() {
+                self.confirm_key(k);
+            } else {
+                self.titleblock_key(k);
+            }
             return;
         }
         if self.bench_focused() {
@@ -9788,8 +10383,11 @@ impl App {
                 KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => buf.push(c),
                 // Enter commits and stays on an invalid value; esc commits, or reverts one
                 // that will not go — leaving is always allowed.
+                KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End | KeyCode::Delete => {
+                    buf.key(k);
+                }
                 KeyCode::Enter | KeyCode::Esc => {
-                    let value = buf.clone();
+                    let value = buf.to_string();
                     let (Some(target), Some(f)) = (sh.target, sh.field()) else {
                         sh.editing = None;
                         return;
@@ -9947,12 +10545,26 @@ impl App {
     /// page's own source editor (`markdown::State::editing`), so the keys are the ones
     /// learnt there: typing with `enter` a new line, `esc` to NORMAL, and there `h j k l`,
     /// `w b`, `0 $`, `gg G`, `i a I A o O`, `x`, `dd`, `yy`, `p` and `u`. `esc` in NORMAL
-    /// keeps the words and is back on the diagram. Its command line and its marking are
-    /// the page's and are not reached from here: there is no file to write, and the
-    /// diagram does not draw a marked stretch.
+    /// keeps the words and is back on the diagram. Its command line is the page's and
+    /// is not reached from here: there is no file to write. Neither is `v`: a stretch is
+    /// marked here with the mouse (`App::text_mouse`), and what is typed takes its place.
     fn note_key(&mut self, k: KeyEvent) {
+        // Where the words sit, by the strip's own path: ctrl+l is the next place across
+        // and ctrl+t the next down. In either mode, and the words stay selected if they
+        // were. The editor has no use for a ctrl key but ^d and ^u.
+        if k.modifiers.contains(KeyModifiers::CONTROL)
+            && let KeyCode::Char(c @ ('l' | 't')) = k.code
+            && let Some(text) = self.text_edited().and_then(|id| self.doc.element(id)).map(|e| e.text.clone())
+        {
+            return self.set_text_tool(if c == 'l' { texttools::Tool::next_across(&text) } else { texttools::Tool::next_down(&text) });
+        }
         let Some(ins) = &mut self.insert else { return };
         let Some(ed) = &mut ins.editor else { return };
+        // A stretch marked with the mouse: what is typed takes its place.
+        if type_over_marked(ed, k, true) {
+            ins.buf = ed.text();
+            return;
+        }
         // With all of it selected, a character typed or a backspace takes its place.
         if std::mem::take(&mut ins.all) {
             match k.code {
@@ -9976,37 +10588,80 @@ impl App {
     }
 
     fn insert_key(&mut self, k: KeyEvent) {
-        if self.insert.as_ref().is_some_and(|i| i.editor.is_some()) {
+        if self.text_edited().is_some() {
             return self.note_key(k);
         }
-        match k.code {
-            KeyCode::Esc | KeyCode::Enter => self.commit_insert(),
-            // With the label selected, backspace takes all of it and a character typed
-            // takes its place.
-            KeyCode::Backspace => {
-                if let Some(ins) = &mut self.insert {
-                    if std::mem::take(&mut ins.all) {
-                        ins.buf.clear();
-                    } else {
-                        ins.buf.pop();
+        // The model's shapes offered under a name typed on a frame: tab and the arrows
+        // stand on one, and enter takes the one stood on. With none stood on enter keeps
+        // the name as typed, as it always did — and so does esc, either way.
+        let offered = self.completions().len();
+        if let Some(ins) = self.insert.as_mut().filter(|_| offered > 0) {
+            match k.code {
+                KeyCode::Tab | KeyCode::Down => return ins.lit = Some(ins.lit.map_or(0, |i| (i + 1) % offered)),
+                KeyCode::BackTab | KeyCode::Up => return ins.lit = Some(ins.lit.map_or(offered - 1, |i| (i + offered - 1) % offered)),
+                KeyCode::Enter => {
+                    if let Some(i) = ins.lit {
+                        return self.take_completion(i);
                     }
                 }
-            }
-            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
-                if let Some(ins) = &mut self.insert {
-                    if std::mem::take(&mut ins.all) {
-                        ins.buf.clear();
-                    }
-                    ins.buf.push(c);
-                }
-            }
-            // Any other key lets the selection go: the words stay, to be added to.
-            _ => {
-                if let Some(ins) = &mut self.insert {
-                    ins.all = false;
-                }
+                // A key that only moves the cursor leaves what is typed, and what is
+                // offered, as they are; anything else changes both.
+                KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End => {}
+                _ => ins.lit = None,
             }
         }
+        if matches!(k.code, KeyCode::Esc | KeyCode::Enter) {
+            return self.commit_insert();
+        }
+        if self.insert.as_ref().is_some_and(|i| i.editor.is_some()) {
+            return self.name_key(k);
+        }
+        // A line's label, or the diagram's title: one line, with a cursor in it. With
+        // all of it selected, backspace takes all of it and a character typed takes its
+        // place; any other key lets the selection go, the words kept to be added to.
+        let Some(ins) = &mut self.insert else { return };
+        let Some(line) = &mut ins.line else { return };
+        let all = std::mem::take(&mut ins.all);
+        match k.code {
+            KeyCode::Backspace if all => line.clear(),
+            KeyCode::Backspace => line.pop(),
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                if all {
+                    line.clear();
+                }
+                line.push(c);
+            }
+            _ => {
+                line.key(k);
+            }
+        }
+        ins.buf = line.to_string();
+    }
+
+    /// A key while a shape's name is typed. The name is in the editor a note's words
+    /// are in, typing: the arrows, `home` and `end` move its cursor, `delete` and
+    /// backspace take a character, and what the mouse has marked is typed over. It is
+    /// one line — `enter` and `esc` have ended it before this is asked, and it never
+    /// comes to NORMAL — and `tab` is the completions', not four spaces.
+    fn name_key(&mut self, k: KeyEvent) {
+        let Some(ins) = &mut self.insert else { return };
+        let Some(ed) = &mut ins.editor else { return };
+        // With all of it selected, a character typed or a backspace takes its place.
+        if std::mem::take(&mut ins.all) {
+            match k.code {
+                KeyCode::Backspace => {
+                    *ed = markdown::State::editing("");
+                    ins.buf.clear();
+                    return;
+                }
+                KeyCode::Char(_) if !k.modifiers.contains(KeyModifiers::CONTROL) => *ed = markdown::State::editing(""),
+                _ => {}
+            }
+        }
+        if !type_over_marked(ed, k, false) && !matches!(k.code, KeyCode::Tab | KeyCode::BackTab) {
+            ed.key(k);
+        }
+        ins.buf = ed.text();
     }
 
     /// Ask: raise the question dialog, standing on the answer the question opens on.
@@ -10069,6 +10724,12 @@ impl App {
                     false => ("use this shape everywhere", format!("Make {name:?} in {files} other diagram file{s} say what this one says?"), Some(format!("What only the others say is removed from them. {written}")), rows(&[('y', "Rewrite"), (ask::NO, "Cancel")]), 1),
                 }
             }
+            Confirm::RemoveFromReview { finding, n } => {
+                let what = if *finding { "finding" } else { "recommendation" };
+                let says = self.titleblock.as_ref().and_then(|d| if *finding { d.review.findings.get(*n) } else { d.review.recommendations.get(*n) }).cloned().unwrap_or_default();
+                let title = if *finding { "delete a finding" } else { "delete a recommendation" };
+                (title, format!("Delete {what} {}?", n + 1), Some(format!("{}  u does not bring it back.", chrome::fit(&says, 60))), delete(), 1)
+            }
             Confirm::DeleteDraft(files) => match files.len() {
                 1 => ("delete a draft", "Delete the draft?".to_string(), Some("It is the only copy of that work.".to_string()), delete(), 1),
                 n => ("delete drafts", format!("Delete {n} drafts?"), Some("Each is the only copy of that work.".to_string()), delete(), 1),
@@ -10130,6 +10791,13 @@ impl App {
             (Confirm::Spread { id, back, merge }, 'y') => {
                 self.spread_shape(id, merge);
                 self.reopen_problems(back);
+            }
+            (Confirm::RemoveFromReview { finding, n }, 'y') => {
+                let Some(d) = &mut self.titleblock else { return };
+                d.remove(finding, n);
+                let review = d.review.clone();
+                self.set_review(review);
+                self.say(format!("{} {} deleted", if finding { "finding" } else { "recommendation" }, n + 1), Tone::Note);
             }
             (Confirm::DeleteDraft(files), 'y') => {
                 for file in &files {
@@ -11641,19 +12309,52 @@ impl App {
         self.tabs[self.tab].review = review;
     }
 
+    /// `s` in the review dialog, and its Save draft button: the review as it stands is
+    /// written with its diagram — the file the tab belongs to, by `:w`'s own path — and
+    /// the dialog closes. `:review` opens it again as it was left.
+    ///
+    /// A review was always kept on its tab as it was typed and written by `:w`; nothing
+    /// in the dialog said so, and its one button was Done. A reviewer part way through
+    /// had no way to tell that what they had written would be there tomorrow.
+    fn save_review_draft(&mut self) {
+        if self.tabs[self.tab].source.is_none() && self.path.is_none() {
+            return self.say("this diagram has no file yet — esc, then :w <path>: the review is saved in the diagram's file", Tone::Bad);
+        }
+        if self.write("") {
+            self.titleblock = None;
+            let what = if self.tabs[self.tab].review.in_progress() { "review draft" } else { "review" };
+            self.say(format!("{what} of {} saved in its diagram's file — :review opens it again", self.tab_name()), Tone::Good);
+        }
+    }
+
     fn titleblock_key(&mut self, k: KeyEvent) {
         let Some(d) = &mut self.titleblock else { return };
-        if let Some(buf) = &mut d.editing {
+        if let Some(ed) = &mut d.area {
+            // The summary's textarea: the editor a note's words are in, typing. `enter`
+            // is a new line; `esc` keeps what is written and leaves. It never comes to
+            // NORMAL — a form is not where a hand expects one.
+            match k.code {
+                KeyCode::Esc => d.commit_area(),
+                _ => {
+                    if !type_over_marked(ed, k, true) {
+                        ed.key(k);
+                    }
+                }
+            }
+        } else if let Some(buf) = &mut d.editing {
             match k.code {
                 KeyCode::Backspace => {
                     buf.pop();
                 }
                 KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => buf.push(c),
                 KeyCode::Enter | KeyCode::Esc => {
-                    let text = buf.clone();
+                    let text = buf.to_string();
                     d.commit(&text);
                 }
-                _ => {}
+                // The arrows, home, end and delete: the cursor's.
+                _ => {
+                    buf.key(k);
+                }
             }
         } else {
             match k.code {
@@ -11670,6 +12371,21 @@ impl App {
                 KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => d.move_by(-1),
                 KeyCode::Char('i') | KeyCode::Enter => d.step_in(),
                 KeyCode::Char('N') => d.renew(),
+                // A finding or a recommendation taken out: asked first, since nothing
+                // puts it back.
+                KeyCode::Char('d' | 'x') | KeyCode::Delete => {
+                    if let Some((finding, n, _)) = d.listed() {
+                        self.ask(Confirm::RemoveFromReview { finding, n });
+                    }
+                    return;
+                }
+                // The review saved as it stands: kept on the tab as every key keeps it,
+                // and then the tab's file written.
+                KeyCode::Char('s') if d.part == blockdlg::Part::Review => {
+                    let review = d.review.clone();
+                    self.set_review(review);
+                    return self.save_review_draft();
+                }
                 KeyCode::Char('h') | KeyCode::Left => d.cycle(-1),
                 KeyCode::Char('l') | KeyCode::Right => d.cycle(1),
                 _ => {}
@@ -11693,10 +12409,10 @@ impl App {
         }
         let d = self.titleblock.as_ref()?;
         d.hovered(col, row).map(|(_, hit)| match hit {
-            blockdlg::Hit::Row(i) => (i, d.rows().get(i).is_some_and(|f| f.typed()), false),
+            blockdlg::Hit::Row(i) | blockdlg::Hit::Remove(i) => (i, d.rows().get(i).is_some_and(|f| f.typed()), false),
             // Its button closes it: there is nothing to go ahead with but what is typed.
             // (The review's second button is `N`'s, and `form_click` presses that.)
-            blockdlg::Hit::Go | blockdlg::Hit::New => (usize::MAX, false, true),
+            blockdlg::Hit::Go | blockdlg::Hit::New | blockdlg::Hit::Save => (usize::MAX, false, true),
         })
     }
 
@@ -11710,7 +12426,7 @@ impl App {
     }
 
     fn form_editing(&self) -> bool {
-        self.export.as_ref().is_some_and(|d| d.editing.is_some()) || self.titleblock.as_ref().is_some_and(|d| d.editing.is_some())
+        self.export.as_ref().is_some_and(|d| d.editing.is_some()) || self.titleblock.as_ref().is_some_and(|d| d.typing())
     }
 
     /// A click in the export dialog or the title block's. Everything it does is a key's,
@@ -11721,15 +12437,25 @@ impl App {
         let Some((i, typed, cancel)) = self.form_hit(col, row) else { return };
         let press = |a: &mut App, code: KeyCode| a.on_key(KeyEvent::new(code, KeyModifiers::NONE));
         if self.form_editing() {
-            press(self, KeyCode::Enter);
+            // What is being typed is kept: enter in a field — and esc in the summary's
+            // textarea, where enter is a new line.
+            let area = self.titleblock.as_ref().is_some_and(|d| d.area.is_some());
+            press(self, if area { KeyCode::Esc } else { KeyCode::Enter });
             // What was typed was refused, and says why: the field stays open.
             if self.form_editing() {
                 return;
             }
         }
-        let renews = self.titleblock.as_ref().is_some_and(|d| matches!(d.hovered(col, row), Some((_, blockdlg::Hit::New))));
+        let on = |want: blockdlg::Hit| self.titleblock.as_ref().is_some_and(|d| d.hovered(col, row).is_some_and(|(_, hit)| hit == want));
+        let (renews, saves) = (on(blockdlg::Hit::New), on(blockdlg::Hit::Save));
+        // The ✕ at the end of a finding's row: `d` on that row.
+        if on(blockdlg::Hit::Remove(i)) {
+            self.form_select(i);
+            return press(self, KeyCode::Char('d'));
+        }
         match (i, cancel) {
             (usize::MAX, _) if renews => press(self, KeyCode::Char('N')),
+            (usize::MAX, _) if saves => press(self, KeyCode::Char('s')),
             (usize::MAX, true) => press(self, KeyCode::Esc),
             (usize::MAX, false) => press(self, KeyCode::Enter),
             _ => {
@@ -11760,7 +12486,7 @@ impl App {
                 }
                 KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => buf.push(c),
                 KeyCode::Enter | KeyCode::Esc => {
-                    let text = buf.clone();
+                    let text = buf.to_string();
                     if let Err(why) = d.commit(&text, &self.doc) {
                         if k.code == KeyCode::Esc {
                             d.editing = None;
@@ -11768,7 +12494,9 @@ impl App {
                         self.say(why, Tone::Bad);
                     }
                 }
-                _ => {}
+                _ => {
+                    buf.key(k);
+                }
             }
             return;
         }
@@ -11939,7 +12667,8 @@ impl App {
     }
 
     /// The kind of the shape under a screen cell, where the shape is too small to wear its
-    /// tag (`Element::tag_fits`): what the pointer resting there is told, as it is told
+    /// tag inside (`Element::tag_fits`) and too narrow to wear it on its top edge
+    /// (`Document::edge_tag`): what the pointer resting there is told, as it is told
     /// the whole of a cut string — a kind left off for want of room is cut the same.
     /// Nothing for a box, which always wears its kind, for a plain shape, whose kind is
     /// its outline, or under a dialog, where the pointer is on the dialog.
@@ -11948,7 +12677,7 @@ impl App {
             return None;
         }
         let e = self.doc.element(self.element_at(self.world_at(col, row)?)?)?;
-        if e.kind.is_composite() || e.kind.is_sketch() || e.tag_fits() {
+        if e.kind.is_composite() || e.kind.is_sketch() || e.tag_fits() || self.doc.edge_tag(e).is_some() {
             return None;
         }
         let body = Rect { x: self.view_origin.0, y: self.view_origin.1, width: self.view_size.0, height: self.view_size.1 };
@@ -11964,6 +12693,28 @@ impl App {
         self.tip_after.min(OFFER_AFTER)
     }
 
+    /// How far the `+` that shows the palette is into its glow, out of a hundred. Nothing
+    /// while a dialog or the workbench has the keys, a label is typed or a button is in
+    /// hand: it draws the eye to where the shapes are, and the eye is elsewhere then.
+    fn plus_glow(&self) -> u8 {
+        if self.modal() || self.insert.is_some() || self.pressed.is_some() || self.present {
+            return 0;
+        }
+        toolbox::glow(self.began.elapsed())
+    }
+
+    /// How long the loop may wait before the `+` has to be drawn again: a frame while
+    /// it glows, the time until it next does otherwise. `None` while it is not on
+    /// screen — the palette is shown, or the diagram has no room — or would not glow, so
+    /// an app with the palette up is as idle as it was.
+    pub fn pulse_wait(&self) -> Option<Duration> {
+        self.tools_open_at.get()?;
+        if self.modal() || self.insert.is_some() || self.present {
+            return None;
+        }
+        Some(toolbox::glow_wait(self.began.elapsed()))
+    }
+
     pub fn tip_wait(&self) -> Option<Duration> {
         let tip = self.tip.as_ref().filter(|tip| !tip.shown).map(|tip| self.tip_after.saturating_sub(tip.since.elapsed()));
         let offer = self.offer.map(|_| self.offer_since.elapsed()).filter(|rested| *rested < self.offer_after()).map(|rested| self.offer_after() - rested);
@@ -11976,6 +12727,11 @@ impl App {
         let whole = f.area();
         f.buffer_mut().set_style(whole, Style::new().bg(theme::t().ground));
         self.dialog_area = None;
+        // Whichever panel is up lists the diagrams as the app is set to: as files, or
+        // filed by review. A panel taken up from another workbench is made listing files.
+        if let Some(st) = &mut self.workbench {
+            st.as_files = self.bench_files;
+        }
         if self.loading {
             f.render_widget(splash::Splash, f.area());
             return;
@@ -12000,6 +12756,8 @@ impl App {
                     letters: None,
                     insert: None,
                     caret: None,
+                    marked: None,
+                    blink: true,
                     selected: false,
                     refused: &refused,
                     reshape: None,
@@ -12116,7 +12874,13 @@ impl App {
         let refused: Vec<RelationId> = self.doc.lint().into_iter().map(|p| p.relation).collect();
         let chips = self.chips();
         let letters = if self.pending_prefix == Some(Prefix::F) { Some(self.letters()) } else { None };
-        let insert = self.insert.as_ref().map(|i| (i.target, i.buf.as_str()));
+        // A line's label is handed over with its cursor in it, where the cursor is; a
+        // shape's words as they are — their cursor is the editor's, and is drawn on them.
+        let shown = self.insert.as_ref().map(|i| match (&i.line, i.all) {
+            (Some(line), false) => line.shown(),
+            _ => i.buf.clone(),
+        });
+        let insert = self.insert.as_ref().zip(shown.as_deref()).map(|(i, shown)| (i.target, shown));
         let only = self.detailed();
         let pulled = self.pulled_route();
         f.render_widget(
@@ -12133,6 +12897,8 @@ impl App {
                 letters: letters.as_deref(),
                 insert,
                 caret: self.insert.as_ref().and_then(|i| i.editor.as_ref()).map(|ed| (ed.cursor(), ed.mode() == markdown::Mode::Insert)),
+                marked: self.insert.as_ref().and_then(|i| i.editor.as_ref()).and_then(|ed| ed.stretch()),
+                blink: input::blink(),
                 selected: self.insert.as_ref().is_some_and(|i| i.all),
                 refused: &refused,
                 reshape: self.cursor.zip(self.reshape).map(|(id, r)| (id, r.handle, r.held)),
@@ -12147,13 +12913,32 @@ impl App {
             },
             body,
         );
-        // The palette hidden: a `+` at the diagram's corner, where its column would start,
-        // shows it again. Only where there would be room for the column.
+        // At the diagram's top left corner, back and forward: `^o` and `^i`, for a hand on
+        // the mouse — across from the button that switches workbench, on the same row.
+        // Each is green while there is somewhere to go that way and grey while there is
+        // not. Past a workbench that is not pinned, as the `+` under them is.
+        self.nav_at.set(None);
+        if !self.present && body.width >= NAV_WIDE + toolbox::LEAVES && body.height > 0 {
+            let x = past.map_or(body.x, |x| x.max(body.x)).min(body.right().saturating_sub(NAV_WIDE));
+            let (back, forward) = (Rect { x, y: body.y, width: toolbox::BUTTON, height: 1 }, Rect { x: x + toolbox::BUTTON + 1, y: body.y, width: toolbox::BUTTON, height: 1 });
+            let buf = f.buffer_mut();
+            for (at, mark, live) in [(back, "◀", !self.back.is_empty()), (forward, "▶", !self.forward.is_empty())] {
+                let ink = if live { theme::t().green } else { theme::t().muted };
+                let edge = Style::new().fg(ink).bg(theme::t().panel);
+                buf.set_string(at.x, at.y, "▌", edge);
+                buf.set_string(at.x + 1, at.y, mark, edge.bold());
+                buf.set_string(at.x + 2, at.y, "▐", edge);
+            }
+            self.nav_at.set(Some([back, forward]));
+        }
+        // The palette hidden: a `+` on the same row, after back and forward and clear of
+        // them, shows it again. Only where there would be room for the column.
         if !self.toolbox && body.width >= toolbox::WIDTH + toolbox::LEAVES && body.height > 0 {
             // Past a workbench that is not pinned, as the palette is.
-            let x = past.map_or(body.x, |x| x.max(body.x)).min(body.right().saturating_sub(toolbox::BUTTON));
-            let at = Rect { x, width: toolbox::BUTTON, height: 1, ..body };
-            toolbox::draw_open(f.buffer_mut(), at);
+            let after = self.nav_at.get().map(|[_, forward]| forward.right() + toolbox::GAP);
+            let x = after.unwrap_or(past.map_or(body.x, |x| x.max(body.x))).min(body.right().saturating_sub(toolbox::BUTTON));
+            let at = Rect { x, y: body.y, width: toolbox::BUTTON, height: 1 };
+            toolbox::draw_open(f.buffer_mut(), at, self.bar_colour(), self.plus_glow());
             self.tools_open_at.set(Some(at));
         }
         // At the diagram's top right corner, the other of the two workbenches by name: a
@@ -12189,11 +12974,23 @@ impl App {
             let kinds = crate::ontology::neighbours(self.doc.element(id)?.kind, self.doc.metadata.view);
             Some((self.offer_area(id, dir, kinds.len(), body)?, kinds))
         });
+        self.offer_panel_at.set(offered.as_ref().map(|(area, _)| *area));
         match offered {
             Some((area, kinds)) => f.render_widget(toolbox::Offer { kinds: &kinds, pointer: self.pointer, accent: self.bar_colour(), drawn: &self.offer_at }, area),
             // Not drawn, there is nothing there to click.
             None => self.offer_at.borrow_mut().clear(),
         }
+        // A note or a text whose words are being edited: the strip that says where they
+        // sit, in the row over it.
+        let strip = self.text_edited().and_then(|id| {
+            let at = texttools::place(self.on_screen(Some(Target::Element(id)), body)?, body)?;
+            Some((at, self.doc.element(id)?.text.clone()))
+        });
+        match strip {
+            Some((at, text)) => texttools::draw(f.buffer_mut(), at, &text, &self.text_tools_at),
+            None => self.text_tools_at.borrow_mut().clear(),
+        }
+        self.draw_completions(f, body);
         // A kind in hand from the palette, over the diagram: where it would go if it were
         // let go now, tinted — its middle under the pointer, as it is placed.
         if let Some(kind) = self.armed
@@ -12577,6 +13374,13 @@ impl App {
     fn header_plan(&self, width: u16) -> HeaderPlan {
         let badge = |text: String, bg: Color| Span::styled(text, Style::new().fg(theme::t().inverse).bg(bg).bold());
         let live = !self.modal() && self.mode() == Mode::Normal;
+        // A tab takes a press with the workbench's panel up as without (`tab_mouse`) —
+        // the header is above the panel — so it is tinted under the pointer then too:
+        // by the same test the press is given to it by. It was tinted only while nothing
+        // else had the keys, and with the panel up a tab did not look as if it could be
+        // clicked.
+        let bench_typing = self.workbench.as_ref().is_some_and(|st| st.editing.is_some() || (st.filtering && !st.blurred));
+        let tabs_live = live || (self.bench_focused() && !self.over_the_bench() && !bench_typing && self.confirm.is_none());
         // The right-hand run first: the first row ends where it starts.
         let mut right: Vec<Span<'static>> = Vec::new();
         let problems = self.problems();
@@ -12665,16 +13469,22 @@ impl App {
             // header's ⚠, in its red, so the tab to turn to is told from the row. The tab
             // in front is the one the count beside it is of.
             let flagged = if i == self.tab { problems > 0 } else { t.refused.get().unwrap_or(false) };
-            let head = format!(" {} {}", n + 1, t.name);
+            // After its name, the mark of a tab whose review is begun and not concluded
+            // (`Review::in_progress`): a pencil — the mark the property browser already
+            // uses for what is written, so a font that draws the app draws it. It was half
+            // a circle, which read as the dot of unsaved changes beside it, and then the
+            // words `· in review`, which made every such tab eleven cells wider.
+            let head = format!(" {} {}{}", n + 1, t.name, if t.review.in_progress() { REVIEWING } else { "" });
             let text = format!("{head}{}{dot} {} ", if flagged { " ⚠" } else { "" }, markdown::CLOSE);
             let at = place(0, Span::raw(text.as_str()).width() as u16);
             let mark = at.x + Span::raw(head.as_str()).width() as u16 + 1;
             if flagged && mark < at.right() {
                 refused.push((mark, at.y));
             }
+            let on = tabs_live && self.pointer.is_some_and(|(col, row)| row == at.y && col >= at.x && col < at.right());
             let style = if i == self.tab {
                 Style::new().fg(theme::t().inverse).bg(theme::t().ink).bold()
-            } else if over(at) {
+            } else if on {
                 Style::new().fg(theme::t().ink).bg(theme::t().hover)
             } else {
                 Style::new().fg(theme::t().dim)
@@ -12788,7 +13598,7 @@ impl App {
             strip(" MARKDOWN has the keys   esc, or a click on the diagram: the diagram   tab: the next page ".into(), theme::t().muted)
         } else if let Some(kind) = self.armed.filter(|_| self.cmdline.is_none() && self.insert.is_none()) {
             // What is in hand, and what to do with it, in the colour of its layer.
-            strip(format!(" PLACING {}   let go here: add it   drag onto the diagram and let go: add it there ", kind.name()), theme::layer_color(kind.layer()))
+            strip(format!(" PLACING {}   drag onto the diagram and let go: add it there   let go here: put it back ", kind.name()), theme::layer_color(kind.layer()))
         } else if let Some(cl) = &self.cmdline {
             Line::from(vec![
                 Span::styled(format!("{}{}", cl.prompt, cl.buf), Style::new().fg(theme::t().ink)),
@@ -12805,12 +13615,21 @@ impl App {
                     Node::Head => "HEAD LABEL",
                 },
             };
-            match (ins.all, ins.editor.as_ref().map(|ed| ed.mode())) {
-                (false, Some(markdown::Mode::Insert)) => strip(" TEXT — INSERT   type   enter: new line   esc: NORMAL, to move ".into(), theme::t().green),
-                (false, Some(_)) => strip(" TEXT — NORMAL   hjkl w b 0 $ gg G: move   i a o: insert   x dd yy p   u: undo   esc: done ".into(), theme::t().yellow),
+            // A note's or a text's words have the editor's modes; a name is typed, and
+            // only says so when a stretch of it is marked.
+            let noting = self.text_edited().is_some();
+            match (ins.all, ins.editor.as_ref().map(|ed| ed.mode()).filter(|mode| noting || *mode == markdown::Mode::Visual)) {
+                (false, Some(markdown::Mode::Visual)) if !noting => strip(format!(" {what} — MARKED   type: replace it   backspace: delete it   ← →: let it go "), theme::t().aqua),
+                (false, Some(markdown::Mode::Visual)) => strip(" TEXT — MARKED   type: replace it   backspace: delete it   esc: NORMAL ".into(), theme::t().aqua),
+                (false, Some(markdown::Mode::Insert)) => strip(" TEXT — INSERT   type   enter: new line   ^l ^t: align   esc: NORMAL, to move ".into(), theme::t().green),
+                (false, Some(_)) => strip(" TEXT — NORMAL   hjkl w b 0 $ gg G: move   i a o: insert   x dd yy p   u: undo   ^l ^t: align   esc: done ".into(), theme::t().yellow),
                 _ => match ins.all {
                 true => strip(format!(" {what} selected   type to replace it   → to add to it   esc or enter "), theme::t().aqua),
-                false => strip(format!(" {what}   type, then esc or enter "), theme::t().green),
+                false if !self.completions().is_empty() => match ins.lit {
+                    Some(_) => strip(format!(" {what}   enter: take the shape picked   tab: next "), theme::t().aqua),
+                    None => strip(format!(" {what}   type the name of a shape in the model   tab: pick one   enter: take the one named "), theme::t().green),
+                },
+                false => strip(format!(" {what}   type   ← → home end: move   click: put the cursor   esc or enter: done "), theme::t().green),
                 },
             }
         } else if let Some((msg, tone)) = &self.status {
@@ -13145,8 +13964,9 @@ mod tests {
         key(&mut a, KeyCode::Enter);
         press(&mut a, "jjl");
         // A summary; two findings, each typed into the row under the last; a recommendation.
+        // The summary is a textarea: esc keeps it, where enter is a new line.
         press(&mut a, "jiSound, with one gap in how it is reached.");
-        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Esc);
         press(&mut a, "jiThe gateway has no second zone.");
         key(&mut a, KeyCode::Enter);
         press(&mut a, "iOne region, as the policy asks.");
@@ -13212,7 +14032,7 @@ mod tests {
         assert!(shown.contains("review 2 — ") && shown.contains("history") && !shown.contains(" N  New review "), "{shown}");
         // The second review, of the drawings as they are now.
         press(&mut a, "iBilling is drawn and reached.");
-        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Esc);
         press(&mut a, "kl");
         key(&mut a, KeyCode::Esc);
         assert_eq!(a.tabs[a.tab].review.of, crate::blueprint::digest(a.layer_docs()));
@@ -14755,6 +15575,1104 @@ mod tests {
     }
 
     #[test]
+    fn a_note_being_edited_wears_a_strip_that_sets_where_its_words_sit_by_a_button_or_its_key() {
+        use crate::model::{Align, VAlign};
+        let mut a = app();
+        a.run_excmd("add note".into());
+        press(&mut a, "words");
+        let note = a.cursor.unwrap();
+        let text = |a: &App| a.doc.element(note).unwrap().text.clone();
+        let button = |a: &mut App, tool: texttools::Tool| {
+            drawn(a);
+            let at = a.text_tools_at.borrow().iter().find(|(_, t)| *t == tool).map(|(r, _)| *r);
+            at.expect("drawn")
+        };
+        let (down, up) = (MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left));
+        // The strip is over the note, a button to each place, and names them.
+        let out = drawn(&mut a);
+        assert!(out.contains(" left  centre  right   top  middle  bottom "), "{out}");
+        assert_eq!(a.text_tools_at.borrow().len(), texttools::Tool::ALL.len());
+        // A button is pressed and let go: held, nothing is set; let go on it, the words
+        // are set there, and the typing goes on with what was typed.
+        let left = button(&mut a, texttools::Tool::Across(Align::Left));
+        mouse(&mut a, down, left.x + 1, left.y);
+        assert!(a.pressed == Some(left) && text(&a).align != Align::Left);
+        mouse(&mut a, up, left.x + 1, left.y);
+        assert_eq!(text(&a).align, Align::Left);
+        assert!(a.insert.as_ref().is_some_and(|i| i.buf == "words"), "still typing");
+        // Let go off it: nothing.
+        let bottom = button(&mut a, texttools::Tool::Down(VAlign::Bottom));
+        mouse(&mut a, down, bottom.x + 1, bottom.y);
+        mouse(&mut a, up, 0, 0);
+        assert!(text(&a).valign != VAlign::Bottom && a.insert.is_some());
+        mouse(&mut a, down, bottom.x + 1, bottom.y);
+        mouse(&mut a, up, bottom.x + 1, bottom.y);
+        assert_eq!(text(&a).valign, VAlign::Bottom);
+        // The keys go round, in INSERT and in NORMAL, and type nothing.
+        let ctrl = |a: &mut App, c: char| a.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        ctrl(&mut a, 'l');
+        assert_eq!(text(&a).align, Align::Centre);
+        key(&mut a, KeyCode::Esc);
+        ctrl(&mut a, 'l');
+        ctrl(&mut a, 't');
+        assert_eq!((text(&a).align, text(&a).valign), (Align::Right, VAlign::Top));
+        assert!(a.insert.as_ref().is_some_and(|i| i.buf == "words"));
+        // The button already in force is one press and no undo step.
+        let depth = a.undo.len();
+        let right = button(&mut a, texttools::Tool::Across(Align::Right));
+        mouse(&mut a, down, right.x + 1, right.y);
+        mouse(&mut a, up, right.x + 1, right.y);
+        assert_eq!(a.undo.len(), depth);
+        // Done with the words, the strip is gone and a press where it was is not its.
+        key(&mut a, KeyCode::Esc);
+        assert!(a.insert.is_none() && a.doc.element(note).unwrap().label == "words");
+        assert!(!drawn(&mut a).contains(" left  centre  right ") && a.text_tools_at.borrow().is_empty());
+        assert!(a.text_tool_at(left.x + 1, left.y).is_none());
+        // A name has no strip: a service's label is one line.
+        a.run_excmd("add service".into());
+        assert!(a.insert.is_some() && !drawn(&mut a).contains(" left  centre  right ") && a.text_edited().is_none());
+    }
+
+    #[test]
+    fn a_name_typed_on_a_frame_is_offered_the_model_s_shapes_of_that_kind_and_one_taken_is_that_shape() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "complete");
+        key(&mut a, KeyCode::Esc);
+        // The model: two services and an API, one service with a fact, joined by a request.
+        a.run_excmd("add service".into());
+        press(&mut a, "Billing");
+        key(&mut a, KeyCode::Enter);
+        let billing = a.cursor.unwrap();
+        a.doc.element_mut(billing).unwrap().facts.insert("owner".into(), "payments".into());
+        a.run_excmd("add service".into());
+        press(&mut a, "Rebilling");
+        key(&mut a, KeyCode::Enter);
+        a.run_excmd("add api".into());
+        press(&mut a, "Billing API");
+        key(&mut a, KeyCode::Enter);
+        a.run_excmd(format!("w {}", wb.root.join("model.json").display()));
+        a.rescan_workbench();
+        // On a layer a name typed is offered nothing: that is how a thing comes to be.
+        a.run_excmd("add service".into());
+        press(&mut a, "bil");
+        assert!(a.completions().is_empty());
+        key(&mut a, KeyCode::Esc);
+        press(&mut a, "u");
+        // On a frame nothing is offered until a letter is typed, and then the services
+        // with it in their name — the one that begins with it first — and not the API.
+        a.run_excmd("tabnew frame Checkout".into());
+        a.run_excmd("add service".into());
+        let shape = a.cursor.unwrap();
+        assert!(a.completions().is_empty());
+        press(&mut a, "bil");
+        let names = |a: &App| a.completions().iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&a), ["Billing", "Rebilling"]);
+        let out = drawn(&mut a);
+        assert!(out.contains(" in the model ") && out.contains(" Rebilling") && out.contains("tab: pick one"), "{out}");
+        // enter with none picked and a name the model has no service of: the name is not
+        // kept, and the shape just drawn is taken off again — with what to do instead.
+        key(&mut a, KeyCode::Enter);
+        assert!(a.insert.is_none() && a.doc.element(shape).is_none() && a.doc.elements.is_empty());
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("has no Service named \"bil\"") && m.contains("pick one from the list")), "{:?}", a.status);
+        // tab stands on the first and the next, and round; typing lets go of it.
+        a.run_excmd("add service".into());
+        let shape = a.cursor.unwrap();
+        press(&mut a, "bi");
+        key(&mut a, KeyCode::Tab);
+        key(&mut a, KeyCode::Tab);
+        assert_eq!(a.insert.as_ref().unwrap().lit, Some(1));
+        key(&mut a, KeyCode::Tab);
+        assert_eq!(a.insert.as_ref().unwrap().lit, Some(0));
+        assert!(drawn(&mut a).contains("enter: take the shape picked"));
+        press(&mut a, "l");
+        assert_eq!((a.insert.as_ref().unwrap().lit, names(&a)), (None, vec!["Billing".to_string(), "Rebilling".to_string()]));
+        // enter on the one picked: the shape is the model's, name and fact and all.
+        key(&mut a, KeyCode::Tab);
+        key(&mut a, KeyCode::Enter);
+        let e = a.doc.element(shape).unwrap();
+        assert!(a.insert.is_none() && e.label == "Billing" && e.facts.get("owner").map(String::as_str) == Some("payments"), "{e:?}");
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.contains("taken from the model")), "{:?}", a.status);
+        // A click on a row takes it too.
+        a.run_excmd("add service".into());
+        let other = a.cursor.unwrap();
+        press(&mut a, "reb");
+        drawn(&mut a);
+        let (row, _) = a.complete_at.borrow()[0];
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), row.x + 2, row.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), row.x + 2, row.y);
+        assert!(a.insert.is_none() && a.doc.element(other).unwrap().label == "Rebilling");
+        assert!(!drawn(&mut a).contains(" in the model ") && a.complete_at.borrow().is_empty());
+        // A name typed in full is the model's shape of that name, whatever its case.
+        a.run_excmd("add api".into());
+        let api = a.cursor.unwrap();
+        press(&mut a, "billing api");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.doc.element(api).unwrap().label, "Billing API");
+        // A shape that is one of the model's is not renamed to one that is not: it keeps
+        // its name. And nothing typed for a new one takes it off again.
+        press(&mut a, "t");
+        press(&mut a, "x");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.doc.element(api).unwrap().label == "Billing API" && matches!(&a.status, Some((_, Tone::Bad))), "{:?}", a.status);
+        let n = a.doc.elements.len();
+        a.run_excmd("add service".into());
+        key(&mut a, KeyCode::Esc);
+        assert!(a.doc.elements.len() == n && matches!(&a.status, Some((m, Tone::Bad)) if m.contains("type its name and pick it from the list")), "{:?}", a.status);
+        // A note is no shape of any model: it is written as it always was.
+        a.run_excmd("add note".into());
+        press(&mut a, "why this frame");
+        key(&mut a, KeyCode::Esc);
+        key(&mut a, KeyCode::Esc);
+        assert!(a.doc.elements.len() == n + 1 && a.cursor_element().unwrap().label == "why this frame");
+    }
+
+    #[test]
+    fn a_frame_with_no_workbench_has_no_model_to_keep_to_and_names_a_shape_as_typed() {
+        let mut a = app();
+        a.run_excmd("tabnew frame Sketch".into());
+        a.run_excmd("add service".into());
+        press(&mut a, "Anything");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.registry.is_none() && a.cursor_element().unwrap().label == "Anything");
+    }
+
+    /// A workbench whose model has two networks, a node in the first and a
+    /// database in each, the node routed to both databases; and the app in it, on a frame.
+    fn boxed_bench(tag: &str) -> (App, Bench) {
+        let mut a = app();
+        let wb = in_bench(&mut a, tag);
+        key(&mut a, KeyCode::Esc);
+        let mut d = crate::model::Document::on(View::Infrastructure);
+        let mut boxed = |d: &mut crate::model::Document, kind, name: &str, (x, y, w, h): (f64, f64, f64, f64)| {
+            let id = d.add(kind, name, x, y);
+            let e = d.element_mut(id).unwrap();
+            (e.w, e.h) = (w, h);
+            id
+        };
+        boxed(&mut d, Network, "Core", (0.0, 0.0, 60.0, 14.0));
+        boxed(&mut d, Network, "Edge", (70.0, 0.0, 40.0, 14.0));
+        let web = boxed(&mut d, Node, "Web", (4.0, 4.0, 16.0, 5.0));
+        let orders = boxed(&mut d, Database, "Orders", (30.0, 4.0, 16.0, 5.0));
+        let cache = boxed(&mut d, Database, "Cache", (80.0, 4.0, 16.0, 5.0));
+        d.connect(RelationKind::Link, web, orders).unwrap();
+        d.connect(RelationKind::Link, web, cache).unwrap();
+        persistence::save(&Workspace::single("as saved".into(), d), &wb.root.join("estate.json")).unwrap();
+        a.rescan_workbench();
+        a.run_excmd("tabnew frame Estate".into());
+        (a, wb)
+    }
+
+    #[test]
+    fn on_a_frame_a_shape_the_model_draws_in_a_box_is_put_in_that_box_and_cannot_be_moved_out_of_it() {
+        let (mut a, _wb) = boxed_bench("keptin");
+        let named = |a: &App, name: &str| a.doc.elements.iter().find(|e| e.label == name).cloned().unwrap_or_else(|| panic!("no {name}"));
+        let mut take = |a: &mut App, kind: &str, name: &str| {
+            a.run_excmd(format!("add {kind}"));
+            press(a, name);
+            key(a, KeyCode::Enter);
+        };
+        // The network, and then the node the model draws in it: named anywhere, it is set
+        // down inside its network.
+        take(&mut a, "network", "Core");
+        let core = named(&a, "Core");
+        a.cursor = None;
+        take(&mut a, "node", "Web");
+        let (web, core_now) = (named(&a, "Web"), named(&a, "Core"));
+        assert!(web.inside(&core_now), "{web:?} / {core_now:?}");
+        // It moves about inside the network, and stops at its edge: by the keys, a step at
+        // a time, and it is said why.
+        a.set_cursor(web.id);
+        for _ in 0..200 {
+            press(&mut a, "H");
+        }
+        let (web, core_now) = (named(&a, "Web"), named(&a, "Core"));
+        assert!(web.x == core_now.x && web.inside(&core_now), "{web:?} / {core_now:?}");
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("Web is in Core in the model and stays in it on a frame")), "{:?}", a.status);
+        // A move that goes nowhere is no undo step.
+        let depth = a.undo.len();
+        press(&mut a, "H");
+        assert_eq!(a.undo.len(), depth);
+        // Dragged by the mouse well past the network's foot: it goes as far as the foot.
+        drawn(&mut a);
+        let at = |a: &App, e: &Element| ((e.x + 2.0 - a.camera.0) as u16 + a.view_origin.0, (e.y + 2.0 - a.camera.1) as u16 + a.view_origin.1);
+        let (col, row) = at(&a, &web);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), col, row);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), col, row + 20);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), col, row + 20);
+        let (web, core_now) = (named(&a, "Web"), named(&a, "Core"));
+        assert!(web.bottom() == core_now.bottom() && web.inside(&core_now), "{web:?} / {core_now:?}");
+        // The network moves, and takes the node with it.
+        a.set_cursor(core.id);
+        press(&mut a, "LL");
+        let (web_after, core_after) = (named(&a, "Web"), named(&a, "Core"));
+        let by = core_after.x - core_now.x;
+        assert!(by > 0.0 && web_after.x == web.x + by && web_after.inside(&core_after), "{by}");
+    }
+
+    #[test]
+    fn a_shape_expanded_into_a_full_box_is_set_by_the_one_it_came_from_and_the_box_makes_room() {
+        let (mut a, _wb) = boxed_bench("room");
+        let named = |a: &App, name: &str| a.doc.elements.iter().find(|e| e.label == name).cloned().unwrap_or_else(|| panic!("no {name}"));
+        let mut take = |a: &mut App, kind: &str, name: &str| {
+            a.cursor = None;
+            a.run_excmd(format!("add {kind}"));
+            press(a, name);
+            key(a, KeyCode::Enter);
+        };
+        // The two networks, the first made as small as the node in it.
+        take(&mut a, "network", "Core");
+        take(&mut a, "network", "Edge");
+        take(&mut a, "node", "Web");
+        let web = named(&a, "Web");
+        let fit = |a: &mut App, name: &str, (x, y, w, h): (f64, f64, f64, f64)| {
+            let id = a.doc.elements.iter().find(|e| e.label == name).unwrap().id;
+            let e = a.doc.element_mut(id).unwrap();
+            (e.x, e.y, e.w, e.h) = (x, y, w, h);
+        };
+        fit(&mut a, "Core", (web.x - 3.0, web.y - 3.0, web.w + 6.0, web.h + 4.0));
+        let core = named(&a, "Core");
+        // The second network is under the first, two rows clear of it.
+        fit(&mut a, "Edge", (core.x, core.bottom() + 2.0, 30.0, 12.0));
+        let gap = |a: &App| named(a, "Edge").y - named(a, "Core").bottom();
+        let before = gap(&a);
+        let foot = core.bottom();
+        // e on the node, and everything it is joined to: the database of its own network
+        // is in that network, which has grown to hold it — and the network beside it has
+        // moved along, still clear of it. The other database is in the other network.
+        a.set_cursor(web.id);
+        press(&mut a, "ea");
+        let (core, edge, orders, cache) = (named(&a, "Core"), named(&a, "Edge"), named(&a, "Orders"), named(&a, "Cache"));
+        assert!(orders.inside(&core) && cache.inside(&edge), "{orders:?} in {core:?}; {cache:?} in {edge:?}");
+        assert!(named(&a, "Web").inside(&core));
+        assert!(core.bottom() > foot, "the first network grew: {core:?}");
+        assert_eq!(gap(&a), before, "and the one under it moved down by as much, as clear of it as it was: {core:?} / {edge:?}");
+        let overlap = |p: &Element, q: &Element| p.x < q.right() && q.x < p.right() && p.y < q.bottom() && q.y < p.bottom();
+        assert!(!overlap(&core, &edge) && !overlap(&orders, &named(&a, "Web")));
+        // One undo step for all of it.
+        press(&mut a, "u");
+        assert_eq!(a.doc.elements.len(), 3);
+    }
+
+    #[test]
+    fn the_model_s_shapes_are_offered_nearest_what_the_frame_draws_first_and_before_a_letter_is_typed() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "near");
+        key(&mut a, KeyCode::Esc);
+        // The model: an API joined to Beta, Beta to Gamma, and Alpha joined to nothing.
+        let mut add = |a: &mut App, kind: &str, name: &str| {
+            a.run_excmd(format!("add {kind}"));
+            press(a, name);
+            key(a, KeyCode::Enter);
+            a.cursor.unwrap()
+        };
+        let (_alpha, beta, gamma, gateway) = (add(&mut a, "service", "Alpha"), add(&mut a, "service", "Beta"), add(&mut a, "service", "Gamma"), add(&mut a, "api", "Gateway"));
+        a.doc.connect(RelationKind::Link, gateway, beta).unwrap();
+        a.doc.connect(RelationKind::Link, beta, gamma).unwrap();
+        a.run_excmd(format!("w {}", wb.root.join("model.json").display()));
+        a.rescan_workbench();
+        let names = |a: &App| a.completions().iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        // A frame with nothing on it has nothing to be near: nothing until a letter, and
+        // then by name.
+        a.run_excmd("tabnew frame Edge".into());
+        a.run_excmd("add service".into());
+        assert!(names(&a).is_empty());
+        press(&mut a, "a");
+        assert_eq!(names(&a), ["Alpha", "Beta", "Gamma"]);
+        key(&mut a, KeyCode::Esc);
+        press(&mut a, "u");
+        // The API on the frame: a service dropped beside it is offered the services the
+        // model joins to it, before a letter — the one a step away over the one two
+        // away, and not the one nothing joins to it.
+        a.run_excmd("add api".into());
+        press(&mut a, "gat");
+        key(&mut a, KeyCode::Tab);
+        key(&mut a, KeyCode::Enter);
+        a.run_excmd("add service".into());
+        assert_eq!(names(&a), ["Beta", "Gamma"]);
+        assert!(drawn(&mut a).contains(" in the model "));
+        // A letter typed: every service with it in its name, still nearest first — the
+        // one that begins with it, joined to nothing here, is last.
+        press(&mut a, "a");
+        assert_eq!(names(&a), ["Beta", "Gamma", "Alpha"]);
+        // The nearest taken is on the frame, joined as the model joins it, and is not
+        // offered again: what was two steps away is now the nearest.
+        key(&mut a, KeyCode::Tab);
+        key(&mut a, KeyCode::Enter);
+        assert!(a.doc.elements.iter().any(|e| e.label == "Beta") && a.doc.relations.len() == 1, "{:?}", a.status);
+        a.run_excmd("add service".into());
+        assert_eq!(names(&a), ["Gamma"]);
+    }
+
+    #[test]
+    fn a_review_begun_is_saved_as_a_draft_from_its_dialog_marked_on_its_tab_and_gone_back_to() {
+        let mut a = app();
+        two(&mut a);
+        // With no file yet there is nowhere to save it, and it says what to do.
+        a.run_excmd("review".into());
+        press(&mut a, "s");
+        assert!(a.titleblock.is_some() && matches!(&a.status, Some((m, Tone::Bad)) if m.contains("has no file yet")), "{:?}", a.status);
+        key(&mut a, KeyCode::Esc);
+        let file = std::env::temp_dir().join(format!("shapes-review-draft-{}.json", std::process::id()));
+        a.run_excmd(format!("w {}", file.display()));
+        // Nothing written in it: no review in progress, and the tab says nothing.
+        assert!(!a.tabs[a.tab].review.in_progress() && !drawn(&mut a).contains(REVIEWING));
+        // A reviewer and a finding, no decision: in progress — on the dialog's strip, and
+        // on the tab once the dialog is out of the way.
+        a.run_excmd("review".into());
+        press(&mut a, "ji");
+        press(&mut a, "Ada");
+        key(&mut a, KeyCode::Enter);
+        while a.titleblock.as_ref().unwrap().field() != blockdlg::Field::AddFinding {
+            press(&mut a, "j");
+        }
+        press(&mut a, "i");
+        press(&mut a, "The queue has no owner");
+        key(&mut a, KeyCode::Enter);
+        let out = drawn(&mut a);
+        assert!(out.contains("— in progress") && out.contains(" s  Save draft ") && out.contains("s save draft"), "{out}");
+        assert!(a.dirty(), "written on the tab, and not yet in the file");
+        // The Save draft button, pressed and let go: the file has the review, the dialog
+        // is closed, and it is said how to go back to it.
+        let save = a.titleblock.as_ref().unwrap().drawn.borrow().iter().find(|(_, hit)| *hit == blockdlg::Hit::Save).map(|(r, _)| *r).expect("the button");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), save.x + 2, save.y);
+        assert!(a.titleblock.is_some(), "held, not done");
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), save.x + 2, save.y);
+        assert!(a.titleblock.is_none() && !a.dirty());
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.starts_with("review draft of") && m.contains(":review opens it again")), "{:?}", a.status);
+        let back: Workspace = persistence::load(&file).unwrap();
+        assert_eq!((back.tabs[0].review.reviewer.as_str(), back.tabs[0].review.findings.len()), ("Ada", 1));
+        assert!(drawn(&mut a).contains(" ✎ ✕"), "the tab's mark, after its name: {}", drawn(&mut a).chars().take(420).collect::<String>());
+        // Gone back to, it is as it was left; s is the same as the button.
+        a.run_excmd("review".into());
+        assert_eq!(a.titleblock.as_ref().unwrap().review.findings, ["The queue has no owner"]);
+        while a.titleblock.as_ref().unwrap().field() != blockdlg::Field::Summary {
+            press(&mut a, "j");
+        }
+        press(&mut a, "i");
+        press(&mut a, "Sound, with one gap");
+        key(&mut a, KeyCode::Esc);
+        press(&mut a, "s");
+        assert!(a.titleblock.is_none() && !a.dirty());
+        let back: Workspace = persistence::load(&file).unwrap();
+        assert_eq!(back.tabs[0].review.summary, "Sound, with one gap");
+        // A decision concludes it: no mark, and what is saved is the review, not a draft.
+        a.run_excmd("review".into());
+        while a.titleblock.as_ref().unwrap().field() != blockdlg::Field::Decision {
+            press(&mut a, "k");
+        }
+        press(&mut a, "l");
+        press(&mut a, "s");
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.starts_with("review of")), "{:?}", a.status);
+        assert!(!a.tabs[a.tab].review.in_progress() && !drawn(&mut a).contains(REVIEWING));
+        // Filed, and the next begun: that one is in progress from the start, with
+        // nothing more written in it than the reviewer kept from the last — and stays so
+        // once it is saved.
+        a.run_excmd("review".into());
+        press(&mut a, "N");
+        press(&mut a, "s");
+        let r = a.tabs[a.tab].review.clone();
+        assert!(r.history.len() == 1 && r.summary.is_empty() && r.in_progress(), "{r:?}");
+        assert!(!a.dirty() && drawn(&mut a).contains(" ✎ ✕"));
+        let back: Workspace = persistence::load(&file).unwrap();
+        assert!(back.tabs[0].review.in_progress(), "and when the file is opened again");
+        // The title block's dialog has no draft to save: s there is nothing.
+        a.run_excmd("settings".into());
+        assert!(!drawn(&mut a).contains("Save draft"));
+        press(&mut a, "s");
+        assert!(a.titleblock.is_some());
+        std::fs::remove_file(&file).ok();
+    }
+
+    #[test]
+    fn a_click_on_add_begins_a_numbered_row_to_type_into_and_a_finding_is_deleted_by_d_or_its_cross() {
+        let mut a = app();
+        two(&mut a);
+        a.run_excmd("review".into());
+        let at = |a: &mut App, want: blockdlg::Hit| {
+            drawn(a);
+            let d = a.titleblock.as_ref().unwrap();
+            let found = d.drawn.borrow().iter().find(|(_, hit)| *hit == want).map(|(r, _)| *r);
+            found.unwrap_or_else(|| panic!("{want:?} is not drawn"))
+        };
+        let row_of = |a: &App, f: blockdlg::Field| a.titleblock.as_ref().unwrap().rows().iter().position(|r| *r == f).unwrap_or_else(|| panic!("no {f:?}"));
+        let click = |a: &mut App, r: Rect| {
+            mouse(a, MouseEventKind::Down(MouseButton::Left), r.x + 1, r.y);
+            mouse(a, MouseEventKind::Up(MouseButton::Left), r.x + 1, r.y);
+        };
+        let (dlg, findings) = (|a: &App| a.titleblock.as_ref().unwrap().field(), |a: &App| a.tabs[a.tab].review.findings.clone());
+        // A click on add: a row numbered 1 is being typed into, and add is under it. The
+        // tab's review has nothing yet.
+        let i = row_of(&a, blockdlg::Field::AddFinding);
+        let add = at(&mut a, blockdlg::Hit::Row(i));
+        click(&mut a, add);
+        let d = a.titleblock.as_ref().unwrap();
+        assert!(d.editing.as_deref() == Some("") && d.field() == blockdlg::Field::Finding(0));
+        assert_eq!(row_of(&a, blockdlg::Field::AddFinding), row_of(&a, blockdlg::Field::Finding(0)) + 1, "add is the row under it");
+        assert!(findings(&a).is_empty() && !a.tabs[a.tab].review.in_progress());
+        let rows = rows_on_screen(&mut a, 140, 40);
+        let typed = rows.iter().position(|r| r.contains("▸1 ") && r.contains('█')).expect("the numbered row, with the typing block");
+        assert!(rows[typed + 1].trim_start().starts_with("add"), "{rows:#?}");
+        // Kept: the finding is the first, and the cursor is on add for the next.
+        press(&mut a, "No owner for the queue");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!((findings(&a), dlg(&a)), (vec!["No owner for the queue".to_string()], blockdlg::Field::AddFinding));
+        // i on add is the same as the click; typed blank, nothing is added.
+        press(&mut a, "i");
+        assert_eq!(dlg(&a), blockdlg::Field::Finding(1));
+        key(&mut a, KeyCode::Enter);
+        assert_eq!((findings(&a).len(), dlg(&a)), (1, blockdlg::Field::AddFinding));
+        press(&mut a, "i");
+        press(&mut a, "Retries are unbounded");
+        key(&mut a, KeyCode::Enter);
+        // A recommendation the same way.
+        let i = row_of(&a, blockdlg::Field::AddRecommendation);
+        let add = at(&mut a, blockdlg::Hit::Row(i));
+        click(&mut a, add);
+        assert_eq!(dlg(&a), blockdlg::Field::Recommendation(0));
+        press(&mut a, "Name an owner");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.tabs[a.tab].review.recommendations, ["Name an owner"]);
+        // d on a finding asks, opening on Cancel; cancelled, it is still there.
+        while dlg(&a) != blockdlg::Field::Finding(0) {
+            press(&mut a, "k");
+        }
+        press(&mut a, "d");
+        let asked = drawn(&mut a);
+        assert!(asked.contains("Delete finding 1?") && asked.contains("No owner for the queue") && asked.contains("u does not bring it back."), "{asked}");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.confirm.is_none() && findings(&a).len() == 2, "cancelled: {:?} {:?} {:?}", a.confirm, findings(&a), a.status);
+        // Answered: it is gone, the one after it is the first, and the dialog is still up.
+        press(&mut a, "dy");
+        assert_eq!(findings(&a), ["Retries are unbounded"]);
+        assert!(a.titleblock.is_some() && matches!(&a.status, Some((m, _)) if m == "finding 1 deleted"), "{:?}", a.status);
+        // The ✕ at a row's end is d on that row — a button, pressed and let go.
+        let i = row_of(&a, blockdlg::Field::Recommendation(0));
+        let cross = at(&mut a, blockdlg::Hit::Remove(i));
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), cross.x + 1, cross.y);
+        assert!(a.confirm.is_none() && a.pressed == Some(cross), "held");
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), cross.x + 1, cross.y);
+        assert!(drawn(&mut a).contains("Delete recommendation 1?"));
+        press(&mut a, "y");
+        assert!(a.tabs[a.tab].review.recommendations.is_empty() && findings(&a).len() == 1);
+        // d on a row that is no finding asks nothing.
+        while dlg(&a) != blockdlg::Field::Summary {
+            press(&mut a, "k");
+        }
+        press(&mut a, "d");
+        assert!(a.confirm.is_none());
+    }
+
+    /// A workbench with one team's diagram in it: the Orders service behind its API, the
+    /// API at an address, and two routes requested of it.
+    fn orders_bench(tag: &str) -> (App, Bench) {
+        let mut a = app();
+        let wb = in_bench(&mut a, tag);
+        key(&mut a, KeyCode::Esc);
+        let mut d = crate::model::Document::on(View::Application);
+        let (web, api, orders) = (d.add(MicroUi, "Shop", 0.0, 0.0), d.add(Api, "Orders API", 30.0, 0.0), d.add(Service, "Orders", 60.0, 0.0));
+        d.element_mut(api).unwrap().facts.insert("base url".into(), "https://orders.example.internal/v1/".into());
+        d.element_mut(api).unwrap().facts.insert("owner".into(), "fulfilment".into());
+        for path in ["/orders", "/orders/{id}"] {
+            let r = d.connect(RelationKind::Request, web, api).unwrap();
+            d.relation_mut(r).unwrap().facts.insert("path".into(), path.into());
+        }
+        d.connect(RelationKind::Request, api, orders).unwrap();
+        persistence::save(&Workspace::single("orders".into(), d), &wb.root.join("orders.json")).unwrap();
+        a.rescan_workbench();
+        (a, wb)
+    }
+
+    /// Another team's diagram, as its code sees the same thing: an external system at an
+    /// address, requested at `path` by a service called Billing.
+    fn billing_diagram(base: &str, path: &str) -> crate::model::Document {
+        let mut d = crate::model::Document::on(View::Application);
+        let (billing, system) = (d.add(Service, "Billing", 0.0, 0.0), d.add(ExternalSystem, "order-svc", 40.0, 0.0));
+        d.element_mut(system).unwrap().facts.insert("base url".into(), base.into());
+        d.element_mut(system).unwrap().facts.insert("vendor".into(), "internal".into());
+        let r = d.connect(RelationKind::Request, billing, system).unwrap();
+        d.relation_mut(r).unwrap().facts.insert("path".into(), path.into());
+        d
+    }
+
+    #[test]
+    fn an_external_system_at_the_address_and_routes_of_an_api_the_workbench_has_is_that_api() {
+        let (mut a, wb) = orders_bench("ownapi");
+        let reg = a.registry.as_ref().unwrap();
+        let is = |base: &str, path: &str| {
+            let d = billing_diagram(base, path);
+            crate::registry::own_apis(reg, &d).into_iter().map(|(_, api, _)| api.name.clone()).next()
+        };
+        // The same address and a route the API has — a parameter by its place, not its
+        // name; a `/` at the end, the host's case and a query are nothing.
+        assert_eq!(is("https://orders.example.internal/v1", "/orders/{orderId}").as_deref(), Some("Orders API"));
+        assert_eq!(is("https://ORDERS.example.internal/v1/", "orders/?page=2").as_deref(), Some("Orders API"));
+        // The version in the route and not in the address is the same place.
+        assert_eq!(is("https://orders.example.internal", "/v1/orders").as_deref(), Some("Orders API"));
+        // Another address, or a route the API does not have, is another system.
+        assert_eq!(is("https://orders.partner.example.com/v1", "/orders"), None);
+        assert_eq!(is("https://orders.example.internal/v1", "/refunds"), None);
+        assert_eq!(is("https://orders.example.internal/v10", "/orders"), None, "one address under another, not one that begins as it does");
+        // With no address it is known by nothing, whatever it is called.
+        let mut d = billing_diagram("", "/orders");
+        d.elements[1].label = "Orders API".into();
+        assert!(crate::registry::own_apis(reg, &d).is_empty());
+
+        // In the app: the diagram open, the external system is a problem of its own, with
+        // the fix; the header counts it.
+        let other = wb.root.join("billing.json");
+        persistence::save(&Workspace::single("billing".into(), billing_diagram("https://orders.example.internal/v1", "/orders/{id}")), &other).unwrap();
+        a.rescan_workbench();
+        a.workbench_open_diagram(other.clone());
+        let rows = a.problem_list();
+        assert_eq!(rows.iter().map(|r| (r.kind.as_str(), r.who.as_str())).collect::<Vec<_>>(), [("your own API", "order-svc — the workbench's API Orders API")]);
+        assert!(rows[0].why.contains("a system of your own is drawn as what it is") && rows[0].fixes == [problems::Fix::Convert]);
+        press(&mut a, "g!");
+        let out = drawn(&mut a);
+        assert!(out.contains("your own API") && out.contains("orders.json") && out.contains("Take existing"), "{out}");
+        // c: it is the API — its name, its kind, what the workbench says of it — and the
+        // request to it is kept, route and all. Nothing is left to fix.
+        press(&mut a, "c");
+        let api = a.doc.elements.iter().find(|e| e.label == "Orders API").expect("it is the API now");
+        assert!(api.kind == Api && api.facts.get("owner").map(String::as_str) == Some("fulfilment") && !api.facts.contains_key("vendor"), "{api:?}");
+        let request = &a.doc.relations[0];
+        assert!(request.to == api.id && request.kind == RelationKind::Request && request.facts.get("path").map(String::as_str) == Some("/orders/{id}"));
+        assert!(a.problem_list().is_empty() && a.doc.lint().is_empty() && a.issues.is_none());
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.contains("order-svc is now the API Orders API")), "{:?}", a.status);
+        // One undo step.
+        press(&mut a, "u");
+        assert!(a.doc.elements.iter().any(|e| e.kind == ExternalSystem && e.label == "order-svc"));
+        // Saved with the API, the two diagrams draw one thing: the workbench has the
+        // caller joined to it.
+        press(&mut a, "g!c");
+        a.run_excmd("w".into());
+        let reg = a.registry.as_ref().unwrap();
+        let api = reg.entries.values().find(|e| e.name == "Orders API").unwrap();
+        assert_eq!(api.seen_paths.len(), 2, "{:?}", api.seen_paths);
+        assert!(!reg.entries.values().any(|e| e.key.kind == ExternalSystem));
+    }
+
+    #[test]
+    fn check_says_an_external_system_is_the_workbench_s_api_and_only_in_a_workbench() {
+        let (_a, wb) = orders_bench("ownapicheck");
+        let other = wb.root.join("billing.json");
+        persistence::save(&Workspace::single("billing".into(), billing_diagram("https://orders.example.internal/v1", "/orders")), &other).unwrap();
+        // The folder as a workbench: the file is not clean, and its line says which API,
+        // where it is drawn and what to do.
+        let checked = crate::check::run(&wb.root, None).unwrap();
+        let text = checked.text();
+        assert!(!checked.clean());
+        assert!(text.contains("own api: order-svc is the API Orders API (orders.json) — this external system has the base url of an API the workbench has"), "{text}");
+        assert!(checked.json().to_string().contains("\"own api\""), "{}", checked.json());
+        // The file with its workbench says the same; alone it is compared with nothing.
+        assert!(crate::check::run(&other, Some(&wb.root)).unwrap().text().contains("own api: order-svc"));
+        let alone = crate::check::run(&other, None).unwrap();
+        assert!(alone.clean() && !alone.text().contains("own api"), "{}", alone.text());
+    }
+
+    #[test]
+    fn a_tab_is_tinted_under_the_pointer_with_the_workbench_s_panel_up_as_without() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let _theme = theme::test_lock();
+        let mut a = app();
+        let _wb = in_bench(&mut a, "tabhover");
+        key(&mut a, KeyCode::Esc);
+        a.run_excmd("tabnew freeform second".into());
+        let ground = |a: &mut App, at: Rect| {
+            let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            term.backend().buffer()[(at.x + 2, at.y)].bg
+        };
+        drawn(&mut a);
+        // The tab that is not in front, under the pointer: tinted.
+        let other = a.tabs_at.borrow()[0];
+        mouse(&mut a, MouseEventKind::Moved, other.x + 2, other.y);
+        assert_eq!(ground(&mut a, other), theme::t().hover);
+        // The panel up and not pinned, with the keys: tinted all the same — a press there
+        // turns to the tab, and it looks as if it will.
+        press(&mut a, "W");
+        assert!(a.bench_focused() && !a.workbench.as_ref().unwrap().pinned);
+        mouse(&mut a, MouseEventKind::Moved, other.x + 2, other.y);
+        assert_eq!(ground(&mut a, other), theme::t().hover);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), other.x + 2, other.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), other.x + 2, other.y);
+        assert_eq!(a.tab, 0, "and the press turns to it");
+        // Turned to, the diagram is what is wanted: the panel, not pinned, is put away.
+        assert!(a.workbench.is_none(), "the panel hides when another tab is turned to");
+        // A click on the tab already in front turns to nothing and leaves the panel up;
+        // so does the ✕ of another tab, which is about the tab.
+        press(&mut a, "W");
+        drawn(&mut a);
+        let here = a.tabs_at.borrow()[0];
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), here.x + 2, here.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), here.x + 2, here.y);
+        assert!(a.workbench.is_some() && a.tab == 0);
+        // Pinned, the panel stays beside the diagram and hands it the keys.
+        a.workbench.as_mut().unwrap().pinned = true;
+        let other = a.tabs_at.borrow()[1];
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), other.x + 2, other.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), other.x + 2, other.y);
+        assert!(a.tab == 1 && a.workbench.as_ref().is_some_and(|st| st.pinned && st.blurred));
+        a.workbench.as_mut().unwrap().pinned = false;
+        a.workbench.as_mut().unwrap().blurred = false;
+        drawn(&mut a);
+        // While a search is typed in the panel a press on a tab is nothing, so no tint.
+        let other = a.tabs_at.borrow()[0];
+        press(&mut a, "/x");
+        mouse(&mut a, MouseEventKind::Moved, other.x + 2, other.y);
+        assert_ne!(ground(&mut a, other), theme::t().hover);
+    }
+
+    #[test]
+    fn back_and_forward_are_buttons_at_the_diagram_s_corner_and_go_where_the_keys_go() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let _theme = theme::test_lock();
+        let mut a = app();
+        // Opened, and nowhere left yet.
+        a.back.clear();
+        let ink = |a: &mut App, at: Rect| {
+            let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            term.backend().buffer()[(at.x + 1, at.y)].fg
+        };
+        let click = |a: &mut App, at: Rect| {
+            mouse(a, MouseEventKind::Down(MouseButton::Left), at.x + 1, at.y);
+            mouse(a, MouseEventKind::Up(MouseButton::Left), at.x + 1, at.y);
+        };
+        // The two, at the left of the diagram's first row. Nowhere has been left yet:
+        // both are grey, and a click on one says so and goes nowhere.
+        let rows = rows_on_screen(&mut a, 140, 30);
+        assert!(rows[2].starts_with("▌◀▐ ▌▶▐"), "{:?}", rows[2]);
+        let [back, forward] = a.nav_at.get().expect("drawn");
+        assert_eq!((back.x, back.y, forward.x, forward.y), (0, 2, 4, 2));
+        assert_eq!((ink(&mut a, back), ink(&mut a, forward)), (theme::t().muted, theme::t().muted));
+        let first = a.doc.metadata.view;
+        click(&mut a, back);
+        assert!(a.doc.metadata.view == first && matches!(&a.status, Some((m, _)) if m.starts_with("nowhere to go back to yet")), "{:?}", a.status);
+        // Another layer turned to: there is somewhere to go back to, and back is green.
+        let other = View::FIVE.into_iter().find(|v| *v != first).unwrap();
+        a.look_at(other);
+        assert_eq!((ink(&mut a, back), ink(&mut a, forward)), (theme::t().green, theme::t().muted));
+        // A button: held, nothing yet; let go on it, it is ^o.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), back.x + 1, back.y);
+        assert!(a.pressed == Some(back) && a.doc.metadata.view == other);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), back.x + 1, back.y);
+        assert_eq!(a.doc.metadata.view, first);
+        assert_eq!((ink(&mut a, back), ink(&mut a, forward)), (theme::t().muted, theme::t().green));
+        // And forward is ^i.
+        click(&mut a, forward);
+        assert_eq!(a.doc.metadata.view, other);
+        // Presenting, there are none: nothing is drawn there, and a press there is not theirs.
+        a.present = true;
+        let rows = rows_on_screen(&mut a, 140, 30);
+        assert!(!rows.iter().any(|r| r.contains("▌◀▐")) && a.nav().is_none() && a.button_at(back.x + 1, back.y).is_none());
+    }
+
+    #[test]
+    fn a_field_being_typed_has_a_cursor_the_arrows_and_a_click_move_and_a_double_click_marks_a_word() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let _theme = theme::test_lock();
+        let mut a = app();
+        let (x, y) = two(&mut a);
+        // ── the review: the reviewer's name ──
+        a.run_excmd("review".into());
+        press(&mut a, "ji");
+        press(&mut a, "Ada Lovlace");
+        let typed = |a: &App| a.titleblock.as_ref().unwrap().editing.as_ref().map(|f| f.to_string()).unwrap();
+        // Left four, and the letter left out goes in where the cursor is.
+        for _ in 0..4 {
+            key(&mut a, KeyCode::Left);
+        }
+        press(&mut a, "e");
+        assert_eq!(typed(&a), "Ada Lovelace");
+        // The cursor is a block on the letter it is before, in the row being typed.
+        let field = |a: &mut App| {
+            drawn(a);
+            let d = a.titleblock.as_ref().unwrap();
+            let row = d.drawn.borrow().iter().find(|(_, hit)| *hit == blockdlg::Hit::Row(d.sel)).map(|(r, _)| *r).unwrap();
+            (row.x + 15, row.y)
+        };
+        let (fx, fy) = field(&mut a);
+        let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let cell = &term.backend().buffer()[(fx + 8, fy)];
+        assert_eq!((cell.symbol(), cell.bg), ("l", theme::t().green), "on the l of Lovelace, after the e typed");
+        // home and end; delete takes the letter under the cursor.
+        key(&mut a, KeyCode::Home);
+        key(&mut a, KeyCode::Delete);
+        key(&mut a, KeyCode::End);
+        press(&mut a, "!");
+        assert_eq!(typed(&a), "da Lovelace!");
+        // A click on a letter of it puts the cursor there, and the typing goes on.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), fx, fy);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), fx, fy);
+        press(&mut a, "A");
+        assert_eq!(typed(&a), "Ada Lovelace!");
+        // A double click marks the word, and what is typed takes its place.
+        a.last_click = None;
+        for _ in 0..2 {
+            mouse(&mut a, MouseEventKind::Down(MouseButton::Left), fx + 6, fy);
+            mouse(&mut a, MouseEventKind::Up(MouseButton::Left), fx + 6, fy);
+        }
+        assert_eq!(a.titleblock.as_ref().unwrap().editing.as_ref().unwrap().marked(), Some((4, 12)));
+        press(&mut a, "King");
+        assert_eq!(typed(&a), "Ada King!");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.tabs[a.tab].review.reviewer, "Ada King!");
+        key(&mut a, KeyCode::Esc);
+        // While one is typed the loop is woken for its blink, and not otherwise.
+        assert!(a.caret_wait().is_none());
+        // ── the properties: a shape's label ──
+        a.set_cursor(x);
+        press(&mut a, "c");
+        a.sheet.as_mut().unwrap().go_tab(form::Tab::Text);
+        assert_eq!(a.sheet.as_ref().unwrap().field().unwrap().name, "label");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.sheet.as_ref().unwrap().editing.is_some() && a.caret_wait().is_some());
+        key(&mut a, KeyCode::Home);
+        press(&mut a, "The ");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.doc.element(x).unwrap().label.starts_with("The "), "{:?}", a.doc.element(x).unwrap().label);
+        key(&mut a, KeyCode::Esc);
+        key(&mut a, KeyCode::Esc);
+        // ── a line's label, on the diagram ──
+        let r = a.doc.connect(RelationKind::Request, x, y).unwrap();
+        a.insert = None;
+        a.start_insert(Target::Relation(r, crate::model::Node::Centre));
+        press(&mut a, "places ordr");
+        key(&mut a, KeyCode::Left);
+        press(&mut a, "e");
+        assert!(drawn(&mut a).contains("places orde█r"), "its cursor in it, where it is");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.doc.relation(r).unwrap().label.as_deref(), Some("places order"));
+    }
+
+    #[test]
+    fn the_review_s_summary_is_a_textarea_of_several_lines_with_a_cursor_the_keys_and_the_mouse_move() {
+        let mut a = app();
+        two(&mut a);
+        a.run_excmd("review".into());
+        while a.titleblock.as_ref().unwrap().field() != blockdlg::Field::Summary {
+            press(&mut a, "j");
+        }
+        press(&mut a, "i");
+        let area = |a: &App| a.titleblock.as_ref().unwrap().area.as_ref().map(|ed| (ed.text(), ed.cursor(), ed.stretch()));
+        assert!(area(&a).is_some() && a.titleblock.as_ref().unwrap().editing.is_none(), "the editor, not a field");
+        assert!(a.caret_wait().is_some(), "its cursor blinks");
+        // enter is a new line; letters that are the dialog's keys elsewhere are letters.
+        press(&mut a, "Sound as drawn.");
+        key(&mut a, KeyCode::Enter);
+        press(&mut a, "One gap: the queue has no owner");
+        assert_eq!(area(&a).unwrap().0, "Sound as drawn.\nOne gap: the queue has no owner");
+        // The arrows move over lines, and what is typed goes in where the cursor is.
+        key(&mut a, KeyCode::Up);
+        key(&mut a, KeyCode::Home);
+        press(&mut a, "It is s");
+        key(&mut a, KeyCode::Delete);
+        assert_eq!(area(&a).unwrap().0, "It is sound as drawn.\nOne gap: the queue has no owner");
+        // Drawn in the pane, both lines, with its cursor; the hint says how to leave.
+        let rows = rows_on_screen(&mut a, 140, 40);
+        let first = rows.iter().position(|r| r.contains("It is sound as drawn.")).expect("in the pane");
+        assert!(rows[first + 1].contains("One gap: the queue has no owner") && rows.iter().any(|r| r.contains("enter: new line") && r.contains("esc: done")), "{rows:#?}");
+        // A click on a letter puts the cursor there.
+        let col = rows[first].find("sound").map(|bytes| rows[first][..bytes].chars().count()).unwrap() as u16;
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), col, first as u16);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), col, first as u16);
+        assert_eq!(area(&a).unwrap().1, (0, 6));
+        // A double click marks the word; what is typed takes its place.
+        a.last_click = None;
+        let owner = rows[first + 1].find("owner").map(|bytes| rows[first + 1][..bytes].chars().count()).unwrap() as u16;
+        for _ in 0..2 {
+            mouse(&mut a, MouseEventKind::Down(MouseButton::Left), owner + 2, first as u16 + 1);
+            mouse(&mut a, MouseEventKind::Up(MouseButton::Left), owner + 2, first as u16 + 1);
+        }
+        assert_eq!(area(&a).unwrap().2, Some(((1, 26), (1, 30))));
+        press(&mut a, "team");
+        assert_eq!(area(&a).unwrap().0, "It is sound as drawn.\nOne gap: the queue has no team");
+        // Pressed on a letter and dragged to another: marked from one to the other.
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), col, first as u16);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), col + 4, first as u16);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), col + 4, first as u16);
+        assert_eq!(area(&a).unwrap().2, Some(((0, 6), (0, 10))));
+        key(&mut a, KeyCode::Right);
+        assert!(area(&a).unwrap().2.is_none(), "a key that moves lets it go");
+        // esc keeps it, line break and all: on the tab, in the row read across, in the
+        // pane as it was written.
+        key(&mut a, KeyCode::Esc);
+        assert!(area(&a).is_none() && a.titleblock.is_some());
+        assert_eq!(a.tabs[a.tab].review.summary, "It is sound as drawn.\nOne gap: the queue has no team");
+        let rows = rows_on_screen(&mut a, 140, 40);
+        assert!(rows.iter().any(|r| r.contains("It is sound as drawn. One gap: the queue")), "{rows:#?}");
+        let first = rows.iter().rposition(|r| r.trim() == "It is sound as drawn.").expect("the pane keeps the lines");
+        assert!(rows[first + 1].contains("One gap: the queue has no team"));
+        // A click on another row while it is typed keeps it, as esc does.
+        press(&mut a, "i");
+        press(&mut a, "!");
+        let d = a.titleblock.as_ref().unwrap();
+        let other = d.drawn.borrow().iter().find(|(_, hit)| *hit == blockdlg::Hit::Row(1)).map(|(r, _)| *r).unwrap();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), other.x + 20, other.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), other.x + 20, other.y);
+        assert!(area(&a).is_none() && a.tabs[a.tab].review.summary.ends_with("team!"), "{:?}", a.tabs[a.tab].review.summary);
+    }
+
+    #[test]
+    fn a_diagram_a_review_did_not_approve_is_out_of_the_model_and_listed_apart_between_the_files_and_the_shapes() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "notapproved");
+        key(&mut a, KeyCode::Esc);
+        diagram_of(&wb.root.join("orders.json"), &["Order", "Customer"]);
+        diagram_of(&wb.root.join("drafty.json"), &["Customer", "Wishlist"]);
+        a.rescan_workbench();
+        let shapes = |a: &App| {
+            let mut names: Vec<String> = a.registry.as_ref().unwrap().entries.values().map(|e| e.name.clone()).collect();
+            names.sort();
+            names
+        };
+        let rows = |a: &App| a.workbench.as_ref().or(a.workbench_parked.as_ref()).unwrap().rows(a.registry.as_ref()).into_iter().map(|r| (r.name, r.depth)).collect::<Vec<_>>();
+        assert_eq!(shapes(&a), ["Customer", "Order", "Wishlist"]);
+        assert!(!rows(&a).iter().any(|(name, _)| name == workbench::NOT_APPROVED), "nothing turned down, no section");
+        // The second diagram reviewed and not approved, and saved.
+        a.workbench_open_diagram(wb.root.join("drafty.json"));
+        a.run_excmd("review".into());
+        while a.titleblock.as_ref().unwrap().field() != blockdlg::Field::Decision {
+            press(&mut a, "j");
+        }
+        while a.titleblock.as_ref().unwrap().review.decision != crate::model::Decision::Rejected {
+            press(&mut a, "l");
+        }
+        press(&mut a, "s");
+        assert!(a.titleblock.is_none(), "{:?}", a.status);
+        // What only it drew is no shape of the workbench, and what both drew is drawn by
+        // one diagram.
+        assert_eq!(shapes(&a), ["Customer", "Order"]);
+        let reg = a.registry.as_ref().unwrap();
+        assert_eq!(reg.entries.values().find(|e| e.name == "Customer").unwrap().seen_paths, [wb.root.join("orders.json")]);
+        assert!(reg.not_approved.contains(&wb.root.join("drafty.json")));
+        // In the panel: not among the files; a section of its own under them and over
+        // the shapes, folded to one row that says how many.
+        if a.workbench.is_none() {
+            press(&mut a, "W");
+        }
+        let listed = rows(&a);
+        let names: Vec<&str> = listed.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["orders.json", "", workbench::NOT_APPROVED, "", "shapes"], "{names:?}");
+        let section = a.workbench.as_ref().unwrap().rows(a.registry.as_ref()).into_iter().find(|r| r.name == workbench::NOT_APPROVED).unwrap();
+        assert!(matches!(section.kind, workbench::RowKind::Group { id: workbench::GroupId::NotApproved, expanded: false, count: 1 }));
+        // Unfolded by the keys, as any heading is: the file, under it; enter opens it.
+        a.workbench.as_mut().unwrap().sel = 2;
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(rows(&a).iter().map(|(name, depth)| (name.as_str(), *depth)).collect::<Vec<_>>(), [("orders.json", 0), ("", 0), (workbench::NOT_APPROVED, 0), ("drafty.json", 1), ("", 0), ("shapes", 0)]);
+        key(&mut a, KeyCode::Enter);
+        assert!(rows(&a).iter().all(|(name, _)| name != "drafty.json"), "and folded again");
+        // A portfolio does not export it.
+        assert_eq!(crate::portfolio::diagrams(&wb.root), [wb.root.join("orders.json")]);
+        // Reviewed again and approved, it is a diagram of the workbench as it was.
+        key(&mut a, KeyCode::Esc);
+        a.run_excmd("review".into());
+        while a.titleblock.as_ref().unwrap().field() != blockdlg::Field::Decision {
+            press(&mut a, "j");
+        }
+        while a.titleblock.as_ref().unwrap().review.decision != crate::model::Decision::Approved {
+            press(&mut a, "l");
+        }
+        press(&mut a, "s");
+        assert_eq!(shapes(&a), ["Customer", "Order", "Wishlist"]);
+        assert!(a.registry.as_ref().unwrap().not_approved.is_empty() && crate::portfolio::diagrams(&wb.root).len() == 2);
+    }
+
+    #[test]
+    fn the_workbench_files_its_diagrams_by_review_or_lists_them_as_files_each_marked_with_its_review() {
+        use crate::model::{Decision, ReviewState, Review};
+        use ratatui::{backend::TestBackend, Terminal};
+        let _theme = theme::test_lock();
+        let mut a = app();
+        let wb = in_bench(&mut a, "byreview");
+        a.config_file = Some(wb.root.join("config.json"));
+        key(&mut a, KeyCode::Esc);
+        // A diagram in each state, one of them in a folder; and a page.
+        std::fs::create_dir_all(wb.root.join("billing")).unwrap();
+        let file = |name: &str, review: Review| {
+            let path = wb.root.join(name);
+            diagram_of(&path, &[name]);
+            let mut ws = persistence::load(&path).unwrap();
+            ws.tabs[0].review = review;
+            persistence::save(&ws, &path).unwrap();
+        };
+        file("new.json", Review::default());
+        file("billing/begun.json", Review { reviewer: "Ada".into(), ..Default::default() });
+        file("good.json", Review { decision: Decision::Approved, ..Default::default() });
+        file("fair.json", Review { decision: Decision::Conditional, ..Default::default() });
+        file("bad.json", Review { decision: Decision::Rejected, ..Default::default() });
+        std::fs::write(wb.root.join("notes.md"), "# Notes").unwrap();
+        a.rescan_workbench();
+        let reg = a.registry.as_ref().unwrap();
+        assert_eq!(reg.reviews.get(&wb.root.join("fair.json")), Some(&ReviewState::Approved), "approved with conditions is approved");
+        press(&mut a, "W");
+        let rows = |a: &App| a.workbench.as_ref().unwrap().rows(a.registry.as_ref()).into_iter().map(|r| (r.name, r.depth)).collect::<Vec<_>>();
+        let names = |a: &App| rows(a).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        // As files — how a test's app is made: the folders, and each diagram's row ends
+        // in its review. The one not approved is in its own section, as it was.
+        assert_eq!(names(&a), ["billing", "fair.json", "good.json", "new.json", "notes.md", "", "not approved", "", "shapes"]);
+        let marked = |a: &mut App, name: &str| {
+            let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            let buf = term.backend().buffer();
+            let panel = a.workbench_area.unwrap();
+            let row = (panel.y..panel.bottom()).find(|y| (panel.x..panel.right()).map(|x| buf[(x, *y)].symbol()).collect::<String>().contains(name)).unwrap_or_else(|| panic!("no row for {name}"));
+            let last = (panel.x..panel.right()).rev().find(|x| buf[(*x, row)].symbol() != " ").unwrap();
+            (buf[(last, row)].symbol().to_string(), buf[(last, row)].fg)
+        };
+        assert_eq!(marked(&mut a, "good.json"), ("✓".to_string(), theme::t().green));
+        assert_eq!(marked(&mut a, "new.json"), ("–".to_string(), theme::t().dim));
+        // v: filed by review — a section a state, in the order a diagram goes through
+        // them, each with its files by their path from the folder and how many; then the
+        // pages, then the shapes. No folders. Kept in the config.
+        press(&mut a, "v");
+        assert!(!a.bench_files && crate::config::load_from(&wb.root.join("config.json")).workbench_files == Some(false));
+        assert_eq!(
+            rows(&a).iter().map(|(name, depth)| (name.as_str(), *depth)).collect::<Vec<_>>(),
+            [("no review", 0), ("new.json", 1), ("", 0), ("in progress", 0), ("billing/begun.json", 1), ("", 0), ("approved", 0), ("fair.json", 1), ("good.json", 1), ("", 0), ("not approved", 0), ("bad.json", 1), ("", 0), ("pages", 0), ("notes.md", 1), ("", 0), ("shapes", 0)]
+        );
+        let counts: Vec<usize> = a.workbench.as_ref().unwrap().rows(a.registry.as_ref()).into_iter().filter_map(|r| match r.kind { workbench::RowKind::Group { id: workbench::GroupId::Review(_), count, .. } => Some(count), _ => None }).collect();
+        assert_eq!(counts, [1, 1, 2, 1]);
+        // Filed by it, a row is not marked with it as well.
+        assert_ne!(marked(&mut a, "good.json").0, "✓");
+        // A section folds, and unfolds, by enter on its heading; enter on a file opens it.
+        a.workbench.as_mut().unwrap().sel = 0;
+        key(&mut a, KeyCode::Enter);
+        assert!(!names(&a).contains(&"new.json".to_string()) && names(&a)[0] == "no review");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(names(&a)[1], "new.json");
+        // Only the states some diagram is in: with the one in progress approved, that
+        // section is gone and approved has three.
+        file("billing/begun.json", Review { reviewer: "Ada".into(), decision: Decision::Approved, ..Default::default() });
+        a.rescan_workbench();
+        assert!(!names(&a).contains(&"in progress".to_string()), "{:?}", names(&a));
+        assert_eq!(names(&a).iter().filter(|n| ["billing/begun.json", "fair.json", "good.json"].contains(&n.as_str())).count(), 3);
+        // The menu on a row — a file's, a heading's, a shape's — has the way back to the
+        // files; and listed as files, every row's menu has the way to this view.
+        let view_entry = |a: &mut App| {
+            a.open_bench_ctx((10, 10));
+            let labels: Vec<String> = a.ctx.take().map(|m| m.entries.into_iter().map(|e| e.label).collect()).unwrap_or_default();
+            labels.into_iter().filter(|l| l.starts_with("View ")).collect::<Vec<_>>()
+        };
+        for sel in 0..rows(&a).len() {
+            a.workbench.as_mut().unwrap().sel = sel;
+            if !rows(&a)[sel].0.is_empty() {
+                assert_eq!(view_entry(&mut a), ["View as files"], "row {sel}: {:?}", rows(&a)[sel]);
+            }
+        }
+        press(&mut a, "v");
+        for sel in 0..rows(&a).len() {
+            a.workbench.as_mut().unwrap().sel = sel;
+            if !rows(&a)[sel].0.is_empty() {
+                assert_eq!(view_entry(&mut a), ["View by review"], "row {sel}: {:?}", rows(&a)[sel]);
+            }
+        }
+        // Chosen from the menu, it is the key: back to the review view.
+        a.open_bench_ctx((10, 10));
+        let at = a.ctx.as_ref().unwrap().entries.iter().position(|e| e.label == "View by review").unwrap();
+        a.ctx.as_mut().unwrap().sel = at;
+        key(&mut a, KeyCode::Enter);
+        assert!(!a.bench_files && names(&a)[0] == "no review", "{:?}", names(&a));
+        // A search finds files in any section, by name.
+        press(&mut a, "/goo");
+        assert_eq!(names(&a)[..3], ["approved", "good.json", ""], "and then the shapes it finds: {:?}", names(&a));
+        key(&mut a, KeyCode::Esc);
+        // v again: the files, as they were.
+        press(&mut a, "v");
+        assert!(a.bench_files && names(&a).contains(&"billing".to_string()));
+    }
+
+    #[test]
+    fn a_note_s_words_are_worked_with_the_mouse_as_text_is_in_any_editor() {
+        let mut a = app();
+        a.run_excmd("add note".into());
+        press(&mut a, "alpha beta");
+        key(&mut a, KeyCode::Enter);
+        press(&mut a, "gamma");
+        let note = a.cursor.unwrap();
+        // The screen cell of a character of what is typed: a line, and a character of it.
+        let cell = |a: &mut App, at: (usize, usize)| {
+            drawn(a);
+            let buf = a.insert.as_ref().map_or(a.doc.element(note).unwrap().label.clone(), |i| i.buf.clone());
+            let (_, (x, y)) = canvas::edit_lines(a.doc.element(note).unwrap(), &buf, at);
+            ((x - a.camera.0).round() as u16 + a.view_origin.0, (y - a.camera.1).round() as u16 + a.view_origin.1)
+        };
+        let ed = |a: &App| a.insert.as_ref().unwrap().editor.as_ref().map(|ed| (ed.cursor(), ed.mode(), ed.stretch())).unwrap();
+        let typed = |a: &App| a.insert.as_ref().unwrap().buf.clone();
+        let (down, up, drag) = (MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left), MouseEventKind::Drag(MouseButton::Left));
+        let click = |a: &mut App, (col, row): (u16, u16)| {
+            mouse(a, down, col, row);
+            mouse(a, up, col, row);
+        };
+        // A click on a letter puts the cursor there, typing; what is typed goes in there.
+        let b = cell(&mut a, (0, 6));
+        click(&mut a, b);
+        assert_eq!(ed(&a), ((0, 6), markdown::Mode::Insert, None));
+        press(&mut a, "the ");
+        assert_eq!(typed(&a), "alpha the beta\ngamma");
+        // From NORMAL too: a click is the cursor there, and typing.
+        key(&mut a, KeyCode::Esc);
+        let g = cell(&mut a, (1, 0));
+        click(&mut a, g);
+        assert_eq!(ed(&a), ((1, 0), markdown::Mode::Insert, None));
+        // A double click on a word marks it, and it is drawn marked; what is typed takes
+        // its place — a letter that is a command in NORMAL is a letter here.
+        a.last_click = None;
+        let the = cell(&mut a, (0, 7));
+        click(&mut a, the);
+        click(&mut a, the);
+        assert_eq!(ed(&a).2, Some(((0, 6), (0, 8))), "the word, both ends counted");
+        assert!(drawn(&mut a).contains("TEXT — MARKED"));
+        {
+            use ratatui::{backend::TestBackend, Terminal};
+            let _theme = theme::test_lock();
+            let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            let ground = |col: u16| term.backend().buffer()[(col, the.1)].bg;
+            assert_eq!((ground(the.0 - 1), ground(the.0 + 1)), (theme::t().aqua, theme::t().aqua));
+            assert!(ground(the.0 - 2) != theme::t().aqua && ground(the.0 + 2) != theme::t().aqua, "the word and no more");
+        }
+        press(&mut a, "d");
+        assert_eq!(typed(&a), "alpha d beta\ngamma");
+        assert_eq!(ed(&a), ((0, 7), markdown::Mode::Insert, None), "and the typing goes on after it");
+        // Pressed on a letter and dragged to another, over a line's end: marked from one to
+        // the other, and still marked when the button comes up. backspace takes it out.
+        a.last_click = None;
+        let (from, to) = (cell(&mut a, (0, 8)), cell(&mut a, (1, 1)));
+        mouse(&mut a, down, from.0, from.1);
+        mouse(&mut a, drag, to.0, to.1);
+        mouse(&mut a, up, to.0, to.1);
+        assert_eq!(ed(&a).2, Some(((0, 8), (1, 1))));
+        key(&mut a, KeyCode::Backspace);
+        assert_eq!(typed(&a), "alpha d mma");
+        // esc lets a marking go and keeps the words: NORMAL, and the next esc is done.
+        a.last_click = None;
+        let alpha = cell(&mut a, (0, 2));
+        click(&mut a, alpha);
+        click(&mut a, alpha);
+        assert_eq!(ed(&a).2, Some(((0, 0), (0, 4))));
+        key(&mut a, KeyCode::Esc);
+        assert_eq!((ed(&a).1, ed(&a).2, typed(&a).as_str()), (markdown::Mode::Normal, None, "alpha d mma"));
+        key(&mut a, KeyCode::Esc);
+        assert!(a.insert.is_none() && a.doc.element(note).unwrap().label == "alpha d mma");
+        // A double click into the note opens it with the cursor on the letter clicked,
+        // and nothing selected: typing adds there.
+        a.last_click = None;
+        let d = cell(&mut a, (0, 6));
+        click(&mut a, d);
+        click(&mut a, d);
+        assert!(a.insert.as_ref().is_some_and(|i| !i.all), "not the whole of it selected");
+        assert_eq!(ed(&a), ((0, 6), markdown::Mode::Insert, None));
+        press(&mut a, "x");
+        assert_eq!(typed(&a), "alpha xd mma");
+        // A click off the note keeps the words, as it always did.
+        mouse(&mut a, down, 100, 20);
+        mouse(&mut a, up, 100, 20);
+        assert!(a.insert.is_none() && a.doc.element(note).unwrap().label == "alpha xd mma");
+    }
+
+    #[test]
     fn a_note_s_cursor_is_a_place_on_the_row_it_is_wrapped_to() {
         let mut d = crate::model::Document::default();
         let id = d.add(Note, "", 0.0, 0.0);
@@ -16009,7 +17927,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_is_turned_to_and_closed_with_the_workbench_s_panel_up_and_the_panel_stays() {
+    fn with_the_workbench_s_panel_up_a_tab_turned_to_puts_it_away_and_a_tab_closed_or_its_menu_leaves_it() {
         let mut a = app();
         let wb = bench("tabs-under-panel");
         two(&mut a);
@@ -16024,9 +17942,12 @@ mod tests {
         assert!(!a.workbench.as_ref().expect("the workbench is up").pinned, "raised, not pinned");
         drawn(&mut a);
         let at = a.tabs_at.borrow().clone();
-        // A tab's name: turned to.
+        // A tab's name: turned to, and the panel — not pinned — is put away: the diagram
+        // turned to is what is wanted.
         click(&mut a, at[0].x + 1, at[0].y);
-        assert!(a.tab == 0 && a.workbench.is_some());
+        assert!(a.tab == 0 && a.workbench.is_none());
+        press(&mut a, "W");
+        drawn(&mut a);
         // Another's ✕: turned to and closed, the panel where it was.
         click(&mut a, at[1].right() - 2, at[1].y);
         assert_eq!(a.tabs.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), [a.tabs[0].name.as_str(), "third"], "{:?}", a.status);
@@ -16864,14 +18785,16 @@ mod tests {
     }
 
     #[test]
-    fn a_shape_too_small_to_wear_its_kind_says_it_when_the_pointer_rests_on_it() {
+    fn a_shape_too_small_to_wear_its_kind_inside_wears_it_on_its_top_edge_and_one_too_narrow_says_it_to_the_pointer() {
         use ratatui::{backend::TestBackend, Terminal};
         let mut a = app();
         on_layer(&mut a, View::Infrastructure);
         let small = a.doc.add(ShapeKind::Gateway, "Cloud Feeds", 4.0, 4.0);
         let tall = a.doc.add(ShapeKind::Gateway, "Edge", 4.0, 14.0);
-        (a.doc.element_mut(small).unwrap().w, a.doc.element_mut(small).unwrap().h) = (30.0, 3.0);
-        (a.doc.element_mut(tall).unwrap().w, a.doc.element_mut(tall).unwrap().h) = (30.0, 6.0);
+        let tiny = a.doc.add(ShapeKind::Gateway, "GW", 60.0, 4.0);
+        for (id, w, h) in [(small, 30.0, 3.0), (tall, 30.0, 6.0), (tiny, 6.0, 3.0)] {
+            (a.doc.element_mut(id).unwrap().w, a.doc.element_mut(id).unwrap().h) = (w, h);
+        }
         assert!(!a.doc.element(small).unwrap().tag_fits() && a.doc.element(tall).unwrap().tag_fits());
         a.cursor = None;
         // At once, for the test: the pointer otherwise rests a second first.
@@ -16882,29 +18805,53 @@ mod tests {
             let buf = term.backend().buffer().clone();
             (0..30).map(|y| (0..120).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>()
         };
-        // Three rows have no room for the kind: the name alone is written.
+        let (word, short) = (ShapeKind::Gateway.name(), ShapeKind::Gateway.short());
+        // Three rows have no room for the kind inside: it is on the top edge, in the
+        // middle, with nothing pointed at — the row over the name, where the outline is.
         let rows = screen(&mut a);
-        let word = ShapeKind::Gateway.name();
-        let short = ShapeKind::Gateway.short();
-        assert_eq!(rows.iter().filter(|l| l.contains(short)).count(), 1, "the taller one wears it: {rows:#?}");
-        // The pointer on the small one: its kind, under it.
-        let row = rows.iter().position(|l| l.contains("Cloud Feeds")).unwrap();
-        let col = rows[row].find("Cloud Feeds").map(|bytes| rows[row][..bytes].chars().count()).unwrap() as u16;
-        mouse(&mut a, MouseEventKind::Moved, col + 2, row as u16);
-        let rows = screen(&mut a);
-        assert!(rows.iter().skip(row + 1).any(|l| l.contains(&format!(" {word} "))), "{rows:#?}");
-        // With the fact its tag would say, that is said beside the kind.
+        let name = rows.iter().position(|l| l.contains("Cloud Feeds")).unwrap();
+        let e = a.doc.element(small).unwrap().clone();
+        let top = ((e.y - a.camera.1) as u16 + a.view_origin.1) as usize;
+        let edge = &rows[top];
+        let at = edge.find(&format!(" {short} ")).map(|bytes| edge[..bytes].chars().count()).unwrap_or_else(|| panic!("on its top edge: {:#?}", &rows[top..name + 2])) as f64;
+        let middle = (e.x - a.camera.0) + a.view_origin.0 as f64 + ((e.w - (short.chars().count() + 2) as f64) / 2.0).floor();
+        assert_eq!(at, middle, "centred: {edge:?}");
+        // The taller one wears it inside, as it did, and not on its edge as well.
+        assert_eq!(rows.iter().filter(|l| l.contains(short)).count(), 2, "{rows:#?}");
+        // The pointer on the small one: nothing more is said — its kind is on it.
+        mouse(&mut a, MouseEventKind::Moved, at as u16 + 2, name as u16);
+        assert!(!screen(&mut a).iter().any(|l| l.contains(&format!(" {word} "))));
+        // The fact its tag says is what is written there.
         a.doc.element_mut(small).unwrap().set_fact("type", "load balancer");
         if a.doc.element(small).unwrap().fact_said().is_some() {
-            mouse(&mut a, MouseEventKind::Moved, col + 3, row as u16);
-            assert!(screen(&mut a).iter().any(|l| l.contains(&format!("{word} — load balancer"))));
+            assert!(screen(&mut a)[top].contains(" load balancer "));
         }
-        // On the one that wears its kind, and off both, nothing comes up.
-        let edge = rows.iter().position(|l| l.contains("Edge")).unwrap() as u16;
-        mouse(&mut a, MouseEventKind::Moved, col + 2, edge);
-        assert!(!screen(&mut a).iter().any(|l| l.contains(word)), "its kind is on it already");
+        // One too narrow for its kind even on its edge says it when the pointer rests on it.
+        assert!(a.doc.edge_tag(a.doc.element(tiny).unwrap()).is_none() && a.doc.edge_tag(a.doc.element(small).unwrap()).is_some());
+        let rows = screen(&mut a);
+        let row = rows.iter().position(|l| l.contains("GW")).unwrap();
+        let col = rows[row].find("GW").map(|bytes| rows[row][..bytes].chars().count()).unwrap() as u16;
+        mouse(&mut a, MouseEventKind::Moved, col, row as u16);
+        assert!(screen(&mut a).iter().skip(row + 1).any(|l| l.contains(&format!(" {word} "))), "{:#?}", screen(&mut a));
         mouse(&mut a, MouseEventKind::Moved, 100, 25);
         assert!(!screen(&mut a).iter().any(|l| l.contains(&format!(" {word} "))));
+        // On a frame the layer's chip is on that edge too: the kind, a cell of the edge,
+        // and the chip, the three centred as one run.
+        a.run_excmd("tabnew frame Estate".into());
+        let small = a.doc.add(ShapeKind::Gateway, "Cloud Feeds", 4.0, 4.0);
+        (a.doc.element_mut(small).unwrap().w, a.doc.element_mut(small).unwrap().h) = (30.0, 3.0);
+        a.cursor = None;
+        let rows = screen(&mut a);
+        let e = a.doc.element(small).unwrap().clone();
+        let edge = &rows[((e.y - a.camera.1) as u16 + a.view_origin.1) as usize];
+        let chip = crate::ontology::Layer::Infrastructure.tag();
+        let run = format!(" {short} ");
+        let from = edge.find(&run).map(|bytes| edge[..bytes].chars().count()).expect("the kind") as f64;
+        let cells: Vec<char> = edge.chars().collect();
+        let after: String = cells[from as usize + run.chars().count()..].iter().take(chip.chars().count() + 3).collect();
+        assert!(after.chars().next().is_some_and(|c| c != ' ') && after[after.char_indices().nth(1).unwrap().0..] == format!(" {chip} "), "the edge shows between them: {after:?}");
+        let wide = run.chars().count() + crate::model::EDGE_GAP + chip.chars().count() + 2;
+        assert_eq!(from, (e.x - a.camera.0) + a.view_origin.0 as f64 + ((e.w - wide as f64) / 2.0).floor(), "{edge:?}");
     }
 
     #[test]
@@ -18152,6 +20099,8 @@ mod tests {
         let (x, y) = (a.doc.element(id).unwrap().x as u16 + 3, a.doc.element(id).unwrap().y as u16 + 1 + 2);
         click(&mut a, x, y);
         assert!(a.insert.is_some());
+        // It put the cursor where it was clicked; from the end, backspace takes both letters.
+        key(&mut a, KeyCode::End);
         key(&mut a, KeyCode::Backspace);
         key(&mut a, KeyCode::Backspace);
         // A click off it is done with the label — none, here — and the shape stays.
@@ -18189,17 +20138,48 @@ mod tests {
         assert!(rows_on_screen(&mut a, 120, 30).iter().any(|r| r.contains("Orders█")));
         key(&mut a, KeyCode::Enter);
         assert_eq!(a.doc.element(y).unwrap().label, "Orders");
-        // A double click on the label while it is being typed selects it again;
-        // backspace then takes all of it.
+        // A double click on the shape, not being typed, types its name with all of it
+        // selected: what is typed takes its place.
         a.last_click = None;
         click(&mut a, 36, 5);
         click(&mut a, 36, 5);
+        assert!(a.insert.as_ref().is_some_and(|i| i.all));
+        press(&mut a, "one two");
+        assert!(a.insert.as_ref().is_some_and(|i| i.buf == "one two" && !i.all));
+        // The arrows and home move the cursor in it, and letters go in where it is.
+        key(&mut a, KeyCode::Home);
+        press(&mut a, "A ");
+        key(&mut a, KeyCode::End);
+        key(&mut a, KeyCode::Left);
+        key(&mut a, KeyCode::Delete);
+        assert!(a.insert.as_ref().is_some_and(|i| i.buf == "A one tw"), "{:?}", a.insert.as_ref().map(|i| i.buf.clone()));
+        // A double click on a word of it, while it is typed, marks that word — an
+        // editor's double click — and what is typed takes its place. The footer says so.
+        let word = {
+            drawn(&mut a);
+            let e = a.doc.element(y).unwrap();
+            let (_, (wx, wy)) = canvas::edit_lines(e, "A one tw", (0, 3));
+            ((wx - a.camera.0).round() as u16 + a.view_origin.0, (wy - a.camera.1).round() as u16 + a.view_origin.1)
+        };
+        a.last_click = None;
+        click(&mut a, word.0, word.1);
+        click(&mut a, word.0, word.1);
+        let ed = a.insert.as_ref().unwrap().editor.as_ref().unwrap();
+        assert_eq!((ed.stretch(), a.insert.as_ref().unwrap().all), (Some(((0, 2), (0, 4))), false));
+        assert!(drawn(&mut a).contains("LABEL — MARKED"));
         press(&mut a, "x");
-        assert!(a.insert.as_ref().is_some_and(|i| i.buf == "x"));
+        assert!(a.insert.as_ref().is_some_and(|i| i.buf == "A x tw"));
+        // One click on a letter puts the cursor there.
+        a.last_click = None;
+        click(&mut a, word.0 - 2, word.1);
+        press(&mut a, "!");
+        assert!(a.insert.as_ref().is_some_and(|i| i.buf.starts_with("!A") || i.buf.starts_with("A!")), "{:?}", a.insert.as_ref().map(|i| i.buf.clone()));
+        key(&mut a, KeyCode::Esc);
+        // Selected whole again by a double click from outside it; backspace takes all of it.
         a.last_click = None;
         click(&mut a, 36, 5);
         click(&mut a, 36, 5);
-        assert!(a.insert.as_ref().is_some_and(|i| i.buf == "x" && i.all), "still typing, and selected");
+        assert!(a.insert.as_ref().is_some_and(|i| i.all), "selected");
         key(&mut a, KeyCode::Backspace);
         assert!(a.insert.as_ref().is_some_and(|i| i.buf.is_empty() && !i.all));
         press(&mut a, "Orders API");
@@ -18926,6 +20906,43 @@ mod tests {
         mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 40, 21);
         assert!(a.holding.is_none() && a.relpick.is_none() && a.palette.is_none());
         assert_eq!((a.doc.relations.len(), a.cursor), (1, Some(x)));
+    }
+
+    #[test]
+    fn the_kinds_under_the_down_arrow_stay_up_while_the_pointer_comes_down_to_them_over_the_title_strip() {
+        let mut a = app();
+        let (x, _) = two(&mut a);
+        a.tip_after = Duration::ZERO;
+        rows_on_screen(&mut a, 100, 30);
+        // The down arrow of the shape under the pointer, as a screen cell.
+        mouse(&mut a, MouseEventKind::Moved, 6, 6);
+        let (_, at, _) = a.hover_arrows(x).into_iter().find(|(dir, ..)| *dir == 5).unwrap();
+        let (col, row) = ((at.0 - a.camera.0) as u16 + a.view_origin.0, (at.1 - a.camera.1) as u16 + a.view_origin.1);
+        mouse(&mut a, MouseEventKind::Moved, col, row);
+        assert_eq!(a.offered(), Some((x, 5)));
+        let rows = rows_on_screen(&mut a, 100, 30);
+        // Its panel hangs under it, the title strip first and the kinds under that.
+        let panel = a.offer_panel_at.get().expect("drawn");
+        let tiles: Vec<Rect> = a.offer_at.borrow().iter().map(|(r, _)| *r).collect();
+        assert!(panel.y == row + 1 && rows[panel.y as usize].contains(toolbox::OFFER) && tiles[0].y == panel.y + 1, "{panel:?} {tiles:?}");
+        // Down a row at a time, over the strip and onto each kind: the offer stands all
+        // the way — the strip is the panel's, and used to be nothing.
+        for r in panel.y..panel.bottom() {
+            mouse(&mut a, MouseEventKind::Moved, col, r);
+            assert_eq!(a.offered(), Some((x, 5)), "row {r}");
+            assert!(rows_on_screen(&mut a, 100, 30).iter().any(|l| l.contains(toolbox::OFFER)), "row {r}");
+        }
+        // A click on the last kind opens it, as it does off any arrow.
+        let last = *tiles.last().unwrap();
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), last.x + 4, last.y + 1);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), last.x + 4, last.y + 1);
+        assert!(a.doc.elements.len() == 3 || a.relpick.is_some(), "{:?}", a.status);
+        // Off the panel and out of the shape's reach, it goes.
+        key(&mut a, KeyCode::Esc);
+        mouse(&mut a, MouseEventKind::Moved, 90, 25);
+        assert!(a.offered().is_none());
+        rows_on_screen(&mut a, 100, 30);
+        assert!(a.offer_panel_at.get().is_none());
     }
 
     #[test]
@@ -21007,13 +23024,49 @@ mod tests {
         let (down, up) = (MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left));
         // Hidden, as an app is made: the plus between its two edges, at the diagram's corner.
         let rows = rows_on_screen(&mut a, 120, 30);
-        assert!(rows[2].starts_with("▌+▐"), "{:?}", rows[2]);
+        // On the diagram's first row, after the back and forward buttons and clear of them.
+        assert!(rows[2].starts_with("▌◀▐ ▌▶▐  ▌+▐ "), "{:?}", rows[2]);
         let plus = a.tools_open_at.get().expect("drawn");
-        assert_eq!((plus.x, plus.y, plus.width), (0, 2, toolbox::BUTTON));
+        assert_eq!((plus.x, plus.y, plus.width), (9, 2, toolbox::BUTTON));
+        // Its two bars are the colour of the layer on screen. Every twenty seconds they
+        // go toward white and back — the plus and its ground as they are — the loop woken
+        // a frame at a time while they do and not before.
+        {
+            use ratatui::{backend::TestBackend, Terminal};
+            let _theme = theme::test_lock();
+            // The left bar's colour, the plus's, and the plus's ground.
+            let mut cells = |a: &mut App, since: Duration| {
+                a.began = Instant::now() - since;
+                let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+                term.draw(|f| a.draw(f)).unwrap();
+                let buf = term.backend().buffer();
+                (buf[(plus.x, plus.y)].fg, buf[(plus.x + 2, plus.y)].fg, buf[(plus.x + 1, plus.y)].fg, buf[(plus.x + 1, plus.y)].bg)
+            };
+            let (rest, peak) = (toolbox::PULSE_EVERY / 2, toolbox::PULSE_EVERY - toolbox::PULSE_FOR / 2);
+            let layer = a.bar_colour();
+            assert_eq!(cells(&mut a, rest), (layer, layer, theme::t().green, theme::t().panel));
+            assert!(a.pulse_wait().is_some_and(|w| w > Duration::from_secs(5)), "nothing to draw until it next glows");
+            let (left, right, plus_ink, ground) = cells(&mut a, peak);
+            assert!(left == right && left != layer && left != theme::t().bright, "the bars, part of the way to white: {left:?}");
+            assert_eq!((plus_ink, ground), (theme::t().green, theme::t().panel), "the plus is not inverted and its ground does not fill");
+            assert!(toolbox::glow(peak) > 95 && a.pulse_wait().is_some_and(|w| w <= toolbox::PULSE_FRAME + Duration::from_millis(5)));
+            // Another layer, another colour of bar.
+            let other = View::FIVE.into_iter().find(|v| *v != a.doc.metadata.view).unwrap();
+            a.look_at(other);
+            assert_ne!(a.bar_colour(), layer);
+            assert_eq!(cells(&mut a, rest).0, a.bar_colour());
+            assert_eq!((toolbox::glow(Duration::ZERO), toolbox::glow(toolbox::PULSE_EVERY)), (0, 0), "not as the app opens");
+            // Not under a dialog: the eye is on the dialog.
+            a.began = Instant::now() - peak;
+            a.run_excmd("settings".into());
+            assert!(a.plus_glow() == 0 && a.pulse_wait().is_none());
+            key(&mut a, KeyCode::Esc);
+            a.began = Instant::now();
+        }
         // A button: held, nothing yet; let go on it, the palette is shown and that is kept.
-        mouse(&mut a, down, 1, 2);
+        mouse(&mut a, down, 10, 2);
         assert!(!a.toolbox && a.doc.elements.is_empty(), "the press only takes hold of it");
-        mouse(&mut a, up, 1, 2);
+        mouse(&mut a, up, 10, 2);
         assert!(a.toolbox);
         assert_eq!(crate::config::load_from(&config).toolbox, Some(true));
         let rows = rows_on_screen(&mut a, 120, 30);
@@ -21031,7 +23084,7 @@ mod tests {
         assert!(!a.toolbox);
         assert_eq!(crate::config::load_from(&config).toolbox, Some(false));
         let rows = rows_on_screen(&mut a, 120, 30);
-        assert!(rows[2].starts_with("▌+▐") && a.toolbox_at.get().is_none(), "{:?}", rows[2]);
+        assert!(rows[2].starts_with("▌◀▐ ▌▶▐  ▌+▐") && a.toolbox_at.get().is_none(), "{:?}", rows[2]);
         // Too narrow for the column, there is no plus to ask for it.
         rows_on_screen(&mut a, toolbox::WIDTH + toolbox::LEAVES - 1, 30);
         assert!(a.tools_open_at.get().is_none());
@@ -21067,7 +23120,7 @@ mod tests {
     }
 
     #[test]
-    fn a_kind_clicked_in_the_palette_is_on_the_diagram_and_one_dragged_is_put_where_it_is_let_go() {
+    fn a_kind_dragged_from_the_palette_is_put_where_it_is_let_go_and_one_let_go_on_the_palette_is_put_back() {
         let wb = bench("toolbox");
         let config = wb.root.join("config.json");
         let mut a = app();
@@ -21097,28 +23150,32 @@ mod tests {
         mouse(&mut a, down, at.x + 4, at.y);
         assert_eq!((a.armed, a.doc.elements.len()), (Some(Service), 0));
         let shown = rows_on_screen(&mut a, 120, 30);
-        assert!(shown[29].contains("PLACING Service") && shown[29].contains("let go here: add it"), "{:?}", shown[29]);
-        // Let go where it was pressed — a click, and the only one: it is on the diagram, in
-        // the middle of the view with the cursor on nothing, and its label is being typed,
-        // as a adds one. The hand is empty again.
+        assert!(shown[29].contains("PLACING Service") && shown[29].contains("let go here: put it back"), "{:?}", shown[29]);
+        // Let go where it was pressed — on the palette — it is put back: nothing is on
+        // the diagram, and no name is asked for. A shape is there because it was let go
+        // there.
         mouse(&mut a, up, at.x + 4, at.y);
+        assert!(a.armed.is_none() && a.doc.elements.is_empty() && a.insert.is_none());
+        // Dragged onto the diagram and let go, it is there, and its label is being
+        // typed, as a adds one. The hand is empty again.
+        mouse(&mut a, down, at.x + 4, at.y);
+        mouse(&mut a, pull, 60, 15);
+        mouse(&mut a, up, 60, 15);
         assert!(a.armed.is_none() && a.doc.elements.len() == 1 && a.insert.is_some());
         let e = a.doc.elements[0].clone();
-        let mid = a.world_at(a.view_origin.0 + a.view_size.0 / 2, a.view_origin.1 + a.view_size.1 / 2).unwrap();
-        assert!(e.kind == Service && e.x <= mid.0 && mid.0 <= e.right() && e.y <= mid.1 && mid.1 <= e.bottom(), "{e:?} / {mid:?}");
+        let under = a.world_at(60, 15).unwrap();
+        assert!(e.kind == Service && e.x <= under.0 && under.0 <= e.right() && e.y <= under.1 && under.1 <= e.bottom(), "{e:?} / {under:?}");
         press(&mut a, "Billing");
         key(&mut a, KeyCode::Enter);
         assert_eq!(a.doc.elements[0].label, "Billing");
-        // The next one clicked goes beside the shape the cursor is on, as a puts it.
-        let at = row(&a, Api);
-        mouse(&mut a, down, at.x + 4, at.y);
-        mouse(&mut a, up, at.x + 4, at.y);
-        key(&mut a, KeyCode::Esc);
-        let (first, second) = (a.doc.elements[0].clone(), a.doc.elements[1].clone());
-        assert!(second.kind == Api && second.x > first.right() && second.y == first.y, "{first:?} / {second:?}");
-        // Undone as one added by a is.
+        // Undone as one added by a is, and put back by the same.
         press(&mut a, "u");
+        press(&mut a, "u");
+        assert!(a.doc.elements.is_empty());
+        a.redo();
+        a.redo();
         assert_eq!(a.doc.elements.len(), 1);
+        let at = row(&a, Api);
         // Dragged onto the diagram and let go: there, its middle under the pointer. On
         // the way the cells it would take are tinted.
         mouse(&mut a, down, at.x + 4, at.y);
@@ -22489,7 +24546,7 @@ mod tests {
         assert!(!a.toolbox && a.workbench.is_some());
         rows_on_screen(&mut a, 140, 30);
         let plus = a.tools_open_at.get().expect("the + is past the panel");
-        assert_eq!(plus.x, panel.right());
+        assert_eq!(plus.x, panel.right() + NAV_WIDE + toolbox::GAP);
         mouse(&mut a, down, plus.x, plus.y);
         mouse(&mut a, up, plus.x, plus.y);
         assert!(a.toolbox && a.workbench.is_some());
@@ -22742,7 +24799,7 @@ mod tests {
         // On a folder: what goes in it, and what can be done to it.
         let folder = bench_row(&mut a, "Billing");
         mouse(&mut a, MouseEventKind::Down(MouseButton::Right), folder.x + 4, folder.y);
-        assert_eq!(labels(&a), ["New diagram here… [n]", "New frame here… [F]", "New folder here… [N]", "Export portfolio… [E]", "Take out of portfolio [-]", "Rename… [r]", "Move: then p on a folder [m]", "Delete… [d]", "Show other folders [.]"]);
+        assert_eq!(labels(&a), ["New diagram here… [n]", "New frame here… [F]", "New folder here… [N]", "Export portfolio… [E]", "Take out of portfolio [-]", "Rename… [r]", "Move: then p on a folder [m]", "Delete… [d]", "Show other folders [.]", "View by review [v]"]);
         // New folder: the panel's own N, so the name is typed where it always is.
         press(&mut a, "jj");
         key(&mut a, KeyCode::Enter);
@@ -22753,7 +24810,7 @@ mod tests {
         // On a diagram: its whole life, from opening it to deleting it.
         let row = bench_row(&mut a, "invoice.json");
         mouse(&mut a, MouseEventKind::Down(MouseButton::Right), row.x + 4, row.y);
-        assert_eq!(labels(&a), ["Open [enter]", "Rename… [r]", "Move: then p on a folder [m]", "Mark deprecated [D]", "Delete… [d]", "New diagram here… [n]", "New frame here… [F]", "New folder here… [N]"]);
+        assert_eq!(labels(&a), ["Open [enter]", "Rename… [r]", "Move: then p on a folder [m]", "Mark deprecated [D]", "Delete… [d]", "New diagram here… [n]", "New frame here… [F]", "New folder here… [N]", "View by review [v]"]);
         press(&mut a, "D");
         assert!(a.ctx.is_none(), "an entry's own key does it");
         let file = wb.root.join("invoice.json");
@@ -23785,7 +25842,7 @@ mod tests {
         let asked = drawn(&mut a);
         assert!(asked.contains("Make \"Encore\" in 2 other diagram files say what this one says?") && asked.contains("Rewrite") && asked.contains("Cancel"), "{asked}");
         key(&mut a, KeyCode::Enter);
-        assert!(a.confirm.is_none() && saved("estate.json", "Encore").get("base url").is_none(), "cancelled: nothing is written");
+        assert!(a.confirm.is_none() && !saved("estate.json", "Encore").contains_key("base url"), "cancelled: nothing is written");
         // Asked again and answered: both files say what this one says, and nothing is lost.
         press(&mut a, "g!p");
         press(&mut a, "y");

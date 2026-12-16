@@ -126,17 +126,21 @@ impl State {
         }
     }
 
-    /// A click, at a screen cell: on a row it stands there — with shift or ctrl held it
-    /// picks, a stretch or the one row — and on a button it is the button. Shift is
-    /// kept by most terminals for selecting text, so ctrl is the one that always arrives.
+    /// A click, at a screen cell: on a row it stands there and picks the row, or puts
+    /// it back — `space` there — and with shift held picks the stretch from the row
+    /// last clicked; on a button it is the button.
+    ///
+    /// A plain click only stood on the row once, and picking took ctrl or shift. Neither
+    /// reaches the app from a great many hands: most terminals keep shift+click for
+    /// selecting text, and a Mac's makes ctrl+click the right button. So nothing could
+    /// be picked with the mouse at all. A click picks; it still adds nothing — OK adds.
     pub fn click(&mut self, col: u16, row: u16, mods: KeyModifiers) -> Outcome {
         match self.hovered(col, row).map(|(_, hit)| hit) {
             Some(Hit::Row(i)) if mods.contains(KeyModifiers::SHIFT) => self.stretch_to(i),
-            Some(Hit::Row(i)) if mods.contains(KeyModifiers::CONTROL) => {
+            Some(Hit::Row(i)) => {
                 self.stand_on(i);
                 self.toggle(i);
             }
-            Some(Hit::Row(i)) => self.stand_on(i),
             Some(Hit::Ok) => return self.ok(),
             Some(Hit::All) if !self.rows.is_empty() => return Outcome::All,
             Some(Hit::Cancel) => return Outcome::Cancel,
@@ -188,6 +192,9 @@ impl State {
     }
 }
 
+/// The mark a row wears in its layer's colour.
+const LAYER: &str = "■";
+
 /// A row, read aloud: "creates Order (Object Type)".
 fn describe(row: &Row) -> String {
     format!("{} {} ({})", row.verb, row.other_label, row.other_kind.name())
@@ -202,7 +209,7 @@ impl Widget for Dialog<'_> {
         let s = self.state;
         let mut drawn: Vec<(Rect, Hit)> = Vec::new();
         let inner = chrome::panel(buf, area, "expand — what this connects to", theme::t().aqua);
-        let hint = " j/k move   space, shift+j/k pick   ctrl+click pick";
+        let hint = " j/k move   space, click: pick   shift+j/k: pick a stretch   ■ its layer";
         let body = chrome::hint(buf, inner, hint);
         if body.height < 3 {
             *s.drawn.borrow_mut() = drawn;
@@ -248,13 +255,19 @@ impl Widget for Dialog<'_> {
                 let (on, picked) = (i == s.sel, s.picked.contains(&i));
                 drawn.push((Rect { y: list.y + k as u16, height: 1, ..list }, Hit::Row(i)));
                 // A box to each row, ticked when it is picked: what OK will add.
-                let text = format!("{}{} {}", chrome::marker(on), if picked { "☑" } else { "☐" }, describe(row));
+                let tick = format!("{}{} ", chrome::marker(on), if picked { "☑" } else { "☐" });
                 let style = match (on, picked) {
                     (true, _) => Style::new().fg(theme::t().inverse).bg(theme::t().aqua).bold(),
                     (false, true) => Style::new().fg(theme::t().aqua).bold(),
                     (false, false) => Style::new().fg(theme::t().bright),
                 };
-                Line::styled(format!("{text:<w$}", w = list.width as usize), style)
+                // A square in the colour of the layer the far end is of: the layer it is
+                // drawn on when it is added. On the panel's own ground whichever row the
+                // cursor is on — the row's accent would hide a layer of nearly its colour.
+                let layer = Style::new().fg(theme::layer_color(row.other_kind.layer())).bg(theme::t().panel);
+                let rest = format!(" {}", describe(row));
+                let pad = (list.width as usize).saturating_sub(tick.chars().count() + LAYER.chars().count());
+                Line::from(vec![Span::styled(tick, style), Span::styled(LAYER, layer), Span::styled(format!("{rest:<pad$}"), style)])
             })
             .collect();
         Paragraph::new(lines).render(list, buf);
@@ -317,6 +330,11 @@ mod tests {
         assert!(out.contains(&format!("{} Order (Object Type)", RelationKind::LinkType.verb())), "{out}");
         assert!(out.contains("is embodied by Invoice (Storage)"), "{out}");
         assert!(out.contains("☐ ") && !out.contains("☑"), "a box to each row, none ticked: {out}");
+        // Each row wears a square in the colour of the layer its far end is of.
+        let square = |y: u16| (0..area.width).find(|x| buf[(*x, y)].symbol() == LAYER).map(|x| buf[(x, y)].fg);
+        assert_eq!(square(1), Some(theme::layer_color(ShapeKind::ObjectType.layer())));
+        assert_eq!(square(2), Some(theme::layer_color(ShapeKind::Storage.layer())));
+        assert_ne!(square(1), square(2), "two layers, two colours");
         assert_eq!(s.hovered(3, 0), None, "the title strip");
         assert_eq!(s.hovered(3, 1).map(|(_, hit)| hit), Some(Hit::Row(0)));
         assert_eq!(s.hovered(3, 2).map(|(_, hit)| hit), Some(Hit::Row(1)));
@@ -363,25 +381,29 @@ mod tests {
     }
 
     #[test]
-    fn the_buttons_are_clicked_and_a_click_on_a_row_stands_on_it_or_with_ctrl_or_shift_picks() {
+    fn the_buttons_are_clicked_and_a_click_on_a_row_picks_it_or_puts_it_back_and_shift_a_stretch() {
         let mut s = three();
         let (area, out) = drawn(&s);
         assert!(out[area.height as usize - 3].contains(" enter  OK ") && out[area.height as usize - 4].trim().is_empty(), "the buttons under a row of air: {out:#?}");
         let at = |s: &State, want: Hit| s.drawn.borrow().iter().find(|(_, hit)| *hit == want).map(|(r, _)| *r).unwrap_or_else(|| panic!("{want:?}"));
         let none = KeyModifiers::NONE;
-        // A click on a row stands on it and adds nothing: OK is what adds.
+        // A click on a row stands on it and picks it, and adds nothing: OK is what adds.
+        // A second click puts it back.
         let r = at(&s, Hit::Row(2));
         assert_eq!(s.click(r.x + 3, r.y, none), Outcome::Nothing);
+        assert_eq!((s.sel, s.picked.iter().copied().collect::<Vec<_>>()), (2, vec![2]));
+        assert_eq!(s.click(r.x + 3, r.y, none), Outcome::Nothing);
         assert_eq!((s.sel, s.picked.len()), (2, 0));
-        // ctrl+click picks the one row; shift+click, the stretch from the row stood on.
+        // A click on another picks that one too; shift+click, the stretch from the row
+        // last clicked. With ctrl held it is the same click.
         let r = at(&s, Hit::Row(0));
-        assert_eq!(s.click(r.x + 3, r.y, KeyModifiers::CONTROL), Outcome::Nothing);
+        assert_eq!(s.click(r.x + 3, r.y, none), Outcome::Nothing);
         assert_eq!(s.picked.iter().copied().collect::<Vec<_>>(), [0]);
         let r = at(&s, Hit::Row(2));
         s.click(r.x + 3, r.y, KeyModifiers::SHIFT);
         assert_eq!(s.picked.iter().copied().collect::<Vec<_>>(), [0, 1, 2]);
         s.click(r.x + 3, r.y, KeyModifiers::CONTROL);
-        assert_eq!(s.picked.iter().copied().collect::<Vec<_>>(), [0, 1], "ctrl+click on one picked puts it back");
+        assert_eq!(s.picked.iter().copied().collect::<Vec<_>>(), [0, 1], "a click on one picked puts it back");
         // The three buttons.
         let (ok, all, cancel) = (at(&s, Hit::Ok), at(&s, Hit::All), at(&s, Hit::Cancel));
         assert!(ok.right() < all.x && all.right() < cancel.x && cancel.right() == area.right() - 2, "in a row, set to the right");

@@ -58,7 +58,7 @@ pub struct State {
     pub pinned: bool,
     pub tab: Tab,
     pub sel: usize,
-    pub editing: Option<String>,
+    pub editing: Option<super::input::Input>,
     /// Whether the sheet has the keyboard.
     pub focused: bool,
     /// The field last stood on, by name — what a retarget tries to land on again.
@@ -177,7 +177,7 @@ impl State {
         if let Some(f) = self.field()
             && f.unit != Unit::Action
         {
-            self.editing = Some(f.value.clone());
+            self.editing = Some(super::input::Input::new(f.value.clone()));
         }
     }
 
@@ -311,8 +311,9 @@ impl Widget for Sheet<'_> {
         for (n, (i, f)) in fields.iter().enumerate().skip(off).take(view).enumerate() {
             let y = list.y + n as u16;
             let on = i == s.sel;
+            let typed = s.editing.as_ref().filter(|_| on);
             let (value, vs) = match (&s.editing, on, f.mixed) {
-                (Some(t), true, _) => (format!("{t}█"), Style::new().fg(theme::t().inverse).bg(theme::t().green).bold()),
+                (Some(_), true, _) => (String::new(), Style::new().fg(theme::t().green).bold()),
                 (_, _, true) => ("mixed".into(), Style::new().fg(theme::t().dim).italic()),
                 _ => (f.value.clone(), if on { Style::new().fg(theme::t().bright).bold() } else { Style::new().fg(theme::t().ink) }),
             };
@@ -320,6 +321,10 @@ impl Widget for Sheet<'_> {
             let value: String = chrome::fit(&value, value_w);
             buf.set_stringn(list.x.saturating_sub(1), y, format!("{}{:<w$}", chrome::marker(on), f.name, w = NAME_W), NAME_W + 1, ns);
             buf.set_stringn(list.x + NAME_W as u16 + 1, y, format!("{value:<value_w$}"), value_w, vs);
+            // What is being typed is painted by its field, which knows where its cursor is.
+            if let Some(field) = typed {
+                field.paint(buf, list.x + NAME_W as u16 + 1, y, value_w, vs);
+            }
             drawn.push((Rect { y, height: 1, ..list }, Hit::Field(i)));
         }
     }

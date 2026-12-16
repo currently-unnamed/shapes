@@ -62,6 +62,11 @@ pub struct Config {
     /// Absent until it has been turned off or on, and it is then shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toolbox: Option<bool>,
+    /// Whether the workbench's panel lists the diagrams as files, in their folders: set
+    /// by `v` in the panel. Absent until it has been set, and they are then listed as
+    /// files; `false`, they are filed by where each is in being reviewed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workbench_files: Option<bool>,
     /// Whether every shape's details are written under it — its schema's marker, its
     /// status, its references: set by `:details`. Absent until it has been turned on or
     /// off, and they are then written only under the shape the pointer is on.

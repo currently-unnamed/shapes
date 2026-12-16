@@ -546,9 +546,14 @@ pub fn review(r: &Reviewed, s: &Stamp, scale: f64, dark: bool, ground: Option<[u
     pen.say(&mut items, 1.2 * u, y + 0.8 * u, "SUMMARY".into(), pen.grey, CAPTION * u, false);
     y += 3.2 * u;
     let summary = if review.summary.is_empty() { "No summary is recorded." } else { &review.summary };
-    for line in wrap(summary, NOTE * u, false, false, w - 2.4 * u, usize::MAX) {
-        pen.say(&mut items, 1.2 * u, y, line, ink, NOTE * u, false);
-        y += NOTE * ROW * u;
+    // A line each of what was written, each wrapped: a summary is typed over several
+    // lines, and its line breaks are the reviewer's.
+    for written in summary.split('\n') {
+        let wrapped = wrap(written, NOTE * u, false, false, w - 2.4 * u, usize::MAX);
+        for line in wrapped.into_iter().chain(written.trim().is_empty().then(String::new)) {
+            pen.say(&mut items, 1.2 * u, y, line, ink, NOTE * u, false);
+            y += NOTE * ROW * u;
+        }
     }
     y = boxed(&mut items, top, y);
     // The findings and the recommendations, in full: each under its number, wrapped and

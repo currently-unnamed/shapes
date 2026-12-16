@@ -1,6 +1,6 @@
 //! The palette down the left of the diagram — the kinds of shape of the layer on screen,
-//! each with its picture, for a hand on the mouse: click one and it is on the diagram, or
-//! drag it there and let go where it goes. On screen it is called the palette; in the code it is the toolbox, since
+//! each with its picture, for a hand on the mouse: drag one onto the diagram and let go
+//! where it goes. Let go on the palette it is put back — a click on a kind adds nothing. On screen it is called the palette; in the code it is the toolbox, since
 //! `palette` is the dialog `a` raises, which this is not.
 //!
 //! A shape could be placed with the mouse before this — a right click on the empty
@@ -50,15 +50,66 @@ pub fn close(area: Rect) -> Rect {
     Rect { x: area.right().saturating_sub(BUTTON), y: area.y, width: BUTTON.min(area.width), height: 1.min(area.height) }
 }
 
+/// How far the `+` is set from the back and forward buttons before it on the diagram's
+/// first row (`App.nav_at`): two cells, so it is not read as a third of them.
+///
+/// (It was under them for an hour, a row clear: that is where the first shape of a
+/// diagram is drawn, and the button lay on its corner.)
+pub const GAP: u16 = 2;
+
+/// How often the `+` glows, how long a glow takes, and how often it is drawn while it
+/// does. Every twenty seconds: often enough to be found by a hand that does not know
+/// where the shapes are, seldom enough not to be watched.
+pub const PULSE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+pub const PULSE_FOR: std::time::Duration = std::time::Duration::from_millis(1600);
+pub const PULSE_FRAME: std::time::Duration = std::time::Duration::from_millis(80);
+
+/// How far into its glow the `+` is, out of a hundred, `since` it was first drawn:
+/// nothing for most of each `PULSE_EVERY`, and over the last `PULSE_FOR` of it up to
+/// full and back down. At the end of the period and not the start, so that it is not
+/// glowing as the app opens.
+pub fn glow(since: std::time::Duration) -> u8 {
+    let (every, lasts) = (PULSE_EVERY.as_millis(), PULSE_FOR.as_millis());
+    let into = since.as_millis() % every;
+    if into < every - lasts {
+        return 0;
+    }
+    let phase = (into - (every - lasts)) as f64 / lasts as f64;
+    ((phase * std::f64::consts::PI).sin() * 100.0).round() as u8
+}
+
+/// How long until the `+` next has to be drawn again, `since` it was first drawn: a
+/// frame while it glows, and otherwise the time left until it next does.
+pub fn glow_wait(since: std::time::Duration) -> std::time::Duration {
+    let (every, lasts) = (PULSE_EVERY.as_millis(), PULSE_FOR.as_millis());
+    let into = since.as_millis() % every;
+    match into < every - lasts {
+        true => std::time::Duration::from_millis((every - lasts - into) as u64),
+        false => PULSE_FRAME,
+    }
+}
+
+/// The most of the way to white the bars go at the height of a glow, out of a hundred:
+/// short of all of it, so that it is seen and not watched.
+const GLOW_MOST: u16 = 70;
+
 /// The `+` drawn at the diagram's top left corner while the column is hidden: a press
-/// on it shows the column again. The plus between two green edges, on the panel's ground.
-pub fn draw_open(buf: &mut Buffer, at: Rect) {
+/// on it shows the column again. A green plus between two bars in `accent` — the colour
+/// of the layer on screen, as the menu bar is — on the panel's ground. With `glow` out
+/// of a hundred the bars are that far toward white and back; the plus and the ground
+/// are as they are.
+///
+/// (The whole button glowed at first, its ground filling with its green and the plus
+/// turning dark over it: a button that looked pressed every twenty seconds.)
+pub fn draw_open(buf: &mut Buffer, at: Rect, accent: Color, glow: u8) {
     if at.width < BUTTON || at.height == 0 {
         return;
     }
-    let edge = Style::new().fg(theme::t().green).bg(theme::t().panel);
+    let panel = theme::t().panel;
+    let bars = if glow == 0 { accent } else { theme::fade(theme::t().bright, (glow as u16 * GLOW_MOST / 100) as u8, accent) };
+    let edge = Style::new().fg(bars).bg(panel);
     buf.set_string(at.x, at.y, "▌", edge);
-    buf.set_string(at.x + 1, at.y, "+", Style::new().fg(theme::t().green).bg(theme::t().panel).bold());
+    buf.set_string(at.x + 1, at.y, "+", Style::new().fg(theme::t().green).bg(panel).bold());
     buf.set_string(at.x + 2, at.y, "▐", edge);
 }
 

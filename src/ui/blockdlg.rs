@@ -15,7 +15,8 @@
 //! worked on for an hour and a title block is set once, and the reviewer had to know to
 //! look under Settings. The file keeps its name from when the title block was all there was.
 
-use super::{chrome, theme};
+use super::input::Input;
+use super::{canvas, chrome, markdown, theme};
 use crate::model::{Decision, Place, Review, TitleBlock};
 use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
@@ -37,6 +38,10 @@ pub enum Hit {
     Go,
     /// The review's second button, `N`: file this review and begin the next.
     New,
+    /// The review's `s`: save the review as it stands, with its diagram, and close.
+    Save,
+    /// The ✕ at the end of a finding's or a recommendation's row: `d` on that row.
+    Remove(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -101,7 +106,7 @@ impl Field {
             Field::Reviewed => "a date: 2026-12-15",
             Field::Decision => "h/l: one of four",
             Field::Summary => "a paragraph",
-            Field::Finding(_) | Field::Recommendation(_) => "blank: remove it",
+            Field::Finding(_) | Field::Recommendation(_) => "d: delete",
             Field::AddFinding => "a finding",
             Field::AddRecommendation => "a recommendation",
         }
@@ -117,14 +122,38 @@ pub struct State {
     pub block: TitleBlock,
     pub review: Review,
     pub sel: usize,
-    pub editing: Option<String>,
+    pub editing: Option<Input>,
+    /// A finding or a recommendation is being added — which of the two rows `add` was
+    /// stepped into. While it is, the list has one more row, numbered, with nothing in
+    /// it yet: that is the row being typed into, and `add` is the row under it. The
+    /// review itself is not touched until what is typed is kept.
+    adding: Option<Field>,
+    /// The summary, stepped into: text of several lines, edited in the pane under the
+    /// rows by the markdown page's own editor — as a note's words are on the diagram.
+    /// `enter` is a new line there and `esc` keeps it. Every other row is one line
+    /// (`editing`).
+    pub area: Option<markdown::State>,
+    /// Where the summary's text was drawn in the pane, and the first of its rows shown:
+    /// written by the draw, for a click to find a letter and for the next draw to keep
+    /// the same rows in sight.
+    area_at: std::cell::Cell<Option<(Rect, usize)>>,
+    /// The button went down in the summary's text and is still down: a drag marks.
+    pub area_marking: bool,
     /// Where each row and button was drawn, written by the draw and read by a click.
     pub drawn: std::cell::RefCell<Vec<(Rect, Hit)>>,
 }
 
+/// What the mouse did in the summary's text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AreaMouse {
+    Click,
+    Word,
+    Drag,
+}
+
 impl State {
     pub fn new(part: Part, block: TitleBlock, review: Review) -> State {
-        State { part, block, review, sel: 0, editing: None, drawn: Default::default() }
+        State { part, block, review, sel: 0, editing: None, adding: None, area: None, area_at: Default::default(), area_marking: false, drawn: Default::default() }
     }
 
     /// The rows, top to bottom. The block's six; or the review's five, its summary, a
@@ -134,8 +163,10 @@ impl State {
         if self.part == Part::Block {
             return Field::BLOCK.to_vec();
         }
-        let findings = (0..self.review.findings.len()).map(Field::Finding);
-        let recommendations = (0..self.review.recommendations.len()).map(Field::Recommendation);
+        // One more of whichever is being added: its row, numbered, before it is kept.
+        let more = |add: Field| (self.adding == Some(add)) as usize;
+        let findings = (0..self.review.findings.len() + more(Field::AddFinding)).map(Field::Finding);
+        let recommendations = (0..self.review.recommendations.len() + more(Field::AddRecommendation)).map(Field::Recommendation);
         Field::REVIEW.into_iter().chain([Field::Summary]).chain(findings).chain([Field::AddFinding]).chain(recommendations).chain([Field::AddRecommendation]).collect()
     }
 
@@ -198,9 +229,78 @@ impl State {
         }
     }
 
+    /// `i`, `enter` or a click on a row that is typed: type into it. On `add` a new row
+    /// is begun — numbered as the next of its list, typed into at once, `add` moved
+    /// down under it — so what is being written is seen where it will be.
+    ///
+    /// (`add` was typed into itself, and the row took its number when enter kept it: a
+    /// click on add showed a cursor on a row called add, and nothing that looked like
+    /// the finding it was about to be.)
     pub fn step_in(&mut self) {
-        if self.field().typed() {
-            self.editing = Some(self.value(self.field()).to_string());
+        match self.field() {
+            add @ (Field::AddFinding | Field::AddRecommendation) => {
+                // The cursor's place in the rows is now the new row's.
+                self.adding = Some(add);
+                self.editing = Some(Input::new(""));
+            }
+            // The summary is a paragraph or several: a textarea, in the pane.
+            Field::Summary => self.area = Some(markdown::State::editing(&self.review.summary)),
+            f if f.typed() => self.editing = Some(Input::new(self.value(f))),
+            _ => {}
+        }
+    }
+
+    /// Whether a row is being typed into: a field, or the summary's textarea.
+    pub fn typing(&self) -> bool {
+        self.editing.is_some() || self.area.is_some()
+    }
+
+    /// Keep the summary as it is typed, line breaks and all, and leave the textarea.
+    pub fn commit_area(&mut self) {
+        if let Some(ed) = self.area.take() {
+            self.review.summary = ed.text().trim().to_string();
+        }
+        self.area_marking = false;
+    }
+
+    /// The mouse in the summary's text, at a screen cell: a click puts the cursor on
+    /// the letter there, a double click marks the word, a drag marks from where the
+    /// button went down — by the layout the text was drawn with. Whether the cell was
+    /// in the text at all; a drag is taken wherever it has got to.
+    pub fn area_mouse(&mut self, col: u16, row: u16, what: AreaMouse) -> bool {
+        let (Some(ed), Some((at, top))) = (&mut self.area, self.area_at.get()) else { return false };
+        let inside = col >= at.x && col < at.right() && row >= at.y && row < at.bottom();
+        if !inside && what != AreaMouse::Drag {
+            return false;
+        }
+        let frame = canvas::text_box(at.x as f64, at.y as f64 - top as f64, at.width as usize);
+        let place = canvas::edit_place(&frame, &ed.text(), (col as f64, row as f64));
+        match what {
+            AreaMouse::Click => ed.put_cursor(place),
+            AreaMouse::Word => ed.mark_word(place),
+            AreaMouse::Drag => ed.mark_to(place),
+        }
+        self.area_marking = what != AreaMouse::Word;
+        true
+    }
+
+    /// The finding or the recommendation the cursor is on, if it is on one: which list,
+    /// its place there, and what it says. What `d` asks about.
+    pub fn listed(&self) -> Option<(bool, usize, &str)> {
+        match self.field() {
+            Field::Finding(n) => self.review.findings.get(n).map(|text| (true, n, text.as_str())),
+            Field::Recommendation(n) => self.review.recommendations.get(n).map(|text| (false, n, text.as_str())),
+            _ => None,
+        }
+    }
+
+    /// Take a finding or a recommendation out of its list: those after it are numbered
+    /// one less, and the cursor is on the row that took its place.
+    pub fn remove(&mut self, finding: bool, n: usize) {
+        let typing = self.typing();
+        let list = if finding { &mut self.review.findings } else { &mut self.review.recommendations };
+        if n < list.len() && !typing {
+            list.remove(n);
         }
     }
 
@@ -208,7 +308,14 @@ impl State {
     /// typed blank is taken out, and a new one typed blank is not added.
     pub fn commit(&mut self, text: &str) {
         let text = text.trim().to_string();
-        let listed = |list: &mut Vec<String>, n: usize, text: String| if text.is_empty() { drop(list.remove(n)) } else { list[n] = text };
+        // A row past the list's end is the one being added: kept, it is the list's next.
+        let listed = |list: &mut Vec<String>, n: usize, text: String| match (text.is_empty(), n < list.len()) {
+            (true, true) => drop(list.remove(n)),
+            (false, true) => list[n] = text,
+            (false, false) => list.push(text),
+            (true, false) => {}
+        };
+        let kept = !text.is_empty();
         match self.field() {
             Field::Title => self.block.title = text,
             Field::Description => self.block.description = text,
@@ -221,16 +328,12 @@ impl State {
             Field::Summary => self.review.summary = text,
             Field::Finding(n) => listed(&mut self.review.findings, n, text),
             Field::Recommendation(n) => listed(&mut self.review.recommendations, n, text),
-            // The cursor goes down with the row, to the next one to type.
-            Field::AddFinding if !text.is_empty() => {
-                self.review.findings.push(text);
-                self.sel += 1;
-            }
-            Field::AddRecommendation if !text.is_empty() => {
-                self.review.recommendations.push(text);
-                self.sel += 1;
-            }
             Field::AddFinding | Field::AddRecommendation | Field::Place | Field::Sheet | Field::Decision => {}
+        }
+        // One just added and kept: the cursor goes down to add, for the next. Typed
+        // blank it is not added, and add is back in the row the cursor is on.
+        if self.adding.take().is_some() && kept {
+            self.sel += 1;
         }
         self.editing = None;
     }
@@ -243,7 +346,7 @@ impl State {
     /// `N`: file this review in the history, as it stands and with the revision it was
     /// of, and begin the next. Nothing without a decision — there is nothing to file.
     pub fn renew(&mut self) {
-        if self.renewable() && self.editing.is_none() {
+        if self.renewable() && !self.typing() {
             self.review.renew(&self.block.revision);
             self.sel = Field::REVIEW.len();
         }
@@ -257,9 +360,9 @@ impl State {
             match f {
                 Field::Summary => lines.push(Lay::Blank),
                 Field::Finding(0) => lines.extend([Lay::Blank, Lay::Part("findings".into())]),
-                Field::AddFinding if self.review.findings.is_empty() => lines.extend([Lay::Blank, Lay::Part("findings".into())]),
+                Field::AddFinding if self.review.findings.is_empty() && self.adding != Some(Field::AddFinding) => lines.extend([Lay::Blank, Lay::Part("findings".into())]),
                 Field::Recommendation(0) => lines.extend([Lay::Blank, Lay::Part("recommendations".into())]),
-                Field::AddRecommendation if self.review.recommendations.is_empty() => lines.extend([Lay::Blank, Lay::Part("recommendations".into())]),
+                Field::AddRecommendation if self.review.recommendations.is_empty() && self.adding != Some(Field::AddRecommendation) => lines.extend([Lay::Blank, Lay::Part("recommendations".into())]),
                 _ => {}
             }
             lines.push(Lay::Row(i, f));
@@ -294,6 +397,9 @@ enum Lay {
 }
 
 pub const WIDTH: u16 = 96;
+/// How wide the ✕ at the end of a finding's row is: the mark and a cell either side, as
+/// a tab's is.
+const REMOVE: u16 = 3;
 /// The pane under the review's rows: a rule's worth of air, and this many lines of text.
 const PANE: u16 = 6;
 
@@ -309,13 +415,14 @@ impl Widget for Dialog<'_> {
         let t = theme::t();
         let title = match s.part {
             Part::Block => "diagram settings — the title block of this tab".to_string(),
-            Part::Review => format!("review {} — {}", s.review.history.len() + 1, self.tab),
+            Part::Review => format!("review {} — {}{}", s.review.history.len() + 1, self.tab, if s.review.in_progress() { " — in progress" } else { "" }),
         };
         let inner = chrome::panel(buf, area, &title, t.green);
-        let hint = match (s.editing.is_some(), s.part) {
-            (true, _) => " type, then enter or esc to leave the field",
+        let hint = match (s.typing(), s.part) {
+            (true, _) if s.area.is_some() => " type   enter: new line   arrows, click: move   double click: mark a word   esc: done",
+            (true, _) => " type   ← → home end, click: move   double click: mark a word   enter or esc: done",
             (false, Part::Block) => " click a row to change it   j/k field   i type   h/l choose   esc close",
-            (false, Part::Review) => " click a row to change it   j/k row   i type   h/l choose   N new review   esc close",
+            (false, Part::Review) => " click a row to change it   j/k row   i type   h/l choose   d delete   s save draft   N new review   esc close",
         };
         let body = chrome::hint(buf, inner, hint);
         // The rows that fit, with the cursor's among them: a review with many findings is
@@ -328,6 +435,8 @@ impl Widget for Dialog<'_> {
         let mut lines: Vec<Line> = Vec::new();
         let mut drawn = Vec::new();
         let across = (body.width as usize).saturating_sub(13 + 2 + 24);
+        let mut typed_at = None;
+        let mut area_rows: Option<Rect> = None;
         for (n, lay) in all.iter().skip(from).take(room).enumerate() {
             let (i, f) = match lay {
                 Lay::Blank => {
@@ -340,18 +449,38 @@ impl Widget for Dialog<'_> {
                 }
                 Lay::Row(i, f) => (*i, *f),
             };
+            // A finding or a recommendation that is kept ends in a ✕ that deletes it: said
+            // before its row, which is under it, so a press there is the ✕'s.
+            let removable = !s.typing() && matches!(f, Field::Finding(_) | Field::Recommendation(_));
+            if removable && body.width > 16 {
+                drawn.push((Rect { x: body.right() - REMOVE, y: body.y + n as u16, width: REMOVE, height: 1 }, Hit::Remove(i)));
+            }
             drawn.push((Rect { x: body.x, y: body.y + n as u16, width: body.width, height: 1 }, Hit::Row(i)));
             let on = i == s.sel;
             let name = format!("{}{:<12}", chrome::marker(on), f.name());
+            // The row being typed into is left empty here and painted by its field after
+            // the rows are drawn: the field knows where its cursor is.
             let (value, vs) = match (&s.editing, on) {
-                (Some(text), true) => (format!("{text}█"), Style::new().fg(t.green).bold()),
-                _ => (s.value(f).to_string(), if on { Style::new().fg(t.ink).bold() } else { Style::new().fg(t.muted) }),
+                (Some(_), true) => {
+                    typed_at = Some(body.y + n as u16);
+                    (String::new(), Style::new().fg(t.green).bold())
+                }
+                // A row is one line: a summary of several is read across.
+                _ => (s.value(f).replace('\n', " "), if on { Style::new().fg(t.ink).bold() } else { Style::new().fg(t.muted) }),
             };
             let ns = if on { Style::new().fg(t.inverse).bg(t.green).bold() } else { Style::new().fg(t.green) };
             // What is being typed shows its end, where the typing is; what is read, its start.
             let value: String = if s.editing.is_some() && on { chrome::fit_end(&value, across) } else { chrome::fit(&value, across) };
             let pad = across.saturating_sub(value.chars().count());
-            lines.push(Line::from(vec![Span::styled(name, ns), Span::raw("  "), Span::styled(value, vs), Span::raw(" ".repeat(pad)), Span::styled(format!("  {}", f.unit()), Style::new().fg(t.dim))]));
+            let mut row = vec![Span::styled(name, ns), Span::raw("  "), Span::styled(value, vs), Span::raw(" ".repeat(pad))];
+            if removable {
+                // The unit, out to where the ✕ is: the last cells of the row.
+                let unit = format!("  {:<w$}", f.unit(), w = 22 - REMOVE as usize);
+                row.extend([Span::styled(unit, Style::new().fg(t.dim)), Span::styled(format!(" {} ", super::markdown::CLOSE), Style::new().fg(t.red))]);
+            } else {
+                row.push(Span::styled(format!("  {}", f.unit()), Style::new().fg(t.dim)));
+            }
+            lines.push(Line::from(row));
         }
         while lines.len() < room.min(all.len()) {
             lines.push(Line::raw(""));
@@ -361,7 +490,7 @@ impl Widget for Dialog<'_> {
         if pane > 0 {
             let f = s.field();
             let (text, style) = match &s.editing {
-                Some(text) => (format!("{text}█"), Style::new().fg(t.green)),
+                Some(text) => (text.shown(), Style::new().fg(t.green)),
                 None => (s.value(f).to_string(), Style::new().fg(t.ink)),
             };
             let what = match f {
@@ -373,19 +502,35 @@ impl Widget for Dialog<'_> {
             };
             lines.push(Line::raw(""));
             lines.push(Line::styled(format!(" {what}"), Style::new().fg(t.dim)));
-            let wrapped = chrome::wrap(&text, (body.width as usize).saturating_sub(4).max(1));
             let keep = pane.saturating_sub(2);
-            for l in wrapped.iter().skip(wrapped.len().saturating_sub(keep)) {
-                lines.push(Line::styled(format!("   {l}"), style));
-            }
-            for _ in wrapped.len().min(keep)..keep {
-                lines.push(Line::raw(""));
+            if s.area.is_some() {
+                // The textarea: its rows are left empty here and drawn by the editor's
+                // own layout once the dialog's lines are down.
+                area_rows = Some(Rect { x: body.x + 3, y: body.y + lines.len() as u16, width: body.width.saturating_sub(4).max(1), height: keep as u16 });
+                lines.extend((0..keep).map(|_| Line::raw("")));
+            } else {
+                // A line each of what the row says, each wrapped: a summary's line
+                // breaks are kept.
+                let wrapped: Vec<String> = text.split('\n').flat_map(|line| match line.trim().is_empty() {
+                    true => vec![String::new()],
+                    false => chrome::wrap(line, (body.width as usize).saturating_sub(4).max(1)),
+                }).collect();
+                for l in wrapped.iter().skip(wrapped.len().saturating_sub(keep)) {
+                    lines.push(Line::styled(format!("   {l}"), style));
+                }
+                for _ in wrapped.len().min(keep)..keep {
+                    lines.push(Line::raw(""));
+                }
             }
         }
         // The buttons, under the rows: what `esc` and `N` do, for a hand on the mouse.
         let y = body.y + lines.len() as u16 + 1;
         lines.push(Line::raw(""));
         let mut buttons = vec![(" Done ", Hit::Go, t.green)];
+        // A review is worked on over days: saved as it stands, with its diagram's file.
+        if s.part == Part::Review {
+            buttons.push((" s  Save draft ", Hit::Save, t.muted));
+        }
         if s.renewable() {
             buttons.push((" N  New review ", Hit::New, t.muted));
         }
@@ -402,6 +547,46 @@ impl Widget for Dialog<'_> {
         lines.push(Line::from(spans));
         *s.drawn.borrow_mut() = drawn;
         Paragraph::new(lines).render(body, buf);
+        // What is being typed, in its row: after the row's name and the gap, as wide as a
+        // value is, with the cursor where it is.
+        if let (Some(y), Some(field)) = (typed_at, &s.editing) {
+            field.paint(buf, body.x + 13 + 2, y, across, Style::new().fg(t.green).bold());
+        }
+        // The summary's textarea: its words as they wrap, as many rows as the pane has
+        // with the cursor's among them, what is marked on the selection's ground, and the
+        // cursor a block where it is. One layout draws it and finds a click in it.
+        let was = s.area_at.replace(None).map_or(0, |(_, top)| top);
+        if let (Some(at), Some(ed)) = (area_rows, &s.area) {
+            let text = ed.text();
+            let whole = canvas::text_box(at.x as f64, at.y as f64, at.width as usize);
+            let (rows, caret) = canvas::edit_lines(&whole, &text, ed.cursor());
+            // The rows in sight: where they were, moved only as far as the cursor's row needs.
+            let on = (caret.1 - at.y as f64).max(0.0) as usize;
+            let was = was.min(rows.len().saturating_sub(1));
+            let top = if on < was { on } else if on >= was + at.height as usize { on + 1 - at.height as usize } else { was };
+            s.area_at.set(Some((at, top)));
+            let shown = |y: f64| { let row = y - at.y as f64 - top as f64; (row >= 0.0 && row < at.height as f64).then(|| at.y + row as u16) };
+            let inked = Style::new().fg(t.green);
+            for (x, y, words) in &rows {
+                if let Some(y) = shown(*y) {
+                    buf.set_stringn(x.round() as u16, y, words, at.width as usize, inked);
+                }
+            }
+            if let Some(stretch) = ed.stretch() {
+                for (x, y, c) in canvas::edit_marked(&whole, &text, stretch) {
+                    if let Some(y) = shown(y) {
+                        buf.set_string(x.round() as u16, y, c.to_string(), Style::new().fg(t.inverse).bg(t.aqua).bold());
+                    }
+                }
+            } else if let (Some(y), true) = (shown(caret.1), super::input::blink()) {
+                let x = (caret.0.round() as u16).min(at.right().saturating_sub(1));
+                let under = buf[(x, y)].symbol().chars().next().filter(|c| *c != ' ');
+                match under {
+                    Some(c) => buf.set_string(x, y, c.to_string(), Style::new().fg(t.inverse).bg(t.green).bold()),
+                    None => buf.set_string(x, y, "█", Style::new().fg(t.green)),
+                }
+            }
+        }
     }
 }
 

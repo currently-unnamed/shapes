@@ -571,6 +571,43 @@ fn idioms_have_unique_names_that_resolve() {
     }
 }
 
+/// The one rule that is asked of the workbench is declared where the rest of the grammar
+/// is, names only what the kinds and the line it reads really carry, and is given to
+/// whoever draws in the same words the app says it in.
+#[test]
+fn a_thing_drawn_as_one_kind_that_is_another_is_a_rule_of_the_ontology_and_is_in_the_spec() {
+    assert!(!SAME.is_empty());
+    let spec = emit::spec();
+    let said = spec["same"].as_array().expect("the spec has them");
+    assert_eq!(said.len(), SAME.len());
+    for (rule, row) in SAME.iter().zip(said) {
+        // Both kinds carry the fact compared, and the line carries the one it is asked by.
+        for kind in [rule.drawn, rule.is] {
+            assert!(kind.facts().iter().any(|f| f.key == rule.at), "{} does not carry {}", kind.name(), rule.at);
+        }
+        assert!(rule.asked_by.facts().iter().any(|f| f.key == rule.route), "{} does not carry {}", rule.asked_by.name(), rule.route);
+        // The line may end on either: taking the kind it is keeps every line drawn to it.
+        for caller in ShapeKind::ALL.into_iter().filter(|c| allowed(rule.asked_by, *c, rule.drawn).is_ok()) {
+            assert!(allowed(rule.asked_by, caller, rule.is).is_ok(), "{} may {} a {} and not a {}", caller.name(), rule.asked_by.name(), rule.drawn.name(), rule.is.name());
+        }
+        assert!(ShapeKind::ALL.into_iter().any(|c| allowed(rule.asked_by, c, rule.drawn).is_ok()));
+        // One layer, so nothing that was a line becomes a reference.
+        assert_eq!(rule.drawn.layer(), rule.is.layer());
+        assert!(same(rule.drawn).is_some() && same(rule.is).is_none(), "the kind it is is not itself drawn as another");
+        // Said in sentences: what is wrong and what to do, and how the two are matched.
+        assert!(rule.says.len() > 80 && rule.says.contains(":convert"), "{}", rule.says);
+        assert!(rule.when.len() > 80 && rule.when.contains(rule.at) && rule.when.contains(rule.route), "{}", rule.when);
+        // The spec names the kinds and the keys as a file writes them.
+        assert_eq!((row["drawn_as"].as_str(), row["is"].as_str()), (Some(rule.drawn.slug()), Some(rule.is.slug())));
+        assert_eq!((row["compare"].as_str(), row["line"].as_str(), row["line_compare"].as_str()), (Some(rule.at), Some(rule.asked_by.name()), Some(rule.route)));
+        assert_eq!(row["when"].as_str(), Some(rule.when));
+        assert!(row["then"].as_str().is_some_and(|t| t.contains(rule.is.slug())) && row["check"].as_str().is_some_and(|c| c.contains("--workbench")));
+        // And both kinds' own summaries say it, where a reader of one kind looks.
+        assert!(rule.drawn.summary().contains(rule.at) && rule.is.summary().contains(rule.at));
+    }
+    assert!(RULES.iter().any(|r| r.starts_with("YOUR OWN SERVICE IS NOT AN EXTERNAL SYSTEM")));
+}
+
 #[test]
 fn the_spec_is_the_same_bytes_twice_and_sorted() {
     let a = serde_json::to_string(&emit::spec()).unwrap();

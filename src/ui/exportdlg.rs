@@ -100,7 +100,7 @@ pub struct State {
     pub options: Options,
     pub file: PathBuf,
     pub sel: usize,
-    pub editing: Option<String>,
+    pub editing: Option<super::input::Input>,
     /// Where each row and button was drawn, written by the draw and read by a click.
     pub drawn: std::cell::RefCell<Vec<(Rect, Hit)>>,
     /// Exporting a portfolio: the folder of diagrams and how many it holds. Then `file`
@@ -216,7 +216,7 @@ impl State {
     pub fn step_in(&mut self, doc: &Document) {
         let sized = matches!(self.field(), Field::Width | Field::Height);
         if self.field().typed() && !(sized && self.portfolio.is_some()) {
-            self.editing = Some(self.value(self.field(), doc));
+            self.editing = Some(super::input::Input::new(self.value(self.field(), doc)));
         }
     }
 
@@ -299,6 +299,7 @@ impl Widget for Dialog<'_> {
         let body = chrome::hint(buf, inner, hint);
         let mut lines: Vec<Line> = vec![Line::raw("")];
         let mut drawn = Vec::new();
+        let mut typed_at = None;
         for (i, f) in Field::ALL.iter().enumerate() {
             if body.y + 1 + (i as u16) < body.bottom() {
                 drawn.push((Rect { x: body.x, y: body.y + 1 + i as u16, width: body.width, height: 1 }, Hit::Row(i)));
@@ -311,7 +312,11 @@ impl Widget for Dialog<'_> {
             };
             let name = format!("{}{:<12}", chrome::marker(on), label);
             let (value, vs) = match (&s.editing, on) {
-                (Some(t), true) => (format!("{t}█"), Style::new().fg(theme::t().green).bold()),
+                // Painted by its field after the rows are drawn.
+                (Some(_), true) => {
+                    typed_at = Some(body.y + 1 + i as u16);
+                    (String::new(), Style::new().fg(theme::t().green).bold())
+                }
                 _ => (s.value(*f, self.doc), if on { Style::new().fg(theme::t().ink).bold() } else { Style::new().fg(theme::t().muted) }),
             };
             let ns = if on { Style::new().fg(theme::t().inverse).bg(theme::t().green).bold() } else { Style::new().fg(theme::t().green) };
@@ -342,6 +347,10 @@ impl Widget for Dialog<'_> {
         lines.push(Line::from(spans));
         *s.drawn.borrow_mut() = drawn;
         Paragraph::new(lines).render(body, buf);
+        // What is being typed, in its row, with the cursor where it is.
+        if let (Some(y), Some(field)) = (typed_at, &s.editing) {
+            field.paint(buf, body.x + 13 + 2, y, (body.width as usize).saturating_sub(13 + 2 + 28), Style::new().fg(theme::t().green).bold());
+        }
     }
 }
 

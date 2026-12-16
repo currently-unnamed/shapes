@@ -182,7 +182,8 @@ impl State {
     /// read: a note's words, edited on the diagram (`App::note_key`). It opens typed
     /// into, at its end — a label is typed as soon as it is asked for — and `esc` then
     /// has NORMAL's keys to move by. The caller draws it, from [`State::text`] and
-    /// [`State::cursor`], and never lets it reach READ or its command line.
+    /// [`State::cursor`] and [`State::stretch`], and never lets it reach READ or its
+    /// command line. Its mouse is [`State::put_cursor`], `mark_to` and `mark_word`.
     pub fn editing(text: &str) -> State {
         let mut st = State::of(PathBuf::new(), text);
         st.mode = Mode::Insert;
@@ -748,6 +749,100 @@ impl State {
             return;
         }
         self.pending = None;
+    }
+
+    // ─── the mouse, where the text is edited in place ───────────────────────
+    //
+    // A note's words on the diagram (`State::editing`) are worked with the mouse as text
+    // is in any editor: a click puts the cursor on a letter, a drag marks from there, a
+    // double click marks a word, and what is typed takes the place of what is marked.
+    // The caller knows where its rows are drawn and hands each press over as a place in
+    // the text — a line, and a character of it. The marking is VISUAL's own `anchor` and
+    // `cur`, so there is one stretch and one way of taking it out; what differs is the
+    // keys, which are the caller's to give: a hand that marked with the mouse types over
+    // the stretch, and `d` there is a letter.
+
+    /// The cursor put at a place in the text, typing: any marking is let go. The start
+    /// of a stretch, too, if the pointer is then dragged ([`State::mark_to`]).
+    pub fn put_cursor(&mut self, at: (usize, usize)) {
+        // From NORMAL this begins a stretch of typing, as `i` does: one undo step.
+        if self.mode == Mode::Normal {
+            self.changing();
+        }
+        self.mode = Mode::Insert;
+        self.pending = None;
+        self.cur = at;
+        self.clamp();
+        self.anchor = self.cur;
+        self.want = self.cur.1;
+    }
+
+    /// The pointer dragged to a place with the button down: the text from where it was
+    /// pressed to there is marked. Back on the place it was pressed, nothing is.
+    pub fn mark_to(&mut self, at: (usize, usize)) {
+        let line = at.0.min(self.lines.len() - 1);
+        let to = (line, at.1.min(self.len(line)));
+        self.mode = if to == self.anchor { Mode::Insert } else { Mode::Visual };
+        self.cur = to;
+        self.want = to.1;
+    }
+
+    /// The word at a place marked — letters and digits, or a run of marks, as `w` counts
+    /// a word. On a space or an empty line there is no word, and the cursor goes there.
+    pub fn mark_word(&mut self, at: (usize, usize)) {
+        self.put_cursor(at);
+        let (line, col) = (self.cur.0, self.cur.1.min(self.len(self.cur.0).saturating_sub(1)));
+        let kind = self.class((line, col));
+        if kind == 0 {
+            return;
+        }
+        let (mut from, mut to) = (col, col);
+        while from > 0 && self.class((line, from - 1)) == kind {
+            from -= 1;
+        }
+        while to + 1 < self.len(line) && self.class((line, to + 1)) == kind {
+            to += 1;
+        }
+        self.mode = Mode::Visual;
+        self.anchor = (line, from);
+        self.cur = (line, to);
+        self.want = to;
+    }
+
+    /// The stretch marked, both ends counted, first end first — an end past a line's last
+    /// character brought back onto it. `None` with nothing marked, or nothing in it.
+    pub fn stretch(&self) -> Option<((usize, usize), (usize, usize))> {
+        if self.mode != Mode::Visual {
+            return None;
+        }
+        let (from, to) = self.marked();
+        let to = (to.0, to.1.min(self.len(to.0).saturating_sub(1)));
+        (from <= to && (from.0 < to.0 || self.len(to.0) > 0)).then_some((from, to))
+    }
+
+    /// What is marked is taken out and `text` typed where it was — nothing, for a
+    /// backspace. One undo step, and typing goes on after it.
+    pub fn type_over(&mut self, text: &str) {
+        let stretch = self.stretch();
+        self.changing();
+        self.mode = Mode::Insert;
+        if let Some((from, to)) = stretch {
+            self.remove_between(from, to);
+            self.cur = from;
+        }
+        self.clamp();
+        self.cur = self.insert_at(self.cur, text);
+        self.want = self.cur.1;
+    }
+
+    /// The marking let go, the words as they were: the cursor stays where it is, in
+    /// `mode` — typing, or NORMAL for `esc`.
+    pub fn unmark(&mut self, mode: Mode) {
+        if self.mode == Mode::Visual {
+            self.mode = mode;
+            self.clamp();
+            self.want = self.cur.1;
+        }
     }
 }
 

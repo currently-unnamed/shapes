@@ -511,18 +511,21 @@ fn build_pages() -> Vec<Page> {
              >                 manual's, the ✕ of a tab, + and the workbench button\n\
              >  a tab's ✕      turns grey under the pointer, on a diagram's tab and a\n\
              >                 page's; red while pressed. Let go on it to close the tab\n\
+             >  ◀  ▶           at the diagram's top left corner: back and forward\n\
+             >                 along where the cursor has been (^o, ^i). Green while\n\
+             >                 there is somewhere to go that way.\n\
              >  the palette    the column down the left of the diagram: the kinds of\n\
              >                 shape of the layer on screen, each with its picture.\n\
-             >                 Click a kind to add one: beside the shape the cursor\n\
-             >                 is on, or in the middle of the view with the cursor on\n\
-             >                 nothing. Or drag a kind onto the diagram and let go\n\
-             >                 where it goes. Then type its label. While the button\n\
-             >                 is down the footer shows PLACING and the kind's name;\n\
-             >                 let go off the diagram, or press esc, to put it back.\n\
+             >                 Drag a kind onto the diagram and let go where it\n\
+             >                 goes. Then type its label. While the button is down\n\
+             >                 the footer shows PLACING and the kind's name. Let go\n\
+             >                 on the palette or anywhere off the diagram, or press\n\
+             >                 esc, to put it back: nothing is added.\n\
              >                 Turn the wheel over it to see\n\
              >                 the kinds that do not fit. The ✕ at the end of its\n\
-             >                 title hides it; hidden, a + at the diagram's top left\n\
-             >                 corner shows it. :palette (or Palette on the View\n\
+             >                 title hides it; hidden, a + after ◀ ▶ at the diagram's\n\
+             >                 top left corner shows it. Its bars are the layer's colour and\n\
+             >                 turn toward white every twenty seconds. :palette (or Palette on the View\n\
              >                 menu) does either; the choice is kept in the config\n\
              >                 file\n\
              >  rest on …      a name, a path or a label cut to fit ends in … — rest\n\
@@ -619,9 +622,11 @@ fn build_pages() -> Vec<Page> {
              >  rest on a label  a line's label longer than 32 cells is cut short and\n\
              >                 ends in …: the pointer resting on it, or the cursor on\n\
              >                 that node of the line, shows all of it in a panel under it\n\
-             >  rest on a shape  a shape under four rows tall, or too narrow, has no room\n\
-             >                 for its kind: the pointer resting on it shows the kind,\n\
-             >                 and the fact its tag would say, in a panel under it\n\
+             >  rest on a shape  a shape under four rows tall has its kind on its top\n\
+             >                 edge, in the middle; on a frame the layer is after it.\n\
+             >                 A shape too narrow for that has no room for its kind:\n\
+             >                 the pointer resting on it shows the kind, and the fact\n\
+             >                 its tag would say, in a panel under it\n\
              >  drag a label   a line's label, by its words: it goes where the pointer\n\
              >                 does, as T and hjkl take it, and the line stays put\n\
              >  drag a line    bend it — see |relations|: a right-angled line's middle\n\
@@ -670,9 +675,9 @@ fn build_pages() -> Vec<Page> {
              click opens it. In the |workbench| panel a click on a row is enter on it —\n\
              a folder folds or unfolds, a diagram opens — and the wheel moves through\n\
              the rows; the diagram beside it is not clicked through to while it is up.\n\
-             The lists a pick is made from are the same: in the model |tree|, in what\n\
-             |expand| offers and among a g/ search's hits a click on a row is enter on\n\
-             it and the wheel moves through them. The :import browser is the start\n\
+             The lists a pick is made from are the same: in the model |tree| and\n\
+             among a g/ search's hits a click on a row is enter on it and the wheel\n\
+             moves through them. In what |expand| offers a click picks the row. The :import browser is the start\n\
              dialog's folder: a click stands on a row, a double click goes in or imports.\n\
              A click off a dialog closes it, as esc does. The workbenches dialog\n\
              stays up until both are set. Off the properties, a value half typed is\n\
@@ -756,10 +761,13 @@ fn build_pages() -> Vec<Page> {
              >  a            Expand all: add everything listed\n\
              >  esc          Cancel: add nothing\n\
              \n\
-             With the mouse: click a row to stand on it; ctrl+click picks it or\n\
-             puts it back; shift+click picks every row from the last one clicked\n\
-             to this one, where the terminal passes shift to the app. Click OK,\n\
-             Expand all or Cancel at the foot of the dialog.\n\
+             With the mouse: click a row to pick it, and again to put it back;\n\
+             shift+click picks every row from the last one clicked to this one,\n\
+             where the terminal passes shift to the app. Click OK, Expand all or\n\
+             Cancel at the foot of the dialog.\n\
+             \n\
+             Each row has a square in the colour of the layer its far end is of:\n\
+             the layer it is drawn on when it is added.\n\
              \n\
              A connection to something on this layer is a LINE: the far end is drawn\n\
              beside the shape — under it, when the line's label is long enough to want\n\
@@ -909,7 +917,13 @@ fn build_pages() -> Vec<Page> {
              >  a            add a shape on its own — the palette, as :add\n\
              >  g            in visual mode: wrap what you picked into a grouping, named\n\
              >  gp  gu       up to the grouping this is inside; dissolve the one you are on\n\
-             >  t            type the label — text (esc or enter when done)\n\
+             >  t            type the label — text (esc or enter when done). A\n\
+             >               cursor blinks where the next letter goes: ← → home end\n\
+             >               move it, delete takes the letter under it, a click puts\n\
+             >               it on a letter, a double click marks a word and a drag\n\
+             >               a stretch — what is typed then takes its place. The\n\
+             >               same in a field of the properties, the export and the\n\
+             >               review, and on a line's label (the keys, there).\n\
              >               On a NOTE or a TEXT the label is edited as text, over\n\
              >               several lines. It opens in INSERT: type, enter is a new\n\
              >               line, esc is NORMAL. In NORMAL: h j k l, w b, 0 $, gg G\n\
@@ -917,6 +931,30 @@ fn build_pages() -> Vec<Page> {
              >               line; yy copies a line and p puts it; u undoes. esc in\n\
              >               NORMAL keeps the text and returns to the diagram. The\n\
              >               shape is made taller to hold every line.\n\
+             >               With the mouse: a double click opens it with the cursor\n\
+             >               on the letter clicked. A click puts the cursor on a\n\
+             >               letter. A drag marks from the letter pressed to the\n\
+             >               letter let go on. A double click marks a word. Type to\n\
+             >               replace what is marked; backspace deletes it; esc lets\n\
+             >               it go. A click off the shape keeps the text.\n\
+             >               While it is edited a strip over the shape sets where\n\
+             >               the text sits: click left, centre or right, and top,\n\
+             >               middle or bottom. ^l is the next across, ^t the next\n\
+             >               down. The one in force is lit.\n\
+             >               On a FRAME, a name being typed lists the shapes of that\n\
+             >               kind in the workbench's model whose name has what is\n\
+             >               typed. The nearest are first: the fewest lines,\n\
+             >               nestings and references of the model from a shape on\n\
+             >               the frame. Before a letter is typed it lists those\n\
+             >               joined to what the frame draws. A shape already on the\n\
+             >               frame is not listed. tab or ↓ picks the next, shift+tab or ↑ the one\n\
+             >               before; enter takes the one picked: the shape gets its\n\
+             >               name, properties, facts, tags, status and RID, and the\n\
+             >               lines it has to shapes already on the frame. A click\n\
+             >               on a row takes it. With none picked, enter takes the\n\
+             >               shape whose name is typed in full.\n\
+             >               In a workbench the name has to be one the model has:\n\
+             >               see |frame|.\n\
              >  T            move the label: hjkl drag it anywhere, HJKL four, 0 back, esc\n\
              >  P            the rows of an entity (its attributes) or an object type\n\
              >               (its properties) — see |entity| and |ontology-kind|\n\
@@ -1007,6 +1045,20 @@ fn build_pages() -> Vec<Page> {
              The shape keeps its place, its look, its lines and its references. u\n\
              undoes it. Where several diagrams differ, the one with the most properties\n\
              is taken. Rename the shape if it is another thing.\n\
+             \n\
+             An EXTERNAL SYSTEM that is an API the workbench has is listed as your\n\
+             own API. It is one where its BASE URL is the API's — or one of the two\n\
+             is under the other — and every route requested of it (a request's\n\
+             PATH) is a route requested of the API in some diagram. A parameter is\n\
+             matched by its place: /orders/{id} is /orders/{orderId}. With no route\n\
+             requested, the two base urls are the same. The name is not compared.\n\
+             \n\
+             >  :convert   on that shape: make it the API. It takes the API's kind,\n\
+             >             name and everything the workbench says of it; the\n\
+             >             requests to it are kept. c in the problems list.\n\
+             \n\
+             Give an API its base url (its properties, c) for this to find it.\n\
+             shapes --check <file> --workbench <folder> lists the same, as own api.\n\
              \n\
              A tab the rules refuse something on has a red ⚠ after its name in the\n\
              tab row, in front or not. Turn to the tab and press g! for the list.\n\
@@ -1370,7 +1422,9 @@ fn build_pages() -> Vec<Page> {
              \n\
              # putting shapes on it\n\
              \n\
-             >  a                    the palette: every kind of the five layers\n\
+             >  a                    the palette: every kind of the five layers. Type the\n\
+             >                       name of a shape of that kind in the workbench's\n\
+             >                       model, or pick one from the list (tab, enter)\n\
              >  i                    in the workbench panel, on a shape: put it on the\n\
              >                       frame, joined to what is there — its lines, its\n\
              >                       references, and what is derived (below)\n\
@@ -1380,6 +1434,19 @@ fn build_pages() -> Vec<Page> {
              \n\
              A shape on a frame is a copy. Changing it changes the frame and not the\n\
              layer it was copied from.\n\
+             \n\
+             # in a workbench: the model's shapes only\n\
+             \n\
+             In a workbench a frame holds shapes the workbench's model has. A name\n\
+             the model has no shape of that kind for is not kept: a shape just drawn\n\
+             is removed, and a shape that had a name keeps it. To draw a new thing,\n\
+             draw it on its layer, save that diagram, then put it on the frame. A\n\
+             note, a text and a plain grouping are named as typed.\n\
+             \n\
+             A shape the model draws in a box is put in that box when it comes onto\n\
+             the frame, if the box is there. It moves inside the box and stops at\n\
+             its edge. To move it further, move the box. To change which box it is\n\
+             in, move it on its layer.\n\
              \n\
              # the lines\n\
              \n\
@@ -1539,15 +1606,30 @@ fn build_pages() -> Vec<Page> {
              >                    this blank sets it to today.\n\
              >  DECISION          h/l: pending, approved, approved with conditions,\n\
              >                    not approved.\n\
-             >  SUMMARY           a paragraph.\n\
-             >  FINDINGS          a row each, numbered. i changes one; typed blank,\n\
-             >                    it is removed. ADD: i, type it, enter — the cursor\n\
-             >                    stays on ADD for the next.\n\
+             >  SUMMARY           a text of several lines, typed in the pane under\n\
+             >                    the rows: enter is a new line, the arrows and a\n\
+             >                    click move the cursor, a double click marks a word\n\
+             >                    and a drag a stretch, esc keeps it. The review\n\
+             >                    sheet keeps its line breaks.\n\
+             >  FINDINGS          a row each, numbered. i changes one. ADD: i, enter\n\
+             >                    or a click begins the next row, numbered, with ADD\n\
+             >                    under it — type it, enter. The cursor is then on\n\
+             >                    ADD for the next. Typed blank, it is not added.\n\
+             >                    d, or a click on the ✕ at the row's end, deletes\n\
+             >                    the finding: a question asks first.\n\
              >  RECOMMENDATIONS   the same.\n\
+             >  s                 Save draft: write the review as it stands, with its\n\
+             >                    diagram's file, and close. :review opens it again.\n\
+             >                    :w saves it too: the review is part of the file.\n\
              >  N                 New review: file this review in the history and\n\
              >                    begin the next. Offered once a decision is chosen.\n\
              >                    The reviewer and the role are kept; the rest is\n\
              >                    blank.\n\
+             \n\
+             A review is IN PROGRESS while its decision is pending and something\n\
+             is written in it, or a review before it has been filed (N). Its tab\n\
+             shows ✎ after its name in the header, and the dialog's title says\n\
+             in progress. Choose a decision to conclude it.\n\
              \n\
              HISTORY lists the reviews filed, the earliest first: number, date,\n\
              revision (the title block's, when it was filed), decision, reviewer.\n\
@@ -1918,6 +2000,7 @@ fn build_pages() -> Vec<Page> {
              The panel lists those and no others. The shapes under them, and what\n\
              E and :portfolio export, are read from the same folders.\n\
              \n\
+             >  v              list the diagrams as files, or file them by review\n\
              >  .              show the folders that are not in the portfolio, or hide\n\
              >                 them again. Shown, each is dim and ends: not in portfolio\n\
              >  +              on a folder: add it — with the folders above it and\n\
@@ -2062,9 +2145,10 @@ fn build_pages() -> Vec<Page> {
              It lies over the diagram, which stays where it was:\n\
              opening a diagram or a shape from it hides it, and so does a click on the\n\
              diagram beside it. While it is up the palette is drawn at its right edge.\n\
-             The palette, the button that switches workbench, the menu bar and the\n\
-             tabs are used with the panel left up; a kind dragged from the palette\n\
-             onto the diagram hides the panel when it is placed. Pinned, it takes a column of its own and the diagram\n\
+             The palette, the button that switches workbench, the menu bar and a\n\
+             tab's ✕ and menu are used with the panel left up; a kind dragged from\n\
+             the palette onto the diagram hides the panel when it is placed, and a\n\
+             click on another tab's name turns to that tab and hides the panel. Pinned, it takes a column of its own and the diagram\n\
              moves over to make room; it stays up beside the diagram, and the diagram\n\
              is used as if it were not there — clicked, dragged, its layers turned to,\n\
              its tabs changed. A click beside the panel hands the keys to the diagram\n\
@@ -2104,11 +2188,41 @@ fn build_pages() -> Vec<Page> {
              \n\
              # shapes — every distinct thing, once\n\
              \n\
-             Under the folders and files is a second section, shapes, compiled when\n\
+             The diagrams are listed one of two ways: as files, at first. v turns to\n\
+             the other — View by review or View as files on the menu of any row\n\
+             (right click) — and the choice is kept in the config file.\n\
+             \n\
+             >  as files    the folders and files, as they are on disk. A diagram's\n\
+             >              row ends in its review: ✓ approved, ✗ not approved,\n\
+             >              ✎ in progress, – no review.\n\
+             >  by review   a section for each place a diagram is in being reviewed —\n\
+             >              no review, in progress, approved, not approved — only\n\
+             >              those some diagram is in, each heading with how many.\n\
+             >              A file is named by its path from the workbench's folder.\n\
+             >              The pages are in a section after them. enter on a heading\n\
+             >              folds or unfolds it. No folders are shown.\n\
+             \n\
+             A file is not approved if the review of any of its tabs says so; else\n\
+             in progress if one is begun and undecided; else approved if one is\n\
+             approved, with conditions or without; else it has no review.\n\
+             \n\
+             As files, a diagram whose review came to NOT APPROVED is not among the\n\
+             files. It is under them, in a section named not approved, folded to one\n\
+             row with how many there are; enter or → unfolds it, and enter on a\n\
+             diagram there opens it. Either way, nothing it draws is in the shapes\n\
+             below, :portfolio does not\n\
+             export it, and e and a frame's names do not offer what only it has. A\n\
+             file is not approved while the review of any of its tabs says so; choose\n\
+             another decision and save, and it is a file of the workbench again.\n\
+             \n\
+             Under that is a section, shapes, compiled when\n\
              the workbench is opened and whenever its folder is read again: every\n\
              diagram under it is read — every tab, and every layer of each — and every\n\
              shape in them is folded into one list, a row for each distinct thing,\n\
-             grouped by layer and then by kind. Object types are filed further, under\n\
+             grouped by layer and then by kind. Each heading ends in how many shapes\n\
+             are under it: shapes has the total, a layer its layer's, a kind its\n\
+             kind's, a type group its own. While a search is typed, the numbers are\n\
+             of what it finds. Object types are filed further, under\n\
              the type groups of the workbench's Foundry export — one in two groups is\n\
              under both, and (ungrouped) is last, for one the export puts in no group\n\
              or that was drawn by hand. With no export there are no groups. An action\n\

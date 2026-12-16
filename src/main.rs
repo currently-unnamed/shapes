@@ -342,6 +342,7 @@ fn main() -> io::Result<()> {
     app.remember_bench_width(config.workbench_width);
     app.remember_page_share(config.markdown_share);
     app.toolbox = config.toolbox.unwrap_or(true);
+    app.bench_files = config.workbench_files.unwrap_or(true);
     app.details = config.details.unwrap_or(false);
     app.remember_workbench_pair([config.home_workbench, config.personal_workbench], [std::env::var(config::HOME_WORKBENCH).ok(), std::env::var(config::PERSONAL_WORKBENCH).ok()]);
     if let Some(path) = args.first() {
@@ -434,7 +435,9 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
         // to write it waits as it always did, for as long as it takes.
         let draft = app.draft_wait(std::time::Instant::now());
         // And no longer than a cut string under the pointer takes to be written whole.
-        let wait = [draft, tick, app.tip_wait()].into_iter().flatten().min();
+        // Nor than the `+` that shows the palette takes to come round to its glow.
+        // Nor than a cursor being typed at takes to turn on or off.
+        let wait = [draft, tick, app.tip_wait(), app.pulse_wait(), app.caret_wait()].into_iter().flatten().min();
         match waited(app, wait)? {
             Waited::Event => {}
             // Something to take: the next turn takes it, and draws it.

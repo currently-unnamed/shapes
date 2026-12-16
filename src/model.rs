@@ -60,6 +60,72 @@ fn yes() -> bool {
     true
 }
 
+/// Where a diagram file is in being reviewed: what a workbench files it under.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ReviewState {
+    /// Nobody has begun a review of it.
+    NoReview,
+    /// A review is begun and has no decision yet (`Review::in_progress`).
+    InProgress,
+    /// Approved, with conditions or without.
+    Approved,
+    /// Reviewed, and not approved.
+    NotApproved,
+}
+
+impl ReviewState {
+    /// In the order a diagram goes through them, and a workbench lists them.
+    pub const ALL: [ReviewState; 4] = [ReviewState::NoReview, ReviewState::InProgress, ReviewState::Approved, ReviewState::NotApproved];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ReviewState::NoReview => "no review",
+            ReviewState::InProgress => "in progress",
+            ReviewState::Approved => "approved",
+            ReviewState::NotApproved => "not approved",
+        }
+    }
+
+    /// The mark a file's row wears for it where the files are not filed by it: a dash,
+    /// the pencil a tab wears while its review is in progress, a tick and a cross.
+    pub fn mark(self) -> &'static str {
+        match self {
+            ReviewState::NoReview => "–",
+            ReviewState::InProgress => "✎",
+            ReviewState::Approved => "✓",
+            ReviewState::NotApproved => "✗",
+        }
+    }
+}
+
+impl Workspace {
+    /// Where the file is in being reviewed, by the reviews of its tabs as they now
+    /// stand — a review filed in the history is not what stands; the next one is. A file
+    /// is not approved if any tab's review says so; else in progress if any is begun
+    /// and undecided; else approved if any is approved, with conditions or without; else
+    /// nobody has reviewed it. The one place it is decided: the workbench's sections,
+    /// a row's mark and what the model leaves out all ask it.
+    pub fn review_state(&self) -> ReviewState {
+        let any = |is: &dyn Fn(&Review) -> bool| self.tabs.iter().any(|t| is(&t.review));
+        if any(&|r| r.decision == Decision::Rejected) {
+            ReviewState::NotApproved
+        } else if any(&|r| r.in_progress()) {
+            ReviewState::InProgress
+        } else if any(&|r| matches!(r.decision, Decision::Approved | Decision::Conditional)) {
+            ReviewState::Approved
+        } else {
+            ReviewState::NoReview
+        }
+    }
+
+    /// Whether the file's diagram has been reviewed and not approved — explicitly: a
+    /// review with no decision yet, or approved with conditions, is not this. A
+    /// workbench leaves such a file out of its model (`registry::build`).
+    pub fn not_approved(&self) -> bool {
+        self.review_state() == ReviewState::NotApproved
+    }
+}
+
 /// One tab: a name, and what is in it.
 ///
 /// A tab is one of three things. A *freeform* tab is one diagram, a whiteboard. A *frame*
@@ -113,6 +179,10 @@ impl Decision {
         }
     }
 }
+
+/// The cells left clear between a kind written on a shape's top edge and the layer's chip
+/// after it: one, so the edge shows between them and they read as two things.
+pub const EDGE_GAP: usize = 1;
 
 /// An architect's review of a tab, as the reviewer entered it — the record an approval
 /// is evidenced by: one reviewer, one decision, a summary, findings and recommendations,
@@ -190,6 +260,20 @@ impl Decision {
 impl Review {
     fn is_default(&self) -> bool {
         *self == Review::default()
+    }
+
+    /// Whether a review has been begun and not concluded: no decision yet, and either
+    /// something is written in it — a name, a role, a date, a summary, a finding, a
+    /// recommendation — or a review before it has been filed, which is what begins the
+    /// next (`renew`). The one place it is decided: the tab's mark and the dialog's strip
+    /// ask it. Nothing is stored — a review is in progress because of what it says.
+    ///
+    /// (The review begun by filing the one before did not count until something more
+    /// than the reviewer kept from the last was written. The reviewer had pressed New
+    /// review and saved, and the tab said nothing was going on.)
+    pub fn in_progress(&self) -> bool {
+        let written = [&self.reviewer, &self.role, &self.date, &self.summary].into_iter().any(|s| !s.is_empty()) || !self.findings.is_empty() || !self.recommendations.is_empty();
+        self.decision == Decision::Pending && (written || !self.history.is_empty())
     }
 
     /// Begin the next review: this one is filed in the history as it stands, with the
@@ -933,8 +1017,9 @@ impl Element {
 
     /// Whether the shape has room for its kind's tag on the row above its name: four rows
     /// tall, and wider than the tag by a cell either side of it. The one place that is
-    /// decided — the canvas writes the tag where this says, and the pointer resting on a
-    /// shape is told its kind where it does not ([`Element::kind_said`]).
+    /// decided — the canvas writes the tag where this says; where it does not, the tag is
+    /// on the shape's top edge if that has room (`Document::edge_tag`), and failing that
+    /// the pointer resting on the shape is told its kind ([`Element::kind_said`]).
     pub fn tag_fits(&self) -> bool {
         let inner_w = (self.w as usize).saturating_sub(2).max(1);
         !self.kind.is_sketch() && self.h >= 4.0 && inner_w > self.tag().chars().count() + 1
@@ -2472,6 +2557,23 @@ impl Document {
     /// every shape is of the one. The one place it is decided, for every picture.
     pub fn layer_mark(&self, e: &Element) -> Option<Layer> {
         (self.metadata.view.is_frame() && Layer::FIVE.contains(&e.kind.layer())).then(|| e.kind.layer())
+    }
+
+    /// A shape's kind as it is written on its top edge, where the shape is too small to
+    /// wear it inside (`Element::tag_fits`): the tag with a space either side, if the
+    /// edge has room for it between its corners — and for the layer's chip after it, a
+    /// cell clear, where a frame writes one there. `None` for a shape that wears its kind
+    /// inside, for a box, which always has its kind on its edge, for a plain shape, whose
+    /// kind is its outline, and for one too narrow even for this: that one says its kind
+    /// when the pointer rests on it. The one place it is decided — the canvas writes it
+    /// and the pointer's tip stands aside for it.
+    pub fn edge_tag(&self, e: &Element) -> Option<String> {
+        if e.kind.is_sketch() || e.kind.is_composite() || e.tag_fits() {
+            return None;
+        }
+        let tag = format!(" {} ", e.tag());
+        let chip = self.layer_mark(e).map_or(0, |l| l.tag().chars().count() + 2 + EDGE_GAP);
+        ((e.w as usize).saturating_sub(2) >= tag.chars().count() + chip).then_some(tag)
     }
 
     /// A shape's kind as paper writes it in its corner: the kind's tag — and on a frame its

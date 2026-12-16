@@ -133,6 +133,27 @@ pub fn spec() -> Value {
     position.insert("across".into(), Value::Object(across));
     top.insert("position".into(), Value::Object(position));
     top.insert("rules".into(), RULES.iter().map(|r| json!(r)).collect());
+    // A thing drawn as one kind that is another kind the workbench has: which two, what
+    // is compared, and what to draw instead. The one part of the grammar that is asked
+    // of the workbench and not of the diagram, so whoever draws has to look first.
+    top.insert(
+        "same".into(),
+        super::SAME
+            .iter()
+            .map(|s| {
+                let mut m = Map::new();
+                m.insert("drawn_as".into(), json!(s.drawn.slug()));
+                m.insert("is".into(), json!(s.is.slug()));
+                m.insert("compare".into(), json!(s.at));
+                m.insert("line".into(), json!(s.asked_by.name()));
+                m.insert("line_compare".into(), json!(s.route));
+                m.insert("when".into(), json!(s.when));
+                m.insert("then".into(), json!(format!("draw it as the {} the workbench has, by that shape's name and facts, and end the {} lines on it", s.is.slug(), s.asked_by.name())));
+                m.insert("check".into(), json!("shapes --check <file> --workbench <folder> lists each one"));
+                Value::Object(m)
+            })
+            .collect(),
+    );
     // Where each thing the rules speak of is written in a saved diagram: the field's name
     // and what goes in it.
     let mut file = Map::new();

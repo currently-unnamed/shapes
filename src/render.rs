@@ -69,6 +69,8 @@ pub fn cells(doc: &Document, grid: bool, labels: bool, border: f64) -> Buffer {
         letters: None,
         insert: None,
         caret: None,
+        marked: None,
+        blink: true,
         selected: false,
         refused: &refused,
         reshape: None,

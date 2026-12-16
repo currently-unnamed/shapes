@@ -283,6 +283,19 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Make a shape this entry: its name and everything the workbench says of it. The
+    /// one place a shape is given an entry — one brought in ([`Registry::place`]) and one
+    /// already drawn that is named for it (a frame's completion) say the same.
+    pub fn put_on(&self, el: &mut Element) {
+        el.label = self.name.clone();
+        el.properties = self.properties.clone();
+        el.rid = self.rid.clone();
+        el.api_name = self.api_name.clone();
+        el.status = self.status;
+        el.facts = self.facts.clone();
+        el.tags = self.tags.clone();
+    }
+
     /// Whether a `g/` query names this entry — its label, its kind, its `api_name`, or one
     /// of its properties' names or `api_name`s, so "which diagrams touch `orderId`" answers
     /// with the object type that has it, not just an entry literally called `orderId`.
@@ -347,6 +360,15 @@ pub struct Registry {
     /// The diagram files marked deprecated, by path — read off each file as it is compiled,
     /// so the panel can say so on a row without opening the file a second time.
     pub deprecated: HashSet<PathBuf>,
+    /// The diagram files a review did not approve (`Workspace::not_approved`), by path.
+    /// Nothing they draw is in `entries`, `edges` or `nestings`: a diagram that was
+    /// turned down says nothing of the model until it is reviewed again. The panel lists
+    /// them apart, under the files and over the shapes.
+    pub not_approved: HashSet<PathBuf>,
+    /// Where each diagram file is in being reviewed (`Workspace::review_state`), read off
+    /// the file as it is compiled: what the panel files it under, or marks its row with.
+    /// A file that would not load is not here.
+    pub reviews: HashMap<PathBuf, crate::model::ReviewState>,
     /// What kinds of diagram each file holds — architecture, frame, freeform — one for each
     /// kind of tab in it, in the file's own order: read off the file as it is compiled, as
     /// `deprecated` is, so the panel can mark a row without opening the file again. A file
@@ -525,15 +547,139 @@ impl Registry {
     pub fn place(doc: &mut Document, entry: &Entry) -> ElementId {
         let id = doc.add(entry.key.kind, entry.name.clone(), 0.0, 0.0);
         if let Some(el) = doc.element_mut(id) {
-            el.properties = entry.properties.clone();
-            el.rid = entry.rid.clone();
-            el.api_name = entry.api_name.clone();
-            el.status = entry.status;
-            el.facts = entry.facts.clone();
-            el.tags = entry.tags.clone();
+            entry.put_on(el);
         }
         id
     }
+}
+
+/// An address as two of them are compared: no space round it, no `/` at its end, and
+/// the scheme and host in one case.
+fn address(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_lowercase()
+}
+
+/// A route as two are compared: from its `/`, without a query or a `/` at its end, and
+/// a parameter by its place and not its name — `/orders/{id}` is `/orders/{orderId}`.
+fn route(path: &str) -> String {
+    let path = path.trim().split(['?', '#']).next().unwrap_or("").trim_end_matches('/');
+    let mut out = String::new();
+    if !path.starts_with('/') {
+        out.push('/');
+    }
+    let mut named = false;
+    for c in path.chars() {
+        match (c, named) {
+            ('{', _) => {
+                named = true;
+                out.push_str("{}");
+            }
+            ('}', true) => named = false,
+            (_, true) => {}
+            (c, false) => out.push(c),
+        }
+    }
+    out
+}
+
+/// What a diagram asks of one of its shapes, by the rule for the kind it is drawn as
+/// (`ontology::same`): the route of every line of the rule's kind that ends on it and
+/// has one — the path of each request. Nothing for a kind with no rule.
+pub fn routes_asked(doc: &Document, id: ElementId) -> Vec<String> {
+    let Some(rule) = doc.element(id).and_then(|e| crate::ontology::same(e.kind)) else { return Vec::new() };
+    doc.relations.iter().filter(|r| r.to == id && r.kind == rule.asked_by).filter_map(|r| r.facts.get(rule.route)).filter(|p| !p.trim().is_empty()).cloned().collect()
+}
+
+/// Every shape of a diagram that is a thing of another kind the workbench has — an
+/// external system that is an API — with that thing, and what is said of it.
+pub fn own_apis<'a>(registry: &'a Registry, doc: &Document) -> Vec<(ElementId, &'a Entry, &'static str)> {
+    doc.elements.iter().filter_map(|e| Some((e.id, registry.own_api(e, &routes_asked(doc, e.id))?, crate::ontology::same(e.kind)?.says))).collect()
+}
+
+/// Make a shape drawn as an external system the API it is: an API, with the API's name
+/// and all the workbench says of it. Where it is drawn and its lines are left — a
+/// request to an external system is a request to an API. The one place it is done.
+pub fn make_own_api(api: &Entry, e: &mut Element) {
+    e.kind = api.key.kind;
+    api.put_on(e);
+}
+
+impl Registry {
+    /// The API of the workbench that an external system is, if it is one: the API whose
+    /// address the system's is — one base url under the other, so that `…/v1` with
+    /// `/orders` and the bare host with `/v1/orders` are the same place — and of whose
+    /// routes every route asked of the system is one. With no route asked, the two base
+    /// urls have to be the same. The one place it is matched; which kinds, which fact
+    /// and which line's are the ontology's to say (`ontology::same`), and are read from
+    /// it — `Same::when` is this, in words, for whoever draws.
+    ///
+    /// Microservices reach each other at an address, and a diagram of one of them draws
+    /// the other as what its code sees: software at a URL, not ours. Read into a
+    /// workbench that has that service's own diagram, it is a second shape for one
+    /// thing, and the request to it joins nothing. The address and the routes are what
+    /// the two diagrams have in common, so they are what is matched — never the name,
+    /// which each team chose.
+    pub fn own_api(&self, e: &Element, asked: &[String]) -> Option<&Entry> {
+        let rule = crate::ontology::same(e.kind)?;
+        let at = e.facts.get(rule.at).map(|u| address(u)).filter(|u| !u.is_empty())?;
+        let under = |outer: &str, inner: &str| inner == outer || inner.strip_prefix(outer).is_some_and(|rest| rest.starts_with('/'));
+        let mut found: Vec<&Entry> = self
+            .entries
+            .values()
+            .filter(|api| api.key.kind == rule.is)
+            .filter(|api| {
+                let Some(base) = api.facts.get(rule.at).map(|u| address(u)).filter(|u| !u.is_empty()) else { return false };
+                if asked.is_empty() {
+                    return base == at;
+                }
+                if !under(&base, &at) && !under(&at, &base) {
+                    return false;
+                }
+                let token = api.key.token();
+                let has: HashSet<String> = self
+                    .edges
+                    .iter()
+                    .filter(|edge| edge.to == token && edge.via == Via::Line(rule.asked_by))
+                    .filter_map(|edge| edge.facts.get(rule.route))
+                    .map(|p| format!("{base}{}", route(p)))
+                    .collect();
+                asked.iter().all(|p| has.contains(&format!("{at}{}", route(p))))
+            })
+            .collect();
+        found.sort_by(|a, b| (&a.name, &a.rid).cmp(&(&b.name, &b.rid)));
+        found.into_iter().next()
+    }
+}
+
+/// How many steps each thing of a model is from the nearest of `from`, by token: along
+/// `edges` either way — a line, a nesting and a reference are each a step — with `from`
+/// themselves at nought. What nothing joins to any of them is not in it.
+///
+/// What a frame asks to say which of the model's shapes are nearest what it already
+/// draws. Breadth first, each edge looked at twice: the model is a few thousand edges.
+pub fn steps_from<'a>(edges: impl Iterator<Item = &'a Edge>, from: impl Iterator<Item = String>) -> HashMap<String, usize> {
+    let mut beside: HashMap<&str, Vec<&str>> = HashMap::new();
+    for e in edges.filter(|e| e.from != e.to) {
+        beside.entry(&e.from).or_default().push(&e.to);
+        beside.entry(&e.to).or_default().push(&e.from);
+    }
+    let mut steps: HashMap<String, usize> = from.map(|token| (token, 0)).collect();
+    let mut edge: Vec<String> = steps.keys().cloned().collect();
+    let mut n = 0;
+    while !edge.is_empty() {
+        n += 1;
+        let mut next = Vec::new();
+        for at in &edge {
+            for far in beside.get(at.as_str()).into_iter().flatten() {
+                if !steps.contains_key(*far) {
+                    steps.insert(far.to_string(), n);
+                    next.push(far.to_string());
+                }
+            }
+        }
+        edge = next;
+    }
+    steps
 }
 
 /// One resource a fresh export says differently from how the workbench draws it: which,
@@ -753,6 +899,8 @@ pub fn build(root: &Path) -> Registry {
     let mut edges = Vec::new();
     let mut nestings = Vec::new();
     let mut deprecated = HashSet::new();
+    let mut not_approved = HashSet::new();
+    let mut reviews = HashMap::new();
     let mut kinds: HashMap<PathBuf, Vec<&'static str>> = HashMap::new();
     // What the frames draw, by file: looked up once every layer has been read.
     let mut framed: Vec<(PathBuf, Key)> = Vec::new();
@@ -770,6 +918,14 @@ pub fn build(root: &Path) -> Registry {
             if !held.contains(&kind) {
                 held.push(kind);
             }
+        }
+        // A diagram a review did not approve is no part of the model: not a shape of
+        // it, not a line, not a sighting. It is still a file of the workbench — its row
+        // says what kinds of tab it holds — and is listed apart.
+        reviews.insert(path.clone(), ws.review_state());
+        if ws.not_approved() {
+            not_approved.insert(path);
+            continue;
         }
         for tab in ws.tabs {
             // A frame re-presents the model and is no part of it: the model is the layers.
@@ -870,7 +1026,7 @@ pub fn build(root: &Path) -> Registry {
             }
         }
     }
-    Registry { entries, edges, deprecated, kinds, nestings, ..Registry::default() }
+    Registry { entries, edges, deprecated, not_approved, reviews, kinds, nestings, ..Registry::default() }
 }
 
 #[cfg(test)]

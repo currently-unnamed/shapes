@@ -1087,9 +1087,9 @@ impl ShapeKind {
             MicroUi => "A piece of the user interface that is built and deployed on its own and composed with others into what the person sees: a micro front end — the basket, the search box, an admin panel. It is where requests begin: it calls APIs and services, holds streams open for live updates, and loads other micro UIs; nothing calls it. It does not publish to a topic or read an entity itself — the service behind it does. It refers to the node or storage it is served from and to the object types and actions it uses, and on the business layer a task refers to the micro UI it is done in.",
             Screen => "One page or view of a user interface, at a route of its own: an order list, an order's detail, a settings page. It is where a person does a task: on the business layer a task refers to the screen that realizes it. A request from one screen to another opens it — put the route in the request's path, /orders/{id} — and a request from a screen to a micro UI loads that piece into it. A screen calls APIs and services and holds streams open; nothing but a screen or a micro UI calls it, and it does not publish or subscribe. It refers to the object types, action types and functions it applies. It is not deployed on its own and refers to nothing on the infrastructure layer: the micro UI or the application it is part of does. Draw it inside the ontology application it belongs to. Use a micro UI for a piece of the interface that is built and deployed on its own.",
             Service => "A unit of software that is deployed, scaled and replaced as one: an application, a back end, a scheduled job. It makes requests, publishes and subscribes to topics, and holds streams open. A service refers to the node it runs on, the entities it reads and writes, and the object types it uses — none of which it is joined to by a line.",
-            Api => "The promise a service makes to its callers, separate from the service that keeps it: a REST API, a gRPC service, a GraphQL endpoint. Callers request the API; the API's own request to a service says which service is behind it. Draw one when the contract matters — when it is versioned, shared, or fronted by a gateway — and leave it out when one service calls another directly.",
+            Api => "The promise a service makes to its callers, separate from the service that keeps it: a REST API, a gRPC service, a GraphQL endpoint. Callers request the API, each request's path a route of it; the API's own request to a service says which service is behind it. Give it its base url: a caller drawn elsewhere as an external system at that address is then found to be a caller of this API. Draw one when the contract matters — when it is versioned, shared, or fronted by a gateway — and leave it out when one service calls another directly.",
             Topic => "Where messages wait between the service that sends them and the services that want them: a topic, a queue, an event stream. Services publish to it and subscribe to it; the publisher does not know who is listening. A topic takes no request: where a message is sent and no answer is waited for, publish to the topic.",
-            ExternalSystem => "Software you depend on and do not run: a SaaS product, a payment provider, a partner's system. It is requested like any service and may call back, but nothing inside it is yours to draw.",
+            ExternalSystem => "Software you depend on and do not run: a SaaS product, a payment provider, a partner's system. It is requested like any service and may call back, but nothing inside it is yours to draw. A system of your own that another team reaches at its address is not one: where the base url and the routes requested are those of an API the workbench has, draw that API, by its name, and request it.",
             OntologyApplication => "An application built on a platform to apply an ontology: a Foundry application, an automation, a low-code app. It is two things. As a grouping it is a dashed box — the serverless functions, the APIs that are its routes, and the rest of what makes it up are drawn inside it, are part of it and move with it. As a whole it is software, and it refers to anything on the ontology and infrastructure layers: it applies the ontology's types and functions, runs on a node, sits behind a gateway, is kept in a repository, is packaged as an artifact, and uses a database, a storage, a dataset, a data connection or a transform. It refers to nothing on the data layer: what it reads and writes there is derived from what it uses. Draw it inside the platform application it runs on. A task or a process on the business layer refers to the application that realizes it. It takes no lines of its own: join the functions and routes inside it. Use a system for a boundary that is only a name for what is in it.",
             System => "A boundary around the services, APIs and topics that together are one system — what the business calls by a single name. A dashed box: what is inside moves with it. It makes no calls itself; the services inside it do.",
             Process => "Work that starts, ends and produces a result somebody wants: order to cash, employee onboarding. Drawn as a chevron so a row of them reads as a value chain. A process is started by an event or by another process, and its insides are tasks in sequence. It refers to the services that support it and the object types it is about.",
@@ -2349,9 +2349,13 @@ impl ShapeKind {
             },
             MicroUi => const { &[Fact::typed("framework", "what it is built with", "React, Angular"), VERSION, OWNER] },
             Screen => const { &[OWNER] },
+            // The base URL is the API's as it is an external system's, by the same key:
+            // a caller in another team's diagram knows the API by its address, and that
+            // is how the two are found to be one (`registry::own_api`).
             Api => const {
                 &[
                     Fact::shown("style", "how it is called", "REST, gRPC, GraphQL"),
+                    Fact::typed("base url", "the address its routes are under", "https://orders.example.internal/v1"),
                     VERSION,
                     Fact::typed("auth", "how a caller proves who it is", "OAuth 2.0, mutual TLS"),
                     OWNER,
@@ -3361,6 +3365,53 @@ impl View {
     }
 }
 
+// ─── one thing, drawn as two kinds ──────────────────────────────────────────
+
+/// A thing drawn as one kind that is a thing of another kind the workbench already has:
+/// the two kinds, and what the two shapes have in common that says they are one.
+///
+/// The rest of the grammar judges a diagram by itself. This is the one rule that needs
+/// the workbench: whether a shape is drawn as the right kind depends on what the other
+/// diagrams hold. It is declared here, with the kinds and the facts it reads, so that
+/// the spec an LLM is given (`emit::spec`, under `same`) and what the app marks
+/// (`registry::Registry::own_api`, which reads this and matches nothing of its own) are
+/// one statement. A new pair is a new row.
+pub struct Same {
+    /// The kind it is drawn as.
+    pub drawn: ShapeKind,
+    /// The kind it is.
+    pub is: ShapeKind,
+    /// The fact both kinds carry that is compared: where the thing is reached.
+    pub at: &'static str,
+    /// The line whose ends on each are compared, and the fact of that line that is:
+    /// what is asked of the thing.
+    pub asked_by: RelationKind,
+    pub route: &'static str,
+    /// How the two are matched, for whoever draws: what to compare, and how exactly.
+    pub when: &'static str,
+    /// What is said of a shape that is one, and what to do — the reason `:lint`, the
+    /// problems list and `--check` give.
+    pub says: &'static str,
+}
+
+/// Every such pair. Microservices reach each other at an address, so one service's
+/// diagram draws another's API as what its code sees — software at a URL that is not
+/// its own.
+pub static SAME: &[Same] = &[Same {
+    drawn: ShapeKind::ExternalSystem,
+    is: ShapeKind::Api,
+    at: "base url",
+    asked_by: RelationKind::Request,
+    route: "path",
+    when: "the base url of the external system is the base url of an API the workbench has, or one of the two is under the other (https://orders.example.internal/v1 with the path /orders is https://orders.example.internal with /v1/orders), and every path requested of the external system is a path requested of that API in some diagram of the workbench. A parameter is compared by its place and not its name: /orders/{id} is /orders/{orderId}. With no path requested, the two base urls are the same. The names are not compared.",
+    says: "this external system has the base url of an API the workbench has, and every route requested of it is a route of that API — a system of your own is drawn as what it is: take the API (c, :convert), which keeps the requests, or change the base url if it is another system",
+}];
+
+/// The rule for a kind a thing is drawn as, if there is one.
+pub fn same(drawn: ShapeKind) -> Option<&'static Same> {
+    SAME.iter().find(|s| s.drawn == drawn)
+}
+
 // ─── the rules, in words ────────────────────────────────────────────────────
 
 /// What a model — or a person — has to know before drawing, that no table of kinds can say.
@@ -3390,6 +3441,13 @@ pub static RULES: &[&str] = &[
      foot for many. If the child's key contains the parent's, the relationship is identifying \
      and solid; otherwise it is non-identifying and dashed. Give every entity a \
      primary key.",
+    "YOUR OWN SERVICE IS NOT AN EXTERNAL SYSTEM. One service calls another at an address, and \
+     from where it stands the other is software at a URL. Drawn so, the workbench has two \
+     shapes for one thing and the call joins nothing. Before drawing an external system, \
+     look for an API the workbench has at that base url with those routes: if there is \
+     one, draw that API — its kind, its name, its base url — and request it, each \
+     request's path the route. Draw an external system only for software nobody in the \
+     workbench runs. Give every API its base url, so that a caller can find it.",
     "A LINK CAN CARRY; A ROUTE MAY. On the infrastructure layer a network link says two things \
      are joined and how much can pass — give it a bandwidth. A route says which traffic is \
      allowed, in which direction, on which port. A diagram with links and no routes shows a \
