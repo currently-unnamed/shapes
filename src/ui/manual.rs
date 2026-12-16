@@ -390,6 +390,7 @@ fn build_pages() -> Vec<Page> {
              |stack|        drawing layers: show, hide, lock, and the drawing order\n\
              |idioms|       worked shapes to start from\n\
              |rules|        the rules, in words\n\
+             |review-rules|  what a review is held to\n\
              |files|        saving, opening, exporting\n\
              |workbench|    a folder of diagrams, docked on the left, kept as it is on disk\n\
              |markdown|     a markdown file: read it, scroll it, edit it\n\
@@ -520,6 +521,8 @@ fn build_pages() -> Vec<Page> {
              >  ◀  ▶           at the diagram's top left corner: back and forward\n\
              >                 along where the cursor has been (^o, ^i). Green while\n\
              >                 there is somewhere to go that way.\n\
+             >  settings       on the same row, after ◀ ▶ and the +: the diagram\n\
+             >                 settings of the tab (:settings).\n\
              >  the palette    the column down the left of the diagram: the kinds of\n\
              >                 shape of the layer on screen, each with its picture.\n\
              >                 Drag a kind onto the diagram and let go where it\n\
@@ -1608,6 +1611,9 @@ fn build_pages() -> Vec<Page> {
              >                    review as the last sheet of the tab.\n\
              >  REVIEWED BY       the reviewer's name.\n\
              >  ROLE              the reviewer's role.\n\
+             >  DRAFTED BY        who wrote the first draft, where that is not the\n\
+             >                    reviewer: a model's name. Blank: the reviewer.\n\
+             >                    The review sheet has it beside the reviewer.\n\
              >  REVIEWED ON       the date of the review. Choosing a decision with\n\
              >                    this blank sets it to today.\n\
              >  DECISION          h/l: pending, approved, approved with conditions,\n\
@@ -1623,7 +1629,12 @@ fn build_pages() -> Vec<Page> {
              >                    ADD for the next. Typed blank, it is not added.\n\
              >                    d, or a click on the ✕ at the row's end, deletes\n\
              >                    the finding: a question asks first.\n\
-             >  RECOMMENDATIONS   the same.\n\
+             >                    h/l on a finding sets its weight: none, must,\n\
+             >                    should, note. The weight is after the row's\n\
+             >                    number, and before the finding on the sheet.\n\
+             >  RECOMMENDATIONS   the same. 1 to 9 on a recommendation sets or\n\
+             >                    clears the finding of that number as one it\n\
+             >                    answers. The pane and the sheet list them.\n\
              >  s                 Save draft: write the review as it stands, with its\n\
              >                    diagram's file, and close. :review opens it again.\n\
              >                    :w saves it too: the review is part of the file.\n\
@@ -1631,6 +1642,16 @@ fn build_pages() -> Vec<Page> {
              >                    begin the next. Offered once a decision is chosen.\n\
              >                    The reviewer and the role are kept; the rest is\n\
              >                    blank.\n\
+             \n\
+             A finding's weight says what it asks for:\n\
+             \n\
+             >  MUST     to be put right before the diagram is approved\n\
+             >  SHOULD   to be put right, and a condition of the approval until it is\n\
+             >  NOTE     an observation, with nothing to be done\n\
+             \n\
+             The pane names the shapes a finding is about and says when it is a\n\
+             line shapes --check lists. Those two are written in the file, by\n\
+             whoever drafts the review from the check: see |review-rules|.\n\
              \n\
              A review is IN PROGRESS while its decision is pending and something\n\
              is written in it, or a review before it has been filed (N). Its tab\n\
@@ -1961,10 +1982,17 @@ fn build_pages() -> Vec<Page> {
              --check <file> compares the file with no other. Add --workbench <folder>\n\
              to list what the other diagrams of its workbench contradict in it.\n\
              \n\
-             In the JSON, files is a list of file, clean, error, findings and\n\
+             Under a tab's lines, review: lists what the tab's review does not\n\
+             hold to (|review-rules|), a line each. A review with no decision and\n\
+             every finding weighed has a line that names the decision its findings\n\
+             are those of. A tab with no review has no such line.\n\
+             \n\
+             In the JSON, files is a list of file, clean, error, findings, reviews and\n\
              between_diagrams (the names of its shapes listed for the workbench). A\n\
              finding has scope file, tab, layer, kind (relation, element, position,\n\
-             reference or schema) and says. between_diagrams at the top has scope\n\
+             reference or schema) and says; one of a review has scope review, no\n\
+             layer, and the rule's name as its kind. reviews lists each tab's review\n\
+             that is begun: tab, decision and findings_support. between_diagrams at the top has scope\n\
              workbench, shape, places (box, file, tab, layer) and why; it is null for a\n\
              file checked with no workbench.\n\
              >  shapes --ontology        the whole ontology, as JSON\n\
@@ -2675,6 +2703,46 @@ fn build_pages() -> Vec<Page> {
         t.push('\n');
     }
     pages.push(page("rules", t));
+
+    // The review's rules: read off the table the check judges by, so the page, the
+    // spec and the check's lines are one statement.
+    {
+        use crate::model::{Decision, Weight};
+        use crate::ontology::review;
+        let mut t = String::from("*review-rules*  what a review is held to\n\n\
+            shapes --check lists, under review:, each rule a tab's review does not\n\
+            hold to. shapes --ontology has the same rules under review, with the\n\
+            review's fields in the file. A review is entered in :review (|render|),\n\
+            or written into the file as a first draft and decided in :review.\n\n\
+            # a first draft\n\n");
+        for (n, step) in review::STEPS.iter().enumerate() {
+            for (i, l) in chrome::wrap(step, 70).iter().enumerate() {
+                let _ = writeln!(t, ">  {:<3} {l}", if i == 0 { format!("{}", n + 1) } else { String::new() });
+            }
+        }
+        t.push_str("\n# weights\n\n");
+        for w in Weight::ALL.into_iter().filter(|w| *w != Weight::None) {
+            let _ = writeln!(t, ">  {:<8} {}", w.name(), w.what());
+        }
+        t.push_str("\n# decisions\n\n");
+        for d in Decision::ALL {
+            let _ = writeln!(t, ">  {}", d.name());
+            for l in chrome::wrap(review::decided(d), 68) {
+                let _ = writeln!(t, ">      {l}");
+            }
+        }
+        t.push_str("\n# rules\n\n");
+        for r in review::RULES {
+            let _ = writeln!(t, ">  {}", r.name);
+            for l in chrome::wrap(r.holds, 68) {
+                let _ = writeln!(t, ">      {l}");
+            }
+        }
+        t.push_str("\nThe rules of a finding's weight and of a recommendation's answers are\n\
+            asked while the decision is pending. The rules of a decision are asked\n\
+            once one is chosen.\n");
+        pages.push(page("review-rules", t));
+    }
 
     // commands
     let mut t = String::from("*commands*  every : command\n\n\

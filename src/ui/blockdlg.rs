@@ -17,7 +17,7 @@
 
 use super::input::Input;
 use super::{canvas, chrome, markdown, theme};
-use crate::model::{Decision, Place, Review, TitleBlock};
+use crate::model::{Decision, Document, Place, Review, TitleBlock, Weight};
 use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
 
@@ -56,6 +56,8 @@ pub enum Field {
     Sheet,
     Reviewer,
     Role,
+    /// Who or what wrote the first draft, where that was not the reviewer.
+    DraftedBy,
     Reviewed,
     Decision,
     Summary,
@@ -71,7 +73,7 @@ impl Field {
     /// The title block's rows.
     const BLOCK: [Field; 6] = [Field::Title, Field::Description, Field::Project, Field::Revision, Field::DrawnBy, Field::Place];
     /// The review's rows before what the reviewer writes.
-    const REVIEW: [Field; 5] = [Field::Sheet, Field::Reviewer, Field::Role, Field::Reviewed, Field::Decision];
+    const REVIEW: [Field; 6] = [Field::Sheet, Field::Reviewer, Field::Role, Field::DraftedBy, Field::Reviewed, Field::Decision];
 
     fn name(self) -> String {
         match self {
@@ -84,6 +86,7 @@ impl Field {
             Field::Sheet => "review sheet".into(),
             Field::Reviewer => "reviewed by".into(),
             Field::Role => "role".into(),
+            Field::DraftedBy => "drafted by".into(),
             Field::Reviewed => "reviewed on".into(),
             Field::Decision => "decision".into(),
             Field::Summary => "summary".into(),
@@ -103,10 +106,12 @@ impl Field {
             Field::Sheet => "off / on: exported",
             Field::Reviewer => "a name",
             Field::Role => "text",
+            Field::DraftedBy => "blank: the reviewer",
             Field::Reviewed => "a date: 2026-12-15",
             Field::Decision => "h/l: one of four",
             Field::Summary => "a paragraph",
-            Field::Finding(_) | Field::Recommendation(_) => "d: delete",
+            Field::Finding(_) => "h/l weight d delete",
+            Field::Recommendation(_) => "1-9 answers d delete",
             Field::AddFinding => "a finding",
             Field::AddRecommendation => "a recommendation",
         }
@@ -196,17 +201,19 @@ impl State {
             Field::Sheet => if self.review.enabled { "on" } else { "off" },
             Field::Reviewer => &self.review.reviewer,
             Field::Role => &self.review.role,
+            Field::DraftedBy => &self.review.drafted_by,
             Field::Reviewed => &self.review.date,
             Field::Decision => self.review.decision.name(),
             Field::Summary => &self.review.summary,
-            Field::Finding(n) => self.review.findings.get(n).map_or("", |s| s.as_str()),
-            Field::Recommendation(n) => self.review.recommendations.get(n).map_or("", |s| s.as_str()),
+            Field::Finding(n) => self.review.findings.get(n).map_or("", |f| f.says.as_str()),
+            Field::Recommendation(n) => self.review.recommendations.get(n).map_or("", |r| r.says.as_str()),
             Field::AddFinding | Field::AddRecommendation => "",
         }
     }
 
     /// `h`/`l` on a row that is chosen: `by` is one step right or left. The block's place
-    /// and the review sheet have two, so either way is the other; the decision has four.
+    /// and the review sheet have two, so either way is the other; the decision has four,
+    /// and so has a finding's weight — a finding is typed and weighed on the one row.
     /// A decision chosen with no date yet is dated today — the day it is recorded.
     pub fn cycle(&mut self, by: isize) {
         match self.field() {
@@ -225,7 +232,72 @@ impl State {
                     self.review.date = crate::blueprint::today();
                 }
             }
+            Field::Finding(n) => {
+                if let Some(f) = self.review.findings.get_mut(n) {
+                    let all = Weight::ALL;
+                    let at = all.iter().position(|w| *w == f.weight).unwrap_or(0) as isize;
+                    f.weight = all[(at + by).rem_euclid(all.len() as isize) as usize];
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// A digit on a recommendation's row: whether it answers the finding of that number
+    /// is turned over. A number with no finding is not taken.
+    pub fn answer(&mut self, finding: usize) {
+        let findings = self.review.findings.len();
+        let Field::Recommendation(n) = self.field() else { return };
+        let Some(r) = self.review.recommendations.get_mut(n).filter(|_| finding >= 1 && finding <= findings) else { return };
+        match r.answers.iter().position(|a| *a == finding) {
+            Some(at) => drop(r.answers.remove(at)),
+            None => {
+                r.answers.push(finding);
+                r.answers.sort();
+            }
+        }
+    }
+
+    /// A row's name: a finding's number, and its weight after it once it has one.
+    fn label(&self, f: Field) -> String {
+        match f {
+            Field::Finding(n) => match self.review.findings.get(n).map(|f| f.weight.name()) {
+                Some(weight) if !weight.is_empty() => format!("{} {weight}", n + 1),
+                _ => f.name(),
+            },
+            f => f.name(),
+        }
+    }
+
+    /// What the pane says over the cursor's row: which row it is, and of a finding or a
+    /// recommendation what it carries beside its words — the weight and what that asks
+    /// for, the shapes it is about by their names on `layers`, whether it carries a line
+    /// of the check, the findings answered.
+    fn heading(&self, layers: &[&Document]) -> String {
+        match self.field() {
+            Field::Finding(n) => {
+                let mut said = vec![format!("finding {}", n + 1)];
+                if let Some(f) = self.review.findings.get(n) {
+                    if f.weight != Weight::None {
+                        said.push(format!("{}: {}", f.weight.name(), f.weight.what()));
+                    }
+                    if !f.about.is_empty() {
+                        let names: Vec<String> = f.about.iter().map(|r| crate::ontology::review::named(layers, r).unwrap_or_else(|| "a shape that is not there".into())).collect();
+                        said.push(format!("about {}", names.join(", ")));
+                    }
+                    if !f.check.is_empty() {
+                        said.push("listed by --check".into());
+                    }
+                }
+                said.join(" — ")
+            }
+            Field::Recommendation(n) => match self.review.recommendations.get(n).map(|r| r.answers.as_slice()) {
+                Some([]) | None => format!("recommendation {}", n + 1),
+                Some(answers) => format!("recommendation {} — answers finding {}", n + 1, answers.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")),
+            },
+            Field::AddFinding => "a new finding".into(),
+            Field::AddRecommendation => "a new recommendation".into(),
+            f => f.name(),
         }
     }
 
@@ -288,8 +360,8 @@ impl State {
     /// its place there, and what it says. What `d` asks about.
     pub fn listed(&self) -> Option<(bool, usize, &str)> {
         match self.field() {
-            Field::Finding(n) => self.review.findings.get(n).map(|text| (true, n, text.as_str())),
-            Field::Recommendation(n) => self.review.recommendations.get(n).map(|text| (false, n, text.as_str())),
+            Field::Finding(n) => self.review.findings.get(n).map(|f| (true, n, f.says.as_str())),
+            Field::Recommendation(n) => self.review.recommendations.get(n).map(|r| (false, n, r.says.as_str())),
             _ => None,
         }
     }
@@ -297,10 +369,13 @@ impl State {
     /// Take a finding or a recommendation out of its list: those after it are numbered
     /// one less, and the cursor is on the row that took its place.
     pub fn remove(&mut self, finding: bool, n: usize) {
-        let typing = self.typing();
-        let list = if finding { &mut self.review.findings } else { &mut self.review.recommendations };
-        if n < list.len() && !typing {
-            list.remove(n);
+        if self.typing() {
+            return;
+        }
+        match finding {
+            true => self.review.remove_finding(n),
+            false if n < self.review.recommendations.len() => drop(self.review.recommendations.remove(n)),
+            false => {}
         }
     }
 
@@ -309,25 +384,33 @@ impl State {
     pub fn commit(&mut self, text: &str) {
         let text = text.trim().to_string();
         // A row past the list's end is the one being added: kept, it is the list's next.
-        let listed = |list: &mut Vec<String>, n: usize, text: String| match (text.is_empty(), n < list.len()) {
-            (true, true) => drop(list.remove(n)),
-            (false, true) => list[n] = text,
-            (false, false) => list.push(text),
-            (true, false) => {}
-        };
+        // One typed over keeps what it carries beside its words.
+        let field = self.field();
+        let review = &mut self.review;
         let kept = !text.is_empty();
-        match self.field() {
+        match field {
             Field::Title => self.block.title = text,
             Field::Description => self.block.description = text,
             Field::Project => self.block.project = text,
             Field::Revision => self.block.revision = text,
             Field::DrawnBy => self.block.drawn_by = text,
-            Field::Reviewer => self.review.reviewer = text,
-            Field::Role => self.review.role = text,
-            Field::Reviewed => self.review.date = text,
-            Field::Summary => self.review.summary = text,
-            Field::Finding(n) => listed(&mut self.review.findings, n, text),
-            Field::Recommendation(n) => listed(&mut self.review.recommendations, n, text),
+            Field::Reviewer => review.reviewer = text,
+            Field::Role => review.role = text,
+            Field::DraftedBy => review.drafted_by = text,
+            Field::Reviewed => review.date = text,
+            Field::Summary => review.summary = text,
+            Field::Finding(n) => match (text.is_empty(), n < review.findings.len()) {
+                (true, true) => review.remove_finding(n),
+                (false, true) => review.findings[n].says = text,
+                (false, false) => review.findings.push(text.into()),
+                (true, false) => {}
+            },
+            Field::Recommendation(n) => match (text.is_empty(), n < review.recommendations.len()) {
+                (true, true) => drop(review.recommendations.remove(n)),
+                (false, true) => review.recommendations[n].says = text,
+                (false, false) => review.recommendations.push(text.into()),
+                (true, false) => {}
+            },
             Field::AddFinding | Field::AddRecommendation | Field::Place | Field::Sheet | Field::Decision => {}
         }
         // One just added and kept: the cursor goes down to add, for the next. Typed
@@ -407,6 +490,8 @@ pub struct Dialog<'a> {
     pub state: &'a State,
     /// The tab's name, for the review's strip.
     pub tab: &'a str,
+    /// The tab's diagrams: what the shapes a finding is about are called.
+    pub layers: Vec<&'a Document>,
 }
 
 impl Widget for Dialog<'_> {
@@ -422,7 +507,7 @@ impl Widget for Dialog<'_> {
             (true, _) if s.area.is_some() => " type   enter: new line   arrows, click: move   double click: mark a word   esc: done",
             (true, _) => " type   ← → home end, click: move   double click: mark a word   enter or esc: done",
             (false, Part::Block) => " click a row to change it   j/k field   i type   h/l choose   esc close",
-            (false, Part::Review) => " click a row to change it   j/k row   i type   h/l choose   d delete   s save draft   N new review   esc close",
+            (false, Part::Review) => " click or i: type   j/k row   h/l choose   1-9 answers   d delete   s save draft   N new review   esc close",
         };
         let body = chrome::hint(buf, inner, hint);
         // The rows that fit, with the cursor's among them: a review with many findings is
@@ -457,13 +542,13 @@ impl Widget for Dialog<'_> {
             }
             drawn.push((Rect { x: body.x, y: body.y + n as u16, width: body.width, height: 1 }, Hit::Row(i)));
             let on = i == s.sel;
-            let name = format!("{}{:<12}", chrome::marker(on), f.name());
+            let name = format!("{}{:<12}", chrome::marker(on), s.label(f));
             // The row being typed into is left empty here and painted by its field after
             // the rows are drawn: the field knows where its cursor is.
             let (value, vs) = match (&s.editing, on) {
                 (Some(_), true) => {
                     typed_at = Some(body.y + n as u16);
-                    (String::new(), Style::new().fg(t.green).bold())
+                    (String::new(), super::input::typed())
                 }
                 // A row is one line: a summary of several is read across.
                 _ => (s.value(f).replace('\n', " "), if on { Style::new().fg(t.ink).bold() } else { Style::new().fg(t.muted) }),
@@ -490,16 +575,10 @@ impl Widget for Dialog<'_> {
         if pane > 0 {
             let f = s.field();
             let (text, style) = match &s.editing {
-                Some(text) => (text.shown(), Style::new().fg(t.green)),
+                Some(text) => (text.shown(), Style::new().fg(t.ink)),
                 None => (s.value(f).to_string(), Style::new().fg(t.ink)),
             };
-            let what = match f {
-                Field::Finding(n) => format!("finding {}", n + 1),
-                Field::Recommendation(n) => format!("recommendation {}", n + 1),
-                Field::AddFinding => "a new finding".into(),
-                Field::AddRecommendation => "a new recommendation".into(),
-                f => f.name(),
-            };
+            let what = chrome::fit(&s.heading(&self.layers), body.width.saturating_sub(2) as usize);
             lines.push(Line::raw(""));
             lines.push(Line::styled(format!(" {what}"), Style::new().fg(t.dim)));
             let keep = pane.saturating_sub(2);
@@ -550,7 +629,7 @@ impl Widget for Dialog<'_> {
         // What is being typed, in its row: after the row's name and the gap, as wide as a
         // value is, with the cursor where it is.
         if let (Some(y), Some(field)) = (typed_at, &s.editing) {
-            field.paint(buf, body.x + 13 + 2, y, across, Style::new().fg(t.green).bold());
+            field.paint(buf, body.x + 13 + 2, y, across, super::input::typed());
         }
         // The summary's textarea: its words as they wrap, as many rows as the pane has
         // with the cursor's among them, what is marked on the selection's ground, and the
@@ -566,7 +645,7 @@ impl Widget for Dialog<'_> {
             let top = if on < was { on } else if on >= was + at.height as usize { on + 1 - at.height as usize } else { was };
             s.area_at.set(Some((at, top)));
             let shown = |y: f64| { let row = y - at.y as f64 - top as f64; (row >= 0.0 && row < at.height as f64).then(|| at.y + row as u16) };
-            let inked = Style::new().fg(t.green);
+            let inked = Style::new().fg(t.ink);
             for (x, y, words) in &rows {
                 if let Some(y) = shown(*y) {
                     buf.set_stringn(x.round() as u16, y, words, at.width as usize, inked);
@@ -575,7 +654,7 @@ impl Widget for Dialog<'_> {
             if let Some(stretch) = ed.stretch() {
                 for (x, y, c) in canvas::edit_marked(&whole, &text, stretch) {
                     if let Some(y) = shown(y) {
-                        buf.set_string(x.round() as u16, y, c.to_string(), Style::new().fg(t.inverse).bg(t.aqua).bold());
+                        buf.set_string(x.round() as u16, y, c.to_string(), super::input::marked());
                     }
                 }
             } else if let (Some(y), true) = (shown(caret.1), super::input::blink()) {
@@ -666,7 +745,7 @@ mod tests {
         let mut s = State::new(Part::Review, block, Review::default());
         s.renew();
         assert!(s.review.history.is_empty(), "with no decision there is nothing to file");
-        s.review = Review { enabled: true, reviewer: "R. E. Viewer".into(), role: "architect".into(), date: "2026-12-15".into(), decision: Decision::Conditional, summary: "Sound.".into(), findings: vec!["One zone.".into()], recommendations: vec!["Add one.".into()], of: "abc".into(), history: Vec::new() };
+        s.review = Review { enabled: true, reviewer: "R. E. Viewer".into(), role: "architect".into(), date: "2026-12-15".into(), decision: Decision::Conditional, summary: "Sound.".into(), findings: vec!["One zone.".into()], recommendations: vec!["Add one.".into()], drafted_by: String::new(), of: "abc".into(), history: Vec::new() };
         s.renew();
         let past = &s.review.history[0];
         assert_eq!((past.decision, past.revision.as_str(), past.date.as_str(), past.of.as_str(), past.findings.len()), (Decision::Conditional, "B", "2026-12-15", "abc", 1));

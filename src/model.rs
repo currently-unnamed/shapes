@@ -34,6 +34,13 @@ pub type RelationId = u32;
 ///    recommendations, the digest of the drawings the decision was recorded of, and the
 ///    reviews before it. Absent when nothing is set. No bump — an older build reads the
 ///    file and drops the field. (`findings` was `notes` for a day, and is still read so.)
+/// 4 (amended): a finding of a review may be an object — what it `says`, its `weight`, the
+///    shapes it is `about` and the line of `--check` it carries (`check`) — and a
+///    recommendation one with the findings it `answers`; a review may carry `drafted_by`.
+///    One that only says something is still written as the text it was, so a file with
+///    no weighed finding is the bytes it was, and a text is still read. No bump: a bump
+///    would shut every file this build saves to an older one, and home is shared. An
+///    older build does not open a file whose review has a finding written as an object.
 /// 4 (amended): a file may carry `deprecated` — the diagram is kept, and marked as no longer
 ///    the one to use. Absent means not, so every earlier file opens as it did. No bump.
 pub const WORKSPACE_VERSION: u32 = 4;
@@ -213,10 +220,14 @@ pub struct Review {
     pub summary: String,
     /// What the reviewer found, in the order entered. A finding's number is its place.
     #[serde(default, alias = "notes", skip_serializing_if = "Vec::is_empty")]
-    pub findings: Vec<String>,
+    pub findings: Vec<Finding>,
     /// What is to be done next, numbered the same way.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub recommendations: Vec<String>,
+    pub recommendations: Vec<Recommendation>,
+    /// Who or what wrote the review's first draft, where that was not the reviewer: a
+    /// model's name. The decision is still the reviewer's; the sheet says both.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub drafted_by: String,
     /// The digest of the drawings reviewed. Empty while no decision is recorded.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub of: String,
@@ -244,12 +255,136 @@ pub struct Past {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub findings: Vec<String>,
+    pub findings: Vec<Finding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub recommendations: Vec<String>,
+    pub recommendations: Vec<Recommendation>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub drafted_by: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub of: String,
 }
+
+/// What a finding asks for, which is what a decision is held to (`ontology::review`):
+/// a review that approves has nothing to be put right, one that approves with conditions
+/// has its conditions and nothing in the way, one that does not approve says what is.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Weight {
+    /// Not weighed: a finding as it was before findings had a weight, or one just typed.
+    #[default]
+    None,
+    Must,
+    Should,
+    Note,
+}
+
+impl Weight {
+    pub const ALL: [Weight; 4] = [Weight::None, Weight::Must, Weight::Should, Weight::Note];
+
+    /// As it is written in the file and shown; nothing for a finding not weighed.
+    pub fn name(self) -> &'static str {
+        match self {
+            Weight::None => "",
+            Weight::Must => "must",
+            Weight::Should => "should",
+            Weight::Note => "note",
+        }
+    }
+
+    /// What a finding of this weight asks for.
+    pub fn what(self) -> &'static str {
+        match self {
+            Weight::None => "not weighed",
+            Weight::Must => "to be put right before the diagram is approved",
+            Weight::Should => "to be put right, and a condition of the approval until it is",
+            Weight::Note => "an observation, with nothing to be done",
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Weight::None
+    }
+}
+
+/// One thing a review found: what it says, and what makes it more than a sentence — how
+/// much it weighs, the shapes it is about, and the line of `--check` it carries where the
+/// rules found it first. Those three are what `ontology::review::judge` can hold a review
+/// to; a finding of words alone could be held to nothing.
+///
+/// In the file one that only says something is the text it always was (see
+/// `WORKSPACE_VERSION`), so the two are written and read by hand.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Finding {
+    pub says: String,
+    pub weight: Weight,
+    /// The shapes it is about, each by its layer and its id there, as a reference names
+    /// one. None for a finding of the diagram as a whole — of what is not drawn.
+    pub about: Vec<Ref>,
+    /// The line `--check` lists that this finding carries, as it is printed. Empty for a
+    /// finding the rules did not make.
+    pub check: String,
+}
+
+/// One thing a review says is to be done, and the findings it answers, by their numbers
+/// (from one, as they are shown).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Recommendation {
+    pub says: String,
+    pub answers: Vec<usize>,
+}
+
+/// A finding or a recommendation as the file has it: a text, or an object.
+macro_rules! text_or_object {
+    ($of:ident, $whole:ident { $($field:ident: $ty:ty => $skip:expr),* }) => {
+        impl From<&str> for $of {
+            fn from(says: &str) -> $of {
+                $of { says: says.to_string(), ..Default::default() }
+            }
+        }
+        /// In a test, one is the text it says: `assert_eq!(review.findings, ["…"])`.
+        #[cfg(test)]
+        impl PartialEq<&str> for $of {
+            fn eq(&self, says: &&str) -> bool {
+                self.says == *says
+            }
+        }
+        impl From<String> for $of {
+            fn from(says: String) -> $of {
+                $of { says, ..Default::default() }
+            }
+        }
+        #[derive(Serialize, Deserialize)]
+        struct $whole {
+            says: String,
+            $(#[serde(default, skip_serializing_if = $skip)] $field: $ty,)*
+        }
+        impl Serialize for $of {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                if *self == $of::from(self.says.as_str()) {
+                    return s.serialize_str(&self.says);
+                }
+                $whole { says: self.says.clone(), $($field: self.$field.clone(),)* }.serialize(s)
+            }
+        }
+        impl<'de> Deserialize<'de> for $of {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<$of, D::Error> {
+                #[derive(Deserialize)]
+                #[serde(untagged)]
+                enum Either {
+                    Text(String),
+                    Whole($whole),
+                }
+                Ok(match Either::deserialize(d)? {
+                    Either::Text(says) => $of::from(says),
+                    Either::Whole(w) => $of { says: w.says, $($field: w.$field,)* },
+                })
+            }
+        }
+    };
+}
+
+text_or_object!(Finding, WholeFinding { weight: Weight => "Weight::is_default", about: Vec<Ref> => "Vec::is_empty", check: String => "String::is_empty" });
+text_or_object!(Recommendation, WholeRecommendation { answers: Vec<usize> => "Vec::is_empty" });
 
 impl Decision {
     fn is_default(&self) -> bool {
@@ -272,7 +407,7 @@ impl Review {
     /// than the reviewer kept from the last was written. The reviewer had pressed New
     /// review and saved, and the tab said nothing was going on.)
     pub fn in_progress(&self) -> bool {
-        let written = [&self.reviewer, &self.role, &self.date, &self.summary].into_iter().any(|s| !s.is_empty()) || !self.findings.is_empty() || !self.recommendations.is_empty();
+        let written = [&self.reviewer, &self.role, &self.date, &self.summary, &self.drafted_by].into_iter().any(|s| !s.is_empty()) || !self.findings.is_empty() || !self.recommendations.is_empty();
         self.decision == Decision::Pending && (written || !self.history.is_empty())
     }
 
@@ -282,8 +417,28 @@ impl Review {
     pub fn renew(&mut self, revision: &str) {
         let done = std::mem::take(self);
         self.history = done.history;
-        self.history.push(Past { reviewer: done.reviewer.clone(), role: done.role.clone(), date: done.date, decision: done.decision, revision: revision.to_string(), summary: done.summary, findings: done.findings, recommendations: done.recommendations, of: done.of });
+        self.history.push(Past { reviewer: done.reviewer.clone(), role: done.role.clone(), date: done.date, decision: done.decision, revision: revision.to_string(), summary: done.summary, findings: done.findings, recommendations: done.recommendations, drafted_by: done.drafted_by, of: done.of });
         (self.enabled, self.reviewer, self.role) = (done.enabled, done.reviewer, done.role);
+    }
+
+    /// Take finding `n` (from nought) out: those after it are numbered one less, so
+    /// every recommendation that answered it no longer does and one that answered a
+    /// later finding answers it by its new number. The one place a finding is removed —
+    /// a number left pointing at the finding that took its place would be a
+    /// recommendation answering something it was never written for.
+    pub fn remove_finding(&mut self, n: usize) {
+        if n >= self.findings.len() {
+            return;
+        }
+        self.findings.remove(n);
+        for r in &mut self.recommendations {
+            r.answers.retain(|a| *a != n + 1);
+            for a in &mut r.answers {
+                if *a > n + 1 {
+                    *a -= 1;
+                }
+            }
+        }
     }
 }
 

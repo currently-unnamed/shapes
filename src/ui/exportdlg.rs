@@ -315,7 +315,7 @@ impl Widget for Dialog<'_> {
                 // Painted by its field after the rows are drawn.
                 (Some(_), true) => {
                     typed_at = Some(body.y + 1 + i as u16);
-                    (String::new(), Style::new().fg(theme::t().green).bold())
+                    (String::new(), super::input::typed())
                 }
                 _ => (s.value(*f, self.doc), if on { Style::new().fg(theme::t().ink).bold() } else { Style::new().fg(theme::t().muted) }),
             };
@@ -349,7 +349,7 @@ impl Widget for Dialog<'_> {
         Paragraph::new(lines).render(body, buf);
         // What is being typed, in its row, with the cursor where it is.
         if let (Some(y), Some(field)) = (typed_at, &s.editing) {
-            field.paint(buf, body.x + 13 + 2, y, (body.width as usize).saturating_sub(13 + 2 + 28), Style::new().fg(theme::t().green).bold());
+            field.paint(buf, body.x + 13 + 2, y, (body.width as usize).saturating_sub(13 + 2 + 28), super::input::typed());
         }
     }
 }

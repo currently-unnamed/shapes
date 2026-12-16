@@ -782,12 +782,15 @@ impl Scene<'_> {
                     }
                 }
             }
-            let plain = !typing && !on && !picked;
+            // Words being typed are as they are read: the label's own ink and colour on
+            // the shape's own ground. Only what is marked, and the cursor, are green.
+            let typed = typing && !self.selected;
+            let plain = typed || (!on && !picked);
             let label_style = if typing && self.selected {
-                // Selected, to be typed over: the colour a selection is everywhere.
-                Style::new().fg(theme::t().inverse).bg(theme::t().aqua).bold()
-            } else if typing {
-                Style::new().fg(theme::t().inverse).bg(theme::t().green).bold()
+                // Selected, to be typed over: the colour what is marked is everywhere.
+                super::input::marked()
+            } else if typed {
+                Style::new().fg(theme::t().ink)
             } else if on && self.focus_rel.is_none() {
                 Style::new().fg(theme::t().inverse).bg(theme::t().yellow).bold()
             } else if picked {
@@ -867,15 +870,14 @@ impl Scene<'_> {
                     // yellow while moving, as the page's modes are.
                     if let (Some(stretch), Some(_)) = (self.marked, editing) {
                         for (x, y, c) in edit_marked(e, &label, stretch) {
-                            put(buf, x + dx, y + dy, &c.to_string(), Style::new().fg(theme::t().inverse).bg(theme::t().aqua));
+                            put(buf, x + dx, y + dy, &c.to_string(), super::input::marked());
                         }
                     } else if let (Some((cx, cy)), Some((_, typing)), true) = (caret, editing, self.blink) {
                         let under = lines.iter().find(|(x, y, l)| *y == cy && cx >= *x && cx < *x + l.chars().count() as f64).and_then(|(x, _, l)| l.chars().nth((cx - x) as usize));
-                        // While typing the block is the brightest ink: the words being
-                        // typed are on the typing's own green, and a green block on them
-                        // was the same colour as what it stood on — there, and not seen.
-                        // Yellow while moving, as the page's NORMAL is.
-                        let ground = if typing { theme::t().bright } else { theme::t().yellow };
+                        // Green while typing — the words are on the shape's own ground,
+                        // so the block is the one green thing there — and yellow while
+                        // moving, as the page's NORMAL is.
+                        let ground = if typing { theme::t().green } else { theme::t().yellow };
                         match under.filter(|c| *c != ' ') {
                             Some(c) => put(buf, cx + dx, cy + dy, &c.to_string(), Style::new().fg(theme::t().inverse).bg(ground).bold()),
                             // After the last letter, or on a space: a block of its own.
@@ -980,9 +982,12 @@ impl Scene<'_> {
                 }
                 // The focused node's label is inverse, the same yellow its braille mark wears;
                 // labels sit a row above the line so the marks underneath stay whole.
-                let plain = !focused && !(refused && node == Node::Centre);
+                let plain = (typed && !self.selected) || (!focused && !(refused && node == Node::Centre));
                 let style = if typed && self.selected {
-                    Style::new().fg(theme::t().inverse).bg(theme::t().aqua).bold()
+                    super::input::marked()
+                } else if typed {
+                    // As a shape's words are while they are typed: its own ink.
+                    Style::new().fg(theme::t().structure)
                 } else if focused && node == self.focus_node {
                     Style::new().fg(theme::t().inverse).bg(theme::t().yellow).bold()
                 } else if refused && node == Node::Centre {
@@ -997,6 +1002,10 @@ impl Scene<'_> {
                 let style = if style.fg == Some(theme::t().structure) && self.ground_under(buf, col(x).zip(row(y))) != self.ground() { style.fg(theme::t().muted) } else { style };
                 let style = dress(style, &r.text, plain, self.ground_under(buf, col(x).zip(row(y))));
                 put(buf, x, y, &badge, style);
+                // The cursor in a label being typed is the one green thing in it.
+                if let (true, false, Some(at)) = (typed, self.selected, badge.chars().position(|c| c == '█')) {
+                    put(buf, x + at as f64, y, "█", Style::new().fg(theme::t().green));
+                }
             }
         }
     }

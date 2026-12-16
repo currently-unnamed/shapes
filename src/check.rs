@@ -2,7 +2,9 @@
 //!
 //! Nothing is judged here. A diagram's own findings are `ontology::emit::findings` and
 //! `reference_findings`; what two diagrams of a workbench say against each other is
-//! `Registry::disagreements`. This module puts the two side by side and keeps them apart,
+//! `Registry::disagreements`; what a tab's review does not hold to is
+//! `ontology::review::judge`, asked with the lines the tab's diagrams were just given, so
+//! a review is held to the check it is a review of. This module puts the two side by side and keeps them apart,
 //! because they are findings of two different things: one is a file's, and is put right in
 //! that file; the other is the workbench's, and no one file has it.
 //!
@@ -19,7 +21,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::model::Document;
+use crate::model::{Decision, Document};
+use crate::ontology::review;
 use crate::ontology::emit::{self, Finding};
 use crate::registry::{self, Disagreement, CONTRADICTED};
 use crate::persistence;
@@ -35,6 +38,12 @@ struct Layer {
 struct Tab {
     name: String,
     layers: Vec<Layer>,
+    /// What the tab's review does not hold to, each as it is printed and by its rule's
+    /// name. Empty for a tab nobody has reviewed.
+    review: Vec<Finding>,
+    /// The tab's review, where one is begun: its decision, and the decision its
+    /// findings as weighed are those of.
+    reviewed: Option<(Decision, Option<Decision>)>,
     /// Whether the tab has more layers than one, and so says which each is.
     layered: bool,
 }
@@ -53,7 +62,7 @@ struct File {
 
 impl File {
     fn clean(&self) -> bool {
-        self.error.is_none() && self.tabs.iter().all(|t| t.layers.iter().all(|l| l.findings.is_empty()))
+        self.error.is_none() && self.tabs.iter().all(|t| t.review.is_empty() && t.layers.iter().all(|l| l.findings.is_empty()))
     }
 }
 
@@ -83,7 +92,7 @@ fn check_file(path: &Path, shown: String, registry: Option<&registry::Registry>)
         }
     };
     for t in &ws.tabs {
-        let mut tab = Tab { name: t.name.clone(), layers: Vec::new(), layered: t.layers.len() > 1 };
+        let mut tab = Tab { name: t.name.clone(), layers: Vec::new(), review: Vec::new(), reviewed: None, layered: t.layers.len() > 1 };
         let all: Vec<&Document> = t.layers.iter().collect();
         // Every layer is checked, and each says which it is: an empty one has nothing
         // wrong with it and nothing worth a line — but a tab of nothing but empty layers
@@ -116,6 +125,13 @@ fn check_file(path: &Path, shown: String, registry: Option<&registry::Registry>)
             tab.layers.push(Layer { name: d.metadata.view.name().to_string(), lines: format!("{}{}{said}", emit::report(d), emit::references(d, &all)), findings });
         }
         tab.layered &= !none;
+        // The tab's review, held to its rules and to the lines just listed: every one is
+        // to be carried by a finding, and a finding carries only one that is listed.
+        let refused: Vec<String> = tab.layers.iter().flat_map(|l| l.findings.iter().map(|f| f.line.clone())).collect();
+        tab.review = review::judge(&t.review, &all, &refused).into_iter().map(|p| Finding { kind: p.rule.name, line: p.line() }).collect();
+        if t.review.in_progress() || t.review.decision != Decision::Pending {
+            tab.reviewed = Some((t.review.decision, review::supports(&t.review)));
+        }
         file.tabs.push(tab);
     }
     file
@@ -206,6 +222,14 @@ impl Checked {
                     }
                     out.push_str(&l.lines);
                 }
+                // A draft says which decision its findings are those of; then what the
+                // review does not hold to, a line each.
+                if let Some((Decision::Pending, Some(supported))) = t.reviewed {
+                    out.push_str(&format!("review: no decision — the findings as weighed are those of a review that is {}\n", supported.name()));
+                }
+                for f in &t.review {
+                    out.push_str(&format!("{}\n", f.line));
+                }
             }
             if self.folder && !f.party_to.is_empty() {
                 out.push_str(&format!("between diagrams: {} — listed at the end, under between diagrams\n", f.party_to.join(", ")));
@@ -254,8 +278,8 @@ impl Checked {
     }
 
     /// The same as JSON, for a script: every finding with its scope — `file` for one that
-    /// is put right in the file it is listed under, `workbench` for one that no one file
-    /// has. Every object is a sorted map, as `--ontology`'s are, so the same workbench is
+    /// is put right in the file it is listed under, `review` for one that is put right in
+    /// a tab's review, `workbench` for one that no one file has. Every object is a sorted map, as `--ontology`'s are, so the same workbench is
     /// the same bytes.
     pub fn json(&self) -> Value {
         let files: Vec<Value> = self
@@ -263,12 +287,17 @@ impl Checked {
             .iter()
             .map(|f| {
                 let mut findings = Vec::new();
+                let mut reviews = Vec::new();
                 for t in &f.tabs {
                     for l in &t.layers {
                         findings.extend(l.findings.iter().map(|x| json!({ "scope": "file", "tab": t.name, "layer": l.name, "kind": x.kind, "says": x.line })));
                     }
+                    findings.extend(t.review.iter().map(|x| json!({ "scope": "review", "tab": t.name, "layer": null, "kind": x.kind, "says": x.line })));
+                    if let Some((decision, supported)) = t.reviewed {
+                        reviews.push(json!({ "tab": t.name, "decision": decision.name(), "findings_support": supported.map(Decision::name) }));
+                    }
                 }
-                json!({ "file": f.shown, "clean": f.clean(), "error": f.error, "findings": findings, "between_diagrams": f.party_to })
+                json!({ "file": f.shown, "clean": f.clean(), "error": f.error, "findings": findings, "reviews": reviews, "between_diagrams": f.party_to })
             })
             .collect();
         let between = self.between.as_ref().map(|(root, found)| {
@@ -379,7 +408,7 @@ mod tests {
         assert_eq!(j["between_diagrams"][0]["shape"], "File");
         assert_eq!(j["between_diagrams"][0]["places"][1], json!({ "box": "Approver", "file": "b.json", "tab": "t", "layer": "business" }));
         assert_eq!(j["files"][0]["between_diagrams"], json!(["File"]));
-        assert_eq!(j["files"][2], json!({ "file": "c.json", "clean": true, "error": null, "findings": [], "between_diagrams": [] }));
+        assert_eq!(j["files"][2], json!({ "file": "c.json", "clean": true, "error": null, "findings": [], "reviews": [], "between_diagrams": [] }));
         // The same workbench is the same bytes.
         assert_eq!(serde_json::to_string(&j).unwrap(), serde_json::to_string(&run(&root, None).unwrap().json()).unwrap());
     }
@@ -408,6 +437,62 @@ mod tests {
         lane(&other.join("d.json"), "Clerk", "File");
         assert!(run(&other.join("d.json"), Some(&root)).is_err_and(|e| e.contains("is not a diagram of the workbench")));
         assert!(run(&root, Some(&root)).is_err());
+    }
+
+    #[test]
+    fn a_draft_of_a_review_is_held_to_its_rules_and_to_the_lines_the_check_lists() {
+        use crate::model::{Finding as Found, Recommendation, Ref, Review, Weight};
+        use crate::ontology::{Layer as On, RelationKind};
+        let root = tmp("review");
+        let path = root.join("a.json");
+        // A relationship is the data layer's line, drawn here on the infrastructure: one
+        // line of the check.
+        let mut doc = Document::on(View::Infrastructure);
+        let node = doc.add(ShapeKind::Node, "worker", 0.0, 0.0);
+        let other = doc.add(ShapeKind::Storage, "bucket", 40.0, 0.0);
+        doc.connect(RelationKind::Identifying, node, other).unwrap();
+        let listed = emit::findings(&doc);
+        assert_eq!(listed.len(), 1, "the fixture has one line the rules refuse");
+        let line = listed[0].line.clone();
+        let mut ws = Workspace::single("t".into(), doc);
+        let save = |ws: &Workspace| persistence::save(ws, &path).unwrap();
+
+        // Nobody has reviewed it: the review says nothing.
+        save(&ws);
+        assert!(!run(&path, None).unwrap().text().contains("review:"));
+
+        // A draft that says a thing and no more: not weighed, and the line not carried.
+        ws.tabs[0].review = Review { drafted_by: "a model".into(), findings: vec!["The worker is alone.".into()], ..Review::default() };
+        save(&ws);
+        let checked = run(&path, None).unwrap();
+        let text = checked.text();
+        assert!(text.contains("review: finding 1 has no weight — set its weight to must, should or note\n"), "{text}");
+        assert!(text.contains(&format!("review: {} — {line}\n", review::CARRIED.says)), "{text}");
+        let j = checked.json();
+        let of_review: Vec<&Value> = j["files"][0]["findings"].as_array().unwrap().iter().filter(|f| f["scope"] == "review").collect();
+        assert_eq!(of_review.len(), 2);
+        assert_eq!((of_review[0]["kind"].as_str(), of_review[0]["tab"].as_str()), (Some("weighed"), Some("t")));
+        assert_eq!(j["files"][0]["reviews"], json!([{ "tab": "t", "decision": "pending", "findings_support": null }]));
+
+        // The draft as the rules have it: only the diagram's own line is left, and the
+        // check says which decision the findings are those of.
+        ws.tabs[0].review.findings = vec![
+            Found { says: "The relationship is a line of the data layer.".into(), weight: Weight::Must, about: vec![Ref { layer: On::Infrastructure, id: node }], check: line.clone() },
+            Found { weight: Weight::Note, ..Found::from("The worker is named for what it does.") },
+        ];
+        ws.tabs[0].review.recommendations = vec![Recommendation { says: "Draw a network link.".into(), answers: vec![1] }];
+        save(&ws);
+        let checked = run(&path, None).unwrap();
+        let text = checked.text();
+        assert_eq!(text.matches("review:").count(), 1, "{text}");
+        assert!(text.contains("review: no decision — the findings as weighed are those of a review that is not approved\n"), "{text}");
+        assert_eq!(checked.json()["files"][0]["reviews"][0]["findings_support"], "not approved");
+        assert!(!checked.clean(), "the diagram's own line is still refused");
+
+        // A decision written into the file was not entered in the app.
+        ws.tabs[0].review.decision = Decision::Rejected;
+        save(&ws);
+        assert!(run(&path, None).unwrap().text().contains("review: the decision has no digest of the drawings"));
     }
 
     #[test]

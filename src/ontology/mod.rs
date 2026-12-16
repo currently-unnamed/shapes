@@ -47,6 +47,7 @@
 pub mod doc;
 pub mod emit;
 pub mod idiom;
+pub mod review;
 
 #[cfg(test)]
 mod tests;

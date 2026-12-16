@@ -161,6 +161,7 @@ pub fn spec() -> Value {
         file.insert(of.into(), Value::Object(fields.iter().map(|(name, what)| (name.to_string(), json!(what))).collect()));
     }
     top.insert("file".into(), Value::Object(file));
+    top.insert("review".into(), review());
     top.insert(
         "idioms".into(),
         idiom::IDIOMS
@@ -215,6 +216,52 @@ pub fn spec() -> Value {
             .collect(),
     );
     Value::Object(top)
+}
+
+/// A tab's review, for whoever drafts one: where it is in the file and its fields, what
+/// a finding weighs, what each decision asks of the findings, the steps of a draft, and
+/// the rules `--check` holds it to. All of it read off `review` — the rules are the rows
+/// the judge says, so a draft is told what it will be checked for and nothing else.
+fn review() -> Value {
+    use super::review::{decided, FILE_FINDING, FILE_RECOMMENDATION, FILE_REVIEW, RULES as HELD, STEPS};
+    use crate::model::{Decision, Weight};
+    let fields = |fields: &[(&str, &str)]| Value::Object(fields.iter().map(|(name, what)| (name.to_string(), json!(what))).collect());
+    let mut file = Map::new();
+    file.insert("review".into(), fields(FILE_REVIEW));
+    file.insert("finding".into(), fields(FILE_FINDING));
+    file.insert("recommendation".into(), fields(FILE_RECOMMENDATION));
+    let mut m = Map::new();
+    m.insert("in".into(), json!("a tab of the file, as its review: tabs[n].review"));
+    m.insert("file".into(), Value::Object(file));
+    m.insert("weights".into(), Value::Object(Weight::ALL.into_iter().filter(|w| *w != Weight::None).map(|w| (w.name().to_string(), json!(w.what()))).collect()));
+    m.insert(
+        "decisions".into(),
+        Decision::ALL
+            .into_iter()
+            .map(|d| {
+                let mut one = Map::new();
+                one.insert("file".into(), serde_json::to_value(d).unwrap_or_default());
+                one.insert("name".into(), json!(d.name()));
+                one.insert("when".into(), json!(decided(d)));
+                Value::Object(one)
+            })
+            .collect(),
+    );
+    m.insert("steps".into(), STEPS.iter().map(|s| json!(s)).collect());
+    m.insert(
+        "rules".into(),
+        HELD.iter()
+            .map(|r| {
+                let mut one = Map::new();
+                one.insert("name".into(), json!(r.name));
+                one.insert("rule".into(), json!(r.holds));
+                one.insert("listed_as".into(), json!(r.says));
+                Value::Object(one)
+            })
+            .collect(),
+    );
+    m.insert("check".into(), json!("shapes --check <file> --workbench <folder> --json lists each rule a review does not hold to, with the scope review"));
+    Value::Object(m)
 }
 
 fn element(k: ShapeKind) -> Value {

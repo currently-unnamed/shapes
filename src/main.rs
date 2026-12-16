@@ -55,7 +55,8 @@ shapes — architecture diagrams in five layers, in the terminal
   shapes --check <file> --workbench <folder>
                             lint the file, and list what other diagrams of that workbench
                             draw in a different box
-  shapes --check ... --json the same as JSON: each finding with its scope, file or workbench
+  shapes --check ... --json the same as JSON: each finding with its scope — file, review
+                            (a tab's review, held to its rules) or workbench
   shapes --mock <file> [order | source]
                             write a mock architecture — a shop's order-to-cash on all five layers, or
                             with `source` a source system and the path its data takes into Foundry, or

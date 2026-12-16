@@ -57,6 +57,23 @@ pub fn blink_wait() -> Duration {
     Duration::from_millis((BLINK.as_millis() - into) as u64).max(Duration::from_millis(20))
 }
 
+/// What is marked in text being typed, wherever it is typed: dark on the typing's green.
+/// The words themselves are left as they are read — their own ink on their own ground —
+/// so that what is being edited looks like what it will be, and the green is only ever
+/// what is marked or where the cursor is.
+///
+/// (The words being typed were on a green ground themselves, bold and dark, with the
+/// marked stretch in aqua and the cursor the brightest ink because green on green was
+/// not seen: a note being edited was a green slab the size of its text.)
+pub fn marked() -> Style {
+    Style::new().fg(theme::t().inverse).bg(theme::t().green).add_modifier(Modifier::BOLD)
+}
+
+/// The words being typed, in a form's row: the ink a value is read in.
+pub fn typed() -> Style {
+    Style::new().fg(theme::t().ink)
+}
+
 /// The block that is the cursor, as text: where a field is written as a string and
 /// styled as one, the cursor is this, put in at its place — and a space while it is
 /// off, so that nothing after it moves.
@@ -256,8 +273,8 @@ impl Input {
             let (c, style) = match (at == self.cur && on && marked.is_none(), marked.is_some_and(|(from, to)| at >= from && at < to)) {
                 // After the last letter, or on a space: a block of its own.
                 (true, _) if c == ' ' => ('█', Style::new().fg(theme::t().green)),
-                (true, _) => (c, Style::new().fg(theme::t().inverse).bg(theme::t().green).add_modifier(Modifier::BOLD)),
-                (false, true) => (c, Style::new().fg(theme::t().inverse).bg(theme::t().aqua).add_modifier(Modifier::BOLD)),
+                (true, _) => (c, self::marked()),
+                (false, true) => (c, self::marked()),
                 (false, false) => (c, style),
             };
             buf[(col, y)].set_char(c).set_style(style);
@@ -396,7 +413,7 @@ mod tests {
         assert_eq!(i.marked(), Some((3, 8)));
         let mut buf = Buffer::empty(area);
         i.paint(&mut buf, 2, 1, 20, Style::new());
-        assert!((5..10).all(|x| buf[(x, 1)].bg == theme::t().aqua) && buf[(4, 1)].bg != theme::t().aqua);
+        assert!((5..10).all(|x| buf[(x, 1)].bg == theme::t().green) && buf[(4, 1)].bg != theme::t().green);
         // Longer than its room, it is shown from where the cursor is still in sight —
         // its end, typed at the end — and a click counts from what is off the left.
         let i = typed("abcdefghijklmnop");

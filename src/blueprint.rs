@@ -525,7 +525,14 @@ pub fn review(r: &Reviewed, s: &Stamp, scale: f64, dark: bool, ground: Option<[u
     y += REVIEW_DECISION * u;
 
     let mut x = 0.0;
-    for (share, caption, value) in [(0.25, "reviewed by", review.reviewer.as_str()), (0.2, "role", &review.role), (0.15, "reviewed on", &review.date), (0.4, "sheets reviewed", &r.sheets.join(", "))] {
+    // Who drafted it is a cell only where someone other than the reviewer did, so a
+    // review a reviewer wrote is the sheet it was.
+    let sheets = r.sheets.join(", ");
+    let mut facts = vec![(0.25, "reviewed by", review.reviewer.as_str()), (0.2, "role", review.role.as_str()), (0.15, "reviewed on", review.date.as_str()), (0.4, "sheets reviewed", sheets.as_str())];
+    if !review.drafted_by.is_empty() {
+        facts = vec![(0.2, "reviewed by", review.reviewer.as_str()), (0.15, "role", review.role.as_str()), (0.2, "drafted by", review.drafted_by.as_str()), (0.15, "reviewed on", review.date.as_str()), (0.3, "sheets reviewed", sheets.as_str())];
+    }
+    for (share, caption, value) in facts {
         pen.cell(&mut items, x, y, w * share, REVIEW_FACTS * u, caption, value, VALUE, false);
         x += w * share;
     }
@@ -558,7 +565,18 @@ pub fn review(r: &Reviewed, s: &Stamp, scale: f64, dark: bool, ground: Option<[u
     y = boxed(&mut items, top, y);
     // The findings and the recommendations, in full: each under its number, wrapped and
     // never cut.
-    for (caption, listed, none) in [("FINDINGS", &review.findings, "No findings are recorded."), ("RECOMMENDATIONS", &review.recommendations, "No recommendations are recorded.")] {
+    // A finding is set after its weight, and a recommendation before the findings it
+    // answers; one with neither is its words, as it always was.
+    let findings: Vec<String> = review.findings.iter().map(|f| if f.weight.name().is_empty() { f.says.clone() } else { format!("{} — {}", f.weight.name().to_uppercase(), f.says) }).collect();
+    let recommendations: Vec<String> = review
+        .recommendations
+        .iter()
+        .map(|r| match r.answers.as_slice() {
+            [] => r.says.clone(),
+            answers => format!("{} (finding {})", r.says, answers.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ")),
+        })
+        .collect();
+    for (caption, listed, none) in [("FINDINGS", &findings, "No findings are recorded."), ("RECOMMENDATIONS", &recommendations, "No recommendations are recorded.")] {
         let top = y;
         pen.say(&mut items, 1.2 * u, y + 0.8 * u, caption.into(), pen.grey, CAPTION * u, false);
         y += 3.2 * u;
@@ -834,6 +852,7 @@ mod tests {
             enabled: true,
             reviewer: "R. E. Viewer".into(),
             role: "principal architect".into(),
+            drafted_by: String::new(),
             date: "2026-12-15".into(),
             decision,
             summary: "The claims estate is sound as drawn, with one gap in how it is reached.".into(),
@@ -863,7 +882,7 @@ mod tests {
             // Both digests, whole, in eights; and every note, whole, however many lines.
             let joined = all.join(" ");
             assert_eq!(joined.matches("abababab").count(), 16, "{place:?}: two digests of eight eights");
-            for note in review.findings.iter().chain(&review.recommendations).chain([&review.summary]) {
+            for note in review.findings.iter().map(|f| &f.says).chain(review.recommendations.iter().map(|r| &r.says)).chain([&review.summary]) {
                 let words: Vec<&str> = note.split_whitespace().collect();
                 assert!(words.iter().all(|w| all.iter().any(|t| t.split_whitespace().any(|said| said == *w))), "{place:?}: a note is cut");
             }
@@ -887,7 +906,7 @@ mod tests {
         let mut review = reviewed(Decision::Approved, "");
         let short = Reviewed { review: &review, sheets: vec![], now: String::new() };
         let before = super::review(&short, &stamp(false, Place::Bottom), 1.0, false, None).height;
-        review.findings = (0..40).map(|n| format!("Finding {n}: the service has no owner recorded and no route from the gateway is drawn to it.")).collect();
+        review.findings = (0..40).map(|n| format!("Finding {n}: the service has no owner recorded and no route from the gateway is drawn to it.").into()).collect();
         let long = Reviewed { review: &review, sheets: vec![], now: String::new() };
         let p = super::review(&long, &stamp(false, Place::Bottom), 1.0, false, None);
         assert!(p.height > before + 40 * (NOTE * ROW * CELL_W) as u32, "a line at least for every note");

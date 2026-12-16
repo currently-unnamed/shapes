@@ -313,7 +313,7 @@ impl Widget for Sheet<'_> {
             let on = i == s.sel;
             let typed = s.editing.as_ref().filter(|_| on);
             let (value, vs) = match (&s.editing, on, f.mixed) {
-                (Some(_), true, _) => (String::new(), Style::new().fg(theme::t().green).bold()),
+                (Some(_), true, _) => (String::new(), super::input::typed()),
                 (_, _, true) => ("mixed".into(), Style::new().fg(theme::t().dim).italic()),
                 _ => (f.value.clone(), if on { Style::new().fg(theme::t().bright).bold() } else { Style::new().fg(theme::t().ink) }),
             };

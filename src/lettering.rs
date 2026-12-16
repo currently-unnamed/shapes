@@ -205,14 +205,28 @@ const COMPOSED: &[(&str, &str, &str)] = &[
 const CAPITAL_LIFT: f64 = 2.0;
 /// The type's size, in the skeletons' units.
 const EM: f64 = 10.0;
-/// The room between two glyphs, in units, before the pen's own width is added.
-const TRACK: f64 = 1.5;
+/// How far the pen moves on past a glyph's skeleton, in units. The ink of two stems side
+/// by side is this less the pen's width apart, and that is to be more than a stem is
+/// wide: the gap is then the last thing to close as a sheet is looked at smaller.
+///
+/// (It was 1.5, which left 0.65 of a unit between two stems 0.85 wide, and less in the
+/// bold and the condensed. A sheet zoomed out in a viewer kept its strokes a pixel wide
+/// and lost the gaps: `di`, `tu` and `ri` ran into one another, and at ten pixels fewer
+/// than half the letters of a line stood apart.)
+///
+/// The room is taken out of the letters and not added to the line: `SANS` and `NARROW`
+/// went down as this went up, so that a line sets as wide as it did. A label is wrapped
+/// by the screen's cells and then set in these letters, and a line that sets wider than
+/// its cells runs out of its shape — the first widening did exactly that to every note.
+const TRACK: f64 = 1.75;
 /// How much narrower than drawn the sans sets the skeletons. They are drawn on a square
 /// grid, which is a little wide for running text.
-const SANS: f64 = 0.93;
-/// How much narrower the condensed cut sets them, and its room between glyphs.
-const NARROW: f64 = 0.76;
-const CONDENSED_TRACK: f64 = 1.3;
+const SANS: f64 = 0.855;
+/// How much narrower the condensed cut sets them, and its room between glyphs. Less
+/// than a stem between two stems still: it was 0.76 and 1.3, and a letter any narrower
+/// than this closes its own counters before the gap beside it opens (see `TRACK`).
+const NARROW: f64 = 0.70;
+const CONDENSED_TRACK: f64 = 1.5;
 /// The least room a letter under a mark is given: an í's acute is wider than its stem,
 /// and a row of them ran into one another.
 const MARKED: f64 = 2.4;
@@ -871,6 +885,28 @@ mod tests {
 
     const SANS: Style = Style::new(Cut::Sans, Weight::Regular);
     use super::SANS as SET;
+
+    #[test]
+    fn two_stems_side_by_side_stand_apart_and_a_line_sets_no_wider_than_its_cells() {
+        // The ink of an l and the l after it: what the pen moves on by, less the
+        // skeleton and the pen's own width. A gap narrower than a stem closes first
+        // when a sheet is looked at small: the running text's is a stem at least, and
+        // the bold's and the small type's are what the running text's once was.
+        for (cut, weight, least) in [(Cut::Sans, Weight::Regular, Weight::Regular.pen()), (Cut::Sans, Weight::Bold, 0.65), (Cut::Condensed, Weight::Regular, 0.65)] {
+            let (g, _) = find('l', cut);
+            let (narrow, _, advance) = fit(g, Style::new(cut, weight), false);
+            let gap = advance - g.width * narrow - weight.pen();
+            assert!(gap >= least - 1e-9, "{cut:?} {weight:?}: {gap:.2} between two stems");
+        }
+        // And the room was not added to the line: running text advances by what it did
+        // when the labels' cells were laid out for it — 4.62 units a letter in the sans
+        // and 3.85 in the condensed.
+        let text = "NO AUTHENTICATION: no hop on this path checks identity. Anyone who can reach Nginx can read /api/state, and customer-api calls the source over plain HTTP with no credentials.";
+        for (cut, most) in [(Cut::Sans, 4.62), (Cut::Condensed, 3.85)] {
+            let mean = width(text, EM, Style::new(cut, Weight::Regular)) / text.chars().count() as f64;
+            assert!(mean <= most, "{cut:?}: {mean:.3} units a letter");
+        }
+    }
 
     #[test]
     fn every_character_a_keyboard_types_has_a_skeleton() {

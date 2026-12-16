@@ -231,6 +231,9 @@ struct Insert {
 /// How long `repo url copied!` is said beside the About dialog's button.
 const COPIED_FOR: Duration = Duration::from_millis(1800);
 
+/// What the button that raises the diagram settings says, on the diagram's first row.
+const SETTINGS: &str = "settings";
+
 /// How wide the back and forward buttons are together: two buttons and the cell between.
 const NAV_WIDE: u16 = 2 * toolbox::BUTTON + 1;
 
@@ -693,6 +696,9 @@ pub struct App {
     /// Where the button that switches between the two workbenches was drawn, at the
     /// diagram's top right corner: written by the draw.
     swap_at: std::cell::Cell<Option<Rect>>,
+    /// Where the button that raises the diagram settings was drawn: on the diagram's
+    /// first row, after back and forward and the palette's `+`. Written by the draw.
+    settings_at: std::cell::Cell<Option<Rect>>,
     /// Where the About dialog was drawn, for a click off it and for the room its licence
     /// has: written by the draw.
     about_at: Option<Rect>,
@@ -1084,6 +1090,7 @@ impl App {
             began: Instant::now(),
             bench_files: true,
             swap_at: Default::default(),
+            settings_at: Default::default(),
             nav_at: Default::default(),
             about_at: None,
             tools_at: Default::default(),
@@ -6011,7 +6018,7 @@ impl App {
             return Some(button);
         }
         let [back, forward] = self.nav().map_or([None, None], |[b, f]| [Some(b), Some(f)]);
-        self.close_at(col, row).or_else(|| [self.new_at.get(), self.bench_at.get(), self.toolbox_at.get().map(toolbox::close), self.tools_open_at.get(), self.swap_at.get(), back, forward].into_iter().flatten().find(on))
+        self.close_at(col, row).or_else(|| [self.new_at.get(), self.bench_at.get(), self.toolbox_at.get().map(toolbox::close), self.tools_open_at.get(), self.swap_at.get(), self.settings_at.get(), back, forward].into_iter().flatten().find(on))
     }
 
     /// The shapes of the model a name being typed on a frame could be: the workbench's
@@ -9281,6 +9288,17 @@ impl App {
                 false => self.say(why, Tone::Note),
             };
         }
+        // A click on the settings button is `:settings`, by the command's own path. Not
+        // where the strip over a note being edited is drawn over it: the press is the strip's.
+        if left && self.text_tool_at(m.column, m.row).is_none() && self.settings_at.get().is_some_and(|r| r.contains((m.column, m.row).into())) {
+            self.hover = None;
+            // A label still being typed is kept, as a press on the palette keeps it.
+            if self.insert.is_some() {
+                self.commit_insert();
+            }
+            self.run_excmd("settings".into());
+            return;
+        }
         // A click on the button at the diagram's top right corner is `gw`: by that key's
         // path, gated by the table.
         if left && self.swap_at.get().is_some_and(|r| r.contains((m.column, m.row).into())) {
@@ -10876,7 +10894,7 @@ impl App {
             }
             Confirm::RemoveFromReview { finding, n } => {
                 let what = if *finding { "finding" } else { "recommendation" };
-                let says = self.titleblock.as_ref().and_then(|d| if *finding { d.review.findings.get(*n) } else { d.review.recommendations.get(*n) }).cloned().unwrap_or_default();
+                let says = self.titleblock.as_ref().and_then(|d| if *finding { d.review.findings.get(*n).map(|f| f.says.clone()) } else { d.review.recommendations.get(*n).map(|r| r.says.clone()) }).unwrap_or_default();
                 let title = if *finding { "delete a finding" } else { "delete a recommendation" };
                 (title, format!("Delete {what} {}?", n + 1), Some(format!("{}  u does not bring it back.", chrome::fit(&says, 60))), delete(), 1)
             }
@@ -12539,6 +12557,9 @@ impl App {
                 }
                 KeyCode::Char('h') | KeyCode::Left => d.cycle(-1),
                 KeyCode::Char('l') | KeyCode::Right => d.cycle(1),
+                // On a recommendation: the finding of that number is one it answers, or
+                // is no longer.
+                KeyCode::Char(c @ '1'..='9') => d.answer(c as usize - '0' as usize),
                 _ => {}
             }
         }
@@ -13134,6 +13155,25 @@ impl App {
                 self.swap_at.set(Some(at));
             }
         }
+        // The diagram settings, a button on the same row: after back and forward, and
+        // after the `+` where the palette is hidden — `:settings`, for a hand on the
+        // mouse. Only where it is clear of the button that switches workbench.
+        self.settings_at.set(None);
+        if !self.present && body.height > 0 {
+            let after = self.tools_open_at.get().map(|plus| plus.right()).or(self.nav_at.get().map(|[_, forward]| forward.right()));
+            let x = after.map_or(past.map_or(body.x, |x| x.max(body.x)), |x| x + toolbox::GAP);
+            let wide = SETTINGS.chars().count() as u16 + 2;
+            let room = self.swap_at.get().map_or(body.right(), |swap| swap.x.saturating_sub(toolbox::GAP));
+            if x + wide <= room {
+                let at = Rect { x, y: body.y, width: wide, height: 1 };
+                let edge = Style::new().fg(self.bar_colour()).bg(theme::t().panel);
+                let buf = f.buffer_mut();
+                buf.set_string(at.x, at.y, "▌", edge);
+                buf.set_string(at.x + 1, at.y, SETTINGS, Style::new().fg(theme::t().ink).bg(theme::t().panel));
+                buf.set_string(at.right() - 1, at.y, "▐", edge);
+                self.settings_at.set(Some(at));
+            }
+        }
         // The shape under the pointer wears an arrow off each side: click one for a new
         // shape that way, already related, or pull it to another shape to join the two.
         if let Some(id) = self.hover.filter(|_| self.mode() == Mode::Normal && !self.modal() && !matches!(self.drag, Some(Drag::Arrow { moved: true, .. }))) {
@@ -13319,7 +13359,7 @@ impl App {
         }
         if let Some(d) = &self.titleblock {
             let area = chrome::centered(body, blockdlg::WIDTH, d.height());
-            f.render_widget(blockdlg::Dialog { state: d, tab: &self.tabs[self.tab].name }, area);
+            f.render_widget(blockdlg::Dialog { state: d, tab: &self.tabs[self.tab].name, layers: self.layer_docs() }, area);
             self.dialog_area = Some(area);
         }
         if let Some(d) = &self.planesdlg {
@@ -14150,7 +14190,7 @@ mod tests {
         key(&mut a, KeyCode::Enter);
         press(&mut a, "jiprincipal architect");
         key(&mut a, KeyCode::Enter);
-        press(&mut a, "jjl");
+        press(&mut a, "jjjl");
         // A summary; two findings, each typed into the row under the last; a recommendation.
         // The summary is a textarea: esc keeps it, where enter is a new line.
         press(&mut a, "jiSound, with one gap in how it is reached.");
@@ -14245,9 +14285,59 @@ mod tests {
     }
 
     #[test]
+    fn a_finding_is_weighed_and_a_recommendation_answers_it_from_the_review_s_rows() {
+        use crate::model::Weight;
+        let mut a = app();
+        a.run_excmd("review".into());
+        let to = |a: &mut App, f: blockdlg::Field| {
+            while a.titleblock.as_ref().unwrap().field() != f {
+                press(a, "j");
+            }
+        };
+        to(&mut a, blockdlg::Field::AddFinding);
+        press(&mut a, "iThe queue has no owner");
+        key(&mut a, KeyCode::Enter);
+        press(&mut a, "iRetries are unbounded");
+        key(&mut a, KeyCode::Enter);
+        to(&mut a, blockdlg::Field::AddRecommendation);
+        press(&mut a, "iName an owner");
+        key(&mut a, KeyCode::Enter);
+        // h and l on a finding's row choose its weight, and the row and the pane say it.
+        to(&mut a, blockdlg::Field::Finding(1));
+        press(&mut a, "ll");
+        assert_eq!(a.tabs[a.tab].review.findings[1].weight, Weight::Should);
+        let shown = screen(&mut a);
+        assert!(shown.contains("2 should") && shown.contains("finding 2 — should: to be put right"), "{shown}");
+        press(&mut a, "h");
+        assert_eq!(a.tabs[a.tab].review.findings[1].weight, Weight::Must);
+        // A digit on a recommendation's row: the finding of that number is answered, or
+        // is no longer; a number with no finding is not taken.
+        to(&mut a, blockdlg::Field::Recommendation(0));
+        press(&mut a, "2");
+        press(&mut a, "1");
+        press(&mut a, "7");
+        assert_eq!(a.tabs[a.tab].review.recommendations[0].answers, [1, 2]);
+        assert!(screen(&mut a).contains("recommendation 1 — answers finding 1, 2"));
+        press(&mut a, "1");
+        assert_eq!(a.tabs[a.tab].review.recommendations[0].answers, [2]);
+        // The first finding deleted: the second is the first, and is still the one answered.
+        to(&mut a, blockdlg::Field::Finding(0));
+        press(&mut a, "d");
+        press(&mut a, "y");
+        let review = &a.tabs[a.tab].review;
+        assert_eq!((review.findings.len(), review.findings[0].weight, review.recommendations[0].answers.as_slice()), (1, Weight::Must, &[1][..]));
+        // Typed over, a finding keeps its weight.
+        to(&mut a, blockdlg::Field::Finding(0));
+        press(&mut a, "i!");
+        key(&mut a, KeyCode::Enter);
+        let f = &a.tabs[a.tab].review.findings[0];
+        assert_eq!((f.says.as_str(), f.weight), ("Retries are unbounded!", Weight::Must));
+    }
+
+    #[test]
     fn the_review_shows_the_cursor_s_row_however_many_findings_it_has() {
         let mut a = app();
-        a.tabs[a.tab].review.findings = (0..60).map(|n| format!("finding number {n}")).collect();
+        a.tabs[a.tab].review.findings = (0..60).map(|n| format!("finding number {n}").into()).collect();
         a.run_excmd("review".into());
         press(&mut a, "k");
         let shown = screen(&mut a);
@@ -16203,7 +16293,7 @@ mod tests {
         // Kept: the finding is the first, and the cursor is on add for the next.
         press(&mut a, "No owner for the queue");
         key(&mut a, KeyCode::Enter);
-        assert_eq!((findings(&a), dlg(&a)), (vec!["No owner for the queue".to_string()], blockdlg::Field::AddFinding));
+        assert_eq!((findings(&a), dlg(&a)), (vec!["No owner for the queue".into()], blockdlg::Field::AddFinding));
         // i on add is the same as the click; typed blank, nothing is added.
         press(&mut a, "i");
         assert_eq!(dlg(&a), blockdlg::Field::Finding(1));
@@ -16408,6 +16498,33 @@ mod tests {
         press(&mut a, "/x");
         mouse(&mut a, MouseEventKind::Moved, other.x + 2, other.y);
         assert_ne!(ground(&mut a, other), theme::t().hover);
+    }
+
+    #[test]
+    fn the_diagram_settings_are_a_button_on_the_diagram_s_first_row_pressed_and_let_go() {
+        let mut a = app();
+        let (down, up) = (MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left));
+        // After back and forward and the plus, clear of each.
+        let rows = rows_on_screen(&mut a, 120, 30);
+        assert!(rows[2].starts_with("▌◀▐ ▌▶▐  ▌+▐  ▌settings▐ "), "{:?}", rows[2]);
+        let at = a.settings_at.get().expect("drawn");
+        let plus = a.tools_open_at.get().unwrap();
+        assert_eq!((at.x, at.y), (plus.right() + toolbox::GAP, plus.y));
+        // Going down it is only held; coming up on it raises the title block's dialog.
+        a.on_mouse(MouseEvent { kind: down, column: at.x + 2, row: at.y, modifiers: KeyModifiers::NONE });
+        assert!(a.titleblock.is_none());
+        a.on_mouse(MouseEvent { kind: up, column: at.x + 2, row: at.y, modifiers: KeyModifiers::NONE });
+        assert!(a.titleblock.as_ref().is_some_and(|d| d.part == blockdlg::Part::Block));
+        key(&mut a, KeyCode::Esc);
+        // With the palette shown there is no plus, and the button is after back and forward.
+        a.toolbox = true;
+        rows_on_screen(&mut a, 120, 30);
+        let [_, forward] = a.nav_at.get().unwrap();
+        assert_eq!(a.settings_at.get().map(|r| r.x), Some(forward.right() + toolbox::GAP));
+        // Too narrow for it: not drawn, and nothing to press.
+        a.toolbox = false;
+        rows_on_screen(&mut a, 8, 30);
+        assert!(a.settings_at.get().is_none());
     }
 
     #[test]
@@ -16855,8 +16972,11 @@ mod tests {
             let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
             term.draw(|f| a.draw(f)).unwrap();
             let ground = |col: u16| term.backend().buffer()[(col, the.1)].bg;
-            assert_eq!((ground(the.0 - 1), ground(the.0 + 1)), (theme::t().aqua, theme::t().aqua));
-            assert!(ground(the.0 - 2) != theme::t().aqua && ground(the.0 + 2) != theme::t().aqua, "the word and no more");
+            assert_eq!((ground(the.0 - 1), ground(the.0 + 1)), (theme::t().green, theme::t().green));
+            assert!(ground(the.0 - 2) != theme::t().green && ground(the.0 + 2) != theme::t().green, "the word and no more");
+            // The words not marked are as they are read: the label's ink, on no green.
+            let beside = &term.backend().buffer()[(the.0 - 3, the.1)];
+            assert_eq!((beside.fg, beside.bg != theme::t().green), (theme::t().ink, true), "{:?}", beside.symbol());
         }
         press(&mut a, "d");
         assert_eq!(typed(&a), "alpha d beta\ngamma");
