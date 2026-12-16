@@ -234,6 +234,9 @@ const COPIED_FOR: Duration = Duration::from_millis(1800);
 /// What the button that raises the diagram settings says, on the diagram's first row.
 const SETTINGS: &str = "settings";
 
+/// What the button that shows and hides the workbench says, on the diagram's first row.
+const BENCH: &str = "≡ workbench";
+
 /// How wide the back and forward buttons are together: two buttons and the cell between.
 const NAV_WIDE: u16 = 2 * toolbox::BUTTON + 1;
 
@@ -389,10 +392,11 @@ const HEADER_ROWS: u16 = 5;
 /// corner, a row for each line of it.
 struct HeaderPlan {
     rows: u16,
-    /// The workbench's button and the file's name, each with where it starts, on the row
-    /// under the menu bar.
+    /// The file's name, with where it starts, on the row under the menu bar.
     fixed: Vec<(u16, Span<'static>)>,
-    bench: Rect,
+    /// The row under the menu bar, where the name, the first tabs and the run on the
+    /// right are.
+    under: u16,
     brand_w: u16,
     tabs: Vec<(Rect, Span<'static>)>,
     /// The red mark of each tab the rules refuse something on: the cell it is in.
@@ -782,7 +786,8 @@ pub struct App {
     /// Where the header drew the `+` after the tabs, for a click to find — `None` when
     /// there was no room for it.
     new_at: std::cell::Cell<Option<Rect>>,
-    /// Where the header drew the workbench's button, for a click to find.
+    /// Where the workbench's button was drawn, on the diagram's first row, for a click to
+    /// find. Read through [`App::bench_button`].
     bench_at: std::cell::Cell<Option<Rect>>,
     /// Where the header drew the app's name, top left: a click there raises the app's menu.
     brand_at: std::cell::Cell<Rect>,
@@ -6018,7 +6023,7 @@ impl App {
             return Some(button);
         }
         let [back, forward] = self.nav().map_or([None, None], |[b, f]| [Some(b), Some(f)]);
-        self.close_at(col, row).or_else(|| [self.new_at.get(), self.bench_at.get(), self.toolbox_at.get().map(toolbox::close), self.tools_open_at.get(), self.swap_at.get(), self.settings_at.get(), back, forward].into_iter().flatten().find(on))
+        self.close_at(col, row).or_else(|| [self.new_at.get(), self.bench_button(), self.toolbox_at.get().map(toolbox::close), self.tools_open_at.get(), self.swap_at.get(), self.settings_at.get(), back, forward].into_iter().flatten().find(on))
     }
 
     /// The shapes of the model a name being typed on a frame could be: the workbench's
@@ -6204,6 +6209,12 @@ impl App {
             self.undo.pop();
             self.say(why, Tone::Bad);
         }
+    }
+
+    /// The workbench's button, where the last draw put it — and nothing while presenting,
+    /// as for back and forward.
+    fn bench_button(&self) -> Option<Rect> {
+        self.bench_at.get().filter(|_| !self.present)
     }
 
     /// The back and forward buttons, where the last draw put them — and nothing while
@@ -8550,7 +8561,7 @@ impl App {
     /// Whatever a click does that a key does, it does by that key's own path: gated by the
     /// command table where the key is, and refused with the same reason.
     fn on_bench_button(&self, m: &MouseEvent) -> bool {
-        self.bench_at.get().is_some_and(|r| m.row == r.y && m.column >= r.x && m.column < r.right())
+        self.bench_button().is_some_and(|r| m.row == r.y && m.column >= r.x && m.column < r.right())
     }
 
 
@@ -13110,13 +13121,37 @@ impl App {
             },
             body,
         );
-        // At the diagram's top left corner, back and forward: `^o` and `^i`, for a hand on
-        // the mouse — across from the button that switches workbench, on the same row.
-        // Each is green while there is somewhere to go that way and grey while there is
-        // not. Past a workbench that is not pinned, as the `+` under them is.
+        // The buttons of the diagram's first row start a little in from its left edge
+        // (`toolbox::EDGE`) and the one at its right end stops as far short of that edge.
+        // Past a workbench that is not pinned, and past the palette where it is drawn at
+        // that panel's edge: both lie over the diagram's left-hand end.
+        let over_the_left = past.into_iter().chain(tools_drawn.map(|t| t.right())).max();
+        let start = over_the_left.map_or(body.x, |x| x.max(body.x)) + toolbox::EDGE;
+        // First on the row, the workbench's button: a click is `W`. Solid while the panel
+        // is up, as the tab you are on is — the button says which way the next click goes.
+        // It was in the header, under the app's name.
+        self.bench_at.set(None);
+        let wide = BENCH.chars().count() as u16 + 2;
+        if !self.present && body.height > 0 && start + wide + toolbox::EDGE <= body.right() {
+            let at = Rect { x: start, y: body.y, width: wide, height: 1 };
+            let buf = f.buffer_mut();
+            if self.workbench.is_some() {
+                buf.set_string(at.x, at.y, format!(" {BENCH} "), Style::new().fg(theme::t().inverse).bg(theme::t().yellow).bold());
+            } else {
+                let edge = Style::new().fg(theme::t().yellow).bg(theme::t().panel);
+                buf.set_string(at.x, at.y, "▌", edge);
+                buf.set_string(at.x + 1, at.y, BENCH, edge.bold());
+                buf.set_string(at.right() - 1, at.y, "▐", edge);
+            }
+            self.bench_at.set(Some(at));
+        }
+        let start = self.bench_at.get().map_or(start, |bench| bench.right() + toolbox::GAP);
+        // After it, back and forward: `^o` and `^i`, for a hand on the mouse — across
+        // from the button that switches workbench, on the same row. Each is green while
+        // there is somewhere to go that way and grey while there is not.
         self.nav_at.set(None);
         if !self.present && body.width >= NAV_WIDE + toolbox::LEAVES && body.height > 0 {
-            let x = past.map_or(body.x, |x| x.max(body.x)).min(body.right().saturating_sub(NAV_WIDE));
+            let x = start.min(body.right().saturating_sub(NAV_WIDE));
             let (back, forward) = (Rect { x, y: body.y, width: toolbox::BUTTON, height: 1 }, Rect { x: x + toolbox::BUTTON + 1, y: body.y, width: toolbox::BUTTON, height: 1 });
             let buf = f.buffer_mut();
             for (at, mark, live) in [(back, "◀", !self.back.is_empty()), (forward, "▶", !self.forward.is_empty())] {
@@ -13131,22 +13166,22 @@ impl App {
         // The palette hidden: a `+` on the same row, after back and forward and clear of
         // them, shows it again. Only where there would be room for the column.
         if !self.toolbox && body.width >= toolbox::WIDTH + toolbox::LEAVES && body.height > 0 {
-            // Past a workbench that is not pinned, as the palette is.
             let after = self.nav_at.get().map(|[_, forward]| forward.right() + toolbox::GAP);
-            let x = after.unwrap_or(past.map_or(body.x, |x| x.max(body.x))).min(body.right().saturating_sub(toolbox::BUTTON));
+            let x = after.unwrap_or(start).min(body.right().saturating_sub(toolbox::BUTTON));
             let at = Rect { x, y: body.y, width: toolbox::BUTTON, height: 1 };
             toolbox::draw_open(f.buffer_mut(), at, self.bar_colour(), self.plus_glow());
             self.tools_open_at.set(Some(at));
         }
         // At the diagram's top right corner, the other of the two workbenches by name: a
         // button that switches to it, as `gw` does. Drawn as the palette's `+` is, and only
-        // where both are set and there is room beside that `+`.
+        // where both are set and there is room beside that `+`. As far in from the right
+        // edge as the row's first button is from the left.
         self.swap_at.set(None);
         if self.home_workbench().is_some() && self.personal_workbench().is_some() && !self.present {
             let label = if self.swaps_to_personal() { "→ personal" } else { "→ home" };
             let wide = label.chars().count() as u16 + 2;
-            if body.width > wide + toolbox::BUTTON && body.height > 0 {
-                let at = Rect { x: body.right() - wide, y: body.y, width: wide, height: 1 };
+            if body.width > wide + toolbox::BUTTON + toolbox::EDGE && body.height > 0 {
+                let at = Rect { x: body.right() - wide - toolbox::EDGE, y: body.y, width: wide, height: 1 };
                 let edge = Style::new().fg(theme::t().green).bg(theme::t().panel);
                 let buf = f.buffer_mut();
                 buf.set_string(at.x, at.y, "▌", edge);
@@ -13161,7 +13196,7 @@ impl App {
         self.settings_at.set(None);
         if !self.present && body.height > 0 {
             let after = self.tools_open_at.get().map(|plus| plus.right()).or(self.nav_at.get().map(|[_, forward]| forward.right()));
-            let x = after.map_or(past.map_or(body.x, |x| x.max(body.x)), |x| x + toolbox::GAP);
+            let x = after.map_or(start, |x| x + toolbox::GAP);
             let wide = SETTINGS.chars().count() as u16 + 2;
             let room = self.swap_at.get().map_or(body.right(), |swap| swap.x.saturating_sub(toolbox::GAP));
             if x + wide <= room {
@@ -13592,8 +13627,7 @@ impl App {
 
     /// The header laid out for a screen `width` wide: what is on it, and where.
     ///
-    /// The app's name, the workbench's button and the file's name lead the first row and
-    /// are never moved. What follows — a tab each, the `+`, the word for a freeform tab — is
+    /// The file's name leads the row under the menu bar and is never moved. What follows — a tab each, the `+`, the word for a freeform tab — is
     /// set down left to right and goes onto a row of its own when the next would not fit:
     /// on the first row that is before the run on the right (the ⚠ and the layer of what
     /// the cursor is on), which the tabs used to run under; on the rows after, the edge of
@@ -13627,21 +13661,12 @@ impl App {
         let right_x = (right_w < width).then(|| width - right_w);
 
         // The first row is the menu bar's, and its first word the app's name. Everything
-        // else of the header starts on the row under it, at the left-hand edge: the
-        // workbench's button directly under the name.
+        // else of the header starts on the row under it, at the left-hand edge. (The
+        // workbench's button was first on that row; it is on the diagram's first row now,
+        // before back and forward — `App::draw_bench_button`.)
         let brand_w = " shapes ".chars().count() as u16;
-        // The workbench's button: a click is `W`. Solid while the panel is up, as the tab
-        // you are on is — the button says which way the next click goes.
-        let button = Span::raw(" ≡ workbench ");
-        let bench = Rect { x: 0, y: 1, width: button.width() as u16, height: 1 };
+        let under = 1;
         let over = |r: Rect| live && self.pointer.is_some_and(|(col, row)| row == r.y && col >= r.x && col < r.right());
-        let button = button.style(if self.workbench.is_some() {
-            Style::new().fg(theme::t().inverse).bg(theme::t().yellow).bold()
-        } else if over(bench) {
-            Style::new().fg(theme::t().ink).bg(theme::t().hover)
-        } else {
-            Style::new().fg(theme::t().yellow)
-        });
         let name = match (&self.doc.metadata.title, &self.path) {
             (Some(t), _) => t.clone(),
             (None, Some(p)) => p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
@@ -13653,24 +13678,26 @@ impl App {
         // Unsaved work is a dot, as an editor's tab wears one: a `+` here read as something
         // to click, and the `+` that is one is after the tabs.
         let name = Span::styled([name.as_str(), if self.dirty() { "●" } else { "" }].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" "), Style::new().fg(theme::t().bright));
-        let lead = bench.right() + 1 + name.width() as u16 + 2;
-        let fixed = vec![(bench.x, button), (bench.right() + 1, name)];
+        // A cell in from the edge, and two clear of the first tab; with no name the tabs
+        // start at the edge, each with a cell of its own before its number.
+        let lead = if name.width() == 0 { 0 } else { 1 + name.width() as u16 + 2 };
+        let fixed = vec![(1, name)];
 
-        // What wraps. The tabs begin on the workbench button's row, after the file's name,
-        // and a row after that starts under the button. The right-hand run is at the end
+        // What wraps. The tabs begin on the row under the menu bar, after the file's name,
+        // and a row after that starts at the edge. The right-hand run is at the end
         // of that first row of theirs — the menu bar has the whole of the row above — so
         // the tabs on it stop short of the run, and the rows after have the whole width.
-        let indent = bench.x;
-        let (mut x, mut row) = (lead, bench.y);
+        let indent = 0;
+        let (mut x, mut row) = (lead, under);
         let mut place = |gap: u16, w: u16| {
             x = x.saturating_add(gap);
-            let limit = if row == bench.y { right_x.map_or(width, |r| r.saturating_sub(1)) } else { width };
-            let start = if row == bench.y { lead } else { indent };
+            let limit = if row == under { right_x.map_or(width, |r| r.saturating_sub(1)) } else { width };
+            let start = if row == under { lead } else { indent };
             if x + w > limit && x > start && row + 1 < HEADER_ROWS {
                 row += 1;
                 x = indent;
             }
-            let limit = if row == bench.y { right_x.map_or(width, |r| r.saturating_sub(1)) } else { width };
+            let limit = if row == under { right_x.map_or(width, |r| r.saturating_sub(1)) } else { width };
             // Cut at the row's end: a name is only as clickable as it is visible.
             let at = Rect { x, y: row, width: limit.saturating_sub(x).min(w), height: 1 };
             x = x.saturating_add(w);
@@ -13730,7 +13757,7 @@ impl App {
             let word = Span::styled(format!(" {} ", self.doc.metadata.view.kind()), Style::new().fg(theme::t().inverse).bg(theme::t().sand).bold());
             (place(1, word.width() as u16), word)
         });
-        HeaderPlan { rows: row + 1, fixed, bench, brand_w, tabs, refused, plus: (new_at, plus), freeform, right, right_x, badge_w }
+        HeaderPlan { rows: row + 1, fixed, under, brand_w, tabs, refused, plus: (new_at, plus), freeform, right, right_x, badge_w }
     }
 
     fn draw_header(&self, f: &mut Frame, area: Rect, plan: HeaderPlan) {
@@ -13742,7 +13769,7 @@ impl App {
             }
         };
         for (x, span) in &plan.fixed {
-            put(Rect { x: *x, y: plan.bench.y, width: span.width() as u16, height: 1 }, span);
+            put(Rect { x: *x, y: plan.under, width: span.width() as u16, height: 1 }, span);
         }
         for (at, span) in &plan.tabs {
             put(*at, span);
@@ -13781,13 +13808,12 @@ impl App {
             f.buffer_mut().set_style(*word, Style::new().fg(self.bar_colour()).bg(theme::t().inverse));
         }
         *self.bar_at.borrow_mut() = words;
-        self.bench_at.set(Some(on_screen(plan.bench)).filter(|r| r.right() <= area.right()));
         *self.tabs_at.borrow_mut() = plan.tabs.iter().map(|(at, _)| on_screen(*at)).collect();
         self.new_at.set(Some(on_screen(plan.plus.0)).filter(|r| r.width > 0));
         self.problems_at.set(None);
         if let Some(x) = plan.right_x {
             // On the row under the menu bar, which has the whole of the first.
-            let r = Rect { x: area.x + x, y: area.y + plan.bench.y, width: area.width - x, height: 1 };
+            let r = Rect { x: area.x + x, y: area.y + plan.under, width: area.width - x, height: 1 };
             if plan.badge_w > 0 {
                 self.problems_at.set(Some(Rect { width: plan.badge_w, ..r }));
             }
@@ -16506,7 +16532,7 @@ mod tests {
         let (down, up) = (MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left));
         // After back and forward and the plus, clear of each.
         let rows = rows_on_screen(&mut a, 120, 30);
-        assert!(rows[2].starts_with("▌◀▐ ▌▶▐  ▌+▐  ▌settings▐ "), "{:?}", rows[2]);
+        assert!(rows[2].starts_with("  ▌≡ workbench▐  ▌◀▐ ▌▶▐  ▌+▐  ▌settings▐ "), "{:?}", rows[2]);
         let at = a.settings_at.get().expect("drawn");
         let plus = a.tools_open_at.get().unwrap();
         assert_eq!((at.x, at.y), (plus.right() + toolbox::GAP, plus.y));
@@ -16546,9 +16572,12 @@ mod tests {
         // The two, at the left of the diagram's first row. Nowhere has been left yet:
         // both are grey, and a click on one says so and goes nowhere.
         let rows = rows_on_screen(&mut a, 140, 30);
-        assert!(rows[2].starts_with("▌◀▐ ▌▶▐"), "{:?}", rows[2]);
+        // After the workbench's button, which is first and a little in from the edge.
+        assert!(rows[2].starts_with("  ▌≡ workbench▐  ▌◀▐ ▌▶▐"), "{:?}", rows[2]);
         let [back, forward] = a.nav_at.get().expect("drawn");
-        assert_eq!((back.x, back.y, forward.x, forward.y), (0, 2, 4, 2));
+        let bench = a.bench_at.get().expect("drawn");
+        assert_eq!((bench.x, bench.y), (toolbox::EDGE, 2));
+        assert_eq!((back.x, back.y, forward.x, forward.y), (bench.right() + toolbox::GAP, 2, bench.right() + toolbox::GAP + toolbox::BUTTON + 1, 2));
         assert_eq!((ink(&mut a, back), ink(&mut a, forward)), (theme::t().muted, theme::t().muted));
         let first = a.doc.metadata.view;
         click(&mut a, back);
@@ -18558,8 +18587,9 @@ mod tests {
         }
         let rows = rows_on_screen(&mut a, 120, 30);
         let at = a.swap_at.get().expect("drawn");
-        assert_eq!((at.right(), at.y), (120, 2));
-        assert!(rows[2].ends_with("▌→ personal▐"), "{:?}", rows[2]);
+        // As far in from the right edge as the row's first button is from the left.
+        assert_eq!((at.right(), at.y), (120 - toolbox::EDGE, 2));
+        assert!(rows[2].ends_with("▌→ personal▐  "), "{:?}", rows[2]);
         // A button: held, nothing yet; slid off, nothing; let go on it, the other workbench.
         let (down, up) = (MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left));
         mouse(&mut a, down, at.x + 2, at.y);
@@ -18572,7 +18602,7 @@ mod tests {
             press(&mut a, "W");
         }
         let rows = rows_on_screen(&mut a, 120, 30);
-        assert!(rows[2].ends_with("▌→ home▐"), "{:?}", rows[2]);
+        assert!(rows[2].ends_with("▌→ home▐  "), "{:?}", rows[2]);
     }
 
     #[test]
@@ -19060,13 +19090,13 @@ mod tests {
     }
 
     #[test]
-    fn a_click_on_the_header_s_workbench_button_raises_the_panel_and_another_hides_it() {
+    fn a_click_on_the_workbench_s_button_raises_the_panel_and_another_hides_it() {
         let mut a = app();
         let wb = in_bench(&mut a, "button");
         assert!(a.workbench.is_none());
         let out = drawn(&mut a);
         assert!(out.contains("≡ workbench"), "{}", out.chars().take(140).collect::<String>());
-        let at = a.bench_at.get().expect("the header drew the button");
+        let at = a.bench_at.get().expect("the diagram's first row has the button");
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 1, at.y);
         mouse(&mut a, MouseEventKind::Up(MouseButton::Left), at.x + 1, at.y);
         assert_eq!(a.workbench.as_ref().and_then(|st| st.root.clone()), Some(wb.root.canonicalize().unwrap()), "a click is W");
@@ -23246,7 +23276,7 @@ mod tests {
         assert!(a.workbench_root.as_ref().is_some_and(|r| r.ends_with("audit")));
     }
 
-    /// The header said `[no name]` beside the workbench's button, always: the session
+    /// The header said `[no name]`, always: the session
     /// has a file only when it was opened from one, and a workbench's diagrams are their
     /// tabs'.
     #[test]
@@ -23257,7 +23287,7 @@ mod tests {
         // Unsaved work is still a dot there.
         two(&mut a);
         let shown = row(&mut a);
-        assert!(shown.starts_with(" ≡ workbench  ●   1 ") && !shown.contains("[no name]"), "{shown:?}");
+        assert!(shown.starts_with(" ●   1 ") && !shown.contains("[no name]"), "{shown:?}");
         // A title, or the file the session is, is named as it was.
         a.run_excmd("title Order to cash".into());
         assert!(row(&mut a).contains("Order to cash ●"), "{:?}", row(&mut a));
@@ -23370,9 +23400,11 @@ mod tests {
         // Hidden, as an app is made: the plus between its two edges, at the diagram's corner.
         let rows = rows_on_screen(&mut a, 120, 30);
         // On the diagram's first row, after the back and forward buttons and clear of them.
-        assert!(rows[2].starts_with("▌◀▐ ▌▶▐  ▌+▐ "), "{:?}", rows[2]);
+        // The row starts a little in from the edge, with the workbench's button.
+        assert!(rows[2].starts_with("  ▌≡ workbench▐  ▌◀▐ ▌▶▐  ▌+▐ "), "{:?}", rows[2]);
         let plus = a.tools_open_at.get().expect("drawn");
-        assert_eq!((plus.x, plus.y, plus.width), (9, 2, toolbox::BUTTON));
+        let [_, forward] = a.nav_at.get().unwrap();
+        assert_eq!((plus.x, plus.y, plus.width), (forward.right() + toolbox::GAP, 2, toolbox::BUTTON));
         // Its two bars are the colour of the layer on screen. Every twenty seconds they
         // go toward white and back — the plus and its ground as they are — the loop woken
         // a frame at a time while they do and not before.
@@ -23409,9 +23441,9 @@ mod tests {
             a.began = Instant::now();
         }
         // A button: held, nothing yet; let go on it, the palette is shown and that is kept.
-        mouse(&mut a, down, 10, 2);
+        mouse(&mut a, down, plus.x + 1, 2);
         assert!(!a.toolbox && a.doc.elements.is_empty(), "the press only takes hold of it");
-        mouse(&mut a, up, 10, 2);
+        mouse(&mut a, up, plus.x + 1, 2);
         assert!(a.toolbox);
         assert_eq!(crate::config::load_from(&config).toolbox, Some(true));
         let rows = rows_on_screen(&mut a, 120, 30);
@@ -23429,7 +23461,7 @@ mod tests {
         assert!(!a.toolbox);
         assert_eq!(crate::config::load_from(&config).toolbox, Some(false));
         let rows = rows_on_screen(&mut a, 120, 30);
-        assert!(rows[2].starts_with("▌◀▐ ▌▶▐  ▌+▐") && a.toolbox_at.get().is_none(), "{:?}", rows[2]);
+        assert!(rows[2].starts_with("  ▌≡ workbench▐  ▌◀▐ ▌▶▐  ▌+▐") && a.toolbox_at.get().is_none(), "{:?}", rows[2]);
         // Too narrow for the column, there is no plus to ask for it.
         rows_on_screen(&mut a, toolbox::WIDTH + toolbox::LEAVES - 1, 30);
         assert!(a.tools_open_at.get().is_none());
@@ -24892,7 +24924,10 @@ mod tests {
         assert!(!a.toolbox && a.workbench.is_some());
         rows_on_screen(&mut a, 140, 30);
         let plus = a.tools_open_at.get().expect("the + is past the panel");
-        assert_eq!(plus.x, panel.right() + NAV_WIDE + toolbox::GAP);
+        // After the workbench's button and back and forward, all past the panel.
+        let bench = a.bench_at.get().expect("past the panel too");
+        assert_eq!(bench.x, panel.right() + toolbox::EDGE);
+        assert_eq!(plus.x, bench.right() + toolbox::GAP + NAV_WIDE + toolbox::GAP);
         mouse(&mut a, down, plus.x, plus.y);
         mouse(&mut a, up, plus.x, plus.y);
         assert!(a.toolbox && a.workbench.is_some());

@@ -57,6 +57,11 @@ pub fn close(area: Rect) -> Rect {
 /// diagram is drawn, and the button lay on its corner.)
 pub const GAP: u16 = 2;
 
+/// How far the buttons of the diagram's first row are set in from its edges: the
+/// workbench's button from the left, the one that switches workbench from the right.
+/// As wide as the gap between two of them, so the row reads as one run set in.
+pub const EDGE: u16 = 2;
+
 /// How often the `+` glows, how long a glow takes, and how often it is drawn while it
 /// does. Every twenty seconds: often enough to be found by a hand that does not know
 /// where the shapes are, seldom enough not to be watched.

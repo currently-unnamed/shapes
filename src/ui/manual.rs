@@ -518,7 +518,9 @@ fn build_pages() -> Vec<Page> {
              >                 manual's, the ✕ of a tab, + and the workbench button\n\
              >  a tab's ✕      turns grey under the pointer, on a diagram's tab and a\n\
              >                 page's; red while pressed. Let go on it to close the tab\n\
-             >  ◀  ▶           at the diagram's top left corner: back and forward\n\
+             >  ≡ workbench    first on the diagram's top row: show or hide the\n\
+             >                 workbench, as W. Solid while it is shown\n\
+             >  ◀  ▶           after it on that row: back and forward\n\
              >                 along where the cursor has been (^o, ^i). Green while\n\
              >                 there is somewhere to go that way.\n\
              >  settings       on the same row, after ◀ ▶ and the +: the diagram\n\
@@ -555,8 +557,7 @@ fn build_pages() -> Vec<Page> {
              >                 app's name its first word — the menu under that word,\n\
              >                 over everything else, which is faded behind it while\n\
              >                 it is open (a click on the word again closes it; the\n\
-             >                 workbench's button and the tabs are on the row under\n\
-             >                 the bar): under the name, open\n\
+             >                 tabs are on the row under the bar): under the name, open\n\
              >                 a workbench, save all (:wa), save all and quit (:wqa),\n\
              >                 quit — and to the right of it File, Tabs, View,\n\
              >                 Shapes, Diagram, Workbench and Help, each a menu that\n\
@@ -566,7 +567,8 @@ fn build_pages() -> Vec<Page> {
              >                 a short list — Grid, Theme, Layer — is a menu of the\n\
              >                 words beside it (→ or the pointer opens one, ←\n\
              >                 closes it). It opens with the workbench up, too; on the\n\
-             >                 header's workbench button, show or hide it, as W; on the +\n\
+             >                 workbench button, first on the diagram's top row, show\n\
+             >                 or hide it, as W; on the +\n\
              >                 after the tabs, the new diagram file's name and kind; on the\n\
              >                 empty canvas, take the cursor off everything — every shape\n\
              >                 is its own colour again, and the next key brings it back\n\
