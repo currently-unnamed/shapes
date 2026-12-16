@@ -2,6 +2,27 @@
 
 Shapes is a modeling language for Enterprise Architecture. It's also a practice and a view of how Enterprise Architecture should be done and the artifacts it should deliver: the blueprints.
 
+## Install
+
+With Homebrew, on macOS or Linux:
+
+```
+brew install currently-unnamed/tap/shapes
+```
+
+From the source, with Rust 1.85 or later:
+
+```
+git clone https://github.com/currently-unnamed/shapes
+cd shapes
+cargo install --path .
+```
+
+`cargo install` puts `shapes` in `~/.cargo/bin`. To build without installing, run
+`cargo build --release`; the binary is `target/release/shapes`.
+
+Run `shapes` to start, and `:help` inside it for the manual.
+
 ## Licence
 
 Copyright (c) 2026 Jesse Anderson
