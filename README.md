@@ -10,7 +10,13 @@ With Homebrew, on macOS or Linux:
 brew install currently-unnamed/tap/shapes
 ```
 
-From the source, with Rust 1.85 or later:
+On Windows, in PowerShell:
+
+```
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/currently-unnamed/shapes/releases/latest/download/shapes-installer.ps1 | iex"
+```
+
+From the source, on any of the three, with Rust 1.85 or later:
 
 ```
 git clone https://github.com/currently-unnamed/shapes
