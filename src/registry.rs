@@ -90,6 +90,171 @@ impl Key {
     }
 }
 
+/// What a shape says of the thing it draws, apart from where and how it is drawn: what the
+/// registry keeps of an entry, and what [`Registry::place`] puts on a shape brought in.
+/// Two shapes that are one thing say the same; where they do not, one of the two diagrams
+/// is out of date.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Said {
+    pub rid: Option<String>,
+    pub api_name: Option<String>,
+    pub properties: Vec<Property>,
+    pub status: Status,
+    pub facts: std::collections::BTreeMap<String, String>,
+    pub tags: std::collections::BTreeMap<String, String>,
+}
+
+impl Said {
+    pub fn of(e: &Element) -> Said {
+        // A RID or an API name of nothing is none: the properties dialog leaves "" behind.
+        let some = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
+        Said { rid: some(&e.rid), api_name: some(&e.api_name), properties: e.properties.clone(), status: e.status, facts: e.facts.clone(), tags: e.tags.clone() }
+    }
+
+    /// Make `e` say this: the one place a shape is given what another says.
+    pub fn put_on(&self, e: &mut Element) {
+        e.rid = self.rid.clone();
+        e.api_name = self.api_name.clone();
+        e.properties = self.properties.clone();
+        e.status = self.status;
+        e.facts = self.facts.clone();
+        e.tags = self.tags.clone();
+    }
+
+    /// What two differ in, by the names the properties dialog gives them.
+    pub fn differs_in(&self, other: &Said) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for (differs, what) in [(self.rid != other.rid, "rid"), (self.api_name != other.api_name, "api name"), (self.properties != other.properties, "properties"), (self.status != other.status, "status"), (self.facts != other.facts, "facts"), (self.tags != other.tags, "tags")] {
+            if differs {
+                out.push(what);
+            }
+        }
+        out
+    }
+}
+
+/// One thing two shapes that are one thing say differently: what it is — `rid`, a fact's
+/// key, `tag owner`, `property id` — and what each says of it, blank where it says nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Differs {
+    pub what: String,
+    pub here: String,
+    pub there: String,
+}
+
+impl Said {
+    /// This, and whatever `other` says that this says nothing of: a RID or an API name
+    /// where this has none, a fact or a tag under a key this has not, a property of a name
+    /// this has not. Where both speak, this one's is kept. What a merge puts on every
+    /// diagram's shape — nothing any of them says is lost but what this one says otherwise.
+    pub fn filled_from(&self, other: &Said) -> Said {
+        let mut out = self.clone();
+        out.rid = out.rid.or(other.rid.clone());
+        out.api_name = out.api_name.or(other.api_name.clone());
+        for (k, v) in &other.facts {
+            out.facts.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        for (k, v) in &other.tags {
+            out.tags.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        for p in &other.properties {
+            if !out.properties.iter().any(|mine| mine.name == p.name) {
+                out.properties.push(p.clone());
+            }
+        }
+        out
+    }
+
+    /// What two differ in, item by item, in the order the properties dialog has them:
+    /// `self` is the shape here, `other` the existing one. Where [`Said::differs_in`] says
+    /// *facts*, this says which fact and what each has — what converting would change, and
+    /// what using this one everywhere would. A property is named and not taken apart: it
+    /// is said to be drawn, or drawn another way.
+    pub fn differences(&self, other: &Said) -> Vec<Differs> {
+        let mut out = Vec::new();
+        let mut note = |what: String, here: Option<String>, there: Option<String>| {
+            if here != there {
+                out.push(Differs { what, here: here.unwrap_or_default(), there: there.unwrap_or_default() });
+            }
+        };
+        note("rid".into(), self.rid.clone(), other.rid.clone());
+        note("api name".into(), self.api_name.clone(), other.api_name.clone());
+        note("status".into(), Some(self.status.name().to_string()), Some(other.status.name().to_string()));
+        let keys = |a: &std::collections::BTreeMap<String, String>, b: &std::collections::BTreeMap<String, String>| a.keys().chain(b.keys()).cloned().collect::<std::collections::BTreeSet<String>>();
+        for k in keys(&self.facts, &other.facts) {
+            note(k.clone(), self.facts.get(&k).cloned(), other.facts.get(&k).cloned());
+        }
+        for k in keys(&self.tags, &other.tags) {
+            note(format!("tag {k}"), self.tags.get(&k).cloned(), other.tags.get(&k).cloned());
+        }
+        let mut names: Vec<&str> = Vec::new();
+        for p in self.properties.iter().chain(&other.properties) {
+            if !names.contains(&p.name.as_str()) {
+                names.push(&p.name);
+            }
+        }
+        for name in names {
+            let (mine, theirs) = (self.properties.iter().find(|p| p.name == name), other.properties.iter().find(|p| p.name == name));
+            let says = |p: Option<&Property>, other: Option<&Property>| p.map(|p| if other.is_some() { format!("{} — drawn another way", p.base_type.name()) } else { p.base_type.name().to_string() });
+            if mine != theirs {
+                note(format!("property {name}"), says(mine, theirs), says(theirs, mine));
+            }
+        }
+        out
+    }
+}
+
+/// Whether `e` draws the thing a shape of `kind` known as `key` and called `name` draws:
+/// the same kind, and the same identity or the same name — what
+/// [`Registry::drawn_otherwise`] takes for a namesake.
+fn namesake(e: &Element, kind: ShapeKind, key: &Key, name: &str) -> bool {
+    e.kind == kind && (Key::of(e) == *key || e.display() == name)
+}
+
+/// Make every namesake in `doc` say `said` — the other way round from `:convert`, which
+/// makes one shape say what the workbench says. How many were changed: one that says it
+/// already is left alone, so a diagram nothing differs in is not touched.
+pub fn make_say(said: &Said, kind: ShapeKind, key: &Key, name: &str, doc: &mut Document) -> usize {
+    let mut changed = 0;
+    for e in doc.elements.iter_mut().filter(|e| namesake(e, kind, key, name)) {
+        if Said::of(e) != *said {
+            said.put_on(e);
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// The same, for a diagram file that is not open: read, every namesake on every layer of
+/// every tab made to say it, and written back — only if something in it changed.
+pub fn rewrite_saying(said: &Said, kind: ShapeKind, key: &Key, name: &str, path: &Path) -> Result<usize, String> {
+    let mut ws = persistence::load(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let changed: usize = ws.tabs.iter_mut().flat_map(|t| &mut t.layers).map(|doc| make_say(said, kind, key, name, doc)).sum();
+    if changed > 0 {
+        persistence::save(&ws, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(changed)
+}
+
+/// What is said of a shape that another diagram of the workbench draws differently — by
+/// `:lint`, the problems list and the footer, in the same words.
+pub const DRAWN_OTHERWISE: &str = "the workbench already has a shape of this kind and name, and it is drawn there with other properties, facts, tags, status or RID — a thing is drawn the same in every diagram: take the existing shape (c, :convert), merge the two into every diagram (m), make the other diagrams say what this one says (p), or rename this one if it is another thing";
+
+/// A shape of the workbench that a shape on a diagram is the namesake of and does not
+/// agree with: what the existing one says, what the two differ in, and the files that draw
+/// it so — none where only the workbench's export defines it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Otherwise {
+    pub said: Said,
+    pub differs_in: Vec<&'static str>,
+    /// The same, item by item: what this shape says and what the existing one says.
+    pub differences: Vec<Differs>,
+    /// Every way another diagram draws it that is not this shape's, the existing one
+    /// first: what a merge fills this shape's gaps from.
+    pub drawn: Vec<Said>,
+    pub files: Vec<PathBuf>,
+}
+
 /// One distinct element, as the registry currently understands it — the representative data
 /// is whichever sighting had the most properties (the most complete definition), first seen
 /// breaking a tie. `seen_in` is how many diagrams draw it at all — shown in the workbench row
@@ -111,6 +276,10 @@ pub struct Entry {
     pub tags: std::collections::BTreeMap<String, String>,
     pub seen_in: usize,
     pub seen_paths: Vec<PathBuf>,
+    /// What each file says of it, a file once for each different thing it says, in the
+    /// order read. The fields above are these put together; this is for asking whether a
+    /// shape agrees with the diagrams that draw the same thing ([`Registry::drawn_otherwise`]).
+    pub drawn: Vec<(PathBuf, Said)>,
 }
 
 impl Entry {
@@ -130,24 +299,38 @@ impl Entry {
 }
 
 /// What is said of a shape two diagrams draw in two boxes of one kind — by `:lint` and by
-/// `--check` on a folder, in the same words. One sentence for every kind of box: which
+/// `--check` on a workbench, in the same words. One sentence for every kind of box: which
 /// boxes and which files are said beside it.
 pub const CONTRADICTED: &str = "two diagrams of this workbench draw this shape in different boxes of the same kind, and a shape is in one box of a kind — move it into the same box in both diagrams, or out of the box in one of them";
 
 /// One thing the diagrams of a workbench draw in boxes that cannot all be right: what it
-/// is called, and each box it is drawn in with the file that draws it there.
+/// is called, and each place it is drawn that some other place contradicts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Disagreement {
     pub thing: String,
-    pub places: Vec<(String, PathBuf)>,
+    pub places: Vec<Place>,
 }
 
-/// One diagram's drawing of a thing directly in a box: both by token, and the file.
+/// Where one diagram draws a thing: the box by name, the file, and the tab and the layer
+/// of it. The tab and the layer are what a reader opens the file at — a file of five
+/// layers was named and the reader left to find which of them drew the box.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub boundary: String,
+    pub path: PathBuf,
+    pub tab: String,
+    pub layer: String,
+}
+
+/// One diagram's drawing of a thing directly in a box: both by token, the file, and the
+/// tab and the layer of the file it is drawn on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Nesting {
     pub thing: String,
     pub boundary: String,
     pub path: PathBuf,
+    pub tab: String,
+    pub layer: String,
 }
 
 #[derive(Default)]
@@ -230,16 +413,16 @@ impl Registry {
         self.boxes_of(inner).iter().any(|b| b == outer)
     }
 
-    /// The diagrams that contradict `thing` being drawn directly in `boundary`, a box of
-    /// kind `kind`: each draws it directly in another box of that kind, and neither box is
-    /// inside the other. `but` is a file not to ask — the one the drawing being judged is
-    /// saved as, which says on disk whatever it said when it was last written.
+    /// The diagrams that contradict `thing`, of kind `inside`, being drawn directly in
+    /// `boundary`, a box of kind `kind`: each draws it directly in another box of that kind,
+    /// and neither box is inside the other. `but` is a file not to ask — the one the drawing
+    /// being judged is saved as, which says on disk whatever it said when it was last written.
     ///
-    /// The one place two diagrams are found to disagree. Only where a thing is in one box
-    /// of the kind (`ontology::holds_alone`); a thing drawn in no box in one diagram says
-    /// nothing there, and is contradicted by nothing.
-    pub fn elsewhere(&self, thing: &str, boundary: &str, kind: ShapeKind, but: Option<&Path>) -> Vec<&Nesting> {
-        if !crate::ontology::holds_alone(kind) {
+    /// The one place two diagrams are found to disagree. Only where a thing of that kind is
+    /// in one box of the kind (`ontology::holds_alone`); a thing drawn in no box in one
+    /// diagram says nothing there, and is contradicted by nothing.
+    pub fn elsewhere(&self, thing: &str, inside: ShapeKind, boundary: &str, kind: ShapeKind, but: Option<&Path>) -> Vec<&Nesting> {
+        if !crate::ontology::holds_alone(kind, inside) {
             return Vec::new();
         }
         self.nestings
@@ -250,6 +433,61 @@ impl Registry {
             .collect()
     }
 
+    /// The existing shape of the workbench that `e` is the namesake of — same kind, same
+    /// name, or the same thing by its key — and says otherwise than, if there is one. `but`
+    /// is a file not to ask: the one the diagram being judged is saved as.
+    ///
+    /// The one place it is judged that a thing is drawn twice. A hand-drawn shape is known
+    /// by its kind and name ([`Key::of`]), so two diagrams that draw `Encore` the system
+    /// draw one thing — and where they said different things of it the registry kept the
+    /// fuller and said nothing, so the diagrams drifted with nobody told. A shape of the
+    /// export's name with no RID is asked too: it is that shape until it is renamed, and
+    /// converting it is how it is given the RID. A shape that has a RID is the export's to
+    /// judge ([`Conflict`]) wherever only the export defines it.
+    ///
+    /// Of several that differ, the existing one is the fullest — most properties, first
+    /// read — as the registry's own choice is.
+    pub fn drawn_otherwise(&self, e: &Element, but: Option<&Path>) -> Option<Otherwise> {
+        let name = e.display();
+        if e.kind.is_sketch() || name.trim().is_empty() {
+            return None;
+        }
+        let (key, mine) = (Key::of(e), Said::of(e));
+        let mut namesakes: Vec<&Entry> = self.entries.values().filter(|n| n.key.kind == e.kind && (n.key == key || n.name == name)).collect();
+        // The entries are in no order, and which is found first must not change by the run.
+        namesakes.sort_by_key(|n| n.key.token());
+        let mut found: Vec<(Option<&Path>, Said)> = Vec::new();
+        for n in namesakes {
+            found.extend(n.drawn.iter().filter(|(path, said)| but != Some(path.as_path()) && *said != mine).map(|(path, said)| (Some(path.as_path()), said.clone())));
+            if n.drawn.is_empty() && mine.rid.is_none() {
+                let defined = Said { rid: n.rid.clone(), api_name: n.api_name.clone(), properties: n.properties.clone(), status: n.status, facts: n.facts.clone(), tags: n.tags.clone() };
+                if defined != mine {
+                    found.push((None, defined));
+                }
+            }
+        }
+        let mut fullest: Option<&Said> = None;
+        for (_, said) in &found {
+            if fullest.is_none_or(|f| said.properties.len() > f.properties.len()) {
+                fullest = Some(said);
+            }
+        }
+        let said = fullest?.clone();
+        let mut files: Vec<PathBuf> = Vec::new();
+        for path in found.iter().filter_map(|(path, _)| *path) {
+            if !files.iter().any(|f| f == path) {
+                files.push(path.to_path_buf());
+            }
+        }
+        let mut drawn = vec![said.clone()];
+        for (_, other) in &found {
+            if !drawn.contains(other) {
+                drawn.push(other.clone());
+            }
+        }
+        Some(Otherwise { differs_in: mine.differs_in(&said), differences: mine.differences(&said), drawn, said, files })
+    }
+
     /// Every disagreement between the workbench's files, as they are saved: each thing
     /// once, in the order it is first met, with every place that some other place
     /// contradicts. [`Registry::elsewhere`] asked of every nesting — nothing is judged here.
@@ -257,11 +495,11 @@ impl Registry {
         let name = |token: &str| self.by_token(token).map_or_else(|| token.to_string(), |e| e.name.clone());
         let mut found: Vec<(&str, Disagreement)> = Vec::new();
         for n in &self.nestings {
-            let Some(kind) = self.by_token(&n.boundary).map(|b| b.key.kind) else { continue };
-            if self.elsewhere(&n.thing, &n.boundary, kind, Some(&n.path)).is_empty() {
+            let (Some(kind), Some(inside)) = (self.by_token(&n.boundary).map(|b| b.key.kind), self.by_token(&n.thing).map(|t| t.key.kind)) else { continue };
+            if self.elsewhere(&n.thing, inside, &n.boundary, kind, Some(&n.path)).is_empty() {
                 continue;
             }
-            let place = (name(&n.boundary), n.path.clone());
+            let place = Place { boundary: name(&n.boundary), path: n.path.clone(), tab: n.tab.clone(), layer: n.layer.clone() };
             match found.iter_mut().find(|(thing, _)| *thing == n.thing) {
                 Some((_, d)) if d.places.contains(&place) => {}
                 Some((_, d)) => d.places.push(place),
@@ -269,20 +507,6 @@ impl Registry {
             }
         }
         found.into_iter().map(|(_, d)| d).collect()
-    }
-
-    /// The same, as `--check <folder>` prints it: a line a thing, its files named from the
-    /// workbench's root, and the reason once under them. Empty when the files agree.
-    pub fn disagreement_report(&self, root: &Path) -> String {
-        let mut out = String::new();
-        for d in self.disagreements() {
-            let places: Vec<String> = d.places.iter().map(|(b, path)| format!("in {b} ({})", path.strip_prefix(root).unwrap_or(path).display())).collect();
-            out.push_str(&format!("position: {} is drawn {}\n", d.thing, places.join(" and ")));
-        }
-        if !out.is_empty() {
-            out.push_str(&format!("  {CONTRADICTED}\n"));
-        }
-        out
     }
 
     /// Same shape as `foundry_import::Index::connections` — every edge touching `token` whose
@@ -402,6 +626,7 @@ impl Registry {
                 tags: Default::default(),
                 seen_in: 0,
                 seen_paths: Vec::new(),
+                drawn: Vec::new(),
             });
         }
         // An export-defined entry's token is its RID, so the export's own filing names the
@@ -564,8 +789,12 @@ pub fn build(root: &Path) -> Registry {
                 for e in &doc.elements {
                     let key = Key::of(e);
                     local.insert(e.id, key.clone());
+                    let sighting = (path.clone(), Said::of(e));
                     match entries.get_mut(&key) {
                         Some(existing) => {
+                            if !existing.drawn.contains(&sighting) {
+                                existing.drawn.push(sighting);
+                            }
                             if e.properties.len() > existing.properties.len() {
                                 existing.name = e.display();
                                 existing.rid = e.rid.clone();
@@ -598,6 +827,7 @@ pub fn build(root: &Path) -> Registry {
                                     tags: e.tags.clone(),
                                     seen_in: 1,
                                     seen_paths: vec![path.clone()],
+                                    drawn: vec![sighting],
                                 },
                             );
                         }
@@ -615,7 +845,7 @@ pub fn build(root: &Path) -> Registry {
                 for (thing, boundary) in doc.nested() {
                     if let (Some(from_key), Some(to_key)) = (local.get(&thing), local.get(&boundary)) {
                         edges.push(plain(Via::Within, from_key, to_key));
-                        nestings.push(Nesting { thing: from_key.token(), boundary: to_key.token(), path: path.clone() });
+                        nestings.push(Nesting { thing: from_key.token(), boundary: to_key.token(), path: path.clone(), tab: tab.name.clone(), layer: doc.metadata.view.name().to_string() });
                     }
                 }
                 // A reference whose target has been deleted names nothing, and is no edge.
@@ -724,7 +954,7 @@ mod tests {
         let other = |boundary: &str, but: Option<&str>| -> Vec<(String, String)> {
             let but = but.map(|f| root.join(f));
             let mut found: Vec<(String, String)> =
-                reg.elsewhere(&file, &role(boundary), ShapeKind::Role, but.as_deref()).into_iter().map(|n| (reg.by_token(&n.boundary).unwrap().name.clone(), n.path.file_name().unwrap().to_string_lossy().into_owned())).collect();
+                reg.elsewhere(&file, ShapeKind::Task, &role(boundary), ShapeKind::Role, but.as_deref()).into_iter().map(|n| (reg.by_token(&n.boundary).unwrap().name.clone(), n.path.file_name().unwrap().to_string_lossy().into_owned())).collect();
             found.sort();
             found
         };
@@ -739,16 +969,16 @@ mod tests {
         let all = reg.disagreements();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].thing, "File");
-        assert_eq!(all[0].places, [("Clerk".to_string(), root.join("a.json")), ("Approver".to_string(), root.join("b.json"))]);
-        assert_eq!(reg.disagreement_report(&root), format!("position: File is drawn in Clerk (a.json) and in Approver (b.json)\n  {CONTRADICTED}\n"));
-        // With b.json gone the files agree, and there is nothing to print.
+        let place = |boundary: &str, file: &str| Place { boundary: boundary.into(), path: root.join(file), tab: "t".into(), layer: View::Business.name().to_string() };
+        assert_eq!(all[0].places, [place("Clerk", "a.json"), place("Approver", "b.json")]);
+        // With b.json gone the files agree.
         std::fs::remove_file(root.join("b.json")).unwrap();
-        assert_eq!(build(&root).disagreement_report(&root), "");
+        assert!(build(&root).disagreements().is_empty());
         // Review is the approver's wherever it is drawn.
-        assert!(reg.elsewhere(&review, &role("Approver"), ShapeKind::Role, None).is_empty());
+        assert!(reg.elsewhere(&review, ShapeKind::Task, &role("Approver"), ShapeKind::Role, None).is_empty());
         // A type is filed in as many groups as want it: nothing to disagree about.
-        assert!(!crate::ontology::holds_alone(ShapeKind::ObjectTypeGroup) && crate::ontology::holds_alone(ShapeKind::Role));
-        assert!(reg.elsewhere(&file, &role("Clerk"), ShapeKind::ObjectTypeGroup, None).is_empty());
+        assert!(!crate::ontology::holds_alone(ShapeKind::ObjectTypeGroup, ShapeKind::ObjectType) && crate::ontology::holds_alone(ShapeKind::Role, ShapeKind::Task));
+        assert!(reg.elsewhere(&file, ShapeKind::Task, &role("Clerk"), ShapeKind::ObjectTypeGroup, None).is_empty());
     }
 
     #[test]
@@ -806,6 +1036,7 @@ mod tests {
             tags: Default::default(),
             seen_in: 1,
             seen_paths: Vec::new(),
+            drawn: Vec::new(),
         };
         assert!(e.matches("custom"), "label, case-insensitively");
         assert!(e.matches("OBJECT TYPE"), "the kind's own name");

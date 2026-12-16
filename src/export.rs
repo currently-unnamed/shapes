@@ -752,6 +752,15 @@ pub fn sheet_picture(doc: &Document, o: &Options) -> Picture {
     if o.appearance == Appearance::Blue { crate::blueprint::cyanotype(p) } else { p }
 }
 
+/// A tab's review sheet, for these options: lettered on the paper a clean drawing is on,
+/// and blue where the drawings are. `stamp` is the sheet's own — its LAYER says review.
+pub fn review_picture(r: &crate::blueprint::Reviewed, stamp: &crate::blueprint::Stamp, o: &Options) -> Picture {
+    let dark = o.appearance != Appearance::Light;
+    let ground = (!o.transparent).then_some(if dark { [29, 32, 33] } else { [255, 255, 255] });
+    let p = crate::blueprint::review(r, stamp, o.scale(), dark, ground);
+    if o.appearance == Appearance::Blue { crate::blueprint::cyanotype(p) } else { p }
+}
+
 /// Write sheets as one PDF at `path`, a page each in the order given. Returns a line
 /// saying what was written.
 pub fn write_pdf(sheets: &[Picture], path: &Path) -> Result<String, String> {
@@ -805,8 +814,14 @@ pub fn write(doc: &Document, title: &str, o: &Options, path: &Path) -> Result<St
 /// Write a picture that is already built — the stack of planes is one — in the format the
 /// path's extension asks for, or as a PNG.
 pub fn write_picture(p: &Picture, title: &str, path: &Path) -> Result<String, String> {
-    match Format::of_path(path) {
-        Some(f @ (Format::Svg | Format::Html | Format::Pdf)) => {
+    write_as(p, title, Format::of_path(path).unwrap_or(Format::Png), path)
+}
+
+/// Write a picture that is already built in `format`; one that is no picture's is a PNG.
+/// A review sheet is written here, in the format its tab's drawings are.
+pub fn write_as(p: &Picture, title: &str, format: Format, path: &Path) -> Result<String, String> {
+    match format {
+        f @ (Format::Svg | Format::Html | Format::Pdf) => {
             let bytes = match f {
                 Format::Svg => svg(p).into_bytes(),
                 Format::Html => html(p, title).into_bytes(),

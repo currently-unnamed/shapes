@@ -782,7 +782,14 @@ fn a_security_group_is_a_box_a_thing_is_in_several_of_and_its_rules_are_routes()
     assert_eq!(holds(Account, SecurityGroup), Ok("is provisioned in"));
     assert_eq!(spans(SecurityGroup, Network), Some("spans"));
     // A node is on one network and in as many security groups as are attached to it.
-    assert!(holds_alone(Network) && !holds_alone(SecurityGroup));
+    assert!(holds_alone(Network, Node) && !holds_alone(SecurityGroup, Node));
+    // A network is provisioned in one account; a region is used by every account with
+    // anything in it, and by every organization, workspace and project the same.
+    assert!(holds_alone(Account, Network) && holds_alone(Location, Network) && holds_alone(Location, Location));
+    for owner in [Account, Organization, Workspace, Project] {
+        assert_eq!(holds(owner, Location), Ok("is used by"), "{owner:?}");
+        assert!(!holds_alone(owner, Location), "{owner:?}");
+    }
     // It takes no line: what it lets through is a route between the things in it.
     for line in [NetworkLink, Routes, Input, Output, Deploys] {
         assert!(allowed(line, Node, SecurityGroup).is_err() && allowed(line, SecurityGroup, Node).is_err(), "{line:?}");

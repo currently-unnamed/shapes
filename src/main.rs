@@ -1,4 +1,5 @@
 mod blueprint;
+mod check;
 mod clean;
 mod config;
 mod draft;
@@ -48,8 +49,13 @@ shapes — architecture diagrams in five layers, in the terminal
   shapes --light | --dark   the palette for this run; :theme sets and keeps one
   shapes --version          the version, and exit
   shapes --check <file>     lint a file and exit: 0 clean, 1 if the rules refuse anything
-  shapes --check <folder>   lint every diagram of that workbench, and say where two of them draw
-                            one shape in different boxes of a kind; exit as for a file
+  shapes --check <folder>   lint every diagram of that workbench, then list under between
+                            diagrams each shape two of them draw in different boxes of a kind;
+                            exit as for a file
+  shapes --check <file> --workbench <folder>
+                            lint the file, and list what other diagrams of that workbench
+                            draw in a different box
+  shapes --check ... --json the same as JSON: each finding with its scope, file or workbench
   shapes --mock <file> [order | source]
                             write a mock architecture — a shop's order-to-cash on all five layers, or
                             with `source` a source system and the path its data takes into Foundry, or
@@ -63,43 +69,6 @@ shapes — architecture diagrams in five layers, in the terminal
                                 it — or with --planes the whole tab, its layers stood over one another;
                                 --only keeps the layers named, joined through the ones left out
 ";
-
-/// `--check` on one file: every layer of every tab, printed, and whether nothing was refused.
-/// A file that will not open is said and is not clean.
-fn check_file(path: &std::path::Path) -> bool {
-    let ws = match persistence::load(path) {
-        Ok(ws) => ws,
-        Err(e) => {
-            eprintln!("{}: {e}", path.display());
-            return false;
-        }
-    };
-    let mut clean = true;
-    for t in &ws.tabs {
-        if ws.tabs.len() > 1 {
-            println!("tab {}:", t.name);
-        }
-        // Every layer is checked, and each says which it is: an empty one has
-        // nothing wrong with it and nothing worth a line.
-        let drawn: Vec<_> = t.layers.iter().filter(|d| !d.elements.is_empty()).collect();
-        if drawn.is_empty() {
-            print!("{}", ontology::emit::report(t.current()));
-        }
-        let layers: Vec<&model::Document> = t.layers.iter().collect();
-        for d in drawn {
-            let report = ontology::emit::report(d);
-            // And what it refers to on the other layers: still there, and
-            // something its kind may refer to.
-            let refs = ontology::emit::references(d, &layers);
-            if t.layers.len() > 1 {
-                println!("{}:", d.metadata.view.name());
-            }
-            print!("{report}{refs}");
-            clean &= report.starts_with("ok:") && refs.is_empty();
-        }
-    }
-    clean
-}
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -173,12 +142,9 @@ fn main() -> io::Result<()> {
             let stamp = |layer: &str| blueprint::Stamp {
                 file: std::path::Path::new(file).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
                 layer: layer.to_string(),
-                sheet: {
-                    let drawn: Vec<&model::Document> = t.layers.iter().filter(|d| !d.elements.is_empty()).collect();
-                    match drawn.iter().position(|d| std::ptr::eq(*d, diagram)) {
-                        Some(n) if layer != "all five" => format!("{} of {}", n + 1, drawn.len()),
-                        _ => "1 of 1".to_string(),
-                    }
+                sheet: match t.layers.iter().position(|d| std::ptr::eq(d, diagram)) {
+                    Some(at) if layer != "all five" => blueprint::numbered(&t.layers, t.review.enabled, Some(at)),
+                    _ => "1 of 1".to_string(),
                 },
                 ..blueprint::Stamp::of(&t.block, diagram.metadata.title.as_deref().unwrap_or(&t.name), args.iter().any(|a| a == "--draft"))
             };
@@ -309,28 +275,38 @@ fn main() -> io::Result<()> {
             return Ok(());
         }
         Some("--check") => {
-            let Some(path) = args.get(1) else {
-                eprintln!("usage: shapes --check <file | folder>");
+            // The path is the word that is no flag; --workbench takes the word after it.
+            let mut path = None;
+            let mut workbench = None;
+            let mut json = false;
+            let mut rest = args[1..].iter();
+            while let Some(a) = rest.next() {
+                match a.as_str() {
+                    "--json" => json = true,
+                    "--workbench" => workbench = rest.next(),
+                    _ if path.is_none() => path = Some(a),
+                    _ => path = None,
+                }
+            }
+            let Some(path) = path.filter(|_| workbench.is_some() || !args.iter().any(|a| a == "--workbench")) else {
+                eprintln!("usage: shapes --check <file | folder> [--workbench <folder>] [--json]");
                 std::process::exit(2);
             };
-            let path = std::path::Path::new(path);
-            // A folder is a workbench: each of its diagrams as a file is checked, and then
-            // the diagrams against each other — which no one file can be asked.
-            let clean = if path.is_dir() {
-                let mut clean = true;
-                for file in registry::diagram_files(path) {
-                    println!("{}:", file.strip_prefix(path).unwrap_or(&file).display());
-                    clean &= check_file(&file);
+            // Judged and put into words in `check`: a file's findings under the file, and
+            // what the diagrams of a workbench say against each other apart from them.
+            let checked = match check::run(std::path::Path::new(path), workbench.map(std::path::Path::new)) {
+                Ok(checked) => checked,
+                Err(why) => {
+                    eprintln!("{why}");
+                    std::process::exit(2);
                 }
-                let between = registry::build(path).disagreement_report(path);
-                if !between.is_empty() {
-                    print!("between diagrams:\n{between}");
-                }
-                clean && between.is_empty()
-            } else {
-                check_file(path)
             };
-            if clean {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&checked.json()).expect("the report serializes"));
+            } else {
+                print!("{}", checked.text());
+            }
+            if checked.clean() {
                 return Ok(());
             }
             std::process::exit(1);

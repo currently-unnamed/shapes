@@ -28,13 +28,14 @@ src/
   drawio_export.rs   :export — a draw.io file with the notation mapped
   foundry_import.rs  :import — a Foundry ontology export, kept with the workbench, known by RID, never drawn whole
   registry.rs        every distinct element under a workbench's folder, once, and how they connect
+  check.rs           --check: a file's findings and the workbench's, kept apart, in lines or JSON
   tree.rs            what an import was organised into: the nodes :tree shows
   shapes.rs          outlines as braille primitives; where a relation leaves a box
   layout.rs          :layout — by flow, or in rows by kind
   ontology/
     mod.rs           layers, kinds, relations, views, the rules, references, and the rules in words
     idiom.rs         worked shapes, built and linted by the tests
-    emit.rs          --ontology (JSON, byte-stable) and --check
+    emit.rs          --ontology (JSON, byte-stable) and a diagram's findings for --check
     doc.rs           the ontology's reference page and definition; each layer's checks beyond its lines
     tests.rs         the anti-drift tests
   ui/
@@ -203,7 +204,7 @@ Braille is the catch. Most monospace fonts have no braille block and a terminal 
 
 ## Properties are a dialog beside the shape
 
-The properties of whatever the cursor is on are a **small dialog right beside it**, in three tabs — style, text, arrange — with different fields for a shape and for a link. `c` opens it, and so does *Properties* on the menu a right-click raises. It is lean on purpose: a name and a value a row, and what sort of value a field takes said once, on the dialog's last line, for the field under the cursor. It goes as easily as it came — `esc`, or a click anywhere off it — and the click that closes it does nothing else.
+The properties of whatever the cursor is on are a **small dialog right beside it**, in four tabs — style, text, facts, arrange — with different fields for a shape and for a link. The first, second and last are how a thing is drawn; facts is what it is — what its kind declares, its description, RID and tags, Foundry's fields of an ontology type — and is left off a thing that has none. `c` opens it, and so does *Properties* on the menu a right-click raises. It is lean on purpose: a name and a value a row, and what sort of value a field takes said once, on the dialog's last line, for the field under the cursor. It goes as easily as it came — `esc`, or a click anywhere off it — and the click that closes it does nothing else.
 
 It was a pane docked down the right once, that stayed up and followed the cursor, with two focus states. That put a column of settings permanently beside the picture, and left two things on screen wanting the keyboard; nobody who used it liked it. A dialog is asked for, used and gone, and being beside its shape the eye does not have to travel to it (`sheet::place`: to the right if there is room, else the left, else wherever it fits; the diagram's own, which has no place, in the middle). The code still calls it the sheet.
 

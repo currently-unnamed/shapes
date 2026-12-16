@@ -1325,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "shapes"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "crossterm",
  "fontdue",
@@ -1334,6 +1334,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

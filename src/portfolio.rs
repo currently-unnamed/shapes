@@ -85,12 +85,15 @@ pub fn export(folder: &Path, into: &Path, o: &Options, workbench: &str, sheet: &
         }
     }
     // Every sheet there is to write, counted before any is written: each says "of n".
-    let mut sheets: Vec<(usize, usize, usize)> = Vec::new();
+    // A sheet is a layer of a tab, or — `None` — the tab's review, after its layers.
+    let mut sheets: Vec<(usize, usize, Option<usize>)> = Vec::new();
     for (f, (_, ws)) in read.iter().enumerate() {
         for (t, tab) in ws.tabs.iter().enumerate() {
             // From the top of the model down, as one tab's export has them.
-            for l in blueprint::sheets(&tab.layers) {
-                sheets.push((f, t, l));
+            let drawn = blueprint::sheets(&tab.layers);
+            sheets.extend(drawn.iter().map(|&l| (f, t, Some(l))));
+            if tab.review.enabled && !drawn.is_empty() {
+                sheets.push((f, t, None));
             }
         }
     }
@@ -110,37 +113,51 @@ pub fn export(folder: &Path, into: &Path, o: &Options, workbench: &str, sheet: &
         sheet(n + 1, sheets.len());
         let (path, ws) = &read[f];
         let tab = &ws.tabs[t];
-        let doc = &tab.layers[l];
-        let docs: Vec<&crate::model::Document> = tab.layers.iter().collect();
         // Its number among its own tab's sheets, as a tab's export has it.
         let drawn = blueprint::sheets(&tab.layers);
         let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let doc = l.map(|l| &tab.layers[l]);
+        let docs: Vec<&crate::model::Document> = tab.layers.iter().collect();
         let stamp = Stamp {
             workbench: workbench.to_string(),
             file: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-            layer: blueprint::layers_on(doc),
-            sheet: format!("{} of {}", drawn.iter().position(|&i| i == l).map_or(1, |p| p + 1), drawn.len()),
+            layer: doc.map_or("review".to_string(), blueprint::layers_on),
+            sheet: blueprint::numbered(&tab.layers, tab.review.enabled, l),
             portfolio: called.clone(),
             evidence: format!("{} of {}", n + 1, sheets.len()),
-            ..Stamp::of(&tab.block, doc.metadata.title.as_deref().unwrap_or(&tab.name), o.draft)
+            // A review is of the tab and of no one layer: the block's title or the tab's name.
+            ..Stamp::of(&tab.block, doc.and_then(|d| d.metadata.title.as_deref()).unwrap_or(&tab.name), o.draft)
         };
         // The file: its evidence number, the diagram's file, the tab where a file has
-        // several, and the layer where a tab has several.
+        // several, and the layer where a tab has several — or that it is the review.
         let mut parts = vec![format!("{:0digits$}", n + 1), slug(&stem)];
         if ws.tabs.len() > 1 {
             parts.push(slug(&tab.name));
         }
-        if tab.layers.len() > 1 {
-            parts.push(doc.metadata.view.name().to_string());
+        match doc {
+            Some(doc) if tab.layers.len() > 1 => parts.push(doc.metadata.view.name().to_string()),
+            Some(_) => {}
+            None => parts.push("review".to_string()),
         }
         let to = out.join(format!("{}.{}", parts.join("-"), o.format.extension()));
         let title = stamp.title.clone();
-        let o = Options { referred: doc.referred(&docs), block: Some(stamp), ..o.clone() };
+        // The sheet's picture: the drawing on its sheet, or the review on the same sheet.
+        let page = |o: &Options| match doc {
+            Some(doc) => export::sheet_picture(doc, o),
+            None => {
+                let said = blueprint::Reviewed { review: &tab.review, sheets: drawn.iter().map(|&i| blueprint::layers_on(&tab.layers[i])).collect(), now: blueprint::digest(&tab.layers) };
+                export::review_picture(&said, o.block.as_ref().unwrap_or(&Stamp::default()), o)
+            }
+        };
+        let o = Options { referred: doc.map(|d| d.referred(&docs)).unwrap_or_default(), block: Some(stamp), ..o.clone() };
         if !from.contains(&f) {
             from.push(f);
         }
         if !o.collated() {
-            export::write(doc, &title, &o, &to)?;
+            match doc {
+                Some(doc) => export::write(doc, &title, &o, &to)?,
+                None => export::write_as(&page(&o), &title, o.format, &to)?,
+            };
             files += 1;
             continue;
         }
@@ -151,7 +168,7 @@ pub fn export(folder: &Path, into: &Path, o: &Options, workbench: &str, sheet: &
             export::Collate::Evidence => out.join(format!("{}.pdf", slug(&called))),
             _ => out.join(format!("{:0digits$}-{}.pdf", sheets.iter().position(|s| s.0 == f).unwrap_or(n) + 1, slug(&stem))),
         };
-        let page = export::sheet_picture(doc, &o);
+        let page = page(&o);
         match collated.iter_mut().find(|(file, _)| *file == into) {
             Some((_, pages)) => pages.push(page),
             None => collated.push((into, vec![page])),
@@ -231,6 +248,43 @@ mod tests {
         // Any other format is a file a sheet, whatever was asked.
         let svg = export(&audit, &root.join("svg"), &Options { format: Format::Svg, collate: export::Collate::Evidence, ..Options::blueprint() }, "bench", &|_, _| {}).unwrap();
         assert_eq!(svg.files, 3);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_tab_s_review_is_a_sheet_after_its_diagrams_and_a_piece_of_evidence_of_its_own() {
+        let root = folder("review");
+        let audit = root.join("audit");
+        let mut tab = Tab::holding("zone", on(View::Data, "accounts"));
+        tab.review = crate::model::Review {
+            enabled: true,
+            reviewer: "R. E. Viewer".into(),
+            decision: crate::model::Decision::Approved,
+            findings: vec!["One region.".into()],
+            of: blueprint::digest(&tab.layers),
+            ..Default::default()
+        };
+        // A review that is not turned on is not exported; neither is one of nothing drawn.
+        let mut off = Tab::holding("edge", on(View::Freeform, "router"));
+        off.review.reviewer = "N. O. Body".into();
+        let mut empty = Tab::new("blank", View::Freeform);
+        empty.review.enabled = true;
+        save(&audit.join("a-zone.json"), vec![tab]);
+        save(&audit.join("b-edge.json"), vec![off, empty]);
+        let done = export(&audit, &root.join("out"), &Options { format: Format::Svg, ..Options::blueprint() }, "bench", &|_, _| {}).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(&done.folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        names.sort();
+        assert_eq!(names, ["1-a-zone-data.svg", "2-a-zone-review.svg", "3-b-edge-edge.svg"]);
+        let read = |n: &str| std::fs::read_to_string(done.folder.join(n)).unwrap();
+        let (drawing, review) = (read("1-a-zone-data.svg"), read("2-a-zone-review.svg"));
+        assert!(drawing.contains(">1 of 2<"), "the drawing is one of two sheets");
+        for said in [">2 of 2<", ">2 of 3<", ">APPROVED<", ">R. E. Viewer<", ">One region.<", ">unchanged since the review<", ">review<", ">a-zone.json<", ">data<"] {
+            assert!(review.contains(said), "the review sheet does not say {said}");
+        }
+        // Collated, it is the page after its diagram's.
+        let pdf = export(&audit, &root.join("pdf"), &Options { format: Format::Pdf, collate: export::Collate::Sheets, ..Options::blueprint() }, "bench", &|_, _| {}).unwrap();
+        let pages = String::from_utf8_lossy(&std::fs::read(pdf.folder.join("1-a-zone.pdf")).unwrap()).matches("/Type /Page ").count();
+        assert_eq!((pdf.sheets, pdf.files, pages), (3, 2, 2));
         std::fs::remove_dir_all(&root).ok();
     }
 

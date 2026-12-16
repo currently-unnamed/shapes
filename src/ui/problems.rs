@@ -10,7 +10,14 @@
 //! layer, the cursor on it, and the reason said again on the footer where the work is.
 //!
 //! It lists what [`App::problem_list`] finds, which is also what the header counts, so the
-//! number and the rows cannot differ. Nothing in it can be changed: the fix is on the diagram.
+//! number and the rows cannot differ.
+//!
+//! Where a problem can be put right from here it says how, as buttons with their keys
+//! ([`Fix`]), and what each would change: a shape another diagram draws differently is
+//! set out item by item — what this one says, what the existing one says. A fix is carried
+//! out by `App::fix_problem` and the list stays up, on the next problem, until none is
+//! left: nine are nine keys. It once named the problem and sent the reader to the diagram
+//! for every one. A problem with no fix here is still gone to.
 
 use super::{chrome, theme};
 use crate::model::{ElementId, RelationId};
@@ -48,6 +55,47 @@ pub struct Row {
     /// is in here, the box and the file elsewhere. Read one to a line under the list.
     pub facts: Facts,
     pub why: &'static str,
+    /// What two shapes that are one thing say differently, item by item — what a fix would
+    /// change. Empty for a problem that is not a difference.
+    pub differs: Vec<crate::registry::Differs>,
+    /// What the dialog can do about it, where it can: a button each, above Go to it.
+    pub fixes: Vec<Fix>,
+}
+
+/// What can be done about a problem from the list.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fix {
+    /// The shape is made to say what the workbench's existing one says: `:convert`.
+    Convert,
+    /// Both: every diagram's shape, this one included, is made to say what this one says
+    /// and whatever the others say that this one does not.
+    Merge,
+    /// The other way: every other diagram's shape is made to say what this one says.
+    Spread,
+    /// `Convert`, for every problem of the tab that offers it.
+    ConvertAll,
+}
+
+impl Fix {
+    /// The key that does it.
+    pub fn key(self) -> char {
+        match self {
+            Fix::Convert => 'c',
+            Fix::Merge => 'm',
+            Fix::Spread => 'p',
+            Fix::ConvertAll => 'C',
+        }
+    }
+
+    /// What its button says.
+    pub fn label(self) -> &'static str {
+        match self {
+            Fix::Convert => "Take existing",
+            Fix::Merge => "Merge both",
+            Fix::Spread => "Use this one",
+            Fix::ConvertAll => "Take existing for all",
+        }
+    }
 }
 
 /// What a click on the panel is on.
@@ -56,6 +104,8 @@ pub enum Hit {
     Row(usize),
     /// The button that goes to the picked problem: `enter`.
     Go,
+    /// A button that puts the picked problem right, by its key. Drawn only where it can.
+    Fix(Fix),
     /// The button that closes the panel: `esc`.
     Close,
 }
@@ -93,6 +143,29 @@ impl State {
         chrome::hit(&self.drawn.borrow(), col, row)
     }
 
+    /// The fixes the picked problem's buttons offer: its own, and — where more than one
+    /// problem of the tab can take the existing shape — that for all of them at once.
+    pub fn offered(&self) -> Vec<Fix> {
+        let Some(r) = self.picked() else { return Vec::new() };
+        let mut fixes = r.fixes.clone();
+        if fixes.contains(&Fix::Convert) && self.rows.iter().filter(|r| r.fixes.contains(&Fix::Convert)).count() > 1 {
+            fixes.push(Fix::ConvertAll);
+        }
+        fixes
+    }
+
+    /// Whether any problem listed can be put right from here: the panel then keeps a row
+    /// for the buttons that do it.
+    fn fixable(&self) -> bool {
+        self.rows.iter().any(|r| !r.fixes.is_empty())
+    }
+
+    /// The rows under the picked problem: air, the fixes and air where there are any,
+    /// the buttons, air.
+    fn foot(&self) -> usize {
+        if self.fixable() { FOOT + 2 } else { FOOT }
+    }
+
     pub fn contains(&self, col: u16, row: u16) -> bool {
         let a = self.area.get();
         col >= a.x && col < a.right() && row >= a.y && row < a.bottom()
@@ -127,6 +200,18 @@ fn detail(r: &Row, width: usize) -> Vec<Line<'static>> {
             out.push(Line::from(vec![Span::styled(format!("   {c:<caption$}  "), Style::new().fg(t.dim)), Span::styled(l, Style::new().fg(t.ink))]));
         }
     }
+    // What differs, item by item, in two columns: what this shape says and what the
+    // existing one says. A blank is nothing said.
+    if !r.differs.is_empty() {
+        let what = r.differs.iter().map(|d| d.what.chars().count()).max().unwrap_or(0).min(width / 3);
+        let col = width.saturating_sub(what + 7) / 2;
+        let cell = |text: &str| if text.is_empty() { format!("{:<col$}", "—") } else { format!("{:<col$}", clip(text, col.saturating_sub(1))) };
+        out.push(Line::raw(""));
+        out.push(Line::styled(format!("   {:<what$}  {:<col$}{}", "", "here", "existing"), Style::new().fg(t.dim)));
+        for d in &r.differs {
+            out.push(Line::from(vec![Span::styled(format!("   {:<what$}  ", clip(&d.what, what)), Style::new().fg(t.dim)), Span::styled(cell(&d.here), Style::new().fg(t.ink)), Span::styled(cell(&d.there), Style::new().fg(t.ink))]));
+        }
+    }
     out.push(Line::raw(""));
     for l in chrome::wrap(r.why, width) {
         out.push(Line::styled(format!(" {l}"), Style::new().fg(t.ink)));
@@ -142,7 +227,7 @@ fn kept(state: &State, width: u16) -> usize {
 
 pub fn height(state: &State, width: u16, avail: u16) -> u16 {
     let headings = state.rows.iter().map(|r| r.at).collect::<std::collections::BTreeSet<_>>().len();
-    ((state.rows.len() + headings + kept(state, width) + FOOT + 2) as u16).min(avail)
+    ((state.rows.len() + headings + kept(state, width) + state.foot() + 2) as u16).min(avail)
 }
 
 pub struct Panel<'a> {
@@ -155,12 +240,13 @@ impl Widget for Panel<'_> {
         s.area.set(area);
         let n = s.rows.len();
         let inner = chrome::panel(buf, area, &format!("{n} problem{} on this tab", if n == 1 { "" } else { "s" }), theme::t().red);
-        let body = chrome::hint(buf, inner, " j/k or a click: read one   enter or a double click: go to it   the wheel scrolls   esc: close");
+        let body = chrome::hint(buf, inner, if s.fixable() { " j/k or a click: read one   enter: go to it   c m p C: the fix on the button   esc: close" } else { " j/k or a click: read one   enter or a double click: go to it   esc: close" });
         let dim = Style::new().fg(theme::t().dim);
         let width = across(area.width);
         // The list above, the picked row taken apart below it, the buttons under that. Cut
         // short, the list keeps a couple of rows and the reason loses its last lines.
-        let under = (kept(s, area.width) + FOOT).min((body.height as usize).saturating_sub(LIST_LEAST));
+        let foot = s.foot();
+        let under = (kept(s, area.width) + foot).min((body.height as usize).saturating_sub(LIST_LEAST));
         let list_h = (body.height as usize).saturating_sub(under);
         let mut lines: Vec<(Line, Option<usize>)> = Vec::new();
         let mut last: Option<usize> = None;
@@ -191,25 +277,32 @@ impl Widget for Panel<'_> {
             out.push(Line::raw(""));
         }
         if let Some(r) = s.picked() {
-            out.extend(detail(r, width).into_iter().take(under.saturating_sub(FOOT)));
+            out.extend(detail(r, width).into_iter().take(under.saturating_sub(foot)));
         }
         Paragraph::new(out).render(body, buf);
         // The buttons, along the bottom and set to the right-hand edge, as a dialog's are:
         // each with its key, the one enter gives lit.
-        if under >= FOOT {
-            let buttons = [(" enter  Go to it ", Hit::Go, theme::t().red), (" esc  Close ", Hit::Close, theme::t().muted)];
-            let wide: u16 = buttons.iter().map(|(w, ..)| w.chars().count() as u16 + 2).sum::<u16>().saturating_sub(2);
-            let y = body.bottom() - 2;
-            let mut x = body.right().saturating_sub(wide + 1).max(body.x);
-            for (text, hit, ground) in buttons {
-                let w = (text.chars().count() as u16).min(body.right().saturating_sub(x));
-                if w == 0 {
-                    break;
+        if under >= foot {
+            // A row of buttons, set to the right-hand edge.
+            let mut row = |buttons: Vec<(String, Hit, Color)>, y: u16| {
+                let wide: u16 = buttons.iter().map(|(w, ..)| w.chars().count() as u16 + 2).sum::<u16>().saturating_sub(2);
+                let mut x = body.right().saturating_sub(wide + 1).max(body.x);
+                for (text, hit, ground) in buttons {
+                    let w = (text.chars().count() as u16).min(body.right().saturating_sub(x));
+                    if w == 0 {
+                        break;
+                    }
+                    buf.set_stringn(x, y, &text, w as usize, Style::new().fg(theme::t().inverse).bg(ground).bold());
+                    drawn.push((Rect { x, y, width: w, height: 1 }, hit));
+                    x += w + 2;
                 }
-                buf.set_stringn(x, y, text, w as usize, Style::new().fg(theme::t().inverse).bg(ground).bold());
-                drawn.push((Rect { x, y, width: w, height: 1 }, hit));
-                x += w + 2;
+            };
+            // What puts the picked problem right, above the buttons every problem has.
+            let fixes: Vec<(String, Hit, Color)> = s.offered().into_iter().map(|f| (format!(" {}  {} ", f.key(), f.label()), Hit::Fix(f), theme::t().red)).collect();
+            if !fixes.is_empty() {
+                row(fixes, body.bottom() - 4);
             }
+            row(vec![(" enter  Go to it ".to_string(), Hit::Go, theme::t().red), (" esc  Close ".to_string(), Hit::Close, theme::t().muted)], body.bottom() - 2);
         }
         *s.drawn.borrow_mut() = drawn;
     }

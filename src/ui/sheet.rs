@@ -94,6 +94,11 @@ impl State {
         self.target = target;
         self.picked = picked.to_vec();
         self.all = target.and_then(|t| form::fields_for(doc, t, picked)).unwrap_or_default();
+        // A tab is shown where the thing has fields on it: a plain shape has no facts.
+        // The tab showing has gone with the thing it was on — the first there is.
+        if !self.tabs().contains(&self.tab) {
+            self.tab = self.tabs().first().copied().unwrap_or(Tab::Style);
+        }
         let want = self.remembered.or_else(|| self.field().map(|f| f.name));
         let in_tab = self.fields();
         self.sel = want.and_then(|n| in_tab.iter().position(|f| f.name == n)).unwrap_or(0);
@@ -106,6 +111,15 @@ impl State {
         let picked = std::mem::take(&mut self.picked);
         self.retarget(doc, target, &picked);
         self.remembered = keep;
+    }
+
+    /// The tabs there are for what the sheet is on: each that has a field, in their order.
+    /// Every tab with nothing under the cursor, so the strip is whole.
+    pub fn tabs(&self) -> Vec<Tab> {
+        match self.all.is_empty() {
+            true => Tab::ALL.to_vec(),
+            false => Tab::ALL.into_iter().filter(|t| self.all.iter().any(|f| f.tab == *t)).collect(),
+        }
     }
 
     /// The fields of the current tab.
@@ -127,9 +141,10 @@ impl State {
     }
 
     pub fn next_tab(&mut self, forward: bool) {
-        let i = Tab::ALL.iter().position(|t| *t == self.tab).unwrap_or(0) as isize;
-        let n = Tab::ALL.len() as isize;
-        self.go_tab(Tab::ALL[(i + if forward { 1 } else { -1 }).rem_euclid(n) as usize]);
+        let tabs = self.tabs();
+        let i = tabs.iter().position(|t| *t == self.tab).unwrap_or(0) as isize;
+        let n = tabs.len() as isize;
+        self.go_tab(tabs[(i + if forward { 1 } else { -1 }).rem_euclid(n) as usize]);
     }
 
     /// Turn to a tab, onto its first field.
@@ -273,7 +288,7 @@ impl Widget for Sheet<'_> {
         }
         // The tabs, across the top: the one showing is a block of the dialog's colour.
         let mut x = body.x;
-        for t in Tab::ALL {
+        for t in s.tabs() {
             let label = format!(" {} ", t.name());
             let w = label.chars().count() as u16;
             let style = match t == s.tab {
@@ -363,6 +378,8 @@ mod tests {
         let mut s = State::open(&d, Some(Target::Element(a)), &[]);
         s.next_tab(true);
         assert_eq!(s.tab, Tab::Text);
+        s.next_tab(true);
+        assert_eq!(s.tab, Tab::Facts);
         s.next_tab(true);
         assert_eq!(s.tab, Tab::Arrange);
         s.next_tab(true);

@@ -269,53 +269,62 @@ fn relation(r: RelationKind) -> Value {
     Value::Object(m)
 }
 
-/// A diagram's references, checked against the tab's other `layers`: one line for each the
-/// rules refuse or whose target is gone. Empty when they are all good — `--check` prints
-/// it after the diagram's own report.
-pub fn references(doc: &Document, layers: &[&Document]) -> String {
+/// One thing `--check` lists of a diagram: what kind of thing it is about — a `relation`,
+/// an `element`, a `position`, a `reference`, the `schema` — and the line that says it.
+/// The line is the one home of the words; the kind is beside it so that a reader of
+/// `--check --json` need not take the line apart to sort by it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finding {
+    pub kind: &'static str,
+    pub line: String,
+}
+
+/// A diagram's references, checked against the tab's other `layers`: one for each the
+/// rules refuse or whose target is gone. Empty when they are all good.
+pub fn reference_findings(doc: &Document, layers: &[&Document]) -> Vec<Finding> {
     let name = |id| doc.element(id).map(|e| e.display()).unwrap_or_else(|| "?".into());
     doc.referred(layers)
         .into_iter()
-        .filter_map(|r| r.says.err().map(|why| format!("reference: {} → {} ({}) — {why}\n", name(r.from), r.name.as_deref().unwrap_or("?"), r.to.layer.name())))
+        .filter_map(|r| r.says.err().map(|why| Finding { kind: "reference", line: format!("reference: {} → {} ({}) — {why}", name(r.from), r.name.as_deref().unwrap_or("?"), r.to.layer.name()) }))
         .collect()
 }
 
-/// A diagram, checked — what `--check` prints. Every refused relation, and every element
-/// outside the diagram's view, one per line; and a last line saying so if there were none.
-pub fn report(doc: &Document) -> String {
-    let mut out = String::new();
+/// The same as `--check` prints it after the diagram's own report: a line each.
+pub fn references(doc: &Document, layers: &[&Document]) -> String {
+    reference_findings(doc, layers).into_iter().map(|f| f.line + "\n").collect()
+}
+
+/// Everything the rules refuse on a diagram: every refused relation, every element outside
+/// the diagram's view, every shape in a box that cannot hold it, and what the schema's
+/// checks say. Empty when there is nothing.
+pub fn findings(doc: &Document) -> Vec<Finding> {
+    let mut out = Vec::new();
     let name = |id| doc.element(id).map(|e| e.display()).unwrap_or_else(|| "?".into());
     for p in doc.lint() {
         if let Some(r) = doc.relation(p.relation) {
-            out.push_str(&format!(
-                "relation {}: {} {} {} — {}\n",
-                r.id,
-                name(r.from),
-                r.kind.verb(),
-                name(r.to),
-                p.why
-            ));
+            out.push(Finding { kind: "relation", line: format!("relation {}: {} {} {} — {}", r.id, name(r.from), r.kind.verb(), name(r.to), p.why) });
         }
     }
     for id in doc.out_of_view() {
         if let Some(e) = doc.element(id) {
-            out.push_str(&format!(
-                "element {}: {} is {} — outside a {} view\n",
-                e.id,
-                e.display(),
-                e.kind.name(),
-                doc.metadata.view.name()
-            ));
+            out.push(Finding { kind: "element", line: format!("element {}: {} is {} — outside a {} view", e.id, e.display(), e.kind.name(), doc.metadata.view.name()) });
         }
     }
     for h in doc.held() {
         if let Err(why) = h.says {
-            out.push_str(&format!("position: {} in {} — {why}\n", name(h.thing), name(h.boundary)));
+            out.push(Finding { kind: "position", line: format!("position: {} in {} — {why}", name(h.thing), name(h.boundary)) });
         }
     }
     for w in super::doc::check(doc) {
-        out.push_str(&format!("{}: {w}\n", doc.metadata.view.name()));
+        out.push(Finding { kind: "schema", line: format!("{}: {w}", doc.metadata.view.name()) });
     }
+    out
+}
+
+/// A diagram, checked — what `--check` prints: [`findings`], one per line, and a last line
+/// saying so if there were none.
+pub fn report(doc: &Document) -> String {
+    let mut out: String = findings(doc).into_iter().map(|f| f.line + "\n").collect();
     if out.is_empty() {
         out.push_str(&format!(
             "ok: {} elements, {} relations, nothing the rules refuse\n",

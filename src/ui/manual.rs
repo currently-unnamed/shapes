@@ -559,8 +559,8 @@ fn build_pages() -> Vec<Page> {
              >                 empty canvas, take the cursor off everything — every shape\n\
              >                 is its own colour again, and the next key brings it back\n\
              >  hover          a shape under the pointer wears an arrow off each side\n\
-             >  rest on an arrow  three kinds of shape are offered beside it. Click\n\
-             >                 one: a NEW shape of that kind that way. On a freeform\n\
+             >  rest on an arrow  after half a second, three kinds are offered beside\n\
+             >                 it. Click one: a NEW shape of that kind that way. On a freeform\n\
              >                 tab it is joined by a plain link; on any other the\n\
              >                 picker asks which kind of line. Then type its label\n\
              >  click an arrow a NEW shape that way, already related — as o does:\n\
@@ -619,6 +619,9 @@ fn build_pages() -> Vec<Page> {
              >  rest on a label  a line's label longer than 32 cells is cut short and\n\
              >                 ends in …: the pointer resting on it, or the cursor on\n\
              >                 that node of the line, shows all of it in a panel under it\n\
+             >  rest on a shape  a shape under four rows tall, or too narrow, has no room\n\
+             >                 for its kind: the pointer resting on it shows the kind,\n\
+             >                 and the fact its tag would say, in a panel under it\n\
              >  drag a label   a line's label, by its words: it goes where the pointer\n\
              >                 does, as T and hjkl take it, and the line stays put\n\
              >  drag a line    bend it — see |relations|: a right-angled line's middle\n\
@@ -887,7 +890,7 @@ fn build_pages() -> Vec<Page> {
              \n\
              Some lines carry facts: a network link its BANDWIDTH,\n\
              a route its protocol and port, a request its protocol, method and path. They\n\
-             are fields on the relation's sheet (c), straight after its labels, and each\n\
+             are fields on the facts tab of the relation's properties (c), and each\n\
              kind's page lists its own. A line with no label of its own is labelled by\n\
              what it carries — a link reads \"10 Gbps\" — and :lint asks for a network\n\
              link's bandwidth. A link type carries its DESCRIPTION, its FOREIGN KEY and\n\
@@ -907,10 +910,17 @@ fn build_pages() -> Vec<Page> {
              >  g            in visual mode: wrap what you picked into a grouping, named\n\
              >  gp  gu       up to the grouping this is inside; dissolve the one you are on\n\
              >  t            type the label — text (esc or enter when done)\n\
+             >               On a NOTE or a TEXT the label is edited as text, over\n\
+             >               several lines. It opens in INSERT: type, enter is a new\n\
+             >               line, esc is NORMAL. In NORMAL: h j k l, w b, 0 $, gg G\n\
+             >               move; i a I A o O insert; x deletes a character, dd a\n\
+             >               line; yy copies a line and p puts it; u undoes. esc in\n\
+             >               NORMAL keeps the text and returns to the diagram. The\n\
+             >               shape is made taller to hold every line.\n\
              >  T            move the label: hjkl drag it anywhere, HJKL four, 0 back, esc\n\
              >  P            the rows of an entity (its attributes) or an object type\n\
              >               (its properties) — see |entity| and |ontology-kind|\n\
-             >  c            its properties: a small dialog beside it, in three tabs\n\
+             >  c            its properties: a small dialog beside it, in four tabs\n\
              >  H J K L      move the element a cell; a count moves it further\n\
              >  ^H ^J ^K ^L  shift+ctrl: move it four cells at a time; relations follow\n\
              >  - = _ +      narrower / wider / shorter / taller\n\
@@ -978,8 +988,44 @@ fn build_pages() -> Vec<Page> {
              Go to it to stand on the shape; esc, Close or a click off the list closes.\n\
              The wheel scrolls the list. Move the shape into the same box in both diagrams, or\n\
              out of the box in one. A shape drawn in no box is not listed, and neither\n\
-             is a box drawn inside the other. A type in two type groups is not listed.\n\
+             is a box drawn inside the other. A type in two type groups is not listed,\n\
+             and neither is a location in two accounts, organizations, workspaces or\n\
+             projects: each of them uses it.\n\
              The diagram is read as it is on screen; the other files as they are saved.\n\
+             \n\
+             A thing is drawn the same in every diagram. A shape with the kind and\n\
+             name of one another diagram of the |workbench| draws is that shape. Where\n\
+             its properties, facts, tags, status, RID or API name differ from the\n\
+             other diagram's, the footer says so when the shape is named, :lint and g!\n\
+             list it as drawn differently, and the header counts it. A shape with the\n\
+             name of a type the workbench's export defines and no RID is listed the\n\
+             same way.\n\
+             \n\
+             >  :convert   make the cursor's shape the existing one: take its properties,\n\
+             >             facts, tags, status, RID and API name from the other diagram\n\
+             \n\
+             The shape keeps its place, its look, its lines and its references. u\n\
+             undoes it. Where several diagrams differ, the one with the most properties\n\
+             is taken. Rename the shape if it is another thing.\n\
+             \n\
+             A tab the rules refuse something on has a red ⚠ after its name in the\n\
+             tab row, in front or not. Turn to the tab and press g! for the list.\n\
+             \n\
+             In the problems list (g!), a shape drawn differently shows what differs,\n\
+             a line each: the item, what this shape says under HERE, what the other\n\
+             diagram's says under EXISTING. A dash is nothing said. Its buttons:\n\
+             \n\
+             >  c   Take existing: :convert on this shape.\n\
+             >  m   Merge both: this shape and every other diagram's take what any\n\
+             >      of them says. Where two differ, this shape's is kept.\n\
+             >  p   Use this one: every other diagram's shape takes what this one\n\
+             >      says. What only the others say is removed from them.\n\
+             >  C   Take existing for all: c on every row that offers it.\n\
+             \n\
+             m and p ask first. A diagram file that is not open is rewritten on\n\
+             disk, and u does not undo that; an open one is changed in its tab,\n\
+             u undoes it there and :wall saves it. After a fix the list stays\n\
+             open on the next problem and closes when none is left.\n\
              \n\
              Each kind's page lists the boxes it may be in and what that says.\n\
              \n\
@@ -991,8 +1037,12 @@ fn build_pages() -> Vec<Page> {
              # properties\n\
              \n\
              c opens the PROPERTIES of whatever the cursor is on: a small dialog right\n\
-             beside it, with three tabs — STYLE, TEXT, ARRANGE — a name and a value a\n\
-             row. Its last line says what sort of value the field under the cursor\n\
+             beside it, with four tabs — STYLE, TEXT, FACTS, ARRANGE — a name and a value\n\
+             a row. STYLE, TEXT and ARRANGE are how it is drawn: its look, its label and\n\
+             the label's type, its place. FACTS is what it is: the facts of its kind,\n\
+             its description, its RID and its tags, and for an ontology type its API\n\
+             name, plural, aliases, status and visibility. A plain shape has no FACTS\n\
+             tab. Its last line says what sort of value the field under the cursor\n\
              takes. Esc, or a click anywhere off it, closes\n\
              it. A right-click on a shape or a line has Properties on its menu.\n\
              \n\
@@ -1038,8 +1088,8 @@ fn build_pages() -> Vec<Page> {
              \n\
              A shape of a layer carries facts by its kind: a |database| its ENGINE, TYPE,\n\
              VERSION and INSTANCE TYPE, a |node| its CPU and MEMORY, a |topic| its\n\
-             RETENTION. They are fields on the text tab of its properties (c), straight\n\
-             after its label, and each kind's page lists its own. Type a value, or leave\n\
+             RETENTION. They are fields on the facts tab of its properties (c), and each\n\
+             kind's page lists its own. Type a value, or leave\n\
              it blank. A database's ENGINE and TYPE are chosen from a list: h / l choose,\n\
              and blank is none. A typed value that is not on the list is kept, and :lint\n\
              lists it. One fact is written in the shape's tag in place of its kind's\n\
@@ -1461,17 +1511,70 @@ fn build_pages() -> Vec<Page> {
              PROJECT, REVISION and DRAWN BY of the tab, the DATE RENDERED, the\n\
              WORKBENCH, the FILE, the LAYER, the version of shapes, and the STATUS.\n\
              \n\
-             >  :titleblock (:tb)   set the title, description, project, revision and\n\
-             >                      drawn by, and put the block along the BOTTOM or\n\
-             >                      down the SIDE. j/k to a row, i to type, h/l on the\n\
-             >                      last row, esc closes. With the mouse: click a\n\
-             >                      row to type into it or to turn the last one,\n\
-             >                      and click Done.\n\
+             >  :settings (:tb)   the diagram settings: the title block's title,\n\
+             >                    description, project, revision and drawn by, and\n\
+             >                    BLOCK puts it along the BOTTOM or down the SIDE.\n\
+             >                    j/k to a row, i to type, h/l on the last row, esc\n\
+             >                    closes. With the mouse: click a row to type into\n\
+             >                    it or to turn it, and click Done.\n\
              \n\
              The fields are the tab's and are saved with the file: an architecture\n\
              tab's five layers share them. A blank title is the diagram's title\n\
              (:title), or the tab's name. The date, the workbench, the file and the\n\
              layer are read when the picture is made.\n\
+             \n\
+             # the review\n\
+             \n\
+             >  :review (:rv)   the tab's review (Review, on the Tabs menu)\n\
+             \n\
+             j/k to a row, i or enter to type into it, h/l on a row that is chosen,\n\
+             esc closes. The pane under the rows shows all of the cursor's row,\n\
+             and what is being typed into it.\n\
+             \n\
+             >  REVIEW SHEET      on or off. On, :export and :portfolio write the\n\
+             >                    review as the last sheet of the tab.\n\
+             >  REVIEWED BY       the reviewer's name.\n\
+             >  ROLE              the reviewer's role.\n\
+             >  REVIEWED ON       the date of the review. Choosing a decision with\n\
+             >                    this blank sets it to today.\n\
+             >  DECISION          h/l: pending, approved, approved with conditions,\n\
+             >                    not approved.\n\
+             >  SUMMARY           a paragraph.\n\
+             >  FINDINGS          a row each, numbered. i changes one; typed blank,\n\
+             >                    it is removed. ADD: i, type it, enter — the cursor\n\
+             >                    stays on ADD for the next.\n\
+             >  RECOMMENDATIONS   the same.\n\
+             >  N                 New review: file this review in the history and\n\
+             >                    begin the next. Offered once a decision is chosen.\n\
+             >                    The reviewer and the role are kept; the rest is\n\
+             >                    blank.\n\
+             \n\
+             HISTORY lists the reviews filed, the earliest first: number, date,\n\
+             revision (the title block's, when it was filed), decision, reviewer.\n\
+             A filed review is not edited.\n\
+             \n\
+             # the review sheet\n\
+             \n\
+             The review sheet has the border, the title and the title block of the\n\
+             tab's other sheets; its LAYER is review and it is counted in SHEET.\n\
+             Top to bottom: the review's number and DECISION; DRAWINGS; the\n\
+             reviewer, the role, the date and the sheets reviewed; two digests;\n\
+             SUMMARY; FINDINGS and RECOMMENDATIONS, in full under their numbers;\n\
+             REVIEW HISTORY, a line for each filed review with its summary under\n\
+             it; and a row to sign. A filed review's findings are on the sheet\n\
+             exported while it was the current one, and in the file.\n\
+             \n\
+             Each time the review is entered or changed, the SHA-256 digest of\n\
+             the tab's shapes and lines is saved with it. The sheet shows that\n\
+             digest as DRAWINGS REVIEWED and the digest of what is exported as\n\
+             DRAWINGS EXPORTED. DRAWINGS says unchanged since the review when\n\
+             they are equal and CHANGED SINCE THE REVIEW when they are not. To\n\
+             review the changed drawings, press N and enter the next review.\n\
+             Turning REVIEW SHEET on or off does not save a digest.\n\
+             \n\
+             The file is named <file>-review. In a collated pdf it is the page\n\
+             after the tab's diagrams; in a portfolio it has its own evidence\n\
+             number. :render, V and gV do not write it.\n\
              \n\
              >  DRAFT   a preview: V, gV, and a planes preview. DRAFT is written across\n\
              >          the diagram.\n\
@@ -1752,6 +1855,30 @@ fn build_pages() -> Vec<Page> {
              >                           a shape two of them draw in different boxes\n\
              >                           of a kind (|position|); exits 1 if anything\n\
              >                           is listed, 0 if nothing is\n\
+             >  shapes --check <file> --workbench <folder>\n\
+             >                           lint the file, and list the shapes of it that\n\
+             >                           another diagram of that workbench draws in a\n\
+             >                           different box\n\
+             >  shapes --check ... --json   the same as JSON\n\
+             \n\
+             --check <folder> prints each file's findings under the file's name. A\n\
+             finding there is put right in that file. After an empty line, between\n\
+             diagrams of <folder> lists each shape two diagrams draw in different\n\
+             boxes: the shape, then a line for each box with its file, its tab where\n\
+             the file has several, and its layer. A finding there is put right in one\n\
+             of the files it names. A file that draws such a shape has a line between\n\
+             diagrams under its own name, with the shape's name. The last line counts\n\
+             the files with findings and the shapes between diagrams.\n\
+             \n\
+             --check <file> compares the file with no other. Add --workbench <folder>\n\
+             to list what the other diagrams of its workbench contradict in it.\n\
+             \n\
+             In the JSON, files is a list of file, clean, error, findings and\n\
+             between_diagrams (the names of its shapes listed for the workbench). A\n\
+             finding has scope file, tab, layer, kind (relation, element, position,\n\
+             reference or schema) and says. between_diagrams at the top has scope\n\
+             workbench, shape, places (box, file, tab, layer) and why; it is null for a\n\
+             file checked with no workbench.\n\
              >  shapes --ontology        the whole ontology, as JSON\n\
              >  shapes --version         the version\n"
                 .to_string(),
@@ -1824,6 +1951,15 @@ fn build_pages() -> Vec<Page> {
              >               place under home's folder. A tab open on it follows it.\n\
              >               Refused where home has one of that name: promoting never\n\
              >               writes over a file. (On the row's right-click menu too.)\n\
+             \n\
+             The tab row shows the tabs of the workbench you are in. Switching\n\
+             workbench hides the tabs of the one you leave and shows the tabs of\n\
+             the one you come to, with the tab that was in front there in front.\n\
+             A hidden tab stays open: its unsaved work and its undo are kept, :wall\n\
+             saves it, and a quit asks about it. The tabs are numbered within the\n\
+             workbench; gt, gT, :tab N, :tabs and :tabonly work on those shown. A tab\n\
+             with no workbench file is shown in both. A diagram promoted to home\n\
+             takes its tab with it.\n\
              \n\
              The panel's title says which of the two it is on. Switching brings back\n\
              whatever was left open in the one switched to, as opening a workbench does.\n\
@@ -1925,7 +2061,10 @@ fn build_pages() -> Vec<Page> {
              Not pinned, the panel is raised to fetch something and goes when it has.\n\
              It lies over the diagram, which stays where it was:\n\
              opening a diagram or a shape from it hides it, and so does a click on the\n\
-             diagram beside it. Pinned, it takes a column of its own and the diagram\n\
+             diagram beside it. While it is up the palette is drawn at its right edge.\n\
+             The palette, the button that switches workbench, the menu bar and the\n\
+             tabs are used with the panel left up; a kind dragged from the palette\n\
+             onto the diagram hides the panel when it is placed. Pinned, it takes a column of its own and the diagram\n\
              moves over to make room; it stays up beside the diagram, and the diagram\n\
              is used as if it were not there — clicked, dragged, its layers turned to,\n\
              its tabs changed. A click beside the panel hands the keys to the diagram\n\
@@ -2236,7 +2375,7 @@ fn build_pages() -> Vec<Page> {
         }
         // What it carries, read from the table the sheet reads.
         if !k.facts().is_empty() {
-            t.push_str("\n# what it carries — fields on its properties (c), after its label\n\n");
+            t.push_str("\n# what it carries — fields on the facts tab of its properties (c)\n\n");
             for f in k.facts() {
                 let _ = writeln!(t, ">  {:<14} {} — {}", f.key, f.what, if f.choices.is_empty() { f.example } else { "one of:" });
                 for l in chrome::wrap(&f.choices.join(", "), 58) {
@@ -2321,7 +2460,7 @@ fn build_pages() -> Vec<Page> {
             n.head.describe()
         );
         if !r.facts().is_empty() {
-            t.push_str("# what it carries — fields on its sheet (c), after its labels\n\n");
+            t.push_str("# what it carries — fields on the facts tab of its properties (c)\n\n");
             for f in r.facts() {
                 let _ = writeln!(t, ">  {:<10} {} — {}", f.key, f.what, f.example);
             }

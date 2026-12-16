@@ -174,9 +174,34 @@ impl State {
         self.lines != self.saved
     }
 
-    #[cfg(test)]
     pub fn text(&self) -> String {
         self.lines.join("\n")
+    }
+
+    /// A text edited in place and kept by whoever asked, with no file and no page to
+    /// read: a note's words, edited on the diagram (`App::note_key`). It opens typed
+    /// into, at its end — a label is typed as soon as it is asked for — and `esc` then
+    /// has NORMAL's keys to move by. The caller draws it, from [`State::text`] and
+    /// [`State::cursor`], and never lets it reach READ or its command line.
+    pub fn editing(text: &str) -> State {
+        let mut st = State::of(PathBuf::new(), text);
+        st.mode = Mode::Insert;
+        let line = st.lines.len() - 1;
+        st.cur = (line, st.len(line));
+        st.want = st.cur.1;
+        // Nothing scrolls it: the diagram shows all of it.
+        st.view = (u16::MAX, u16::MAX);
+        st
+    }
+
+    /// The cursor: a line, and a character of it.
+    pub fn cursor(&self) -> (usize, usize) {
+        self.cur
+    }
+
+    /// The first key of `gg`, `dd` or `yy` is in hand.
+    pub fn pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     /// The file's name, for its tab.

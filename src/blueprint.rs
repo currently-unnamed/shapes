@@ -15,7 +15,7 @@
 use image::RgbaImage;
 
 use crate::export::{Item, Picture, CELL_W};
-use crate::model::{Place, TitleBlock};
+use crate::model::{Decision, Place, Review, TitleBlock};
 
 /// Everything a title block shows, for one rendering.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -76,6 +76,40 @@ pub fn sheets<'a>(layers: impl IntoIterator<Item = &'a crate::model::Document>) 
     let mut drawn: Vec<usize> = layers.into_iter().enumerate().filter(|(_, d)| !d.elements.is_empty()).map(|(i, _)| i).collect();
     drawn.reverse();
     drawn
+}
+
+/// Which sheet of its tab's a sheet is: `2 of 3`. `at` is the layer it is of, or `None`
+/// for the review sheet, which is the last; `review` is whether the tab has one. A layer
+/// with nothing drawn is no sheet of the set, and is the only sheet there is. The one
+/// place a sheet is numbered — the app, a portfolio and the command line all ask here.
+pub fn numbered<'a>(layers: impl IntoIterator<Item = &'a crate::model::Document>, review: bool, at: Option<usize>) -> String {
+    let drawn = sheets(layers);
+    let of = drawn.len() + review as usize;
+    match at {
+        None => format!("{of} of {of}"),
+        Some(at) => match drawn.iter().position(|&i| i == at) {
+            Some(n) => format!("{} of {of}", n + 1),
+            None => "1 of 1".to_string(),
+        },
+    }
+}
+
+/// The digest of a tab's drawings: SHA-256 over every layer's shapes and lines as the
+/// file holds them, in the layers' order. What a review is of (`model::Review.of`). The
+/// shapes and the lines and nothing else: a camera, a cursor or a title block is not what
+/// was approved, and moving a shape is — where a thing is drawn is a statement.
+pub fn digest<'a>(layers: impl IntoIterator<Item = &'a crate::model::Document>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for d in layers {
+        h.update(d.metadata.view.name().as_bytes());
+        h.update([0]);
+        h.update(serde_json::to_vec(&d.elements).unwrap_or_default());
+        h.update([0]);
+        h.update(serde_json::to_vec(&d.relations).unwrap_or_default());
+        h.update([0]);
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// What a sheet's LAYER cell says of a diagram: the layer it is — or, of a frame, which
@@ -236,6 +270,44 @@ fn wrap(text: &str, size: f64, bold: bool, mono: bool, width: f64, most: usize) 
     lines.into_iter().map(|l| cut(&l, size, bold, mono, width)).collect()
 }
 
+/// What a sheet is lettered with: the unit, the ink, the grey of a caption, and whose
+/// type it is. The block's cells and the review sheet's are drawn by the one pen.
+struct Pen {
+    u: f64,
+    ink: [u8; 3],
+    grey: [u8; 3],
+    mono: bool,
+}
+
+impl Pen {
+    /// A cell's caption is the small type, and is set condensed; the rest is the sans.
+    #[allow(clippy::too_many_arguments)]
+    fn say(&self, items: &mut Vec<Item>, x: f64, y: f64, text: String, color: [u8; 3], size: f64, bold: bool) {
+        let font = (size <= CAPTION * self.u + 1e-9 && !self.mono).then(|| crate::lettering::CONDENSED.to_string());
+        items.push(Item::Text { x, y, text, color, font, size, bold, italic: false, underline: false, band: None })
+    }
+
+    /// A cell: its rule, its caption, and what it says in as many lines as fit.
+    #[allow(clippy::too_many_arguments)]
+    fn cell(&self, items: &mut Vec<Item>, x: f64, y: f64, cw: f64, ch: f64, caption: &str, value: &str, size: f64, bold: bool) {
+        let (u, mono) = (self.u, self.mono);
+        items.push(Item::Polyline { pts: vec![(x, y), (x + cw, y), (x + cw, y + ch), (x, y + ch), (x, y)], color: self.ink, width: RULE * u, dash: None });
+        self.say(items, x + 1.2 * u, y + 0.8 * u, caption.to_uppercase(), self.grey, CAPTION * u, false);
+        // In the cell's type if it fits; in smaller type, a step at a time, if that is
+        // what it takes to say all of it — a frame's five layers, a long file name — and
+        // cut only when the smallest will not hold it.
+        let fitted = SHRINK.iter().map(|k| size * k).map(|size| {
+            let most = (((ch - 3.4 * u) / (size * ROW * u)).floor() as usize).max(1);
+            (size, wrap(value, size * u, bold, mono, cw - 2.4 * u, most))
+        });
+        let whole = |lines: &[String]| value.ends_with("...") || !lines.iter().any(|l| l.ends_with("..."));
+        let (size, lines) = fitted.clone().find(|(_, lines)| whole(lines)).or(fitted.clone().next_back()).unwrap_or((size, Vec::new()));
+        for (i, line) in lines.into_iter().enumerate() {
+            self.say(items, x + 1.2 * u, y + 3.2 * u + i as f64 * size * ROW * u, line, self.ink, size * u, bold);
+        }
+    }
+}
+
 /// Lay a sheet out for a picture `width` by `height` pixels. `scale` is the picture's zoom
 /// (1.0 is 100 %), `dark` whether its ground is, `mono` whether its type is the terminal's.
 pub fn layout(width: u32, height: u32, s: &Stamp, scale: f64, dark: bool, mono: bool) -> Sheet {
@@ -263,11 +335,8 @@ pub fn layout(width: u32, height: u32, s: &Stamp, scale: f64, dark: bool, mono: 
 
     let mut items: Vec<Item> = Vec::new();
     let rule = |items: &mut Vec<Item>, a: (f64, f64), b: (f64, f64)| items.push(Item::Polyline { pts: vec![a, b], color: ink, width: RULE * u, dash: None });
-    // A cell's caption is the small type, and is set condensed; the rest is the sans.
-    let say = |items: &mut Vec<Item>, x: f64, y: f64, text: String, color: [u8; 3], size: f64, bold: bool| {
-        let font = (size <= CAPTION * u + 1e-9 && !mono).then(|| crate::lettering::CONDENSED.to_string());
-        items.push(Item::Text { x, y, text, color, font, size, bold, italic: false, underline: false, band: None })
-    };
+    let pen = Pen { u, ink, grey, mono };
+    let say = |items: &mut Vec<Item>, x: f64, y: f64, text: String, color: [u8; 3], size: f64, bold: bool| pen.say(items, x, y, text, color, size, bold);
 
     // The border: one heavy line, its middle half its weight in from the margin.
     let b = (MARGIN + BORDER / 2.0) * u;
@@ -282,23 +351,7 @@ pub fn layout(width: u32, height: u32, s: &Stamp, scale: f64, dark: bool, mono: 
     say(&mut items, x0 + room_w - PAD * u - stated_w, y0 + (STRIP - 2.2 * ROW) * u / 2.0, stated, if s.draft { grey } else { ink }, 2.2 * u, true);
     rule(&mut items, (x0, y0 + STRIP * u), (x0 + room_w, y0 + STRIP * u));
 
-    // A cell of the block: its rule, its caption, and what it says in as many lines as fit.
-    let cell = |items: &mut Vec<Item>, x: f64, y: f64, cw: f64, ch: f64, caption: &str, value: &str, size: f64, bold: bool| {
-        items.push(Item::Polyline { pts: vec![(x, y), (x + cw, y), (x + cw, y + ch), (x, y + ch), (x, y)], color: ink, width: RULE * u, dash: None });
-        say(items, x + 1.2 * u, y + 0.8 * u, caption.to_uppercase(), grey, CAPTION * u, false);
-        // In the cell's type if it fits; in smaller type, a step at a time, if that is
-        // what it takes to say all of it — a frame's five layers, a long file name — and
-        // cut only when the smallest will not hold it.
-        let fitted = SHRINK.iter().map(|k| size * k).map(|size| {
-            let most = (((ch - 3.4 * u) / (size * ROW * u)).floor() as usize).max(1);
-            (size, wrap(value, size * u, bold, mono, cw - 2.4 * u, most))
-        });
-        let whole = |lines: &[String]| value.ends_with("...") || !lines.iter().any(|l| l.ends_with("..."));
-        let (size, lines) = fitted.clone().find(|(_, lines)| whole(lines)).or(fitted.clone().next_back()).unwrap_or((size, Vec::new()));
-        for (i, line) in lines.into_iter().enumerate() {
-            say(items, x + 1.2 * u, y + 3.2 * u + i as f64 * size * ROW * u, line, ink, size * u, bold);
-        }
-    };
+    let cell = |items: &mut Vec<Item>, x: f64, y: f64, cw: f64, ch: f64, caption: &str, value: &str, size: f64, bold: bool| pen.cell(items, x, y, cw, ch, caption, value, size, bold);
     // The status: filled when the sheet is final, so that the two are told apart at a
     // glance and in a photocopy.
     let status = |items: &mut Vec<Item>, x: f64, y: f64, cw: f64, ch: f64| {
@@ -398,6 +451,161 @@ pub fn sheet(p: Picture, s: &Stamp, scale: f64, dark: bool) -> Picture {
     items.extend(laid.items);
     items.extend(laid.mark);
     Picture { width: laid.width, height: laid.height, ground: p.ground, items, mono: p.mono }
+}
+
+/// A review, and what the sheet says beside it that the reviewer did not type.
+pub struct Reviewed<'a> {
+    pub review: &'a Review,
+    /// What the sheets before it are of, in their order: `business`, `application`.
+    pub sheets: Vec<String>,
+    /// The digest of the drawings as they are exported ([`digest`]).
+    pub now: String,
+}
+
+impl Reviewed<'_> {
+    /// Whether the drawings exported are the drawings reviewed, in words; and whether
+    /// they are not.
+    pub fn standing(&self) -> (&'static str, bool) {
+        let r = self.review;
+        if r.decision == Decision::Pending {
+            ("no decision is recorded", false)
+        } else if r.of.is_empty() {
+            ("the drawings reviewed are not recorded", true)
+        } else if r.of == self.now {
+            ("unchanged since the review", false)
+        } else {
+            ("CHANGED SINCE THE REVIEW — the decision is of the drawings reviewed", true)
+        }
+    }
+}
+
+/// A digest in eights, so that a cell can break it and an eye can compare it.
+fn eights(digest: &str) -> String {
+    let chars: Vec<char> = digest.chars().collect();
+    chars.chunks(8).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join(" ")
+}
+
+/// The review sheet's rows: how tall the decision's is, a row of facts, and the row left
+/// empty to be signed.
+const REVIEW_DECISION: f64 = 13.0;
+const REVIEW_FACTS: f64 = 10.5;
+const REVIEW_SIGNED: f64 = 14.0;
+/// A note's type, how far its text is set in from its number, and the room between two.
+const NOTE: f64 = 2.3;
+const NOTE_INDENT: f64 = 6.0;
+const NOTE_GAP: f64 = 1.0;
+/// The history's columns: where each starts, as a share of the sheet, and what it is.
+const HISTORY: [(f64, &str); 6] = [(0.0, "review"), (0.06, "reviewed on"), (0.2, "revision"), (0.3, "reviewed by"), (0.52, "decision"), (0.76, "drawings — sha-256, first 16")];
+
+/// The review sheet: the last sheet of a tab's set, on the sheet every drawing is on —
+/// the same border, strip and title block, from the same [`layout`] — with the review
+/// where the drawing would be. Top to bottom: the decision and whether the drawings are
+/// the ones reviewed; who reviewed, as what, when, and which sheets; the two digests; the
+/// summary; the findings and the recommendations, numbered and in full; the reviews
+/// before this one; and a row to sign.
+///
+/// Nothing the reviewer wrote is cut: the sheet is as tall as it needs. Everything else is a
+/// cell, drawn by the block's own pen. `ground` is the paper, as a drawing's picture has
+/// it; `None` is transparent.
+pub fn review(r: &Reviewed, s: &Stamp, scale: f64, dark: bool, ground: Option<[u8; 3]>) -> Picture {
+    let u = CELL_W * scale.max(0.1);
+    let (ink, paper) = if dark { ([235, 219, 178], [29, 32, 33]) } else { ([0, 0, 0], [255, 255, 255]) };
+    let pen = Pen { u, ink, grey: crate::ontology::mix(ink, paper, 0.55), mono: false };
+    // As wide as the narrowest sheet's drawing room: the block under it then fits as it is.
+    let w = (MIN_ACROSS - 2.0 * PAD) * u;
+    let review = r.review;
+    let mut items: Vec<Item> = Vec::new();
+    let mut y = 0.0;
+
+    let (standing, differs) = r.standing();
+    // Which review of the tab's this is: the one after those in its history.
+    let nth = format!("architecture review {} — decision", review.history.len() + 1);
+    pen.cell(&mut items, 0.0, y, w * 0.5, REVIEW_DECISION * u, &nth, &review.decision.name().to_uppercase(), STATUS, true);
+    pen.cell(&mut items, w * 0.5, y, w * 0.5, REVIEW_DECISION * u, "drawings", standing, VALUE, differs);
+    y += REVIEW_DECISION * u;
+
+    let mut x = 0.0;
+    for (share, caption, value) in [(0.25, "reviewed by", review.reviewer.as_str()), (0.2, "role", &review.role), (0.15, "reviewed on", &review.date), (0.4, "sheets reviewed", &r.sheets.join(", "))] {
+        pen.cell(&mut items, x, y, w * share, REVIEW_FACTS * u, caption, value, VALUE, false);
+        x += w * share;
+    }
+    y += REVIEW_FACTS * u;
+
+    pen.cell(&mut items, 0.0, y, w * 0.5, REVIEW_FACTS * u, "drawings reviewed — sha-256", &eights(&review.of), VALUE, false);
+    pen.cell(&mut items, w * 0.5, y, w * 0.5, REVIEW_FACTS * u, "drawings exported — sha-256", &eights(&r.now), VALUE, false);
+    y += REVIEW_FACTS * u;
+
+    // A box of the sheet's width from `top` to `y`, at least a row of facts tall.
+    let boxed = |items: &mut Vec<Item>, top: f64, y: f64| -> f64 {
+        let y = (y + 1.0 * u).max(top + REVIEW_FACTS * u);
+        items.push(Item::Polyline { pts: vec![(0.0, top), (w, top), (w, y), (0.0, y), (0.0, top)], color: ink, width: RULE * u, dash: None });
+        y
+    };
+    // The summary: a paragraph, in full.
+    let top = y;
+    pen.say(&mut items, 1.2 * u, y + 0.8 * u, "SUMMARY".into(), pen.grey, CAPTION * u, false);
+    y += 3.2 * u;
+    let summary = if review.summary.is_empty() { "No summary is recorded." } else { &review.summary };
+    for line in wrap(summary, NOTE * u, false, false, w - 2.4 * u, usize::MAX) {
+        pen.say(&mut items, 1.2 * u, y, line, ink, NOTE * u, false);
+        y += NOTE * ROW * u;
+    }
+    y = boxed(&mut items, top, y);
+    // The findings and the recommendations, in full: each under its number, wrapped and
+    // never cut.
+    for (caption, listed, none) in [("FINDINGS", &review.findings, "No findings are recorded."), ("RECOMMENDATIONS", &review.recommendations, "No recommendations are recorded.")] {
+        let top = y;
+        pen.say(&mut items, 1.2 * u, y + 0.8 * u, caption.into(), pen.grey, CAPTION * u, false);
+        y += 3.2 * u;
+        if listed.is_empty() {
+            pen.say(&mut items, 1.2 * u, y, none.into(), ink, NOTE * u, false);
+            y += NOTE * ROW * u;
+        }
+        for (n, note) in listed.iter().enumerate() {
+            pen.say(&mut items, 1.2 * u, y, format!("{}", n + 1), ink, NOTE * u, true);
+            for line in wrap(note, NOTE * u, false, false, w - (NOTE_INDENT + 1.2) * u, usize::MAX) {
+                pen.say(&mut items, NOTE_INDENT * u, y, line, ink, NOTE * u, false);
+                y += NOTE * ROW * u;
+            }
+            y += NOTE_GAP * u;
+        }
+        y = boxed(&mut items, top, y);
+    }
+    // The reviews before this one, the earliest first: a line each — its number, when,
+    // of which revision, by whom, what it came to, and the start of the digest of the
+    // drawings it was of — and its summary under it.
+    let top = y;
+    pen.say(&mut items, 1.2 * u, y + 0.8 * u, "REVIEW HISTORY".into(), pen.grey, CAPTION * u, false);
+    y += 3.2 * u;
+    if review.history.is_empty() {
+        pen.say(&mut items, 1.2 * u, y, "No earlier review is recorded.".into(), ink, NOTE * u, false);
+        y += NOTE * ROW * u;
+    } else {
+        for (share, caption) in HISTORY {
+            pen.say(&mut items, share * w + 1.2 * u, y, caption.to_uppercase(), pen.grey, CAPTION * u, false);
+        }
+        y += CAPTION * ROW * u + 0.6 * u;
+    }
+    for (n, past) in review.history.iter().enumerate() {
+        let said = [format!("{}", n + 1), past.date.clone(), past.revision.clone(), past.reviewer.clone(), past.decision.name().to_string(), eights(&past.of.chars().take(16).collect::<String>())];
+        for (i, ((share, _), text)) in HISTORY.into_iter().zip(said).enumerate() {
+            let room = HISTORY.get(i + 1).map_or(1.0, |next| next.0) - share;
+            pen.say(&mut items, share * w + 1.2 * u, y, cut(&text, NOTE * u, i == 0, false, room * w - 2.0 * u), ink, NOTE * u, i == 0);
+        }
+        y += NOTE * ROW * u;
+        for line in wrap(&past.summary, NOTE * u, false, false, w * (1.0 - HISTORY[1].0) - 2.4 * u, usize::MAX) {
+            pen.say(&mut items, HISTORY[1].0 * w + 1.2 * u, y, line, pen.grey, NOTE * u, false);
+            y += NOTE * ROW * u;
+        }
+        y += NOTE_GAP * u;
+    }
+    y = boxed(&mut items, top, y);
+
+    pen.cell(&mut items, 0.0, y, w * 0.6, REVIEW_SIGNED * u, "signature of the reviewer", "", VALUE, false);
+    pen.cell(&mut items, w * 0.6, y, w * 0.4, REVIEW_SIGNED * u, "date signed", "", VALUE, false);
+    y += REVIEW_SIGNED * u;
+
+    sheet(Picture { width: w.ceil() as u32, height: y.ceil() as u32, ground, items, mono: false }, s, scale, dark)
 }
 
 /// The blue of a blueprint's ground, and the white of its line.
@@ -614,6 +822,136 @@ mod tests {
         // A caption is fainter than what it captions.
         let ink = |t: &str| p.items.iter().find_map(|i| match i { Item::Text { text, color, .. } if text == t => Some(color[0]), _ => None }).unwrap();
         assert!(ink("PROJECT") < ink("Intake"));
+    }
+
+    fn reviewed(decision: Decision, of: &str) -> Review {
+        Review {
+            enabled: true,
+            reviewer: "R. E. Viewer".into(),
+            role: "principal architect".into(),
+            date: "2026-12-15".into(),
+            decision,
+            summary: "The claims estate is sound as drawn, with one gap in how it is reached.".into(),
+            findings: vec!["The gateway has no second zone; one is to be added before the first release.".into(), "Claims data is stored in one region, as the policy asks.".into()],
+            recommendations: vec!["Draw the second zone and review again before release.".into()],
+            of: of.into(),
+            history: vec![crate::model::Past { reviewer: "R. E. Viewer".into(), date: "2026-11-02".into(), decision: Decision::Rejected, revision: "A".into(), summary: "Nothing was drawn of how a claim is paid.".into(), of: "0123456789abcdef".repeat(4), ..Default::default() }],
+        }
+    }
+
+    #[test]
+    fn the_review_sheet_is_the_drawings_own_sheet_with_the_review_where_the_drawing_is() {
+        let now = "ab".repeat(32);
+        for place in [Place::Bottom, Place::Side] {
+            let review = reviewed(Decision::Conditional, &now);
+            let said = Reviewed { review: &review, sheets: vec!["application".into(), "data".into()], now: now.clone() };
+            let s = Stamp { layer: "review".into(), sheet: "3 of 3".into(), ..stamp(false, place) };
+            let p = super::review(&said, &s, 1.0, false, Some([255, 255, 255]));
+            let all = texts(&p.items);
+            for want in ["APPROVED WITH CONDITIONS", "unchanged since the review", "R. E. Viewer", "principal architect", "2026-12-15", "application, data", "REVIEWED BY", "SHEETS REVIEWED", "SUMMARY", "FINDINGS", "RECOMMENDATIONS", "REVIEW HISTORY", "ARCHITECTURE REVIEW 2 — DECISION", "2026-11-02", "A", "not approved", "01234567 89abcdef", "Nothing was drawn of how a claim is paid.", "SIGNATURE OF THE REVIEWER", "DATE SIGNED", "1", "2"] {
+                assert!(all.iter().any(|t| t == want), "{place:?}: the review does not say {want:?}: {all:?}");
+            }
+            // The sheet round it is the one a drawing has: its strip, its block, its status.
+            for want in ["Claims", "PROJECT", "Intake", "review", "3 of 3", "FINAL", "DATE RENDERED"] {
+                assert!(all.iter().any(|t| t == want), "{place:?}: the sheet does not say {want:?}");
+            }
+            // Both digests, whole, in eights; and every note, whole, however many lines.
+            let joined = all.join(" ");
+            assert_eq!(joined.matches("abababab").count(), 16, "{place:?}: two digests of eight eights");
+            for note in review.findings.iter().chain(&review.recommendations).chain([&review.summary]) {
+                let words: Vec<&str> = note.split_whitespace().collect();
+                assert!(words.iter().all(|w| all.iter().any(|t| t.split_whitespace().any(|said| said == *w))), "{place:?}: a note is cut");
+            }
+            assert!(!all.iter().any(|t| t.ends_with("...")), "{place:?}: nothing on it is cut: {all:?}");
+            // And everything is inside the border.
+            let (w, h) = (p.width as f64, p.height as f64);
+            let m = MARGIN * CELL_W - 0.01;
+            let inside = |q: &(f64, f64)| q.0 >= m && q.1 >= m && q.0 <= w - m && q.1 <= h - m;
+            for i in &p.items {
+                match i {
+                    Item::Polyline { pts, .. } | Item::Polygon { pts, .. } => assert!(pts.iter().all(inside), "{place:?}: {i:?} leaves the sheet"),
+                    Item::Text { x, y, text, size, bold, .. } => assert!(inside(&(*x, *y)) && inside(&(x + wide(text, *size, *bold, false), y + size * ROW)), "{place:?}: {text:?} leaves the sheet"),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_review_sheet_grows_with_its_notes_and_cuts_none() {
+        let mut review = reviewed(Decision::Approved, "");
+        let short = Reviewed { review: &review, sheets: vec![], now: String::new() };
+        let before = super::review(&short, &stamp(false, Place::Bottom), 1.0, false, None).height;
+        review.findings = (0..40).map(|n| format!("Finding {n}: the service has no owner recorded and no route from the gateway is drawn to it.")).collect();
+        let long = Reviewed { review: &review, sheets: vec![], now: String::new() };
+        let p = super::review(&long, &stamp(false, Place::Bottom), 1.0, false, None);
+        assert!(p.height > before + 40 * (NOTE * ROW * CELL_W) as u32, "a line at least for every note");
+        let all = texts(&p.items);
+        assert!(all.iter().any(|t| t == "40") && all.iter().any(|t| t.starts_with("Finding 39:")));
+        review = Review::default();
+        let none = Reviewed { review: &review, sheets: vec![], now: String::new() };
+        let said = texts(&super::review(&none, &stamp(false, Place::Bottom), 1.0, false, None).items);
+        for want in ["No summary is recorded.", "No findings are recorded.", "No recommendations are recorded.", "No earlier review is recorded.", "ARCHITECTURE REVIEW 1 — DECISION"] {
+            assert!(said.iter().any(|t| t == want), "{want:?}: {said:?}");
+        }
+    }
+
+    #[test]
+    fn a_review_says_whether_the_drawings_exported_are_the_drawings_reviewed() {
+        let standing = |decision, of: &str, now: &str| {
+            let review = reviewed(decision, of);
+            let r = Reviewed { review: &review, sheets: vec![], now: now.into() };
+            let (said, differs) = r.standing();
+            (said.to_string(), differs)
+        };
+        assert_eq!(standing(Decision::Pending, "", "aa"), ("no decision is recorded".to_string(), false));
+        assert_eq!(standing(Decision::Approved, "aa", "aa"), ("unchanged since the review".to_string(), false));
+        let (said, differs) = standing(Decision::Approved, "aa", "bb");
+        assert!(differs && said.starts_with("CHANGED SINCE THE REVIEW"), "{said}");
+        assert!(standing(Decision::Rejected, "", "bb").1, "a decision with no digest is not one of these drawings");
+    }
+
+    #[test]
+    fn a_digest_is_of_the_shapes_and_lines_and_of_nothing_else() {
+        use crate::model::Document;
+        use crate::ontology::{ShapeKind, View};
+        let mut d = Document::on(View::Freeform);
+        let id = d.add(ShapeKind::Box, "router", 2.0, 2.0);
+        let was = digest([&d]);
+        assert_eq!(was.len(), 64);
+        assert_eq!(digest([&d.clone()]), was, "the same drawing, the same digest");
+        d.metadata.title = Some("Edge".into());
+        assert_eq!(digest([&d]), was, "a title is not what was reviewed");
+        d.elements.iter_mut().find(|e| e.id == id).unwrap().x += 1.0;
+        assert_ne!(digest([&d]), was, "where a shape is drawn is");
+    }
+
+    #[test]
+    fn a_tab_s_sheets_are_numbered_from_the_top_layer_with_the_review_last() {
+        use crate::model::Document;
+        use crate::ontology::{ShapeKind, View};
+        let mut layers: Vec<Document> = View::FIVE.into_iter().map(Document::on).collect();
+        layers[0].add(ShapeKind::Box, "low", 2.0, 2.0);
+        layers[3].add(ShapeKind::Box, "high", 2.0, 2.0);
+        assert_eq!((numbered(&layers, false, Some(3)), numbered(&layers, false, Some(0))), ("1 of 2".to_string(), "2 of 2".to_string()));
+        assert_eq!((numbered(&layers, true, Some(3)), numbered(&layers, true, Some(0)), numbered(&layers, true, None)), ("1 of 3".to_string(), "2 of 3".to_string(), "3 of 3".to_string()));
+        assert_eq!(numbered(&layers, false, Some(1)), "1 of 1", "a layer with nothing drawn is the only sheet there is");
+    }
+
+    /// `SHAPES_OUT=<dir> cargo test eyeball_the_review_sheet -- --ignored`: the review
+    /// sheet on paper, dark and blue, with the block under it and beside it, to look at.
+    #[test]
+    #[ignore]
+    fn eyeball_the_review_sheet() {
+        let Ok(out) = std::env::var("SHAPES_OUT") else { return };
+        let mut review = reviewed(Decision::Conditional, &"3fa9c1d2".repeat(8));
+        review.findings.push("The claims service is deployed to one node. A second is to be drawn, and the route from the gateway to both, before this is approved without conditions.".into());
+        for (name, dark, place, now) in [("light-bottom", false, Place::Bottom, "3fa9c1d2".repeat(8)), ("dark-side", true, Place::Side, "77e0b1aa".repeat(8))] {
+            let said = Reviewed { review: &review, sheets: vec!["business".into(), "application".into(), "data".into()], now };
+            let s = Stamp { layer: "review".into(), sheet: "4 of 4".into(), ..stamp(name == "dark-side", place) };
+            let p = super::review(&said, &s, 2.0, dark, Some(if dark { [29, 32, 33] } else { [255, 255, 255] }));
+            crate::clean::raster(&p).save(std::path::Path::new(&out).join(format!("review-{name}.png"))).unwrap();
+        }
     }
 
     #[test]

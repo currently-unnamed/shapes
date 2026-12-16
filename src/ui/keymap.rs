@@ -740,8 +740,8 @@ pub static COMMANDS: &[Cmd] = &[
         short: "properties",
         what: |w| match (w.mode, w.on_relation(), w.on.is_some()) {
             (Mode::Visual, ..) => "the properties of the picked set — only what they share; a value set here is set on all of them",
-            (_, true, _) => "this relation's properties, in a dialog beside it — its kind, look, labels and ports, in three tabs",
-            (_, _, true) => "this shape's properties, in a dialog beside it — three tabs; esc, or a click away, closes it",
+            (_, true, _) => "this relation's properties, in a dialog beside it — its kind, look, labels, facts and ports, in tabs",
+            (_, _, true) => "this shape's properties, in a dialog beside it — four tabs; esc, or a click away, closes it",
             (_, _, false) => "the diagram's own properties — its looks, its grid, its page (:diagram, from anywhere)",
         },
         section: Section::Edit,

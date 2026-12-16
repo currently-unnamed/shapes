@@ -29,6 +29,11 @@ pub type RelationId = u32;
 ///    project, revision, who drew it, and where the block is put. Absent when nothing is
 ///    set, so every earlier file opens as it did and is written as it was. No bump — an
 ///    older build reads the file and drops the field.
+/// 4 (amended): a tab may carry `review` — an architect's review of it: whether the review
+///    sheet is exported, who reviewed, when, the decision, the summary, the findings, the
+///    recommendations, the digest of the drawings the decision was recorded of, and the
+///    reviews before it. Absent when nothing is set. No bump — an older build reads the
+///    file and drops the field. (`findings` was `notes` for a day, and is still read so.)
 /// 4 (amended): a file may carry `deprecated` — the diagram is kept, and marked as no longer
 ///    the one to use. Absent means not, so every earlier file opens as it did. No bump.
 pub const WORKSPACE_VERSION: u32 = 4;
@@ -77,6 +82,125 @@ pub struct Tab {
     /// tab's five layers are one model, and are described once.
     #[serde(default, skip_serializing_if = "TitleBlock::is_default")]
     pub block: TitleBlock,
+    /// An architect's review of the tab. On the tab for the block's reason: the five
+    /// layers are one model, and are reviewed once.
+    #[serde(default, skip_serializing_if = "Review::is_default")]
+    pub review: Review,
+}
+
+/// What a review came to.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    /// No decision is recorded.
+    #[default]
+    Pending,
+    Approved,
+    /// Approved, subject to what the notes say.
+    Conditional,
+    Rejected,
+}
+
+impl Decision {
+    pub const ALL: [Decision; 4] = [Decision::Pending, Decision::Approved, Decision::Conditional, Decision::Rejected];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Decision::Pending => "pending",
+            Decision::Approved => "approved",
+            Decision::Conditional => "approved with conditions",
+            Decision::Rejected => "not approved",
+        }
+    }
+}
+
+/// An architect's review of a tab, as the reviewer entered it — the record an approval
+/// is evidenced by: one reviewer, one decision, a summary, findings and recommendations,
+/// and the reviews before it. With `enabled` it is exported as a sheet after the tab's
+/// diagrams (`blueprint::review`).
+///
+/// `of` is the one field nobody types: the digest (`blueprint::digest`) of the tab's
+/// drawings as they were when the review was last entered. A decision is of the drawings
+/// the reviewer had in front of them, and a diagram goes on being edited; the sheet sets
+/// this digest beside the digest of what is exported, and says whether they are the same.
+/// Without it an approval would be carried, unchanged, onto drawings nobody approved.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct Review {
+    /// Whether the review sheet is exported with the tab's sheets.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reviewer: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role: String,
+    /// The day of the review, as typed: `2026-12-15`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub date: String,
+    #[serde(default, skip_serializing_if = "Decision::is_default")]
+    pub decision: Decision,
+    /// What the review came to, in a paragraph.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    /// What the reviewer found, in the order entered. A finding's number is its place.
+    #[serde(default, alias = "notes", skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<String>,
+    /// What is to be done next, numbered the same way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommendations: Vec<String>,
+    /// The digest of the drawings reviewed. Empty while no decision is recorded.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub of: String,
+    /// The reviews before this one, the earliest first: each as it stood when the next
+    /// was begun (`Review::renew`), and not changed after. The sheet lists them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<Past>,
+}
+
+/// A review that was concluded and followed by another: what it said, and the revision
+/// and the drawings it was of. Kept whole in the file; nothing in the app edits one.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct Past {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reviewer: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub date: String,
+    #[serde(default, skip_serializing_if = "Decision::is_default")]
+    pub decision: Decision,
+    /// The title block's revision when the review was filed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub revision: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommendations: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub of: String,
+}
+
+impl Decision {
+    fn is_default(&self) -> bool {
+        *self == Decision::Pending
+    }
+}
+
+impl Review {
+    fn is_default(&self) -> bool {
+        *self == Review::default()
+    }
+
+    /// Begin the next review: this one is filed in the history as it stands, with the
+    /// `revision` it was of, and a new one is begun by the same reviewer — no decision, no
+    /// date, nothing found yet. The one place a review becomes history.
+    pub fn renew(&mut self, revision: &str) {
+        let done = std::mem::take(self);
+        self.history = done.history;
+        self.history.push(Past { reviewer: done.reviewer.clone(), role: done.role.clone(), date: done.date, decision: done.decision, revision: revision.to_string(), summary: done.summary, findings: done.findings, recommendations: done.recommendations, of: done.of });
+        (self.enabled, self.reviewer, self.role) = (done.enabled, done.reviewer, done.role);
+    }
 }
 
 /// Where a picture's title block is put: along the bottom, or down the right-hand side.
@@ -146,11 +270,11 @@ impl Tab {
     pub fn holding(name: impl Into<String>, diagram: Document) -> Tab {
         let view = diagram.metadata.view;
         match View::FIVE.iter().position(|v| *v == view) {
-            None => Tab { name: name.into(), layers: vec![diagram], layer: 0, block: TitleBlock::default() },
+            None => Tab { name: name.into(), layers: vec![diagram], layer: 0, block: TitleBlock::default(), review: Review::default() },
             Some(at) => {
                 let mut layers: Vec<Document> = View::FIVE.into_iter().map(Document::on).collect();
                 layers[at] = diagram;
-                Tab { name: name.into(), layers, layer: at, block: TitleBlock::default() }
+                Tab { name: name.into(), layers, layer: at, block: TitleBlock::default(), review: Review::default() }
             }
         }
     }
@@ -160,7 +284,7 @@ impl Tab {
     pub fn settled(mut self) -> Tab {
         if self.layers.len() == 1 && self.layers[0].metadata.view.is_architecture() {
             let only = self.layers.remove(0);
-            return Tab { block: self.block, ..Tab::holding(self.name, only) };
+            return Tab { block: self.block, review: self.review, ..Tab::holding(self.name, only) };
         }
         self
     }
@@ -804,6 +928,24 @@ impl Element {
         match self.status.mark(plain) {
             Some(m) => format!("{word} {m}"),
             None => word.to_string(),
+        }
+    }
+
+    /// Whether the shape has room for its kind's tag on the row above its name: four rows
+    /// tall, and wider than the tag by a cell either side of it. The one place that is
+    /// decided — the canvas writes the tag where this says, and the pointer resting on a
+    /// shape is told its kind where it does not ([`Element::kind_said`]).
+    pub fn tag_fits(&self) -> bool {
+        let inner_w = (self.w as usize).saturating_sub(2).max(1);
+        !self.kind.is_sketch() && self.h >= 4.0 && inner_w > self.tag().chars().count() + 1
+    }
+
+    /// The shape's kind in words, and the fact its tag would say beside it: `gateway —
+    /// load balancer`. What is said of a shape too small to wear its tag.
+    pub fn kind_said(&self) -> String {
+        match self.fact_said() {
+            Some(fact) => format!("{} — {fact}", self.kind.name()),
+            None => self.kind.name().to_string(),
         }
     }
 
@@ -1577,6 +1719,8 @@ impl Element {
     pub fn display(&self) -> String {
         match self.label.trim().is_empty() {
             true => format!("({})", self.kind.short()),
+            // A note of several lines is named on one: a status line has one.
+            false if self.label.contains('\n') => self.label.split_whitespace().collect::<Vec<_>>().join(" "),
             false => self.label.clone(),
         }
     }

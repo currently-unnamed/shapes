@@ -2367,7 +2367,23 @@ impl ShapeKind {
                     OWNER,
                 ]
             },
-            ExternalSystem => const { &[Fact::typed("vendor", "whose it is", "a payment provider"), OWNER] },
+            // What an analysis of a dependency asks of software that is not yours. The base
+            // URL is here and not on the line: a request's `path` is the route, one line a
+            // route, and the address every one of them is under is the system's, said once.
+            ExternalSystem => const {
+                &[
+                    Fact::typed("base url", "the address its routes are under", "https://api.example.com/v2"),
+                    Fact::typed("vendor", "whose it is", "a payment provider"),
+                    Fact::typed("auth", "how a caller proves who it is", "API key, OAuth 2.0, mutual TLS"),
+                    Fact::typed("data shared", "what is sent to it, and how sensitive that is", "card numbers, personal data"),
+                    ENVIRONMENT,
+                    VERSION,
+                    Fact::typed("contract", "the agreement it is used under", "master services agreement, 99.9 % uptime"),
+                    Fact::typed("documentation", "where it is described", "https://docs.example.com/api"),
+                    Fact::typed("contact", "who to ask about it there", "support@example.com"),
+                    OWNER,
+                ]
+            },
             OntologyApplication | System => const { &[VERSION, OWNER] },
             PlatformApplication => const { &[Fact::typed("vendor", "whose it is", "Palantir, ServiceNow"), VERSION, OWNER] },
             // ── business ──
@@ -2870,15 +2886,21 @@ pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static s
     }
 }
 
-/// Whether a thing is in one box of this kind and no other — so that two diagrams which
-/// draw it in two of them cannot both be right. A task is one role's, a node is on one
-/// network, a network is provisioned in one account. A type group is the exception: a type
-/// is filed in as many groups as want it — and a security group, which a thing has as many
-/// of as are attached to it. A plain grouping says nothing, so it cannot be
-/// contradicted. One box inside another of its kind is not two boxes — a task in a role in
-/// a role is in both — and whoever asks this allows for that.
-pub fn holds_alone(boundary: ShapeKind) -> bool {
-    boundary.is_composite() && !boundary.is_sketch() && !matches!(boundary, ObjectTypeGroup | SecurityGroup)
+/// Whether a thing of kind `inside` is in one box of kind `boundary` and no other — so that
+/// two diagrams which draw it in two of them cannot both be right. A task is one role's, a
+/// node is on one network, a network is provisioned in one account. A type group is the
+/// exception: a type is filed in as many groups as want it — and a security group, which a
+/// thing has as many of as are attached to it. A plain grouping says nothing, so it cannot
+/// be contradicted. One box inside another of its kind is not two boxes — a task in a role
+/// in a role is in both — and whoever asks this allows for that.
+///
+/// It is asked of the pair and not of the box alone, because one pair of an exclusive box
+/// is not exclusive: a location in an account *is used by* it, and a cloud region is used
+/// by every account that has anything there. Asked of the account alone, a workbench with
+/// two accounts' diagrams was told that us-east-2 could be in only one of them.
+pub fn holds_alone(boundary: ShapeKind, inside: ShapeKind) -> bool {
+    let shared = matches!((boundary, inside), (Account | Organization | Workspace | Project, Location));
+    boundary.is_composite() && !boundary.is_sketch() && !matches!(boundary, ObjectTypeGroup | SecurityGroup) && !shared
 }
 
 /// What a thing of kind `inside` says of a box of kind `boundary` it is drawn wholly inside,

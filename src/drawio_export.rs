@@ -140,7 +140,8 @@ fn element_cell(e: &Element, looks: &str, tag: &str) -> String {
     }
     // A plain shape carries its label and nothing else: its kind is its outline.
     let value = match (e.label.trim().is_empty(), e.kind.is_sketch()) {
-        (_, true) => escape(&e.label),
+        // A line break in a note is draw.io's own: the cell is html.
+        (_, true) => escape(&e.label).replace('\n', "<br>"),
         // The ontology's stereotypes, the way UML writes them.
         _ if e.kind == ShapeKind::Interface => format!("«interface» {}", escape(&e.label)),
         _ if e.kind == ShapeKind::ActionType => format!("«action» {}", escape(&e.label)),
@@ -153,7 +154,8 @@ fn element_cell(e: &Element, looks: &str, tag: &str) -> String {
         hint(e.kind),
         // The label as it is, once escaped: `value` is the label dressed for draw.io, with
         // the kind under it, and is not to be parsed back.
-        escape(&e.label),
+        // A line break is written as its character reference: an attribute's own is a space.
+        escape(&e.label).replace('\n', "&#10;"),
         escape(&value),
         style,
         e.x * CELL_W,

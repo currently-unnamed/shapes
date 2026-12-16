@@ -1,0 +1,403 @@
+//! `shapes --check`: a file, or a workbench, judged and said — in lines or as JSON.
+//!
+//! Nothing is judged here. A diagram's own findings are `ontology::emit::findings` and
+//! `reference_findings`; what two diagrams of a workbench say against each other is
+//! `Registry::disagreements`. This module puts the two side by side and keeps them apart,
+//! because they are findings of two different things: one is a file's, and is put right in
+//! that file; the other is the workbench's, and no one file has it.
+//!
+//! They were once printed in one run — every file under its name, and then the
+//! disagreements straight after the last file's lines under a heading no wider than a
+//! file's. A reader, and a script that grouped lines by the last `name.json:` it had seen,
+//! took the workbench's findings for the last file's, and went looking in a diagram that
+//! drew none of it. So the workbench's findings are a block of their own after an empty
+//! line, each file that is party to one says so under its own name and no other file does,
+//! and the last line says how many of each there were.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+use crate::model::Document;
+use crate::ontology::emit::{self, Finding};
+use crate::registry::{self, Disagreement, CONTRADICTED};
+use crate::persistence;
+
+/// One layer of a tab, checked: its lines as they are printed, and the same as findings.
+struct Layer {
+    name: String,
+    /// `emit::report` and then `emit::references`: the layer's lines.
+    lines: String,
+    findings: Vec<Finding>,
+}
+
+struct Tab {
+    name: String,
+    layers: Vec<Layer>,
+    /// Whether the tab has more layers than one, and so says which each is.
+    layered: bool,
+}
+
+/// One file, checked.
+struct File {
+    path: PathBuf,
+    /// As it is printed: from the workbench's root, or as it was typed.
+    shown: String,
+    /// Why it would not open. A file that will not open is not clean.
+    error: Option<String>,
+    tabs: Vec<Tab>,
+    /// The shapes this file draws in a box another diagram contradicts, by name.
+    party_to: Vec<String>,
+}
+
+impl File {
+    fn clean(&self) -> bool {
+        self.error.is_none() && self.tabs.iter().all(|t| t.layers.iter().all(|l| l.findings.is_empty()))
+    }
+}
+
+/// What was asked to be checked, checked.
+pub struct Checked {
+    asked: PathBuf,
+    /// A workbench was asked: every file is under its name, and the last line counts.
+    folder: bool,
+    files: Vec<File>,
+    /// The workbench the diagrams were compared in, and what was found — `None` for a
+    /// file checked alone, which is compared with nothing.
+    between: Option<(PathBuf, Vec<Disagreement>)>,
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    real(a) == real(b)
+}
+
+fn check_file(path: &Path, shown: String) -> File {
+    let mut file = File { path: path.to_path_buf(), shown, error: None, tabs: Vec::new(), party_to: Vec::new() };
+    let ws = match persistence::load(path) {
+        Ok(ws) => ws,
+        Err(e) => {
+            file.error = Some(e.to_string());
+            return file;
+        }
+    };
+    for t in &ws.tabs {
+        let mut tab = Tab { name: t.name.clone(), layers: Vec::new(), layered: t.layers.len() > 1 };
+        let all: Vec<&Document> = t.layers.iter().collect();
+        // Every layer is checked, and each says which it is: an empty one has nothing
+        // wrong with it and nothing worth a line — but a tab of nothing but empty layers
+        // still says that it was read.
+        let mut drawn: Vec<&Document> = t.layers.iter().filter(|d| !d.elements.is_empty()).collect();
+        let none = drawn.is_empty();
+        if none {
+            drawn.push(t.current());
+        }
+        for d in drawn {
+            // And what it refers to on the other layers: still there, and something its
+            // kind may refer to.
+            let refs = emit::reference_findings(d, &all);
+            let mut findings = emit::findings(d);
+            findings.extend(refs);
+            tab.layers.push(Layer { name: d.metadata.view.name().to_string(), lines: format!("{}{}", emit::report(d), emit::references(d, &all)), findings });
+        }
+        tab.layered &= !none;
+        file.tabs.push(tab);
+    }
+    file
+}
+
+/// Check `path` — a file, or a folder as a workbench. `workbench` is the folder a single
+/// file is to be compared in; with a folder it is the folder itself and is not given.
+/// `Err` is a request that cannot be carried out, in words.
+pub fn run(path: &Path, workbench: Option<&Path>) -> Result<Checked, String> {
+    if path.is_dir() {
+        if workbench.is_some() {
+            return Err(format!("{} is a folder and is checked as a workbench — give --workbench with a file", path.display()));
+        }
+        let mut files: Vec<File> = registry::diagram_files(path).iter().map(|f| check_file(f, f.strip_prefix(path).unwrap_or(f).display().to_string())).collect();
+        let found = registry::build(path).disagreements();
+        for f in &mut files {
+            f.party_to = found.iter().filter(|d| d.places.iter().any(|p| p.path == f.path)).map(|d| d.thing.clone()).collect();
+        }
+        return Ok(Checked { asked: path.to_path_buf(), folder: true, files, between: Some((path.to_path_buf(), found)) });
+    }
+    let mut file = check_file(path, path.display().to_string());
+    let between = match workbench {
+        None => None,
+        Some(root) => {
+            if !root.is_dir() {
+                return Err(format!("{} is not a folder — give --workbench the workbench's folder", root.display()));
+            }
+            if !registry::diagram_files(root).iter().any(|f| same_file(f, path)) {
+                return Err(format!("{} is not a diagram of the workbench {} — give the folder it is in, or check the file without --workbench", path.display(), root.display()));
+            }
+            // Only what this file is party to: the rest is another file's to put right.
+            let found: Vec<Disagreement> = registry::build(root).disagreements().into_iter().filter(|d| d.places.iter().any(|p| same_file(&p.path, path))).collect();
+            file.party_to = found.iter().map(|d| d.thing.clone()).collect();
+            Some((root.to_path_buf(), found))
+        }
+    };
+    Ok(Checked { asked: path.to_path_buf(), folder: false, files: vec![file], between })
+}
+
+impl Checked {
+    /// Nothing refused in any file, and nothing two diagrams say against each other.
+    pub fn clean(&self) -> bool {
+        self.files.iter().all(File::clean) && self.between.as_ref().is_none_or(|(_, found)| found.is_empty())
+    }
+
+    /// A place as it is written: the file from the workbench's root, the tab where the
+    /// file has more than one, and the layer.
+    fn place(&self, root: &Path, p: &registry::Place, tabs: &HashMap<PathBuf, usize>) -> (String, Option<String>) {
+        let file = p.path.strip_prefix(root).unwrap_or(&p.path).display().to_string();
+        let tab = (tabs.get(&p.path).copied().unwrap_or(1) > 1).then(|| p.tab.clone());
+        (file, tab)
+    }
+
+    /// How many tabs each file a disagreement names has: a tab is named only where there
+    /// is another it could be.
+    fn tab_counts(&self, found: &[Disagreement]) -> HashMap<PathBuf, usize> {
+        let mut out = HashMap::new();
+        for p in found.iter().flat_map(|d| &d.places) {
+            out.entry(p.path.clone()).or_insert_with(|| match self.files.iter().find(|f| f.path == p.path) {
+                Some(f) => f.tabs.len(),
+                None => persistence::load(&p.path).map_or(1, |ws| ws.tabs.len()),
+            });
+        }
+        out
+    }
+
+    /// The report in lines, as `--check` prints it.
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for f in &self.files {
+            if self.folder {
+                out.push_str(&format!("{}:\n", f.shown));
+            }
+            if let Some(e) = &f.error {
+                out.push_str(&format!("{}: {e}\n", f.shown));
+            }
+            for t in &f.tabs {
+                if f.tabs.len() > 1 {
+                    out.push_str(&format!("tab {}:\n", t.name));
+                }
+                for l in &t.layers {
+                    if t.layered {
+                        out.push_str(&format!("{}:\n", l.name));
+                    }
+                    out.push_str(&l.lines);
+                }
+            }
+            if self.folder && !f.party_to.is_empty() {
+                out.push_str(&format!("between diagrams: {} — listed at the end, under between diagrams\n", f.party_to.join(", ")));
+            }
+        }
+        match &self.between {
+            None => out.push_str(&format!("not compared with other diagrams — shapes --check {} --workbench <folder> compares it\n", self.asked.display())),
+            Some((root, found)) if found.is_empty() => {
+                if !self.folder {
+                    out.push_str(&format!("between diagrams of {}: nothing another diagram contradicts\n", root.display()));
+                }
+            }
+            Some((root, found)) => {
+                let tabs = self.tab_counts(found);
+                out.push_str(&format!("\nbetween diagrams of {}:\n", root.display()));
+                for d in found {
+                    let mut boxes: Vec<&str> = Vec::new();
+                    for p in &d.places {
+                        if !boxes.contains(&p.boundary.as_str()) {
+                            boxes.push(&p.boundary);
+                        }
+                    }
+                    let boxes: Vec<String> = boxes.iter().map(|b| format!("in {b}")).collect();
+                    out.push_str(&format!("position: {} is drawn {}\n", d.thing, boxes.join(" and ")));
+                    for p in &d.places {
+                        let (file, tab) = self.place(root, p, &tabs);
+                        let tab = tab.map(|t| format!(", tab {t}")).unwrap_or_default();
+                        out.push_str(&format!("  in {} — {file}{tab}, {}\n", p.boundary, p.layer));
+                    }
+                }
+                out.push_str(&format!("  {CONTRADICTED}\n"));
+            }
+        }
+        if self.folder {
+            let refused = self.files.iter().filter(|f| !f.clean()).count();
+            let between = self.between.as_ref().map_or(0, |(_, found)| found.len());
+            let files = |n: usize| format!("{n} file{}", if n == 1 { "" } else { "s" });
+            out.push('\n');
+            if self.clean() {
+                out.push_str(&format!("ok: {}, nothing the rules refuse\n", files(self.files.len())));
+            } else {
+                out.push_str(&format!("refused: {refused} of {}, {between} shape{} between diagrams\n", files(self.files.len()), if between == 1 { "" } else { "s" }));
+            }
+        }
+        out
+    }
+
+    /// The same as JSON, for a script: every finding with its scope — `file` for one that
+    /// is put right in the file it is listed under, `workbench` for one that no one file
+    /// has. Every object is a sorted map, as `--ontology`'s are, so the same workbench is
+    /// the same bytes.
+    pub fn json(&self) -> Value {
+        let files: Vec<Value> = self
+            .files
+            .iter()
+            .map(|f| {
+                let mut findings = Vec::new();
+                for t in &f.tabs {
+                    for l in &t.layers {
+                        findings.extend(l.findings.iter().map(|x| json!({ "scope": "file", "tab": t.name, "layer": l.name, "kind": x.kind, "says": x.line })));
+                    }
+                }
+                json!({ "file": f.shown, "clean": f.clean(), "error": f.error, "findings": findings, "between_diagrams": f.party_to })
+            })
+            .collect();
+        let between = self.between.as_ref().map(|(root, found)| {
+            let tabs = self.tab_counts(found);
+            found
+                .iter()
+                .map(|d| {
+                    let places: Vec<Value> = d
+                        .places
+                        .iter()
+                        .map(|p| {
+                            let (file, _) = self.place(root, p, &tabs);
+                            json!({ "box": p.boundary, "file": file, "tab": p.tab, "layer": p.layer })
+                        })
+                        .collect();
+                    json!({ "scope": "workbench", "kind": "position", "shape": d.thing, "places": places, "why": CONTRADICTED })
+                })
+                .collect::<Vec<Value>>()
+        });
+        json!({
+            "checked": self.asked.display().to_string(),
+            "workbench": self.between.as_ref().map(|(root, _)| root.display().to_string()),
+            "clean": self.clean(),
+            "files": files,
+            "between_diagrams": between,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Workspace;
+    use crate::ontology::{ShapeKind, View};
+
+    fn tmp(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("shapes-check-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    /// A file of one infrastructure diagram: an account, and in it a region with a node in
+    /// the region — or with `account` none, the region and the node alone.
+    fn estate(path: &Path, account: Option<&str>, region: &str) {
+        let mut doc = Document::on(View::Infrastructure);
+        let mut boxed = |kind, name: &str, (x, y, w, h): (f64, f64, f64, f64)| {
+            let id = doc.add(kind, name, x, y);
+            let e = doc.element_mut(id).unwrap();
+            (e.w, e.h) = (w, h);
+        };
+        if let Some(account) = account {
+            boxed(ShapeKind::Account, account, (0.0, 0.0, 120.0, 40.0));
+        }
+        boxed(ShapeKind::Location, region, (6.0, 6.0, 60.0, 24.0));
+        boxed(ShapeKind::Node, "worker", (12.0, 12.0, 16.0, 5.0));
+        persistence::save(&Workspace::single("t".into(), doc), path).unwrap();
+    }
+
+    /// A file of one business diagram: a role's lane with a task in it.
+    fn lane(path: &Path, role: &str, task: &str) {
+        let mut doc = Document::on(View::Business);
+        let mut boxed = |kind, name: &str, (x, y, w, h): (f64, f64, f64, f64)| {
+            let id = doc.add(kind, name, x, y);
+            let e = doc.element_mut(id).unwrap();
+            (e.w, e.h) = (w, h);
+        };
+        boxed(ShapeKind::Role, role, (4.0, 4.0, 100.0, 10.0));
+        boxed(ShapeKind::Task, task, (8.0, 7.0, 16.0, 5.0));
+        persistence::save(&Workspace::single("t".into(), doc), path).unwrap();
+    }
+
+    #[test]
+    fn a_region_two_accounts_use_is_no_disagreement_between_their_diagrams() {
+        let root = tmp("region");
+        estate(&root.join("estates.json"), Some("AWS Account"), "us-east-2 (Ohio)");
+        estate(&root.join("zamboni.json"), Some("Zamboni prod account"), "us-east-2 (Ohio)");
+        estate(&root.join("janus.json"), None, "us-east-2 (Ohio)");
+        let checked = run(&root, None).unwrap();
+        assert!(checked.clean(), "{}", checked.text());
+        assert!(checked.text().ends_with("\nok: 3 files, nothing the rules refuse\n"), "{}", checked.text());
+        assert!(!checked.text().contains("between diagrams"));
+    }
+
+    #[test]
+    fn what_two_diagrams_say_against_each_other_is_a_block_of_its_own_and_only_their_files_name_it() {
+        let root = tmp("between");
+        lane(&root.join("a.json"), "Clerk", "File");
+        lane(&root.join("b.json"), "Approver", "File");
+        // The last file checked, and no party to it: the one the findings were once read as.
+        lane(&root.join("c.json"), "Auditor", "Audit");
+        let checked = run(&root, None).unwrap();
+        assert!(!checked.clean());
+        let text = checked.text();
+        // A file of five layers says which each of its lines is on.
+        let ok = "business:\nok: 2 elements, 0 relations, nothing the rules refuse\n";
+        let party = "between diagrams: File — listed at the end, under between diagrams\n";
+        let expected = format!(
+            "a.json:\n{ok}{party}b.json:\n{ok}{party}c.json:\n{ok}\nbetween diagrams of {}:\nposition: File is drawn in Clerk and in Approver\n  in Clerk — a.json, business\n  in Approver — b.json, business\n  {CONTRADICTED}\n\nrefused: 0 of 3 files, 1 shape between diagrams\n",
+            root.display()
+        );
+        assert_eq!(text, expected);
+
+        // As JSON the two scopes are two lists, and the file that is no party names nothing.
+        let j = checked.json();
+        assert_eq!(j["clean"], false);
+        assert_eq!(j["between_diagrams"][0]["scope"], "workbench");
+        assert_eq!(j["between_diagrams"][0]["shape"], "File");
+        assert_eq!(j["between_diagrams"][0]["places"][1], json!({ "box": "Approver", "file": "b.json", "tab": "t", "layer": "business" }));
+        assert_eq!(j["files"][0]["between_diagrams"], json!(["File"]));
+        assert_eq!(j["files"][2], json!({ "file": "c.json", "clean": true, "error": null, "findings": [], "between_diagrams": [] }));
+        // The same workbench is the same bytes.
+        assert_eq!(serde_json::to_string(&j).unwrap(), serde_json::to_string(&run(&root, None).unwrap().json()).unwrap());
+    }
+
+    #[test]
+    fn a_file_checked_alone_says_it_was_not_compared_and_in_its_workbench_lists_only_its_own() {
+        let root = tmp("alone");
+        lane(&root.join("a.json"), "Clerk", "File");
+        lane(&root.join("b.json"), "Approver", "File");
+        lane(&root.join("c.json"), "Auditor", "Audit");
+        let a = root.join("a.json");
+        let alone = run(&a, None).unwrap();
+        assert!(alone.clean());
+        assert!(alone.text().ends_with(&format!("not compared with other diagrams — shapes --check {} --workbench <folder> compares it\n", a.display())), "{}", alone.text());
+        assert_eq!(alone.json()["between_diagrams"], Value::Null);
+
+        let within = run(&a, Some(&root)).unwrap();
+        assert!(!within.clean());
+        assert!(within.text().contains("position: File is drawn in Clerk and in Approver\n  in Clerk — a.json, business\n  in Approver — b.json, business\n"), "{}", within.text());
+        // A file no other contradicts is clean in its workbench, and says it was compared.
+        let c = run(&root.join("c.json"), Some(&root)).unwrap();
+        assert!(c.clean());
+        assert!(c.text().ends_with(&format!("between diagrams of {}: nothing another diagram contradicts\n", root.display())), "{}", c.text());
+        // A file that is not the workbench's cannot be compared in it.
+        let other = tmp("alone-elsewhere");
+        lane(&other.join("d.json"), "Clerk", "File");
+        assert!(run(&other.join("d.json"), Some(&root)).is_err_and(|e| e.contains("is not a diagram of the workbench")));
+        assert!(run(&root, Some(&root)).is_err());
+    }
+
+    #[test]
+    fn a_file_that_will_not_open_is_said_and_is_not_clean() {
+        let root = tmp("broken");
+        std::fs::write(root.join("x.json"), "{ not a diagram").unwrap();
+        let checked = run(&root.join("x.json"), None).unwrap();
+        assert!(!checked.clean());
+        assert!(checked.json()["files"][0]["error"].is_string());
+    }
+}

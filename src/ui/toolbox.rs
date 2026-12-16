@@ -68,18 +68,14 @@ pub fn kinds(view: View) -> Vec<ShapeKind> {
 }
 
 /// One kind as a tile at `at`: its picture, and its short name beside it. `held` is the
-/// one in hand, which stands on its own ground, as the kind chosen for a new tab does; the
-/// one under the pointer is tinted, as whatever a click would take is. The one place a
-/// tile is drawn — the column's, and the three an arrow offers.
+/// one in hand — the button is down on it — and the whole tile is pressed, as a button
+/// held is anywhere (`App::draw_pressed`): its ground grey from edge to edge, and its
+/// picture and its name in the panel's colour on it. It was the grid's tint and an arrow
+/// before the name, which on most palettes was the arrow alone. The one under the pointer
+/// is tinted, as whatever a click would take is. The one place a tile is drawn — the
+/// column's, and the three an arrow offers.
 pub fn tile(buf: &mut Buffer, at: Rect, kind: ShapeKind, held: bool, pointer: Option<(u16, u16)>) {
     let colour = theme::layer_color(kind.layer());
-    if held {
-        for y in at.y..at.bottom() {
-            for x in at.x..at.right() {
-                buf[(x, y)].set_bg(theme::t().grid);
-            }
-        }
-    }
     super::palette::picture(kind, ICON, TILE).render(Rect { x: at.x + 1, width: ICON.min(at.width.saturating_sub(1)), ..at }, buf);
     // Text has no outline to draw — it is words on the diagram and nothing round
     // them — so its picture is some.
@@ -88,9 +84,18 @@ pub fn tile(buf: &mut Buffer, at: Rect, kind: ShapeKind, held: bool, pointer: Op
     }
     let text_x = at.x + ICON + 2;
     let room = at.right().saturating_sub(text_x) as usize;
-    let name = format!("{}{}", chrome::marker(held), kind.short());
-    let style = if held { Style::new().fg(colour).bold() } else { Style::new().fg(theme::t().ink) };
-    buf.set_stringn(text_x, at.y + TILE / 2, name, room, style);
+    // The name keeps its place whether or not the tile is held: nothing moves under a press.
+    let name = format!("{}{}", chrome::marker(false), kind.short());
+    buf.set_stringn(text_x, at.y + TILE / 2, name, room, Style::new().fg(theme::t().ink));
+    // Pressed: over everything drawn on the tile, so the picture is part of the button.
+    if held {
+        let at = at.intersection(buf.area);
+        for y in at.y..at.bottom() {
+            for x in at.x..at.right() {
+                buf[(x, y)].set_fg(theme::t().panel).set_bg(theme::t().dim);
+            }
+        }
+    }
     if !held && pointer.is_some_and(|(col, row)| col >= at.x && col < at.right() && row >= at.y && row < at.bottom()) {
         chrome::hover(buf, at);
     }
@@ -195,6 +200,8 @@ mod tests {
 
     #[test]
     fn it_shows_what_the_layer_s_add_dialog_offers_a_picture_and_a_name_to_each_and_a_click_finds_it() {
+        // Colours are read back: another test's switch of the palette must not land between.
+        let _theme = theme::test_lock();
         for view in View::FIVE {
             let kinds = kinds(view);
             assert!(!kinds.is_empty() && kinds.iter().all(|k| view.shows(*k)), "{}", view.name());
@@ -219,14 +226,26 @@ mod tests {
     }
 
     #[test]
-    fn the_kind_in_hand_stands_on_its_own_ground_and_a_short_column_shows_whole_tiles_and_says_how_many_more() {
+    fn the_kind_in_hand_is_a_whole_tile_pressed_and_a_short_column_shows_whole_tiles_and_says_how_many_more() {
+        // Colours are read back: another test's switch of the palette must not land between.
+        let _theme = theme::test_lock();
         let kinds = kinds(View::Application);
         let (buf, drawn) = draw(&kinds, Some(kinds[1]), 1 + 2 * TILE + 2);
         assert_eq!(drawn.len(), 2, "two whole tiles under the strip, and not part of a third");
-        assert_eq!(buf[(WIDTH - 1, drawn[1].0.y)].bg, theme::t().grid);
-        assert_ne!(buf[(WIDTH - 1, drawn[0].0.y)].bg, theme::t().grid);
+        // The whole of the held tile is pressed — every cell of it, picture and name
+        // with the rest — and the one beside it is not.
+        let held = drawn[1].0;
+        for y in held.y..held.bottom() {
+            for x in held.x..held.right() {
+                assert_eq!((buf[(x, y)].bg, buf[(x, y)].fg), (theme::t().dim, theme::t().panel), "({x}, {y})");
+            }
+        }
+        assert!((drawn[0].0.x..drawn[0].0.right()).all(|x| buf[(x, drawn[0].0.y)].bg != theme::t().dim));
+        // Nothing moves under the press: the name is where it is on every tile.
         let rows = rows(&buf);
-        assert!(rows[drawn[1].0.y as usize + 1].contains(&format!("▸{}", kinds[1].short())), "{rows:#?}");
+        let col = |tile: Rect, kind: ShapeKind| rows[tile.y as usize + 1].find(kind.short());
+        assert!(col(held, kinds[1]).is_some() && !rows[held.y as usize + 1].contains('▸'), "{rows:#?}");
+        assert_eq!(col(held, kinds[1]).map(|c| rows[held.y as usize + 1][..c].chars().count()), col(drawn[0].0, kinds[0]).map(|c| rows[drawn[0].0.y as usize + 1][..c].chars().count()));
         assert!(rows.last().unwrap().contains(&format!("↓ {} more", kinds.len() - 2)), "{rows:#?}");
         let (_, all) = draw(&kinds, None, kinds.len() as u16 * TILE + 1);
         assert_eq!(all.len(), kinds.len());

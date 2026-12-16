@@ -339,7 +339,7 @@ fn find_value<'a>(style: &'a str, key: &str) -> Option<&'a str> {
 /// that keeps `&amp;` from swallowing the others: it is the only one of the four that can
 /// appear as a *result* of escaping, so it must be the last one unescaped.
 fn unescape(s: &str) -> String {
-    s.replace("&quot;", "\"").replace("&gt;", ">").replace("&lt;", "<").replace("&amp;", "&")
+    s.replace("&#10;", "\n").replace("&quot;", "\"").replace("&gt;", ">").replace("&lt;", "<").replace("&amp;", "&")
 }
 
 /// A generous label reader for a foreign cell's HTML `value`: not a sanitizer, just enough to

@@ -3,7 +3,7 @@
 //! Every property, each in its own unit: a label is text, a position and a size are cells, a
 //! kind is a kind. The sheet (`ui::sheet`) reads these; `apply` is the only thing that writes
 //! them, so undo, the file, `:lint` and every export see one change made one way. Fields are
-//! grouped by the sheet's three tabs — style, text, arrange — here, where they are defined,
+//! grouped by the sheet's four tabs — style, text, facts, arrange — here, where they are defined,
 //! rather than in the sheet, so a field added is a field the sheet shows.
 
 use super::canvas::Target;
@@ -241,21 +241,30 @@ fn parse_port(s: &str) -> Result<Option<Port>, String> {
     }
 }
 
-/// The sheet's three tabs. Every field belongs to one.
+/// The sheet's four tabs. Every field belongs to one.
+///
+/// Style, text and arrange are how a thing is drawn: its look, its label and how the label
+/// is set, where it is. Facts is what the thing *is* — what its kind declares, its
+/// description, its RID, its tags, Foundry's own fields of an ontology type. They were
+/// among the text tab's rows once, between the label and its font, and a reader looking
+/// for a function's runtime read past bold and italic to find it: what is said of the
+/// model and how a name is lettered are two subjects, and have a tab each.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Style,
     Text,
+    Facts,
     Arrange,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 3] = [Tab::Style, Tab::Text, Tab::Arrange];
+    pub const ALL: [Tab; 4] = [Tab::Style, Tab::Text, Tab::Facts, Tab::Arrange];
 
     pub fn name(self) -> &'static str {
         match self {
             Tab::Style => "style",
             Tab::Text => "text",
+            Tab::Facts => "facts",
             Tab::Arrange => "arrange",
         }
     }
@@ -511,36 +520,36 @@ fn fact_unit(fact: &crate::ontology::Fact) -> Unit {
 fn element_fields(e: &Element) -> Vec<Field> {
     let f = |tab, name, unit, value: String| Field { name, unit, value, tab, mixed: false };
     use Tab::*;
-    // What a shape of this kind carries beside its name — a database's engine, a node's
+    // The facts tab. What a shape of this kind carries beside its name — a database's engine, a node's
     // instance type — then what it is in words, what it is where it was defined, and its
     // tags. The ontology declares the facts per kind; the sheet only lists what is
     // declared. A plain shape is a picture and has none of them. An ontology type's
     // description and RID are among Foundry's own fields, below.
-    let mut carried: Vec<Field> = e.kind.facts().iter().map(|fact| f(Text, fact.key, fact_unit(fact), e.facts.get(fact.key).cloned().unwrap_or_default())).collect();
+    let mut carried: Vec<Field> = e.kind.facts().iter().map(|fact| f(Facts, fact.key, fact_unit(fact), e.facts.get(fact.key).cloned().unwrap_or_default())).collect();
     if !e.kind.is_sketch() && e.kind.layer() != crate::ontology::Layer::Ontology {
-        carried.push(f(Text, "description", Unit::Text, e.description.clone().unwrap_or_default()));
-        carried.push(f(Text, "rid", Unit::Text, e.rid.clone().unwrap_or_default()));
+        carried.push(f(Facts, "description", Unit::Text, e.description.clone().unwrap_or_default()));
+        carried.push(f(Facts, "rid", Unit::Text, e.rid.clone().unwrap_or_default()));
     }
     if !e.kind.is_sketch() {
-        carried.push(f(Text, "tags", Unit::Text, e.tags_said()));
+        carried.push(f(Facts, "tags", Unit::Text, e.tags_said()));
     }
     // An ontology type carries Foundry's own metadata too; the rows have a browser (P).
     let mut ontology = Vec::new();
     if e.kind.layer() == crate::ontology::Layer::Ontology {
-        ontology.push(f(Text, "api name", Unit::Text, e.api_name.clone().unwrap_or_default()));
+        ontology.push(f(Facts, "api name", Unit::Text, e.api_name.clone().unwrap_or_default()));
         // What an ontology export knows it by. Set by an import; typed, it is how a shape
         // drawn by hand — or before shapes kept theirs — is said to be that resource.
-        ontology.push(f(Text, "rid", Unit::Text, e.rid.clone().unwrap_or_default()));
-        ontology.push(f(Text, "plural", Unit::Text, e.plural.clone().unwrap_or_default()));
+        ontology.push(f(Facts, "rid", Unit::Text, e.rid.clone().unwrap_or_default()));
+        ontology.push(f(Facts, "plural", Unit::Text, e.plural.clone().unwrap_or_default()));
         // What an export says of the type in words. Read here: a description is never drawn.
-        ontology.push(f(Text, "description", Unit::Text, e.description.clone().unwrap_or_default()));
+        ontology.push(f(Facts, "description", Unit::Text, e.description.clone().unwrap_or_default()));
         if e.kind == ShapeKind::ObjectType {
-            ontology.push(f(Text, "aliases", Unit::Text, e.aliases.join(", ")));
+            ontology.push(f(Facts, "aliases", Unit::Text, e.aliases.join(", ")));
         }
-        ontology.push(f(Style, "status", Unit::Status, e.status.name().to_string()));
-        ontology.push(f(Style, "visibility", Unit::Visibility, e.visibility.name().to_string()));
+        ontology.push(f(Facts, "status", Unit::Status, e.status.name().to_string()));
+        ontology.push(f(Facts, "visibility", Unit::Visibility, e.visibility.name().to_string()));
         if e.takes_rows() {
-            ontology.push(f(Arrange, e.rows_word(), Unit::Action, format!("{} — P opens the browser", e.properties.len())));
+            ontology.push(f(Facts, e.rows_word(), Unit::Action, format!("{} — P opens the browser", e.properties.len())));
         }
     }
     let mut v = vec![
@@ -572,10 +581,7 @@ fn element_fields(e: &Element) -> Vec<Field> {
         f(Arrange, "skew x", Unit::Cells, format!("{}", e.skew.round() as i64)),
         f(Arrange, "skew y", Unit::Cells, format!("{}", e.skew_y.round() as i64)),
     ];
-    // Straight after the label, as a line's are after its three: what the thing is like
-    // is read before how its name is set.
-    let after_label = v.iter().position(|x| x.name == "label").map_or(v.len(), |i| i + 1);
-    v.splice(after_label..after_label, carried);
+    v.append(&mut carried);
     v.append(&mut ontology);
     v
 }
@@ -632,12 +638,11 @@ fn relation_fields(r: &Relation) -> Vec<Field> {
         f(Arrange, "elbow", Unit::Cells, r.elbow.map(|e| e.to_string()).unwrap_or_default()),
         f(Arrange, "reverse", Unit::Action, "swap the two ends".into()),
     ];
-    // What a line of this kind carries — a bandwidth, a protocol — straight after its three
-    // labels, because it is what the line says when it has no label. The ontology declares
-    // them per kind; the sheet only lists what is declared.
-    let after_labels = fields.iter().position(|x| x.name == "head label").map_or(fields.len(), |i| i + 1);
-    for (i, fact) in r.kind.facts().iter().enumerate() {
-        fields.insert(after_labels + i, f(Text, fact.key, fact_unit(fact), r.facts.get(fact.key).cloned().unwrap_or_default()));
+    // What a line of this kind carries — a bandwidth, a protocol — on the facts tab, as a
+    // shape's are. The ontology declares them per kind; the sheet only lists what is
+    // declared.
+    for fact in r.kind.facts() {
+        fields.push(f(Facts, fact.key, fact_unit(fact), r.facts.get(fact.key).cloned().unwrap_or_default()));
     }
     fields
 }
@@ -935,13 +940,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_shape_has_its_fields_in_three_tabs_each_in_its_unit() {
+    fn a_shape_has_its_fields_in_four_tabs_each_in_its_unit() {
         let mut doc = Document::default();
         let id = doc.add(ShapeKind::Node, "db", 3.0, 4.0);
         let fs = fields(&doc, Target::Element(id)).unwrap();
         let by = |t: Tab| fs.iter().filter(|f| f.tab == t).map(|f| f.name).collect::<Vec<_>>();
         assert_eq!(by(Tab::Style), ["look", "fill", "outline", "colour", "line", "stroke", "opacity"]);
-        assert_eq!(by(Tab::Text), ["label", "type", "instance type", "cpu", "memory", "os", "count", "provider", "resource", "description", "rid", "tags", "font", "size", "bold", "italic", "underline", "text colour", "label band", "wrap", "label width", "padding", "align", "valign"]);
+        // What the node is is on a tab of its own, and not among how its name is set.
+        assert_eq!(by(Tab::Facts), ["type", "instance type", "cpu", "memory", "os", "count", "provider", "resource", "description", "rid", "tags"]);
+        assert_eq!(by(Tab::Text), ["label", "font", "size", "bold", "italic", "underline", "text colour", "label band", "wrap", "label width", "padding", "align", "valign"]);
         assert_eq!(by(Tab::Arrange), ["kind", "x", "y", "width", "height", "skew x", "skew y", "snap to grid", "to front", "to back", "bring forward", "send backward", "layer", "locked"]);
         assert_eq!(fs.iter().find(|f| f.name == "kind").unwrap().value, "node");
         assert_eq!(fs.iter().find(|f| f.name == "width").unwrap().unit, Unit::Cells);
@@ -951,9 +958,9 @@ mod tests {
     fn an_ontology_type_has_a_description_and_an_object_type_its_aliases() {
         let mut doc = Document::on(crate::ontology::View::Ontology);
         let (o, i) = (doc.add(ShapeKind::ObjectType, "Customer", 0.0, 0.0), doc.add(ShapeKind::Interface, "Party", 30.0, 0.0));
-        let names = |doc: &Document, id| fields(doc, Target::Element(id)).unwrap().into_iter().filter(|f| f.tab == Tab::Text).map(|f| f.name).collect::<Vec<_>>();
-        assert!(names(&doc, o).ends_with(&["api name", "rid", "plural", "description", "aliases"]), "{:?}", names(&doc, o));
-        assert!(names(&doc, i).ends_with(&["plural", "description"]), "an interface has no aliases: {:?}", names(&doc, i));
+        let names = |doc: &Document, id| fields(doc, Target::Element(id)).unwrap().into_iter().filter(|f| f.tab == Tab::Facts).map(|f| f.name).collect::<Vec<_>>();
+        assert_eq!(names(&doc, o)[..7], ["tags", "api name", "rid", "plural", "description", "aliases", "status"], "{:?}", names(&doc, o));
+        assert_eq!(names(&doc, i)[..5], ["tags", "api name", "rid", "plural", "description"], "an interface has no aliases: {:?}", names(&doc, i));
         apply(&mut doc, Target::Element(o), "description", "Someone who buys.").unwrap();
         apply(&mut doc, Target::Element(o), "aliases", "Client,  Account, ").unwrap();
         let e = doc.element(o).unwrap();
@@ -1101,6 +1108,23 @@ mod tests {
     }
 
     #[test]
+    fn an_external_system_says_its_base_url_once_and_its_routes_are_its_lines() {
+        let mut doc = Document::default();
+        let id = doc.add(ShapeKind::ExternalSystem, "Payment provider", 0.0, 0.0);
+        let t = Target::Element(id);
+        let names: Vec<&str> = fields(&doc, t).unwrap().into_iter().filter(|f| f.tab == Tab::Facts).map(|f| f.name).collect();
+        assert_eq!(names[..4], ["base url", "vendor", "auth", "data shared"], "the address first: {names:?}");
+        apply(&mut doc, t, "base url", " https://api.example.com/v2 ").unwrap();
+        assert_eq!(doc.element(id).unwrap().facts["base url"], "https://api.example.com/v2");
+        // The tag is still the kind's word: an address is not written in its place.
+        assert_eq!(doc.element(id).unwrap().tag(), "external");
+        // It is the system's and not a request's: a line carries the route.
+        assert!(!crate::ontology::RelationKind::Request.facts().iter().any(|f| f.key == "base url"));
+        let back: Document = serde_json::from_str(&serde_json::to_string(&doc).unwrap()).unwrap();
+        assert_eq!(back.element(id).unwrap().facts["base url"], "https://api.example.com/v2");
+    }
+
+    #[test]
     fn a_shape_s_facts_are_fields_of_its_sheet_and_no_field_of_any_kind_s_is_named_twice() {
         // The sheet finds a fact by its key, so a key that is also a field — `kind`,
         // `size`, `line` — would write the look in place of the fact, silently.
@@ -1124,7 +1148,7 @@ mod tests {
         let field = |doc: &Document, name: &str| fields(doc, t).unwrap().into_iter().find(|f| f.name == name).unwrap();
         // Chosen from the ontology's list, blank first: h from the first is "not said".
         let engine = field(&doc, "engine");
-        assert_eq!((engine.tab, engine.unit), (Tab::Text, Unit::Choice(crate::ontology::DATABASE_ENGINES)));
+        assert_eq!((engine.tab, engine.unit), (Tab::Facts, Unit::Choice(crate::ontology::DATABASE_ENGINES)));
         assert_eq!(engine.unit.choices().unwrap()[..2], ["", "postgresql"]);
         assert_eq!(field(&doc, "type").unit, Unit::Choice(crate::ontology::DATABASE_TYPES));
         assert_eq!(field(&doc, "version").unit, Unit::Text);
@@ -1167,8 +1191,9 @@ mod tests {
         let b = doc.add(ShapeKind::Api, "orders", 40.0, 0.0);
         let r = doc.connect(RelationKind::Request, a, b).unwrap();
         let t = Target::Relation(r, Node::Centre);
-        let text = |doc: &Document| fields(doc, t).unwrap().into_iter().filter(|f| f.tab == Tab::Text).map(|f| f.name).collect::<Vec<_>>();
-        assert_eq!(&text(&doc)[..6], ["tail label", "label", "head label", "protocol", "method", "path"], "straight after the labels, in the kind's order");
+        let on = |doc: &Document, tab: Tab| fields(doc, t).unwrap().into_iter().filter(|f| f.tab == tab).map(|f| f.name).collect::<Vec<_>>();
+        assert_eq!(&on(&doc, Tab::Facts)[..3], ["protocol", "method", "path"], "on the facts tab, in the kind's order");
+        assert_eq!(&on(&doc, Tab::Text)[..4], ["tail label", "label", "head label", "font"], "and not among the labels");
         apply(&mut doc, t, "protocol", "HTTPS").unwrap();
         apply(&mut doc, t, "path", " /orders ").unwrap();
         assert_eq!(doc.relation(r).unwrap().facts_said().as_deref(), Some("HTTPS /orders"));
@@ -1178,8 +1203,8 @@ mod tests {
         // A fact is the kind's: another kind's is not a field here, and is refused by name.
         assert!(apply(&mut doc, t, "bandwidth", "1 Gbps").is_err());
         apply(&mut doc, t, "kind", "stream").unwrap();
-        assert_eq!(&text(&doc)[3..4], ["protocol"], "a stream has a protocol and nothing else");
-        assert!(!text(&doc).contains(&"method"));
+        assert_eq!(&on(&doc, Tab::Facts)[..1], ["protocol"], "a stream has a protocol and nothing else");
+        assert!(!on(&doc, Tab::Facts).contains(&"method"));
         let json = serde_json::to_string(&doc).unwrap();
         assert!(json.contains("\"facts\":{\"protocol\":\"HTTPS\"}"), "{json}");
         assert_eq!(serde_json::from_str::<Document>(&json).unwrap(), doc);

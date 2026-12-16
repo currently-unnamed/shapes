@@ -46,6 +46,9 @@ pub struct Scene<'a> {
     pub letters: Option<&'a [(ElementId, char)]>,
     /// A label being typed, and what it reads so far.
     pub insert: Option<(Target, &'a str)>,
+    /// A note's words are being edited: where its cursor is — a line of what is typed,
+    /// and a character of that line — and whether it is typing (INSERT) or moving (NORMAL).
+    pub caret: Option<((usize, usize), bool)>,
     /// The whole of what is being typed is selected — a double click on a label — and
     /// the next character typed takes its place: it is drawn as a selection is, with no
     /// caret after it.
@@ -741,7 +744,7 @@ impl Scene<'_> {
             let composite = e.kind.is_composite();
             let typing = matches!(self.insert, Some((Target::Element(id), _)) if id == e.id);
             let label = match self.insert {
-                Some((Target::Element(id), s)) if id == e.id && self.selected => s.to_string(),
+                Some((Target::Element(id), s)) if id == e.id && (self.selected || self.caret.is_some()) => s.to_string(),
                 Some((Target::Element(id), s)) if id == e.id => format!("{s}█"),
                 _ => e.label.clone(),
             };
@@ -814,7 +817,6 @@ impl Scene<'_> {
                     put(buf, x, y + 1.0, &name, label_style);
                 }
             } else {
-                let inner_w = (e.w as usize).saturating_sub(2).max(1);
                 // The kind, small, top centre of the first row inside — where every outline,
                 // an ellipse's included, has room for it — and never on a plain shape, whose
                 // kind is its outline.
@@ -822,7 +824,7 @@ impl Scene<'_> {
                 let inside = ((e.x + 1.0, e.right()), (e.y + 1.0, e.bottom()));
                 // The row the kind was moved to, if it was: the name is kept under it.
                 let mut under = None;
-                if !e.kind.is_sketch() && e.h >= 4.0 && inner_w > tag.chars().count() + 1 {
+                if e.tag_fits() {
                     let tw = tag.chars().count() as f64;
                     let x = kept(e.x + (e.w - tw) / 2.0, tw, inside.0, view_x);
                     let y = kept(e.y + 1.0, 1.0, inside.1, view_y);
@@ -836,14 +838,30 @@ impl Scene<'_> {
                     // The lines move as the block they were set as, so a wrapped name keeps
                     // its shape. A label set outside its shape is not inside to be kept, and
                     // `kept` leaves it.
-                    let lines = label_lines(e, &label);
+                    // A note being edited is laid out as it is typed, every character
+                    // kept, and its cursor is one of them.
+                    let editing = self.caret.filter(|_| typing && !self.selected);
+                    let (lines, caret) = match editing {
+                        Some((at, _)) => {
+                            let (lines, caret) = edit_lines(e, &label, at);
+                            (lines, Some(caret))
+                        }
+                        None => (label_lines(e, &label), None),
+                    };
                     let left = lines.iter().map(|l| l.0).fold(f64::INFINITY, f64::min);
                     let right = lines.iter().map(|l| l.0 + l.2.chars().count() as f64).fold(f64::NEG_INFINITY, f64::max);
                     let top = lines.first().map_or(0.0, |l| l.1);
                     let dx = kept(left, right - left, inside.0, view_x) - left;
                     let dy = kept(top, lines.len() as f64, inside.1, (under.unwrap_or(view_y.0), view_y.1)) - top;
-                    for (x, y, l) in lines {
-                        put(buf, x + dx, y + dy, &l, label_style);
+                    for (x, y, l) in &lines {
+                        put(buf, x + dx, y + dy, l, label_style);
+                    }
+                    // The cursor: a block on the character it is on — green while typing,
+                    // yellow while moving, as the page's modes are.
+                    if let (Some((cx, cy)), Some((_, typing))) = (caret, editing) {
+                        let under = lines.iter().find(|(x, y, l)| *y == cy && cx >= *x && cx < *x + l.chars().count() as f64).and_then(|(x, _, l)| l.chars().nth((cx - x) as usize)).unwrap_or(' ');
+                        let ground = if typing { theme::t().green } else { theme::t().yellow };
+                        put(buf, cx + dx, cy + dy, &under.to_string(), Style::new().fg(theme::t().inverse).bg(ground).bold());
                     }
                 }
             }
@@ -1002,14 +1020,21 @@ pub fn kept(at: f64, len: f64, inside: (f64, f64), view: (f64, f64)) -> f64 {
 /// World coordinates, one entry per line — shared with the renderer so a label lands in the
 /// same place on screen and in the file.
 pub fn label_lines(e: &Element, label: &str) -> Vec<(f64, f64, String)> {
-    let pad = e.text.padding as f64;
     let inner_w = (e.w as usize).saturating_sub(2 + 2 * e.text.padding as usize).max(1);
     // The width the label wraps to: the shape's inside, or its own, which may be wider.
     let wrap_w = e.text.width.map_or(inner_w, |w| w.max(1) as usize);
     // The kind's tag takes the first row inside a typed shape, so its label starts below it.
     let tag_rows = if e.kind.is_sketch() { 0.0 } else { 1.0 };
     let max_lines = (e.h as usize).saturating_sub(2 + tag_rows as usize + 2 * e.text.padding as usize).max(1);
-    let mut lines = if e.text.wrap {
+    let mut lines = if label.contains('\n') {
+        // A note's own line breaks are kept: each of its lines is wrapped, or cut, by
+        // itself, and an empty one is an empty row.
+        let set = |line: &str| match e.text.wrap {
+            true => super::chrome::wrap(line, wrap_w),
+            false => vec![super::chrome::fit(&line.split_whitespace().collect::<Vec<_>>().join(" "), wrap_w)],
+        };
+        label.split('\n').flat_map(|line| if line.trim().is_empty() { vec![String::new()] } else { set(line) }).collect()
+    } else if e.text.wrap {
         super::chrome::wrap(label, wrap_w)
     } else {
         // One line, cut short: what a label that must not wrap looks like in a small box.
@@ -1025,6 +1050,60 @@ pub fn label_lines(e: &Element, label: &str) -> Vec<(f64, f64, String)> {
             super::chrome::cut_noted(last, label);
         }
     }
+    placed(e, lines)
+}
+
+/// A label's rows: where each starts, in the world, and what it says.
+pub type Lines = Vec<(f64, f64, String)>;
+
+/// How many rows a label takes in its shape as it is wide now, with none cut: what a note
+/// is made tall enough for when its words are kept.
+pub fn label_rows(e: &Element, label: &str) -> usize {
+    let mut tall = e.clone();
+    tall.h = 10_000.0;
+    label_lines(&tall, label).len()
+}
+
+/// A note's words as they are edited, and where the cursor is among them. As
+/// [`label_lines`] sets them — wrapped to the same width, placed by the same alignment —
+/// but with every character kept: a row is broken after a space and keeps it, where the
+/// set label drops it, so that `at`, a line of the text and a character of that line, is
+/// a place on a row. And none is cut: what is typed past the shape's foot is shown there.
+pub fn edit_lines(e: &Element, text: &str, at: (usize, usize)) -> (Lines, (f64, f64)) {
+    let inner_w = (e.w as usize).saturating_sub(2 + 2 * e.text.padding as usize).max(1);
+    let wrap_w = e.text.width.map_or(inner_w, |w| w.max(1) as usize);
+    let mut rows: Vec<String> = Vec::new();
+    let mut caret = (0, 0);
+    for (n, line) in text.split('\n').enumerate() {
+        let chars: Vec<char> = line.chars().collect();
+        let mut start = 0;
+        loop {
+            let mut end = (start + wrap_w).min(chars.len());
+            if end < chars.len()
+                && let Some(space) = chars[start..end].iter().rposition(|c| *c == ' ').filter(|_| e.text.wrap)
+            {
+                end = start + space + 1;
+            }
+            let last = end == chars.len();
+            if n == at.0 && at.1 >= start && (at.1 < end || last) {
+                caret = (rows.len(), at.1 - start);
+            }
+            rows.push(chars[start..end].iter().collect());
+            if last {
+                break;
+            }
+            start = end;
+        }
+    }
+    let lines = placed(e, rows);
+    let (x, y) = lines.get(caret.0).map_or((e.x + 1.0, e.y + 1.0), |l| (l.0, l.1));
+    (lines, (x + caret.1 as f64, y))
+}
+
+/// Rows of a label, put where the shape's alignment has them.
+fn placed(e: &Element, lines: Vec<String>) -> Vec<(f64, f64, String)> {
+    let pad = e.text.padding as f64;
+    let tag_rows = if e.kind.is_sketch() { 0.0 } else { 1.0 };
     let n = lines.len() as f64;
     let top = match e.text.valign {
         VAlign::Top => e.y + 1.0 + tag_rows + pad,
@@ -1035,7 +1114,8 @@ pub fn label_lines(e: &Element, label: &str) -> Vec<(f64, f64, String)> {
         .into_iter()
         .enumerate()
         .map(|(i, l)| {
-            let lw = l.chars().count() as f64;
+            // A row being edited may end in the space it was broken after.
+            let lw = l.trim_end().chars().count() as f64;
             let x = match e.text.align {
                 Align::Left => e.x + 1.0 + pad,
                 Align::Centre => e.x + (e.w - lw) / 2.0,
@@ -1149,7 +1229,7 @@ mod page_tests {
         let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
         term.draw(|f| {
             f.render_widget(
-                Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, selected: false, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None, details: None, fills: false },
+                Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, caret: None, selected: false, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None, details: None, fills: false },
                 f.area(),
             )
         })
@@ -1205,7 +1285,7 @@ mod page_tests {
             let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
             term.draw(|f| {
                 f.render_widget(
-                    Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, selected: false, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None, details: None, fills: false },
+                    Scene { doc, cursor: None, focus_rel: None, focus_node: Node::Centre, holding: None, pulled: None, picked: &[], zoom: 1.0, camera: (0.0, 0.0), letters: None, insert: None, caret: None, selected: false, refused: &[], reshape: None, labels: false, grid: true, ink: crate::ui::wire::Ink::Braille, glyphs: crate::ui::wire::Glyphs::Basic, refs: &[], open_schema: None, details: None, fills: false },
                     f.area(),
                 )
             })
@@ -1284,7 +1364,7 @@ mod tests {
             picked: &[],
             zoom: 1.0, camera: (0.0, 0.0),
             letters: None,
-            insert: None,
+            insert: None, caret: None,
             selected: false,
             refused: &[],
             reshape: None,
@@ -1438,7 +1518,7 @@ mod tests {
                 picked: &[],
                 zoom: 1.0, camera: (0.0, 0.0),
                 letters: None,
-                insert: None,
+                insert: None, caret: None,
                 selected: false,
                 refused: &[],
                 reshape: None,
@@ -1476,7 +1556,7 @@ mod tests {
             picked: &[],
             zoom: 1.0, camera: (0.0, 0.0),
             letters: None,
-            insert: None,
+            insert: None, caret: None,
             selected: false,
             refused: &[],
             reshape: None,
@@ -1632,7 +1712,7 @@ mod tests {
                 picked: &[],
                 zoom: 1.0, camera: (0.0, 0.0),
                 letters: None,
-                insert: None,
+                insert: None, caret: None,
                 selected: false,
                 refused: &[],
                 reshape: None,
@@ -1776,6 +1856,7 @@ mod tests {
             zoom: 1.0,
             letters: None,
             insert,
+            caret: None,
             selected: false,
             refused: &[],
             reshape: None,

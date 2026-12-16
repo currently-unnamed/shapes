@@ -160,6 +160,7 @@ mod tests {
                 tags: Default::default(),
                 seen_in: 2,
                 seen_paths: vec![PathBuf::from("/root/a.json"), PathBuf::from("/root/sub/b.json")],
+                drawn: Vec::new(),
             },
         );
         entries.insert(
@@ -175,6 +176,7 @@ mod tests {
                 tags: Default::default(),
                 seen_in: 1,
                 seen_paths: vec![PathBuf::from("/root/c.json")],
+                drawn: Vec::new(),
             },
         );
         registry::Registry { entries, edges: Vec::new(), ..Default::default() }
