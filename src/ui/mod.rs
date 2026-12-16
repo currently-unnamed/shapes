@@ -25769,7 +25769,7 @@ mod tests {
         press(&mut a, "o");
         let mut listed = sightings(&a);
         listed.sort();
-        assert_eq!(listed, ["a.json".to_string(), std::path::Path::new("billing").join("b.json").display().to_string()], "the two files that draw it, named from the folder down: {:?}", names(&a));
+        assert_eq!(listed, ["a.json", "billing/b.json"], "the two files that draw it, named from the folder down: {:?}", names(&a));
         assert!(a.workbench.is_some(), "the panel stays up");
 
         // o from one of them puts them away and stands on the shape again.
@@ -25778,7 +25778,7 @@ mod tests {
         assert!(a.workbench.as_ref().unwrap().selected(a.registry.as_ref()).is_some_and(|r| r.name == "Customer"));
 
         press(&mut a, "o");
-        walk_to(&mut a, &std::path::Path::new("billing").join("b.json").display().to_string());
+        walk_to(&mut a, "billing/b.json");
         key(&mut a, KeyCode::Enter);
         assert!(a.workbench.is_none(), "opening one goes to look at it");
         assert_eq!(a.tab_name(), "b");
