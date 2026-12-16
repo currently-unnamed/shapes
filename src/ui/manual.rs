@@ -1985,6 +1985,9 @@ fn build_pages() -> Vec<Page> {
              shapes e offers follow; the cursor stays on its row. A diagram already\n\
              open in a tab is not reloaded: close the tab and open the row again.\n\
              A folder's row ends in / — Billing/ — and an empty one is listed too.\n\
+             At its right-hand end is how many diagrams are under it, in it and in\n\
+             the folders of the portfolio below it. A page is not counted, and\n\
+             neither is a diagram a review did not approve.\n\
              A .json file is a row, and so is a markdown file (.md) — enter on\n\
              one opens it to read: |markdown|. Anything else is not listed. :workbench\n\
              on a file is refused: name the folder. shapes <folder> at the shell is\n\
@@ -2121,7 +2124,8 @@ fn build_pages() -> Vec<Page> {
              >  /              search: narrow the tree by name (below)\n\
              >  g/             grep: search what is drawn inside every diagram (below)\n\
              >  :              the command line, the panel hidden\n\
-             >  esc / q / W    hide the panel\n\
+             >  esc / q / W    hide the panel (esc first lets go of a row in hand, then\n\
+             >                 of the rows picked, then clears a search)\n\
              >  D              on a diagram: mark it deprecated, or take the mark off —\n\
              >                 it stays and still opens, its row struck through\n\
              >  click          on a diagram or a shape: stand on it, and no more. A\n\
@@ -2131,9 +2135,17 @@ fn build_pages() -> Vec<Page> {
              >                 a shape in a tab of its own, as enter does. A folder\n\
              >                 or a group folds on the click. A double click on a\n\
              >                 diagram listed under a shape opens it at the shape\n\
-             >  drag           a diagram's row onto a folder moves it there (onto a\n\
-             >                 diagram: into that one's folder; below the rows: into\n\
-             >                 the workbench's own). Let go off the panel, it stays put\n\
+             >  drag           a diagram's, a page's or a folder's row onto a folder\n\
+             >                 moves it there (onto a diagram: into that one's folder;\n\
+             >                 below the rows: into the workbench's own). Let go off\n\
+             >                 the panel, it stays put\n\
+             >  shift+click    on a diagram, a page or a folder: pick it, or put it\n\
+             >                 back. Hold shift and drag down the rows to pick each\n\
+             >                 one passed. The panel's last line says how many are\n\
+             >                 picked. Drag one picked row onto a folder to move them\n\
+             >                 all; they stay picked where they went. A click on a row\n\
+             >                 that is not picked, a click beside the panel, or esc\n\
+             >                 lets them go\n\
              >  right click    a menu for the row: on a diagram open, rename, move,\n\
              >                 deprecate, delete, and new here; on a folder new, rename,\n\
              >                 move, delete; on a shape open, put in this diagram, or\n\

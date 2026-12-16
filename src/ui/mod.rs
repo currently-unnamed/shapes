@@ -785,6 +785,12 @@ pub struct App {
     /// A diagram's row of the workbench held by the mouse: the row as a thing on disk, which
     /// row it was pressed on, and whether the pointer has left that row since.
     bench_drag: Option<(crate::workbench::Entry, usize, bool)>,
+    /// Shift held and the button down on a file's or a folder's row of the workbench: the
+    /// row pressed, whether that press picked it or put it back, and what was picked
+    /// before it. Every row between that one and the pointer's is made the same while the
+    /// button is down — the picks are set again from `before` at each step, so a row the
+    /// pointer went past and came back over is as it was.
+    bench_sweep: Option<(usize, bool, Vec<crate::workbench::Entry>)>,
     /// How wide the workbench's panel is asked to be. The draw clamps it to the screen; a
     /// drag of the panel's right edge sets it, and letting go keeps it in the config file.
     bench_width: u16,
@@ -1033,6 +1039,7 @@ impl App {
             brand_at: Default::default(),
             bar_at: Default::default(),
             bench_drag: None,
+            bench_sweep: None,
             bench_width: workbench::WIDTH,
             bench_sizing: false,
             page_room: 0,
@@ -6251,7 +6258,7 @@ impl App {
         // With the workbench's panel up the palette is still worked: it is beside the
         // panel, and a press on it used to be nothing, or hid a panel that was not pinned.
         // Not while a name or a search is being typed there, or a row or the edge is in hand.
-        let bench_busy = self.bench_sizing || self.bench_drag.is_some() || self.workbench.as_ref().is_some_and(|st| !st.blurred && (st.editing.is_some() || st.filtering));
+        let bench_busy = self.bench_sizing || self.bench_drag.is_some() || self.bench_sweep.is_some() || self.workbench.as_ref().is_some_and(|st| !st.blurred && (st.editing.is_some() || st.filtering));
         if !over || self.over_the_bench() || bench_busy || self.confirm.is_some() || self.manual.is_some() {
             return false;
         }
@@ -6524,18 +6531,62 @@ impl App {
     /// The move itself, and whether it was made — `done` being the word for it, since a
     /// row promoted into the home workbench is moved by this same path and is not "moved".
     fn workbench_move_saying(&mut self, entry: crate::workbench::Entry, dest: PathBuf, done: &str) -> bool {
-        if dest.starts_with(&entry.path) {
-            self.say("a folder cannot be moved into itself", Tone::Bad);
-            return false;
+        let made = self.workbench_move_unread(&entry, &dest);
+        // What `m` took is let go once it is where it was put — or was there already.
+        // Refused, it is still in hand, for `p` on another folder.
+        if let (Ok(_) | Err((_, Tone::Note)), Some(st)) = (&made, &mut self.workbench) {
+            st.grabbed = None;
         }
-        if entry.path.parent() == Some(dest.as_path()) {
-            if let Some(st) = &mut self.workbench {
-                st.grabbed = None;
+        match made {
+            Ok(_) => {
+                // A file moved is the same diagrams at another path: the registry names
+                // the files an element is drawn in, so it is compiled again with the list.
+                self.rescan_workbench();
+                self.say(format!("{} {done}", entry.name), Tone::Good);
+                true
             }
-            self.say(format!("{} is already there", entry.name), Tone::Note);
-            return false;
+            Err((why, tone)) => {
+                self.say(why, tone);
+                false
+            }
         }
-        match crate::workbench::move_to(&entry, &dest) {
+    }
+
+    /// The rows picked in the panel, dragged into a folder together: each by the move's
+    /// own path, the folder read once after them all. A row inside a folder that is picked
+    /// too goes with its folder and is not moved again. One status line for the lot — how
+    /// many moved, and for the rest the first reason. The rows stay picked where they now
+    /// are.
+    fn workbench_move_picked(&mut self, entries: Vec<crate::workbench::Entry>, dest: PathBuf) {
+        let carried: Vec<&crate::workbench::Entry> = entries.iter().filter(|e| !entries.iter().any(|o| o.path != e.path && e.path.starts_with(&o.path))).collect();
+        let (mut moved, mut refused) = (0, Vec::new());
+        for entry in carried {
+            match self.workbench_move_unread(entry, &dest) {
+                Ok(_) => moved += 1,
+                Err(why) => refused.push(why),
+            }
+        }
+        if moved > 0 {
+            self.rescan_workbench();
+        }
+        match (moved, refused.first()) {
+            (n, None) => self.say(format!("{n} moved"), Tone::Good),
+            (0, Some((why, tone))) => self.say(why.clone(), *tone),
+            (n, Some((why, _))) => self.say(format!("{n} moved, {} not — {why}", refused.len()), Tone::Bad),
+        }
+    }
+
+    /// One row moved into a folder, with everything that follows it there — its tabs, its
+    /// place in the portfolio, the panel's picks — and the folder not yet read again:
+    /// whoever asks reads it, once, after the last. Refused, it is the reason and its tone.
+    fn workbench_move_unread(&mut self, entry: &crate::workbench::Entry, dest: &Path) -> Result<PathBuf, (String, Tone)> {
+        if dest.starts_with(&entry.path) {
+            return Err(("a folder cannot be moved into itself".into(), Tone::Bad));
+        }
+        if entry.path.parent() == Some(dest) {
+            return Err((format!("{} is already there", entry.name), Tone::Note));
+        }
+        match crate::workbench::move_to(entry, dest) {
             Ok(to) => {
                 // A tab opened from the file — or from one inside a folder moved — knows it
                 // by its path, and `:w` goes there: the path is the new one from now.
@@ -6556,8 +6607,8 @@ impl App {
                     self.front_a_tab_of_the_workbench(None);
                 }
                 if let Some(st) = &mut self.workbench {
-                    st.grabbed = None;
-                    st.expand(&dest);
+                    st.expand(dest);
+                    st.picks_moved(&entry.path, &to);
                 }
                 // A folder keeps its place in the portfolio where it has gone: under its
                 // new path here, or — promoted — in the list of the workbench it went to.
@@ -6565,22 +6616,15 @@ impl App {
                     let was_in = self.workbench_root.as_deref().is_some_and(|root| crate::workbench::Portfolio::load(root).has(&entry.path));
                     self.portfolio_edit(|p| p.moved(&entry.path, &to));
                     if was_in && !self.workbench_root.as_deref().is_some_and(|root| to.starts_with(root)) {
-                        let mut there = crate::workbench::Portfolio::over(&dest);
+                        let mut there = crate::workbench::Portfolio::over(dest);
                         there.made(&to);
                         // Not said if it fails: the folder is moved, and + there adds it.
                         let _ = there.save();
                     }
                 }
-                // A file moved is the same diagrams at another path: the registry names
-                // the files an element is drawn in, so it is compiled again with the list.
-                self.rescan_workbench();
-                self.say(format!("{} {done}", entry.name), Tone::Good);
-                true
+                Ok(to)
             }
-            Err(e) => {
-                self.say(format!("{}: {e}", entry.name), Tone::Bad);
-                false
-            }
+            Err(e) => Err((format!("{}: {e}", entry.name), Tone::Bad)),
         }
     }
 
@@ -6638,12 +6682,17 @@ impl App {
         self.ctx = Some(ctxmenu::State::new(title, theme::t().aqua, at, entries));
     }
 
-    /// The left button came up with a diagram's row in hand. Let go where it was pressed,
-    /// it was a click: enter on the row. Dragged, it is moved into the folder it was let go
-    /// on — or the folder of the diagram it was let go on, or the workbench's own folder
-    /// below the rows — and let go off the panel, it is put back.
+    /// The left button came up with a file's or a folder's row in hand. Let go where it
+    /// was pressed, it was a click: enter on a folder's row, and on a file's the second of
+    /// a double. Dragged, it is moved into the folder it was let go on — or the folder of
+    /// the file it was let go on, or the workbench's own folder below the rows — and let
+    /// go off the panel, it is put back. A picked row dragged takes every picked row with
+    /// it, and they stay picked; a picked row clicked is the one row again.
     fn bench_released(&mut self, entry: crate::workbench::Entry, moved: bool, m: &MouseEvent) {
         if !moved {
+            if let Some(st) = &mut self.workbench {
+                st.picked.clear();
+            }
             // A click selects, and the press already did; the second of a double, or one
             // with ctrl held, opens it.
             if std::mem::take(&mut self.bench_open) {
@@ -6658,13 +6707,16 @@ impl App {
         let rows = st.rows(self.registry.as_ref());
         let dest = match st.row_at(m.column, m.row).and_then(|i| rows.get(i)) {
             Some(row) if matches!(row.kind, workbench::RowKind::Folder { .. }) => Some(row.path.clone()),
-            Some(row) if row.kind == workbench::RowKind::Diagram => row.path.parent().map(Path::to_path_buf),
+            Some(row) if matches!(row.kind, workbench::RowKind::Diagram | workbench::RowKind::Page) => row.path.parent().map(Path::to_path_buf),
             Some(_) => None,
             None if on_panel => st.root.clone(),
             None => None,
         };
+        let picked = if st.is_picked(&entry.path) { st.picked.clone() } else { Vec::new() };
         match dest {
+            Some(dest) if picked.len() > 1 => self.workbench_move_picked(picked, dest),
             Some(dest) => self.workbench_move(entry, dest),
+            None if picked.len() > 1 => self.say(format!("{} were not moved — let go of them on a folder", picked.len()), Tone::Note),
             None => self.say(format!("{} was not moved — let go of it on a folder", entry.name), Tone::Note),
         }
     }
@@ -6756,9 +6808,11 @@ impl App {
         let among_elements = sel.is_some() && on_disk.is_none();
         const NOT_A_FILE: &str = "a shape is not a file — enter opens it in a tab of its own, i puts it in this one, o lists the diagrams it is in";
         match k.code {
-            // Esc backs off one step at a time: a row in hand is let go, then a search left
+            // Esc backs off one step at a time: a row in hand is let go, then the rows
+            // picked are, then a search left
             // narrowing the tree is cleared, and only then does it mean "leave".
             KeyCode::Esc if st.grabbed.is_some() => st.grabbed = None,
+            KeyCode::Esc if !st.picked.is_empty() => st.picked.clear(),
             KeyCode::Esc if !st.filter.is_empty() => st.retype(String::clear),
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('W') => self.close_workbench(),
             KeyCode::Char('/') => st.filtering = true,
@@ -6959,11 +7013,28 @@ impl App {
                     // folds on the click, as it did.
                     let ctrl = m.modifiers.contains(KeyModifiers::CONTROL);
                     let row = st.selected(self.registry.as_ref());
+                    let on_disk = row.as_ref().and_then(|r| r.entry());
+                    // Shift held on a file or a folder: picked, or put back if it was, and
+                    // nothing else — and the rows the pointer is then drawn over with the
+                    // button down are made the same (`bench_sweep`).
+                    if let (true, Some(entry)) = (m.modifiers.contains(KeyModifiers::SHIFT), on_disk.clone()) {
+                        let (on, before) = (!st.is_picked(&entry.path), st.picked.clone());
+                        st.pick(entry, on);
+                        self.bench_sweep = Some((i, on, before));
+                        return;
+                    }
+                    // A press on a row that is not picked is a click away from those that
+                    // are. A heading only folds, and leaves them: the folder they are to
+                    // go to may be under it.
+                    if !matches!(row.as_ref().map(|r| &r.kind), Some(workbench::RowKind::Group { .. })) && !on_disk.as_ref().is_some_and(|e| st.is_picked(&e.path)) {
+                        st.picked.clear();
+                    }
                     match row.as_ref().map(|r| &r.kind) {
                         // Held until the button comes up: dragged meanwhile, it is moved.
-                        Some(workbench::RowKind::Diagram | workbench::RowKind::Page) => {
-                            self.bench_open = double || ctrl;
-                            self.bench_drag = row.and_then(|r| r.entry()).map(|entry| (entry, i, false));
+                        // A folder let go where it was pressed folds, as it did on the press.
+                        Some(kind @ (workbench::RowKind::Diagram | workbench::RowKind::Page | workbench::RowKind::Folder { .. })) => {
+                            self.bench_open = double || ctrl || matches!(kind, workbench::RowKind::Folder { .. });
+                            self.bench_drag = on_disk.map(|entry| (entry, i, false));
                         }
                         Some(workbench::RowKind::Element { .. }) if ctrl => self.workbench_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
                         Some(workbench::RowKind::Element { .. }) if double => self.workbench_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE)),
@@ -8579,6 +8650,10 @@ impl App {
         {
             return self.bench_released(entry, moved, &m);
         }
+        // And the rows being picked with shift held: what is picked is picked.
+        if m.kind == MouseEventKind::Up(MouseButton::Left) && self.bench_sweep.take().is_some() {
+            return;
+        }
         // A kind in hand from the palette is let go: placed, or put back.
         if m.kind == MouseEventKind::Up(MouseButton::Left)
             && let Some(kind) = self.armed.take()
@@ -8950,6 +9025,22 @@ impl App {
                 }
                 return;
             }
+            // Shift held and the button down: every file and folder from the row pressed
+            // to the row under the pointer is picked, or put back, as the press was.
+            if let Some((from, on, before)) = self.bench_sweep.clone() {
+                if m.kind == MouseEventKind::Drag(MouseButton::Left)
+                    && let Some(st) = &mut self.workbench
+                    && let Some(over) = st.row_at(m.column, m.row)
+                {
+                    let rows = st.rows(self.registry.as_ref());
+                    st.picked = before;
+                    for entry in rows.iter().take(from.max(over) + 1).skip(from.min(over)).filter_map(|row| row.entry()) {
+                        st.pick(entry, on);
+                    }
+                    st.sel = over;
+                }
+                return;
+            }
             let (pinned, blurred) = self.workbench.as_ref().map_or((false, false), |st| (st.pinned, st.blurred));
             let naming = self.workbench.as_ref().is_some_and(|st| st.editing.is_some());
             let beside = self.workbench_area.is_none_or(|a| m.column < a.x || m.column >= a.right() || m.row < a.y || m.row >= a.bottom());
@@ -8966,6 +9057,10 @@ impl App {
             // A name half typed or a question being asked is not walked away from.
             if !blurred && (naming || self.confirm.is_some()) {
                 return;
+            }
+            // A press beside the panel is a click away from the rows picked in it.
+            if press && let Some(st) = &mut self.workbench {
+                st.picked.clear();
             }
             if !pinned {
                 // It was raised to fetch something, and going back to the diagram says
@@ -24504,6 +24599,7 @@ mod tests {
         assert_eq!(a.pointed().map(|r| (r.y, r.height)), Some((billing, 1)));
         // A click on a folder unfolds it, as enter does; the wheel steps and stops.
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 5, billing);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 5, billing);
         let names: Vec<String> = a.workbench.as_ref().unwrap().rows(a.registry.as_ref()).into_iter().map(|r| r.name).collect();
         assert_eq!(names, ["Billing", "invoice.json", "readme.json", "", "shapes"], "unfolded — over the gap and what the files draw, still folded");
         // The wheel moves the list; the cursor stays on the row it was on.
@@ -24915,6 +25011,127 @@ mod tests {
         mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 100, 20);
         mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 100, 20);
         assert!(wb.root.join("invoice.json").is_file() && a.workbench.as_ref().is_some_and(|st| st.grabbed.is_none()));
+    }
+
+    fn shift(a: &mut App, kind: MouseEventKind, col: u16, row: u16) {
+        a.on_mouse(MouseEvent { kind, column: col, row, modifiers: KeyModifiers::SHIFT });
+    }
+
+    #[test]
+    fn rows_picked_with_shift_are_dragged_into_a_folder_together_and_stay_picked_until_a_click_elsewhere() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "pickrows");
+        crate::workbench::new_folder(&wb.root, "Billing").unwrap();
+        for name in ["a", "b", "c", "d"] {
+            crate::workbench::new_diagram(&wb.root, name, View::default()).unwrap();
+        }
+        a.rescan_workbench();
+        press(&mut a, "W");
+        let picked = |a: &App| {
+            let mut names: Vec<String> = a.workbench.as_ref().unwrap().picked.iter().map(|e| e.path.strip_prefix(&wb.root).unwrap().display().to_string()).collect();
+            names.sort();
+            names
+        };
+        // Shift held, a press picks the row and opens nothing; drawn down over the rows
+        // with the button held, each is picked; and a second press puts one back.
+        let (first, last) = (bench_row(&mut a, "a.json"), bench_row(&mut a, "c.json"));
+        shift(&mut a, MouseEventKind::Down(MouseButton::Left), first.x + 4, first.y);
+        shift(&mut a, MouseEventKind::Drag(MouseButton::Left), last.x + 4, last.y + 1);
+        assert_eq!(picked(&a), ["a.json", "b.json", "c.json", "d.json"]);
+        shift(&mut a, MouseEventKind::Drag(MouseButton::Left), last.x + 4, last.y);
+        shift(&mut a, MouseEventKind::Up(MouseButton::Left), last.x + 4, last.y);
+        assert_eq!(picked(&a), ["a.json", "b.json", "c.json"], "back up a row: the one past it is as it was");
+        let b = bench_row(&mut a, "b.json");
+        shift(&mut a, MouseEventKind::Down(MouseButton::Left), b.x + 4, b.y);
+        shift(&mut a, MouseEventKind::Up(MouseButton::Left), b.x + 4, b.y);
+        assert_eq!(picked(&a), ["a.json", "c.json"]);
+        assert_eq!(a.tabs.len(), 1, "nothing was opened");
+        assert!(rows_on_screen(&mut a, 120, 30).iter().any(|r| r.contains("2 picked")), "the panel's last line says how many");
+        // One of them dragged onto a folder takes the other with it, and both are still
+        // picked where they went.
+        let (from, to) = (bench_row(&mut a, "c.json"), bench_row(&mut a, "Billing"));
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), from.x + 4, from.y);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), to.x + 4, to.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), to.x + 4, to.y);
+        let billing = wb.root.join("Billing");
+        assert!(billing.join("a.json").is_file() && billing.join("c.json").is_file() && wb.root.join("b.json").is_file(), "{:?}", a.status);
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m == "2 moved"), "{:?}", a.status);
+        assert_eq!(picked(&a), ["Billing/a.json", "Billing/c.json"]);
+        // A click on a row that is not picked lets them go.
+        let d = bench_row(&mut a, "d.json");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), d.x + 4, d.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), d.x + 4, d.y);
+        assert!(picked(&a).is_empty());
+        // And so does esc, before it hides the panel.
+        shift(&mut a, MouseEventKind::Down(MouseButton::Left), d.x + 4, d.y);
+        shift(&mut a, MouseEventKind::Up(MouseButton::Left), d.x + 4, d.y);
+        key(&mut a, KeyCode::Esc);
+        assert!(picked(&a).is_empty() && a.workbench.is_some());
+    }
+
+    #[test]
+    fn a_folder_is_dragged_into_a_folder_and_folds_when_let_go_where_it_was_pressed() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "dragfolder");
+        crate::workbench::new_folder(&wb.root, "Billing").unwrap();
+        crate::workbench::new_folder(&wb.root, "Ledgers").unwrap();
+        crate::workbench::new_diagram(&wb.root.join("Ledgers"), "general", View::default()).unwrap();
+        crate::workbench::new_diagram(&wb.root, "loose", View::default()).unwrap();
+        a.rescan_workbench();
+        press(&mut a, "W");
+        let names = |a: &App| a.workbench.as_ref().unwrap().rows(None).into_iter().map(|r| r.name).collect::<Vec<_>>();
+        // Pressed and let go on its own row, a folder unfolds: nothing moved.
+        let ledgers = bench_row(&mut a, "Ledgers");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), ledgers.x + 4, ledgers.y);
+        assert_eq!(names(&a), ["Billing", "Ledgers", "loose.json"], "held, not yet folded either way");
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), ledgers.x + 4, ledgers.y);
+        assert_eq!(names(&a), ["Billing", "Ledgers", "general.json", "loose.json"]);
+        // Dragged onto another, it is moved into it with what it holds.
+        let (from, to) = (bench_row(&mut a, "Ledgers"), bench_row(&mut a, "Billing"));
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), from.x + 4, from.y);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), to.x + 4, to.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), to.x + 4, to.y);
+        assert!(wb.root.join("Billing").join("Ledgers").join("general.json").is_file() && !wb.root.join("Ledgers").exists(), "{:?}", a.status);
+        // A folder and a diagram picked go together; a diagram picked inside a picked
+        // folder goes with the folder, once.
+        crate::workbench::new_folder(&wb.root, "Archive").unwrap();
+        a.rescan_workbench();
+        // (A folder moved comes to rest folded: a click opens it again.)
+        let ledgers = bench_row(&mut a, "Ledgers");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), ledgers.x + 6, ledgers.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), ledgers.x + 6, ledgers.y);
+        for name in ["Ledgers", "general.json", "loose.json"] {
+            let row = bench_row(&mut a, name);
+            shift(&mut a, MouseEventKind::Down(MouseButton::Left), row.x + 6, row.y);
+            shift(&mut a, MouseEventKind::Up(MouseButton::Left), row.x + 6, row.y);
+        }
+        let (from, to) = (bench_row(&mut a, "loose.json"), bench_row(&mut a, "Archive"));
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), from.x + 4, from.y);
+        mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), to.x + 4, to.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), to.x + 4, to.y);
+        let archive = wb.root.join("Archive");
+        assert!(archive.join("loose.json").is_file() && archive.join("Ledgers").join("general.json").is_file(), "{:?}", a.status);
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m == "2 moved"), "{:?}", a.status);
+        let st = a.workbench.as_ref().unwrap();
+        assert!(st.picked.len() == 3 && st.is_picked(&archive.join("Ledgers").join("general.json")), "picked where they now are");
+    }
+
+    #[test]
+    fn a_folder_s_row_ends_in_how_many_diagrams_are_under_it() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "foldercount");
+        crate::workbench::new_folder(&wb.root, "Billing").unwrap();
+        crate::workbench::new_folder(&wb.root.join("Billing"), "Ledgers").unwrap();
+        crate::workbench::new_folder(&wb.root, "Empty").unwrap();
+        crate::workbench::new_diagram(&wb.root.join("Billing"), "invoice", View::default()).unwrap();
+        crate::workbench::new_diagram(&wb.root.join("Billing").join("Ledgers"), "general", View::default()).unwrap();
+        std::fs::write(wb.root.join("Billing").join("notes.md"), "# notes").unwrap();
+        a.rescan_workbench();
+        press(&mut a, "W");
+        let rows = rows_on_screen(&mut a, 120, 30);
+        let ends = |name: &str| rows.iter().find(|r| r.contains(name)).map(|r| r.chars().take(a.workbench_area.unwrap().width as usize).collect::<String>().trim_end().to_string()).unwrap();
+        assert!(ends("Billing/").ends_with(" 2"), "its own and its folders', and a page is no diagram: {:?}", ends("Billing/"));
+        assert!(ends("Empty/").ends_with(" 0"), "{:?}", ends("Empty/"));
     }
 
     #[test]

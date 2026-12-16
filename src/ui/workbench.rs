@@ -117,6 +117,11 @@ pub struct State {
     pub editing: Option<(Typing, String)>,
     /// `m` on a row grabs it here; `p` on a folder row puts it there.
     pub grabbed: Option<wb::Entry>,
+    /// The files and folders picked with shift held, to be dragged into a folder
+    /// together. By what each is on disk and not by its row: a row folded away is still
+    /// picked. Kept after the move, under the paths they went to, until a click elsewhere
+    /// or `esc`.
+    pub picked: Vec<wb::Entry>,
     /// What `/` narrows the tree to — empty is no filter. Kept after `filtering` goes back
     /// to `false` on `enter`, so browsing goes on in the narrowed list rather than snapping
     /// back to everything the moment the typing stops.
@@ -156,7 +161,7 @@ impl GroupId {
 
 impl State {
     pub fn recents(recents: Vec<PathBuf>) -> State {
-        State { root: None, which: None, nodes: Vec::new(), portfolio: Default::default(), show_all: false, as_files: true, recents, expanded: HashSet::new(), groups: HashSet::new(), sel: 0, editing: None, grabbed: None, filter: String::new(), filtering: false, pending_g: false, drawn: Default::default(), scroll: Default::default(), pinned: false, blurred: false, pin_at: Default::default() }
+        State { root: None, which: None, nodes: Vec::new(), portfolio: Default::default(), show_all: false, as_files: true, recents, expanded: HashSet::new(), groups: HashSet::new(), sel: 0, editing: None, grabbed: None, picked: Vec::new(), filter: String::new(), filtering: false, pending_g: false, drawn: Default::default(), scroll: Default::default(), pinned: false, blurred: false, pin_at: Default::default() }
     }
 
     pub fn opened(root: PathBuf) -> State {
@@ -272,6 +277,50 @@ impl State {
             Some(Row { kind: RowKind::Folder { .. }, path, .. }) => Some(path),
             Some(Row { kind: RowKind::Diagram | RowKind::Page, path, .. }) => path.parent().map(PathBuf::from),
             _ => self.root.clone(),
+        }
+    }
+
+    /// How many diagrams are under a folder, in it and in every folder of the portfolio
+    /// below it — what its row ends in. Of the diagrams the workbench has: a page is not
+    /// one, and neither is one a review did not approve, which is listed apart. Of those
+    /// a search finds, while one is typed, as a heading of the shapes counts.
+    pub fn diagrams_under(&self, folder: &Path, registry: Option<&Registry>) -> usize {
+        fn under<'a>(nodes: &'a [wb::Node], folder: &Path) -> Option<&'a [wb::Node]> {
+            nodes.iter().find_map(|n| match n {
+                wb::Node::Folder { path, children, .. } if path == folder => Some(children.as_slice()),
+                wb::Node::Folder { path, children, .. } if folder.starts_with(path) => under(children, folder),
+                _ => None,
+            })
+        }
+        let filter = self.filter.trim().to_ascii_lowercase();
+        let mut files = Vec::new();
+        listed(under(&self.nodes, folder).unwrap_or_default(), &|f| self.show_all || self.portfolio.has(f), &mut files);
+        files
+            .iter()
+            .filter(|(path, page)| !page && !registry.is_some_and(|r| r.not_approved.contains(path)))
+            .filter(|(path, _)| filter.is_empty() || path.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains(&filter)))
+            .count()
+    }
+
+    pub fn is_picked(&self, path: &Path) -> bool {
+        self.picked.iter().any(|e| e.path == path)
+    }
+
+    /// Pick a file or a folder, or put it back.
+    pub fn pick(&mut self, entry: wb::Entry, on: bool) {
+        self.picked.retain(|e| e.path != entry.path);
+        if on {
+            self.picked.push(entry);
+        }
+    }
+
+    /// Something on disk went from one path to another: what is picked at it, or under
+    /// it, is picked where it now is.
+    pub fn picks_moved(&mut self, from: &Path, to: &Path) {
+        for e in &mut self.picked {
+            if let Ok(rest) = e.path.strip_prefix(from) {
+                e.path = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
+            }
         }
     }
 
@@ -711,11 +760,13 @@ impl Widget for Browser<'_> {
         }
         // The panel is one column of forty: the hint names what there is room for, and the
         // manual (:help workbench) has every key.
+        let picked = format!(" {} picked — drag to a folder, esc lets go", s.picked.len());
         let hint = match (s.filtering, &s.editing, &s.grabbed, &s.root) {
             _ if s.blurred => " click here for its keys — W hides it",
             (true, _, _, _) => " type — enter keeps it, esc clears",
             (false, Some(_), _, _) => " type a name — enter, or esc",
             (false, None, Some(_), _) => " to a folder, then p — esc cancels",
+            (false, None, None, _) if !s.picked.is_empty() => &picked,
             (false, None, None, Some(_)) => " enter i  n F N  r m p d  . + -  / g/",
             (false, None, None, None) => " j/k move  enter opens it  esc closes",
         };
@@ -809,12 +860,18 @@ impl Widget for Browser<'_> {
                 RowKind::Sighting { .. } => theme::t().muted,
                 RowKind::Diagram | RowKind::Page | RowKind::Element { .. } | RowKind::Gap => theme::t().ink,
             };
+            // A picked row is tinted across its whole width, as the cursor's is solid: a
+            // sighting has its diagram's path and is not the row that was picked.
+            let picked = !on && s.is_picked(&row.path) && row.entry().is_some();
             let style = match (on, grabbed) {
                 (true, _) => selected,
+                (false, _) if picked => Style::new().fg(theme::t().bright).bg(theme::t().hover).bold(),
                 (false, true) => Style::new().fg(theme::t().green).italic(),
                 (false, false) if deprecated => Style::new().fg(theme::t().dim).add_modifier(Modifier::CROSSED_OUT),
                 (false, false) => Style::new().fg(base),
             };
+            // What the rest of the row is drawn on: the cursor's ground, a pick's, or none.
+            let ground = if on { Some(selected) } else if picked { Some(style) } else { None };
             // What kind of diagram the file is, at the end of its row: a word for each kind
             // of tab it holds, each in its own colour. Not while its name is being typed.
             let marks = match (row.kind == RowKind::Diagram, &s.editing, on) {
@@ -840,25 +897,34 @@ impl Widget for Browser<'_> {
             let room = list.width as usize;
             // A heading of the shapes ends in how many shapes are under it, set to the
             // right-hand edge so the numbers of a level read down as a column.
-            if let RowKind::Group { count, .. } = row.kind {
+            // A folder's ends the same way, in how many diagrams are under it.
+            let count = match row.kind {
+                RowKind::Group { count, .. } => Some(count),
+                RowKind::Folder { .. } if !outside && !renaming => Some(s.diagrams_under(&row.path, self.registry)),
+                _ => None,
+            };
+            if let Some(count) = count {
                 let count = format!("{count} ");
                 if room >= count.chars().count() + 8 {
                     let name = fit(&text, room - count.chars().count() - 1);
                     let pad = " ".repeat(room - count.chars().count() - name.chars().count());
-                    lines.push(Line::from(vec![Span::styled(name, style), Span::styled(pad, if on { selected } else { Style::new() }), Span::styled(count, if on { selected } else { Style::new().fg(theme::t().muted) })]));
+                    lines.push(Line::from(vec![Span::styled(name, style), Span::styled(pad, ground.unwrap_or_default()), Span::styled(count, ground.unwrap_or(Style::new().fg(theme::t().muted)))]));
                     continue;
                 }
             }
             let marked: usize = marks.iter().map(|(word, _)| word.chars().count() + 1).sum();
             if marks.is_empty() || room < marked + 8 {
-                lines.push(Line::styled(fit(&text, room), style));
+                // A picked row's ground runs to the panel's edge, as its marks' would.
+                let name = fit(&text, room);
+                let pad = " ".repeat(if picked { room.saturating_sub(name.chars().count()) } else { 0 });
+                lines.push(Line::from(vec![Span::styled(name, style), Span::styled(pad, style)]));
                 continue;
             }
             let name = fit(&text, room - marked);
             let pad = " ".repeat(room - marked - name.chars().count());
-            let mut spans = vec![Span::styled(name, style), Span::styled(pad, if on { selected } else { Style::new() })];
+            let mut spans = vec![Span::styled(name, style), Span::styled(pad, ground.unwrap_or_default())];
             for (word, colour) in marks {
-                spans.push(Span::styled(format!(" {word}"), if on { selected } else { Style::new().fg(colour) }));
+                spans.push(Span::styled(format!(" {word}"), ground.unwrap_or(Style::new().fg(colour))));
             }
             lines.push(Line::from(spans));
         }
