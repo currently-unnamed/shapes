@@ -176,7 +176,7 @@ impl Layer {
     /// them. Every layer has its own kind of line, and this is the sentence that says which.
     pub fn lines(self) -> &'static str {
         match self {
-            Layer::Data => "on the data layer the lines are relationships between entities — identifying or non-identifying, with a cardinality at each end",
+            Layer::Data => "on the data layer the lines are relationships between entities — identifying or non-identifying, with a cardinality at each end, or subtype, from a child to the entity it is a kind of",
             Layer::Infrastructure => "on the infrastructure layer the lines are networking — a network link with its bandwidth, or a route for the traffic allowed across it",
             Layer::Ontology => "on the ontology layer the lines are link types, implements, extends, uses, and an action's verbs",
             Layer::Application => "on the application layer the lines are requests, publishing and subscribing to a topic, and streams",
@@ -1151,6 +1151,12 @@ pub enum RelationKind {
     Identifying,
     /// The child carries the parent's key as a foreign key but has a key of its own. Dashed.
     NonIdentifying,
+    /// The child is a kind of the parent and has every attribute of it beside its own: a
+    /// supertype and its subtype, or a table that inherits another (PostgreSQL's
+    /// `INHERITS`). One line for both — the layer says what the tables are about, not the
+    /// DDL that made them. It runs from the child to the parent, as `extends` does, and
+    /// has no cardinality: neither a foreign key nor a count is what it says.
+    Subtype,
     // ── the infrastructure layer: networking ────────────────────────────────────
     /// Two things are joined, and this much can pass: a cable, a peering, a VPN, a subnet's
     /// attachment. It has no direction; it has a bandwidth.
@@ -1760,9 +1766,10 @@ impl RelationKind {
     /// each layer's lines in the order of the layers, and last the plain link, which says
     /// nothing at all. The link must stay last: the picker's default is the first allowed
     /// row, and that has to be the most specific one.
-    pub const ALL: [RelationKind; 26] = [
+    pub const ALL: [RelationKind; 27] = [
         Identifying,
         NonIdentifying,
+        Subtype,
         NetworkLink,
         Routes,
         Input,
@@ -1792,7 +1799,7 @@ impl RelationKind {
     /// Which family of relation this is — how the picker and the palette group them.
     pub fn family(self) -> Family {
         match self {
-            Identifying | NonIdentifying => Family::Relationships,
+            Identifying | NonIdentifying | Subtype => Family::Relationships,
             NetworkLink | Routes | Input | Output | Deploys => Family::Networking,
             LinkType | Implements | Extends | Uses => Family::Schema,
             Creates | Modifies | Deletes | Links | Unlinks | Calls => Family::Rules,
@@ -1826,6 +1833,7 @@ impl RelationKind {
         match self {
             Identifying => "identifying",
             NonIdentifying => "non-identifying",
+            Subtype => "subtype",
             NetworkLink => "network-link",
             Routes => "route",
             Input => "input",
@@ -1858,6 +1866,7 @@ impl RelationKind {
         match self {
             Identifying => "identifies",
             NonIdentifying => "is referenced by",
+            Subtype => "is a subtype of",
             NetworkLink => "is networked with",
             Routes => "routes to",
             Input => "is an input to",
@@ -1903,6 +1912,7 @@ impl RelationKind {
         match self {
             Identifying => "parent to child — the child's key includes the parent's",
             NonIdentifying => "parent to child — the child holds the parent's key as a foreign key",
+            Subtype => "child to parent — the child is a kind of the parent and has all its attributes",
             NetworkLink => "these two are joined, and this much can pass — no direction, a bandwidth",
             Routes => "traffic is allowed from this to that, on a protocol and port",
             Input => "data comes into this transform from that — where it is kept, or the transform before",
@@ -1934,6 +1944,7 @@ impl RelationKind {
         match self {
             Identifying => "A relationship in which the child cannot be told apart without its parent: an order line is line 3 *of order 1017*, so the order's key is part of the line's own. Drawn solid, from the parent to the child. The ends are the cardinality, in crow's-foot notation — the mark nearest the entity says how many at most, a bar for one and a crow's foot for many; the mark behind it says how few, a bar for one and a ring for none. Exactly one parent to zero or many children by default; change an end on the sheet (c) to change the answer. Between two entities.",
             NonIdentifying => "A relationship in which the child has an identity of its own and points at the parent: an order has a customer, and is still order 1017 without one. The parent's key is a foreign key on the child, not part of its primary key. Drawn dashed, from the parent to the child, with the cardinality at each end — make the parent's end zero-or-one when the foreign key may be empty. Between two entities. If you are unsure which of the two a relationship is, it is this one.",
+            Subtype => "A relationship in which the child is a kind of the parent: an address is a resource, and has every attribute of a resource beside its own. A supertype and its subtype, or a table that inherits another — PostgreSQL's INHERITS. Drawn solid, from the child to the parent, a hollow triangle at the parent. It has no cardinality, and its ends are not changed: a row of the child is a row of the parent. Between two entities. Where the child only holds the parent's key, the relationship is identifying or non-identifying.",
             NetworkLink => "Connectivity: two pieces of infrastructure are joined and traffic can physically or logically pass — a cable, a peering, a VPN tunnel, an attachment to a subnet. It has no direction and no arrowhead. It carries a bandwidth, which says how much can pass; give every network link one.",
             Routes => "Permission and direction: traffic may go from this to that, on this protocol and port. A firewall rule, a load balancer's listener, a path through a gateway. Drawn dashed with an arrow, from where the traffic starts. A database or a storage service is routed to, never from — it answers. Where a network link says traffic *can* pass, a route says which traffic *may*.",
             Input => "Lineage: what a transform is built from. From the database or the storage that keeps the data to the transform that reads it, and from one transform to the next — the first one's output is the second one's input. Solid, with an arrow the way the data goes. Both its ends are on the infrastructure layer; the dataset a transform writes is on the data layer, and the transform refers to it as its output.",
@@ -1966,7 +1977,7 @@ impl RelationKind {
         match self {
             // Structure, and what waits on the other end.
             // A reference is what a thing rests on.
-            Identifying | NetworkLink | Input | Output | LinkType | Extends | Request | Stream | Sequence | Refers | Link => Tie::Holds,
+            Identifying | Subtype | NetworkLink | Input | Output | LinkType | Extends | Request | Stream | Sequence | Refers | Link => Tie::Holds,
             // Apart in time, by permission, by conforming, on a condition.
             // What is derived holds only by way of what is between: dashed, as the planes
             // draw it.
@@ -2003,7 +2014,7 @@ impl RelationKind {
             NetworkLink => heavy(End::None, End::None),
             Routes | Input | Output | Deploys => n(End::None, End::Arrow),
             LinkType => n(End::Bar, End::Crow),
-            Implements | Extends => n(End::None, End::Triangle),
+            Subtype | Implements | Extends => n(End::None, End::Triangle),
             Creates => n(End::None, End::Arrow),
             Modifies => n(End::None, End::Open),
             Deletes => n(End::None, End::Circle),
@@ -2147,7 +2158,7 @@ impl RelationKind {
             Sequence => &[CONDITION],
             LinkType => &[DESCRIPTION, FOREIGN_KEY, RID],
             Deploys => &[ENVIRONMENT],
-            Input | Output | Identifying | NonIdentifying | Implements | Extends | Creates | Modifies | Deletes | Links | Unlinks | Calls | Uses | Trigger | Refers | Derived | Link => &[],
+            Input | Output | Identifying | NonIdentifying | Subtype | Implements | Extends | Creates | Modifies | Deletes | Links | Unlinks | Calls | Uses | Trigger | Refers | Derived | Link => &[],
         }
     }
 
@@ -2578,9 +2589,10 @@ pub fn allowed(rel: RelationKind, src: ShapeKind, dst: ShapeKind) -> Result<(), 
     }
 }
 
-/// The data layer's grammar: a relationship joins two entities, whichever of the two kinds
+/// The data layer's grammar: a relationship joins two entities, whichever of the three kinds
 /// of relationship it is. What differs between them is what the line *says*, not where it
-/// may go — so there is one rule, and the cardinality at each end does the rest.
+/// may go — so there is one rule: the cardinality at each end does the rest for the two
+/// that have one, and a subtype's triangle says which end is the parent.
 fn allowed_data(src: ShapeKind, dst: ShapeKind) -> Result<(), &'static str> {
     match (src, dst) {
         (Entity, Entity) => Ok(()),

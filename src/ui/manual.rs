@@ -905,6 +905,11 @@ fn build_pages() -> Vec<Page> {
              A relationship runs from the parent to the child and starts as exactly one\n\
              parent to zero or many children; c, then tail or head, changes an end.\n\
              \n\
+             A SUBTYPE line has no cardinality. It runs from the child to the parent —\n\
+             the entity the child is a kind of — with a hollow triangle at the parent,\n\
+             and its ends are set by its kind. Draw it for a supertype and its subtype,\n\
+             or for a table that inherits another (PostgreSQL's INHERITS).\n\
+             \n\
              # what a line carries\n\
              \n\
              Some lines carry facts: a network link its BANDWIDTH,\n\

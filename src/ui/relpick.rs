@@ -217,7 +217,7 @@ mod tests {
         let a = doc.add(ShapeKind::Entity, "", 0.0, 0.0);
         let b = doc.add(ShapeKind::Entity, "", 30.0, 0.0);
         let st = State::new(&doc, a, b, None);
-        assert_eq!(st.rows.iter().map(|r| r.0).collect::<Vec<_>>(), [RelationKind::Identifying, RelationKind::NonIdentifying, RelationKind::Link]);
+        assert_eq!(st.rows.iter().map(|r| r.0).collect::<Vec<_>>(), [RelationKind::Identifying, RelationKind::NonIdentifying, RelationKind::Subtype, RelationKind::Link]);
         // Drawn anyway, some other way — a file edited by hand, a kind changed afterwards.
         let r = doc.connect(RelationKind::Request, a, b).unwrap();
         let st = State::new(&doc, a, b, Some(r));

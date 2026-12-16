@@ -179,7 +179,15 @@ fn the_data_layer_is_an_entity_relationship_diagram() {
     ok(NonIdentifying, Entity, Entity);
     no(Identifying, Schema, Entity);
     no(NonIdentifying, Entity, Schema);
-    assert_eq!(allowed_kinds(Entity, Entity), vec![Identifying, NonIdentifying, Link]);
+    assert_eq!(allowed_kinds(Entity, Entity), vec![Identifying, NonIdentifying, Subtype, Link]);
+    // A subtype is a relationship too, and goes where the others go; what it says is in
+    // its ends, which are not a cardinality — child to parent, a hollow triangle at the
+    // parent, solid as inheritance is on every layer.
+    ok(Subtype, Entity, Entity);
+    no(Subtype, Entity, Schema);
+    no(Subtype, ObjectType, ObjectType);
+    assert_eq!((Subtype.notation().tail, Subtype.notation().head, Subtype.notation().line), (End::None, End::Triangle, LineStyle::Solid));
+    assert!(!Subtype.ends_are_cardinality());
     // Parent to child: exactly one parent, zero or many children — solid if the child's key
     // includes the parent's, dashed if it does not.
     for r in [Identifying, NonIdentifying] {
@@ -1133,7 +1141,7 @@ fn a_frame_is_offered_every_layer_s_kinds_and_between_two_things_only_the_lines_
     // that cross; and the plain link either way.
     let offered = |a, b| RelationKind::ALL.into_iter().filter(|r| View::Frame.offers_between(*r, a, b)).collect::<Vec<_>>();
     assert_eq!(offered(Service, Database), [Refers, Derived, Link]);
-    assert_eq!(offered(Entity, Entity), [Identifying, NonIdentifying, Link]);
+    assert_eq!(offered(Entity, Entity), [Identifying, NonIdentifying, Subtype, Link]);
     assert_eq!(offered(Service, Api), [Request, Publishes, Subscribes, Stream, Link]);
     // Drawn dashed, as the planes draw what is derived; a reference solid.
     assert_eq!((Refers.notation().line, Derived.notation().line), (LineStyle::Solid, LineStyle::Dashed));

@@ -71,6 +71,26 @@ pub static IDIOMS: &[Idiom] = &[
         ],
     },
     Idiom {
+        name: "subtype",
+        view: View::Data,
+        tagline: "one entity is a kind of another and has all its attributes",
+        story: "A supertype and its subtypes. An address and a volume are each a \
+                resource: every attribute of a resource is theirs, beside their own. Each \
+                subtype line runs from the child to the parent, solid, a hollow triangle \
+                at the parent, and has no cardinality. A table that inherits another — \
+                PostgreSQL's INHERITS — is drawn the same way.",
+        elements: &[
+            ("resource", Entity, "resource"),
+            ("address", Entity, "address"),
+            ("volume", Entity, "volume"),
+        ],
+        refs: &[],
+        relations: &[
+            (Subtype, "address", "resource"),
+            (Subtype, "volume", "resource"),
+        ],
+    },
+    Idiom {
         name: "network",
         view: View::Infrastructure,
         tagline: "the internet, a gateway, the nodes behind it, and their database",

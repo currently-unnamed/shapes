@@ -591,6 +591,10 @@ impl Default for Workspace {
 ///    the other names it is found by — and a link type the facts `description`, `foreign key`
 ///    and `rid`. Each is absent from the file when empty, and an older file opens with none.
 ///    No bump — an older build reads the file and drops what it does not know.
+/// 3 (amended): the data layer has a third line, `subtype` — a child entity to the entity it
+///    is a kind of. Nothing written before has one, so every older file opens as it did.
+///    No bump: a file with none in it is what it was, and an older build refuses one that
+///    has, by the name it does not know.
 /// 3 (amended): the infrastructure layer has six more kinds — `dataset`, `artifact`,
 ///    `data_connection`, `organization`, `workspace`, `project` — and two more lines,
 ///    `output` and `deploys`. Nothing
