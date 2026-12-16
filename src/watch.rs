@@ -87,6 +87,27 @@ fn looks(root: &Path) -> Looks {
     out
 }
 
+/// One look at the folder, and a reading of it if it does not look as it did at the
+/// last reading. `last` is what the folder looked like when it was last read, or `None`
+/// when that is not known — and the next look is then read whatever it shows.
+///
+/// The folder is looked at again after it is read, and `last` is kept only if the two
+/// looks are the same. A reading takes a while, and it is of the folder as it is when
+/// read, not as it looked before: a file written between the look and the reading was in
+/// the reading and not in `last`, so when that file was deleted the folder looked as
+/// `last` did, nothing was read, and the app went on offering what the file had drawn.
+/// (Found on Windows, where a reading is slow enough for a teammate's second file to
+/// land inside it.)
+fn turn<R>(last: &mut Option<Looks>, mut look: impl FnMut() -> Looks, read: impl FnOnce() -> R) -> Option<R> {
+    let now = look();
+    if last.as_ref() == Some(&now) {
+        return None;
+    }
+    let reading = read();
+    *last = (look() == now).then_some(now);
+    Some(reading)
+}
+
 pub struct Watch {
     root: PathBuf,
     found: Receiver<Found>,
@@ -110,20 +131,21 @@ impl Watch {
         // What the folder looks like now, taken here and not on the thread: the app has
         // this moment read it, and a change made before the thread's first look would be
         // what the thread took for how things had always been.
-        let mut last = looks(&root);
+        let mut last = Some(looks(&root));
         std::thread::Builder::new()
             .name(THREAD.into())
             .spawn(move || {
                 // Waiting is listening for the watch to go: it goes at once, not a look later.
                 while let Err(RecvTimeoutError::Timeout) = gone.recv_timeout(every) {
                     let begun = count.load(Ordering::SeqCst);
-                    let now = looks(&of);
-                    if now == last {
-                        continue;
+                    let read = || (crate::workbench::scan(&of), Portfolio::load(&of), crate::registry::build(&of));
+                    let Some((nodes, portfolio, registry)) = turn(&mut last, || looks(&of), read) else { continue };
+                    // One the app will not take (`Watch::waiting`) is no reading at all:
+                    // what it was of is looked at again.
+                    if count.load(Ordering::SeqCst) != begun {
+                        last = None;
                     }
-                    last = now;
-                    let reading = Found { nodes: crate::workbench::scan(&of), portfolio: Portfolio::load(&of), registry: crate::registry::build(&of), begun };
-                    if say.send(reading).is_err() {
+                    if say.send(Found { nodes, portfolio, registry, begun }).is_err() {
                         return;
                     }
                 }
@@ -203,6 +225,27 @@ mod tests {
             found = wait_for(&w);
         }
         assert!(matches!(&found.nodes[..], [Node::Folder { name, children, .. }] if name == "team" && children.len() == 1), "{:?}", found.nodes);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_file_written_while_the_folder_was_being_read_and_deleted_after_is_read_as_gone() {
+        let dir = folder("during");
+        let mut last = Some(looks(&dir));
+        std::fs::write(dir.join("orders.json"), "{}").unwrap();
+        // The second file lands after the look and before the reading: it is in the
+        // reading, and not in what the folder looked like.
+        let seen = turn(&mut last, || looks(&dir), || {
+            std::fs::write(dir.join("aaa.json"), "{}").unwrap();
+            crate::workbench::scan(&dir)
+        });
+        assert_eq!(seen.map(|nodes| nodes.len()), Some(2));
+        std::fs::remove_file(dir.join("aaa.json")).unwrap();
+        // The folder now looks as it did at that look. It is read all the same.
+        let seen = turn(&mut last, || looks(&dir), || crate::workbench::scan(&dir));
+        assert_eq!(seen.map(|nodes| nodes.len()), Some(1), "the file that went is read as gone");
+        // And with nothing changed during a reading, nothing is read twice.
+        assert!(turn(&mut last, || looks(&dir), || ()).is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 
