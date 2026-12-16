@@ -42,6 +42,7 @@ pub enum Op {
     Toolbox,
     Details,
     Help,
+    About,
     TabNew,
     TabRename,
     TabClose,
@@ -110,7 +111,7 @@ impl Op {
             Op::Layout | Op::Lint | Op::Problems | Op::Diagram => (Menu::Diagram, true),
             Op::Title => (Menu::Diagram, false),
             Op::Workbench | Op::Tree | Op::Home | Op::Personal => (Menu::Workbench, true),
-            Op::Help => (Menu::Help, true),
+            Op::Help | Op::About => (Menu::Help, true),
         }
     }
 }
@@ -172,6 +173,7 @@ impl Op {
             Op::Workbench => "Show or hide",
             Op::Tree => "Model tree",
             Op::Help => "Manual",
+            Op::About => "About",
             Op::Preferences => "Preferences",
             Op::Home => "Home",
             Op::Personal => "Personal",
@@ -249,6 +251,7 @@ pub static COMMANDS: &[ExCmd] = &[
     ExCmd { name: "portfolio", aliases: &[], op: Op::Portfolio, arg: Arg::Path, what: "export a folder of diagrams as a portfolio — every sheet of every diagram under it, written to a new folder named after it and numbered as evidence, 3 of 12, each diagram's top layer first; as a pdf the dialog's collate row puts a diagram's sheets, or all of them, in one file; bare, the folder of the file on screen; :portfolio <folder> names one; the dialog asks the format and the folder to make it in, ~/shapes unless another is typed" },
     ExCmd { name: "export", aliases: &["E"], op: Op::Export, arg: Arg::Path, what: "export the tab as blueprints — the clean picture on its sheet, one file a layer that has anything drawn, named <file>-<layer>, numbered from the top layer down; bare opens the dialog (png, svg, pdf, html, light or dark, draft or final, a pdf's sheets collated in one file); :export <file.ext> writes them outright; .drawio, .md and .json write the layer on screen" },
     ExCmd { name: "help", aliases: &["h"], op: Op::Help, arg: Arg::Topic, what: "the manual — :help <topic> jumps to a page" },
+    ExCmd { name: "about", aliases: &[], op: Op::About, arg: Arg::None, what: "the version, the day it was released, whose it is, its licence, and its repository — c copies the repository's address" },
     ExCmd { name: "tabnew", aliases: &["tn"], op: Op::TabNew, arg: Arg::Verb(&["architecture", "frame", "freeform"]), what: "a new tab — architecture, frame or freeform, then its name; with no name the dialog asks for it (^t)" },
     ExCmd { name: "tabrename", aliases: &["tr"], op: Op::TabRename, arg: Arg::Text, what: "rename this tab" },
     ExCmd { name: "settings", aliases: &["titleblock", "tb"], op: Op::TitleBlock, arg: Arg::None, what: "the tab's diagram settings — the title block drawn on every sheet: title, description, project, revision, drawn by, and where the block is put" },

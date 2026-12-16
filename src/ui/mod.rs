@@ -6,6 +6,7 @@
 //! None of them can change anything. Everything that changes the document goes through a
 //! method here, after a `checkpoint`, so that every edit is one undo step.
 
+pub mod about;
 pub mod browse;
 pub mod canvas;
 pub mod chrome;
@@ -226,6 +227,9 @@ struct Insert {
     /// they are offered in: worked out the first time it is asked (`App::near`).
     near: std::cell::OnceCell<std::collections::HashMap<String, usize>>,
 }
+
+/// How long `repo url copied!` is said beside the About dialog's button.
+const COPIED_FOR: Duration = Duration::from_millis(1800);
 
 /// How wide the back and forward buttons are together: two buttons and the cell between.
 const NAV_WIDE: u16 = 2 * toolbox::BUTTON + 1;
@@ -689,6 +693,9 @@ pub struct App {
     /// Where the button that switches between the two workbenches was drawn, at the
     /// diagram's top right corner: written by the draw.
     swap_at: std::cell::Cell<Option<Rect>>,
+    /// Where the About dialog was drawn, for a click off it and for the room its licence
+    /// has: written by the draw.
+    about_at: Option<Rect>,
     /// Where the back and forward buttons were drawn, at the diagram's top left corner:
     /// written by the draw, `None` where there was no room for them.
     nav_at: std::cell::Cell<Option<[Rect; 2]>>,
@@ -717,6 +724,14 @@ pub struct App {
     tabpick: Option<tabpick::State>,
     /// The preferences dialog, while it is up (`:preferences`).
     prefs: Option<prefs::State>,
+    /// `:about`: what this is, which release, whose, and where its source is.
+    about: Option<about::State>,
+    /// The repository's address, copied and not yet given to the terminal: the loop takes
+    /// it after the draw (`App::take_copied`) — only the loop writes to the terminal.
+    copied: Option<String>,
+    /// When it was last copied: `about::COPIED` is said beside the button for
+    /// `COPIED_FOR` after.
+    copied_at: Option<Instant>,
     /// The home workbench, as the config file has it: where the app opens to when it is
     /// started with nothing named. Kept here so the preferences dialog can mark it without
     /// reading the file; `App::set_home` is the only thing that changes it, and writes both.
@@ -996,6 +1011,9 @@ impl App {
             trail: Vec::new(),
             tabpick: None,
             prefs: None,
+            about: None,
+            copied: None,
+            copied_at: None,
             home: None,
             home_env: None,
             personal: None,
@@ -1060,6 +1078,7 @@ impl App {
             bench_files: true,
             swap_at: Default::default(),
             nav_at: Default::default(),
+            about_at: None,
             tools_at: Default::default(),
             tools_scroll: Default::default(),
             pages: Vec::new(),
@@ -5969,6 +5988,9 @@ impl App {
         if let Some(d) = &self.prefs {
             return among(&d.drawn.borrow(), col, row, |hit| hit == prefs::Hit::Save);
         }
+        if let Some(d) = &self.about {
+            return d.hovered(col, row).map(|(r, _)| r);
+        }
         if let Some(d) = &self.tabpick {
             return d.button(col, row).map(|(r, _)| r);
         }
@@ -7030,6 +7052,7 @@ impl App {
             || self.ctx.is_some()
             || self.tabpick.is_some()
             || self.prefs.is_some()
+            || self.about.is_some()
             || self.trace.is_some()
             || self.issues.is_some()
             || self.layers.is_some()
@@ -8794,6 +8817,22 @@ impl App {
             }
             return;
         }
+        // The About dialog: its two buttons, the wheel over its licence, and a click off
+        // it closes it, as esc does.
+        if let Some(d) = &mut self.about {
+            let (width, room) = self.about_at.map_or((0, 0), about::terms_room);
+            match m.kind {
+                MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => d.scroll(m.kind == MouseEventKind::ScrollDown, width, room),
+                MouseEventKind::Down(MouseButton::Left) => match d.hovered(m.column, m.row).map(|(_, hit)| hit) {
+                    Some(about::Hit::Copy) => self.copy_repository(),
+                    Some(about::Hit::Close) => self.about = None,
+                    None if !self.about_at.is_some_and(|a| a.contains((m.column, m.row).into())) => self.about = None,
+                    None => {}
+                },
+                _ => {}
+            }
+            return;
+        }
         // The workbenches dialog has the mouse while it is up: a click on a field puts the
         // keys there, one on its button sets the two, and a click off it closes it — unless
         // the run cannot go on without them.
@@ -9562,6 +9601,22 @@ impl App {
         }
         if self.ctx.is_some() {
             self.ctx_key(k);
+            return;
+        }
+        if let Some(d) = &mut self.about {
+            let (width, room) = self.about_at.map_or((0, 0), about::terms_room);
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => self.about = None,
+                KeyCode::Char('c' | 'y') => self.copy_repository(),
+                KeyCode::Char('j') | KeyCode::Down => d.scroll(true, width, room),
+                KeyCode::Char('k') | KeyCode::Up => d.scroll(false, width, room),
+                // A page, and either end: the licence is some hundreds of lines.
+                KeyCode::Char(' ') | KeyCode::PageDown => d.scroll_by(room as isize, width, room),
+                KeyCode::PageUp => d.scroll_by(-(room as isize), width, room),
+                KeyCode::Char('G') => d.scroll_by(isize::MAX, width, room),
+                KeyCode::Char('g') => d.scroll_by(isize::MIN, width, room),
+                _ => {}
+            }
             return;
         }
         if self.prefs.is_some() {
@@ -11961,6 +12016,7 @@ impl App {
                 None => self.open_props(),
             },
             excmd::Op::Preferences => self.open_prefs(false),
+            excmd::Op::About => self.about = Some(about::State::default()),
             excmd::Op::Home => self.go_workbench(false),
             excmd::Op::Personal => self.go_workbench(true),
             excmd::Op::Stack => {
@@ -12693,6 +12749,31 @@ impl App {
         self.tip_after.min(OFFER_AFTER)
     }
 
+    /// The About dialog's button, and `c` there: the repository's address is copied.
+    /// Kept for the loop to give the terminal, and said beside the button for a moment.
+    fn copy_repository(&mut self) {
+        self.copied = Some(about::REPOSITORY.to_string());
+        self.copied_at = Some(Instant::now());
+    }
+
+    /// What was copied and has not yet been given to the terminal: taken by the loop,
+    /// once, after the draw.
+    pub fn take_copied(&mut self) -> Option<String> {
+        self.copied.take()
+    }
+
+    /// Whether the address was copied within `COPIED_FOR`: while it was, the dialog
+    /// says so.
+    fn copied_lately(&self) -> bool {
+        self.about.is_some() && self.copied_at.is_some_and(|at| at.elapsed() < COPIED_FOR)
+    }
+
+    /// How long the loop may wait before what says the address was copied has to be
+    /// taken down again. `None` when it is not up.
+    pub fn copied_wait(&self) -> Option<Duration> {
+        self.copied_at.filter(|_| self.copied_lately()).map(|at| COPIED_FOR.saturating_sub(at.elapsed()).max(Duration::from_millis(20)))
+    }
+
     /// How far the `+` that shows the palette is into its glow, out of a hundred. Nothing
     /// while a dialog or the workbench has the keys, a label is typed or a button is in
     /// hand: it draws the eye to where the shapes are, and the eye is elsewhere then.
@@ -13232,6 +13313,17 @@ impl App {
             f.render_widget(help::Menu { state: h, w: &w, here: self.here_label() }, area);
             self.dialog_area = Some(area);
         }
+        // About: on the whole screen, as the preferences are.
+        self.about_at = self.about.as_ref().map(|_| chrome::centered(whole, about::WIDTH, about::height(whole.height)));
+        if let (Some(d), Some(area)) = (&self.about, self.about_at) {
+            f.render_widget(about::Dialog { state: d }, area);
+            // Copied: said beside the button for a moment, and then gone.
+            if self.copied_lately()
+                && let Some((button, _)) = d.drawn.borrow().iter().copied().find(|(_, hit)| *hit == about::Hit::Copy)
+            {
+                chrome::tooltip(f.buffer_mut(), button, about::COPIED);
+            }
+        }
         if let Some(p) = &self.prefs {
             // On the whole screen, not the diagram's part: it is the app's, not a diagram's.
             let area = chrome::centered(whole, prefs::WIDTH, prefs::height(p, whole.height));
@@ -13326,6 +13418,7 @@ impl App {
             (self.planesdlg.is_some(), "planes"),
             (self.tabpick.is_some(), "tabpick"),
             (self.prefs.is_some(), "preferences"),
+            (self.about.is_some(), "about"),
             (self.start.is_some(), "start"),
             (self.confirm.is_some(), "confirm"),
             (self.cmdline.is_some(), "cmdline"),
@@ -16581,6 +16674,43 @@ mod tests {
         // v again: the files, as they were.
         press(&mut a, "v");
         assert!(a.bench_files && names(&a).contains(&"billing".to_string()));
+    }
+
+    #[test]
+    fn about_is_on_the_help_menu_and_its_button_copies_the_repository_and_says_so_for_a_moment() {
+        let mut a = app();
+        // On the Help menu, under the manual, by its name there.
+        assert_eq!(excmd::Op::About.menu(), (excmd::Menu::Help, true));
+        assert_eq!(excmd::Op::About.label(), "About");
+        a.run_excmd("about".into());
+        let out = drawn(&mut a);
+        for said in ["about shapes", about::VERSION, about::RELEASED, about::BY, about::LICENCE, about::REPOSITORY, "⧉ copy →"] {
+            assert!(out.contains(said), "{said}: {out}");
+        }
+        assert!(!out.contains(about::COPIED) && a.take_copied().is_none() && a.copied_wait().is_none());
+        // The button, pressed and let go: the address is handed to the loop for the
+        // clipboard, once, and it is said beside the button.
+        let (copy, _) = a.about.as_ref().unwrap().drawn.borrow().iter().copied().find(|(_, hit)| *hit == about::Hit::Copy).expect("the button");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), copy.x + 2, copy.y);
+        assert!(a.pressed == Some(copy) && a.copied.is_none(), "held, not yet done");
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), copy.x + 2, copy.y);
+        assert!(drawn(&mut a).contains(about::COPIED));
+        assert!(a.copied_wait().is_some_and(|left| left <= COPIED_FOR), "the loop wakes to take it down");
+        assert_eq!(a.take_copied().as_deref(), Some(about::REPOSITORY));
+        assert_eq!(a.take_copied(), None, "given once");
+        // After the moment it is gone, and nothing more is waited for.
+        a.copied_at = Some(Instant::now() - COPIED_FOR);
+        assert!(!drawn(&mut a).contains(about::COPIED) && a.copied_wait().is_none());
+        // c is the button; esc closes, and so does a click off the dialog.
+        press(&mut a, "c");
+        assert_eq!(a.take_copied().as_deref(), Some(about::REPOSITORY));
+        key(&mut a, KeyCode::Esc);
+        assert!(a.about.is_none());
+        a.run_excmd("about".into());
+        drawn(&mut a);
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 0, 29);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 0, 29);
+        assert!(a.about.is_none());
     }
 
     #[test]

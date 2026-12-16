@@ -430,6 +430,11 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
                 ui::Pointer::Resize => "col-resize",
             })?;
         }
+        // What a dialog copied is given to the clipboard here: only the loop writes to
+        // the terminal.
+        if let Some(text) = app.take_copied() {
+            copy(&text)?;
+        }
         // A draft is written in a pause, not on a clock of its own: the loop waits for a
         // key only as long as the draft can wait, and writes it if none came. With nothing
         // to write it waits as it always did, for as long as it takes.
@@ -437,7 +442,7 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
         // And no longer than a cut string under the pointer takes to be written whole.
         // Nor than the `+` that shows the palette takes to come round to its glow.
         // Nor than a cursor being typed at takes to turn on or off.
-        let wait = [draft, tick, app.tip_wait(), app.pulse_wait(), app.caret_wait()].into_iter().flatten().min();
+        let wait = [draft, tick, app.tip_wait(), app.pulse_wait(), app.caret_wait(), app.copied_wait()].into_iter().flatten().min();
         match waited(app, wait)? {
             Waited::Event => {}
             // Something to take: the next turn takes it, and draws it.
@@ -551,6 +556,44 @@ fn set_pointer(name: &str) -> io::Result<()> {
     out.flush()
 }
 
+/// Text as base64, for the terminal's clipboard: the standard alphabet, padded.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
+        for i in 0..4 {
+            match i <= chunk.len() {
+                true => out.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char),
+                false => out.push('='),
+            }
+        }
+    }
+    out
+}
+
+/// Put text on the clipboard. Two ways, since neither is everywhere: the terminal is
+/// asked to (OSC 52) — which reaches the clipboard of the machine the terminal is on,
+/// over ssh too, where the terminal allows it — and the machine's own tool is given it,
+/// where there is one (`pbcopy`, `wl-copy`, `xclip`), for a terminal that does not. A
+/// tool that is not there is passed by; that the terminal may have ignored the request
+/// cannot be known.
+fn copy(text: &str) -> io::Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut out = io::stdout();
+    write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()))?;
+    out.flush()?;
+    for (tool, args) in [("pbcopy", &[][..]), ("wl-copy", &[][..]), ("xclip", &["-selection", "clipboard"][..])] {
+        let Ok(mut child) = Command::new(tool).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { continue };
+        let given = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+        if child.wait().is_ok_and(|status| status.success()) && given {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn restore_terminal() -> io::Result<()> {
     // The shell's pointer is the one for text; ours, left behind, would be an arrow over it.
     if POINTER_SET.swap(false, Ordering::Relaxed) {
@@ -588,6 +631,13 @@ fn install_panic_hook() {
 mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    #[test]
+    fn what_is_copied_is_handed_to_the_terminal_as_base64() {
+        for (text, coded) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("https://a.b/c", "aHR0cHM6Ly9hLmIvYw==")] {
+            assert_eq!(base64(text.as_bytes()), coded, "{text:?}");
+        }
+    }
 
     #[test]
     fn only_a_pointer_move_with_something_waiting_behind_it_goes_unanswered() {

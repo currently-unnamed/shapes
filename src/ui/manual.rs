@@ -405,6 +405,12 @@ fn build_pages() -> Vec<Page> {
              where you are standing. :help <topic> jumps to a page; :help service\n\
              describes a kind, :help request a relation.\n\
              \n\
+             :about (About, on the Help menu) shows the version, the day it was\n\
+             released, whose it is, its licence and its repository. c, or the copy\n\
+             button after the repository, copies its address; j/k and the wheel\n\
+             move the licence a line, space a page, g and G to its start and end;\n\
+             esc closes.\n\
+             \n\
              The diagram is drawn in LINE ART by default — box drawing, arc corners,\n\
              diagonals — which stays legible on a screenshare. :ink braille draws it in\n\
              dots, and :ink lines switches back. The choice is kept with the theme. See\n\
