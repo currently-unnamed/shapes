@@ -15836,7 +15836,7 @@ mod tests {
         let wb = in_bench(&mut a, tag);
         key(&mut a, KeyCode::Esc);
         let mut d = crate::model::Document::on(View::Infrastructure);
-        let mut boxed = |d: &mut crate::model::Document, kind, name: &str, (x, y, w, h): (f64, f64, f64, f64)| {
+        let boxed = |d: &mut crate::model::Document, kind, name: &str, (x, y, w, h): (f64, f64, f64, f64)| {
             let id = d.add(kind, name, x, y);
             let e = d.element_mut(id).unwrap();
             (e.w, e.h) = (w, h);
@@ -15859,7 +15859,7 @@ mod tests {
     fn on_a_frame_a_shape_the_model_draws_in_a_box_is_put_in_that_box_and_cannot_be_moved_out_of_it() {
         let (mut a, _wb) = boxed_bench("keptin");
         let named = |a: &App, name: &str| a.doc.elements.iter().find(|e| e.label == name).cloned().unwrap_or_else(|| panic!("no {name}"));
-        let mut take = |a: &mut App, kind: &str, name: &str| {
+        let take = |a: &mut App, kind: &str, name: &str| {
             a.run_excmd(format!("add {kind}"));
             press(a, name);
             key(a, KeyCode::Enter);
@@ -15906,7 +15906,7 @@ mod tests {
     fn a_shape_expanded_into_a_full_box_is_set_by_the_one_it_came_from_and_the_box_makes_room() {
         let (mut a, _wb) = boxed_bench("room");
         let named = |a: &App, name: &str| a.doc.elements.iter().find(|e| e.label == name).cloned().unwrap_or_else(|| panic!("no {name}"));
-        let mut take = |a: &mut App, kind: &str, name: &str| {
+        let take = |a: &mut App, kind: &str, name: &str| {
             a.cursor = None;
             a.run_excmd(format!("add {kind}"));
             press(a, name);
@@ -15952,7 +15952,7 @@ mod tests {
         let wb = in_bench(&mut a, "near");
         key(&mut a, KeyCode::Esc);
         // The model: an API joined to Beta, Beta to Gamma, and Alpha joined to nothing.
-        let mut add = |a: &mut App, kind: &str, name: &str| {
+        let add = |a: &mut App, kind: &str, name: &str| {
             a.run_excmd(format!("add {kind}"));
             press(a, name);
             key(a, KeyCode::Enter);
@@ -23165,7 +23165,7 @@ mod tests {
             use ratatui::{backend::TestBackend, Terminal};
             let _theme = theme::test_lock();
             // The left bar's colour, the plus's, and the plus's ground.
-            let mut cells = |a: &mut App, since: Duration| {
+            let cells = |a: &mut App, since: Duration| {
                 a.began = Instant::now() - since;
                 let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
                 term.draw(|f| a.draw(f)).unwrap();
