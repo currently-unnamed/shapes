@@ -354,6 +354,7 @@ fn main() -> io::Result<()> {
     // Asked on a thread, so the app is up before the network answers — and not at all
     // where the config or the environment says not to.
     app.update_ask = Some(update::latest);
+    app.reveal = Some(export::open_with_system);
     app.installed = update::How::here();
     app.check_updates(config.check_updates.unwrap_or(true) && std::env::var_os(update::OFF).is_none(), config.update_checked, config.update_latest);
     app.remember_workbench_pair([config.home_workbench, config.personal_workbench], [std::env::var(config::HOME_WORKBENCH).ok(), std::env::var(config::PERSONAL_WORKBENCH).ok()]);
@@ -405,7 +406,7 @@ fn main() -> io::Result<()> {
                 eprintln!("{}", job.wait().0);
             }
             if let (Ok(()), Some(how)) = (&result, upgrade) {
-                std::process::exit(update::run(&how));
+                std::process::exit(update::upgrade_and_reopen(&how));
             }
             result
         }

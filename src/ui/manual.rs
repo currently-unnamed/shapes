@@ -1791,6 +1791,7 @@ fn build_pages() -> Vec<Page> {
              The export dialog opens with FOLDER where FILE is: the folder to make\n\
              the portfolio's folder in. Blank is ~/shapes, so a portfolio of audit\n\
              is written to ~/shapes/audit. The other rows are the export's.\n\
+             When it is written, that folder opens in the system's file browser.\n\
              \n\
              Each sheet is numbered as evidence. Its title block shows PORTFOLIO,\n\
              the folder's name, and EVIDENCE, 3 of 12; its file is named\n\
@@ -1880,8 +1881,10 @@ fn build_pages() -> Vec<Page> {
              \n\
              At startup, and every six hours while it runs, shapes asks what the\n\
              newest release is — once a day at most across starts. A newer one is\n\
-             said on the status line and after the version in :about. Nothing is\n\
-             said when there is none, or no network. The request is one page\n\
+             said on the status line and after the version in :about, and while it\n\
+             is newer the menu bar ends in a button, ↑ Upgrade to the version:\n\
+             click it for :upgrade. Nothing is said when there is none, or no\n\
+             network. The request is one page\n\
              fetched with curl; it sends nothing about you or your diagrams.\n\
              \n\
              :upgrade quits and then installs the release, in the terminal:\n\
@@ -1892,7 +1895,9 @@ fn build_pages() -> Vec<Page> {
              >                                names the version and where to get it\n\
              \n\
              With unsaved work a dialog asks first, as :q does — |questions|.\n\
-             Start shapes again when the upgrade ends. If no newer release is\n\
+             When the upgrade ends, the new version starts in the same terminal,\n\
+             with what the quit left open. On Windows, start shapes again once\n\
+             the updater has finished. If no newer release is\n\
              known, :upgrade asks for one and says what it found; type it again\n\
              to install.\n\
              \n\

@@ -57,6 +57,12 @@ pub fn close(area: Rect) -> Rect {
 /// diagram is drawn, and the button lay on its corner.)
 pub const GAP: u16 = 2;
 
+/// How far the row of buttons along the diagram's top — the workbench's, back and
+/// forward, the `+`, settings, the one that switches workbench — is set down from the
+/// diagram's first row: a row, the nearest a terminal has to half a character, so the
+/// buttons do not sit against the header.
+pub const TOP: u16 = 1;
+
 /// How far the buttons of the diagram's first row are set in from its edges: the
 /// workbench's button from the left, the one that switches workbench from the right.
 /// As wide as the gap between two of them, so the row reads as one run set in.

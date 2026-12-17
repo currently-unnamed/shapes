@@ -580,6 +580,9 @@ pub enum Pointer {
 /// file the tab was opened from.
 type Front = (usize, usize, usize, Option<PathBuf>);
 
+/// What opens a folder in the system's file browser: [`App::reveal`].
+pub type Reveal = fn(&Path) -> Result<(), String>;
+
 pub struct App {
     /// The tabs, the current one's slot holding only its name.
     tabs: Vec<TabSlot>,
@@ -718,6 +721,9 @@ pub struct App {
     /// Where the button that raises the diagram settings was drawn: on the diagram's
     /// first row, after back and forward and the palette's `+`. Written by the draw.
     settings_at: std::cell::Cell<Option<Rect>>,
+    /// Where the button that says a newer release is known was drawn: at the right-hand
+    /// end of the menu bar, while there is one. A click is `:upgrade`. Written by the draw.
+    upgrade_at: std::cell::Cell<Option<Rect>>,
     /// Where the draw put what says a shape of the layer in front has a problem — its
     /// `⚠`, and the words beside the cursor's or the pointer's shape — each with the
     /// shape: a click on either is `g!` on that shape's row.
@@ -768,6 +774,9 @@ pub struct App {
     /// What is asked for the newest release (see [`crate::update`]). `None` asks nothing:
     /// `main` sets it, so an `App` made by a test starts no thread and uses no network.
     pub update_ask: Option<crate::update::Ask>,
+    /// What opens a folder in the system's file browser, once a portfolio is written into
+    /// it. `None` opens nothing: `main` sets it, so a test's export does not raise a window.
+    pub reveal: Option<Reveal>,
     /// The thread the registry's record is written on (`registry::Writer`). `None` writes
     /// it where it stands: `main` starts one, so an `App` made by a test reads back at
     /// once what it wrote.
@@ -1073,6 +1082,7 @@ impl App {
             copied: None,
             copied_at: None,
             update_ask: None,
+            reveal: None,
             record_writer: None,
             installed: crate::update::How::Other,
             update_check: None,
@@ -1144,6 +1154,7 @@ impl App {
             bench_files: true,
             swap_at: Default::default(),
             settings_at: Default::default(),
+            upgrade_at: Default::default(),
             problem_at: Default::default(),
             frame_problems: Default::default(),
             nav_at: Default::default(),
@@ -6536,7 +6547,7 @@ impl App {
         }
         let [back, forward] = self.nav().map_or([None, None], |[b, f]| [Some(b), Some(f)]);
         let said = self.problem_at.borrow().iter().rev().map(|(r, _)| *r).find(on);
-        self.close_at(col, row).or_else(|| [self.new_at.get(), self.bench_button(), self.toolbox_at.get().map(toolbox::close), self.tools_open_at.get(), self.swap_at.get(), self.settings_at.get(), back, forward, said].into_iter().flatten().find(on))
+        self.close_at(col, row).or_else(|| [self.new_at.get(), self.bench_button(), self.toolbox_at.get().map(toolbox::close), self.tools_open_at.get(), self.swap_at.get(), self.settings_at.get(), self.upgrade_at.get(), back, forward, said].into_iter().flatten().find(on))
     }
 
     /// The shapes of the model a name being typed on a frame could be: the workbench's
@@ -9586,6 +9597,14 @@ impl App {
                 }
                 return;
             }
+            // The button that says a newer release is known is on the bar too.
+            if left && self.upgrade_at.get().is_some_and(|r| r.contains((m.column, m.row).into())) {
+                if !typing && self.confirm.is_none() {
+                    self.hover = None;
+                    self.run_excmd("upgrade".into());
+                }
+                return;
+            }
             // And a word of the menu bar opens its menu, as it does with no panel up: the
             // header is above the panel and is nobody's but the app's. It used to fall
             // through to "a click beside the panel", which hid the panel or did nothing.
@@ -9844,6 +9863,16 @@ impl App {
             return;
         }
         if self.tab_mouse(&m) {
+            return;
+        }
+        // A click on the button at the menu bar's end is `:upgrade`, by the command's own
+        // path: asked first over unsaved work, as a quit is.
+        if left && self.upgrade_at.get().is_some_and(|r| r.contains((m.column, m.row).into())) {
+            self.hover = None;
+            if self.insert.is_some() {
+                self.commit_insert();
+            }
+            self.run_excmd("upgrade".into());
             return;
         }
         // A click on a word of the menu bar opens the menu under it.
@@ -13154,6 +13183,7 @@ impl App {
         let unsaved = self.dirty();
         let (o, folder) = (o.clone(), folder.to_path_buf());
         let called = crate::portfolio::name(&folder);
+        let reveal = self.reveal;
         // How many sheets there are is not known until the files are read, which is the
         // job's to do: the footer counts them from the first one on.
         self.start_job(format!("exporting portfolio {called}"), move |sheet| match crate::portfolio::export(&folder, &into, &o, &bench, sheet) {
@@ -13170,7 +13200,12 @@ impl App {
                 if unsaved {
                     said.push_str(" — unsaved work is not in it; :wall saves it");
                 }
-                (said, if done.unread.is_empty() { Tone::Good } else { Tone::Note })
+                // The folder it was written into is opened, to be looked through or sent on.
+                let opened = reveal.map_or(Ok(()), |reveal| reveal(&done.folder));
+                if let Err(e) = &opened {
+                    said.push_str(&format!(" — but {e}"));
+                }
+                (said, if done.unread.is_empty() && opened.is_ok() { Tone::Good } else { Tone::Note })
             }
             Err(e) => (e, Tone::Bad),
         });
@@ -13874,8 +13909,8 @@ impl App {
         // It was in the header, under the app's name.
         self.bench_at.set(None);
         let wide = BENCH.chars().count() as u16 + 2;
-        if !self.present && body.height > 0 && start + wide + toolbox::EDGE <= body.right() {
-            let at = Rect { x: start, y: body.y, width: wide, height: 1 };
+        if !self.present && body.height > toolbox::TOP && start + wide + toolbox::EDGE <= body.right() {
+            let at = Rect { x: start, y: body.y + toolbox::TOP, width: wide, height: 1 };
             let buf = f.buffer_mut();
             if self.workbench.is_some() {
                 buf.set_string(at.x, at.y, format!(" {BENCH} "), Style::new().fg(theme::t().inverse).bg(theme::t().yellow).bold());
@@ -13892,9 +13927,9 @@ impl App {
         // from the button that switches workbench, on the same row. Each is green while
         // there is somewhere to go that way and grey while there is not.
         self.nav_at.set(None);
-        if !self.present && body.width >= NAV_WIDE + toolbox::LEAVES && body.height > 0 {
+        if !self.present && body.width >= NAV_WIDE + toolbox::LEAVES && body.height > toolbox::TOP {
             let x = start.min(body.right().saturating_sub(NAV_WIDE));
-            let (back, forward) = (Rect { x, y: body.y, width: toolbox::BUTTON, height: 1 }, Rect { x: x + toolbox::BUTTON + 1, y: body.y, width: toolbox::BUTTON, height: 1 });
+            let (back, forward) = (Rect { x, y: body.y + toolbox::TOP, width: toolbox::BUTTON, height: 1 }, Rect { x: x + toolbox::BUTTON + 1, y: body.y + toolbox::TOP, width: toolbox::BUTTON, height: 1 });
             let buf = f.buffer_mut();
             for (at, mark, live) in [(back, "◀", !self.back.is_empty()), (forward, "▶", !self.forward.is_empty())] {
                 let ink = if live { theme::t().green } else { theme::t().muted };
@@ -13907,10 +13942,10 @@ impl App {
         }
         // The palette hidden: a `+` on the same row, after back and forward and clear of
         // them, shows it again. Only where there would be room for the column.
-        if !self.toolbox && body.width >= toolbox::WIDTH + toolbox::LEAVES && body.height > 0 {
+        if !self.toolbox && body.width >= toolbox::WIDTH + toolbox::LEAVES && body.height > toolbox::TOP {
             let after = self.nav_at.get().map(|[_, forward]| forward.right() + toolbox::GAP);
             let x = after.unwrap_or(start).min(body.right().saturating_sub(toolbox::BUTTON));
-            let at = Rect { x, y: body.y, width: toolbox::BUTTON, height: 1 };
+            let at = Rect { x, y: body.y + toolbox::TOP, width: toolbox::BUTTON, height: 1 };
             toolbox::draw_open(f.buffer_mut(), at, self.bar_colour(), self.plus_glow());
             self.tools_open_at.set(Some(at));
         }
@@ -13922,8 +13957,8 @@ impl App {
         if self.home_workbench().is_some() && self.personal_workbench().is_some() && !self.present {
             let label = if self.swaps_to_personal() { "→ personal" } else { "→ home" };
             let wide = label.chars().count() as u16 + 2;
-            if body.width > wide + toolbox::BUTTON + toolbox::EDGE && body.height > 0 {
-                let at = Rect { x: body.right() - wide - toolbox::EDGE, y: body.y, width: wide, height: 1 };
+            if body.width > wide + toolbox::BUTTON + toolbox::EDGE && body.height > toolbox::TOP {
+                let at = Rect { x: body.right() - wide - toolbox::EDGE, y: body.y + toolbox::TOP, width: wide, height: 1 };
                 let edge = Style::new().fg(theme::t().green).bg(theme::t().panel);
                 let buf = f.buffer_mut();
                 buf.set_string(at.x, at.y, "▌", edge);
@@ -13936,13 +13971,13 @@ impl App {
         // after the `+` where the palette is hidden — `:settings`, for a hand on the
         // mouse. Only where it is clear of the button that switches workbench.
         self.settings_at.set(None);
-        if !self.present && body.height > 0 {
+        if !self.present && body.height > toolbox::TOP {
             let after = self.tools_open_at.get().map(|plus| plus.right()).or(self.nav_at.get().map(|[_, forward]| forward.right()));
             let x = after.map_or(start, |x| x + toolbox::GAP);
             let wide = SETTINGS.chars().count() as u16 + 2;
             let room = self.swap_at.get().map_or(body.right(), |swap| swap.x.saturating_sub(toolbox::GAP));
             if x + wide <= room {
-                let at = Rect { x, y: body.y, width: wide, height: 1 };
+                let at = Rect { x, y: body.y + toolbox::TOP, width: wide, height: 1 };
                 let edge = Style::new().fg(self.bar_colour()).bg(theme::t().panel);
                 let buf = f.buffer_mut();
                 buf.set_string(at.x, at.y, "▌", edge);
@@ -14558,6 +14593,21 @@ impl App {
         {
             // As the open word is drawn: dark, with the bar's colour for ink.
             f.buffer_mut().set_style(*word, Style::new().fg(self.bar_colour()).bg(theme::t().inverse));
+        }
+        // A newer release, said for as long as it is newer: at the bar's right-hand end,
+        // clear of its words. The status line says it once and is gone at the next key.
+        self.upgrade_at.set(None);
+        if let Some(found) = self.latest.as_deref().filter(|_| !self.ctx.as_ref().is_some_and(|m| m.across)) {
+            let text = format!(" ↑ Upgrade to {found} ");
+            let wide = text.chars().count() as u16;
+            let after = words.last().map_or(area.x, |w| w.right());
+            if row.height > 0 && after + 2 + wide <= row.right() {
+                let at = Rect { x: row.right() - wide, y: row.y, width: wide, height: 1 };
+                let lit = self.ctx.is_none() && self.pointer.is_some_and(|(c, r)| at.contains((c, r).into()));
+                let style = if lit { Style::new().fg(theme::t().ink).bg(theme::t().hover).bold() } else { Style::new().fg(theme::t().inverse).bg(theme::t().green).bold() };
+                f.buffer_mut().set_string(at.x, at.y, &text, style);
+                self.upgrade_at.set(Some(at));
+            }
         }
         *self.bar_at.borrow_mut() = words;
         *self.tabs_at.borrow_mut() = plan.tabs.iter().map(|(at, _)| on_screen(*at)).collect();
@@ -17285,7 +17335,7 @@ mod tests {
         let (down, up) = (MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left));
         // After back and forward and the plus, clear of each.
         let rows = rows_on_screen(&mut a, 120, 30);
-        assert!(rows[2].starts_with("  ▌≡ workbench▐  ▌◀▐ ▌▶▐  ▌+▐  ▌settings▐ "), "{:?}", rows[2]);
+        assert!(rows[3].starts_with("  ▌≡ workbench▐  ▌◀▐ ▌▶▐  ▌+▐  ▌settings▐ "), "{:?}", rows[3]);
         let at = a.settings_at.get().expect("drawn");
         let plus = a.tools_open_at.get().unwrap();
         assert_eq!((at.x, at.y), (plus.right() + toolbox::GAP, plus.y));
@@ -17326,11 +17376,11 @@ mod tests {
         // both are grey, and a click on one says so and goes nowhere.
         let rows = rows_on_screen(&mut a, 140, 30);
         // After the workbench's button, which is first and a little in from the edge.
-        assert!(rows[2].starts_with("  ▌≡ workbench▐  ▌◀▐ ▌▶▐"), "{:?}", rows[2]);
+        assert!(rows[3].starts_with("  ▌≡ workbench▐  ▌◀▐ ▌▶▐"), "{:?}", rows[3]);
         let [back, forward] = a.nav_at.get().expect("drawn");
         let bench = a.bench_at.get().expect("drawn");
-        assert_eq!((bench.x, bench.y), (toolbox::EDGE, 2));
-        assert_eq!((back.x, back.y, forward.x, forward.y), (bench.right() + toolbox::GAP, 2, bench.right() + toolbox::GAP + toolbox::BUTTON + 1, 2));
+        assert_eq!((bench.x, bench.y), (toolbox::EDGE, 3));
+        assert_eq!((back.x, back.y, forward.x, forward.y), (bench.right() + toolbox::GAP, 3, bench.right() + toolbox::GAP + toolbox::BUTTON + 1, 3));
         assert_eq!((ink(&mut a, back), ink(&mut a, forward)), (theme::t().muted, theme::t().muted));
         let first = a.doc.metadata.view;
         click(&mut a, back);
@@ -17719,6 +17769,28 @@ mod tests {
         a.should_quit = false;
         a.run_excmd("upgrade!".into());
         assert!(a.should_quit && a.confirm.is_none() && a.take_upgrade().is_some());
+    }
+
+    #[test]
+    fn a_newer_release_known_is_a_button_at_the_end_of_the_menu_bar_and_a_click_on_it_upgrades() {
+        let mut a = app();
+        a.installed = crate::update::How::Updater("shapes-update".into());
+        assert!(!rows_on_screen(&mut a, 120, 30)[0].contains("Upgrade"), "nothing newer: no button");
+        a.check_updates(false, None, Some("999.0.0".into()));
+        // Still there once the status line has gone.
+        a.status = None;
+        let bar = &rows_on_screen(&mut a, 120, 30)[0];
+        assert!(bar.trim_end().ends_with("↑ Upgrade to 999.0.0"), "{bar:?}");
+        let at = a.upgrade_at.get().expect("drawn");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), at.x + 2, at.y);
+        assert!(!a.should_quit, "the press only takes hold of it");
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), at.x + 2, at.y);
+        assert!(a.quitting() && a.take_upgrade().is_some(), "the button coming up is :upgrade");
+        // Once this is the newest, the button goes.
+        a.should_quit = false;
+        a.latest = None;
+        assert!(!rows_on_screen(&mut a, 120, 30)[0].contains("Upgrade"));
+        assert!(a.upgrade_at.get().is_none());
     }
 
     #[test]
@@ -19433,8 +19505,8 @@ mod tests {
         let rows = rows_on_screen(&mut a, 120, 30);
         let at = a.swap_at.get().expect("drawn");
         // As far in from the right edge as the row's first button is from the left.
-        assert_eq!((at.right(), at.y), (120 - toolbox::EDGE, 2));
-        assert!(rows[2].ends_with("▌→ personal▐  "), "{:?}", rows[2]);
+        assert_eq!((at.right(), at.y), (120 - toolbox::EDGE, 3));
+        assert!(rows[3].ends_with("▌→ personal▐  "), "{:?}", rows[3]);
         // A button: held, nothing yet; slid off, nothing; let go on it, the other workbench.
         let (down, up) = (MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left));
         mouse(&mut a, down, at.x + 2, at.y);
@@ -19447,7 +19519,7 @@ mod tests {
             press(&mut a, "W");
         }
         let rows = rows_on_screen(&mut a, 120, 30);
-        assert!(rows[2].ends_with("▌→ home▐  "), "{:?}", rows[2]);
+        assert!(rows[3].ends_with("▌→ home▐  "), "{:?}", rows[3]);
     }
 
     #[test]
@@ -24360,10 +24432,10 @@ mod tests {
         let rows = rows_on_screen(&mut a, 120, 30);
         // On the diagram's first row, after the back and forward buttons and clear of them.
         // The row starts a little in from the edge, with the workbench's button.
-        assert!(rows[2].starts_with("  ▌≡ workbench▐  ▌◀▐ ▌▶▐  ▌+▐ "), "{:?}", rows[2]);
+        assert!(rows[3].starts_with("  ▌≡ workbench▐  ▌◀▐ ▌▶▐  ▌+▐ "), "{:?}", rows[3]);
         let plus = a.tools_open_at.get().expect("drawn");
         let [_, forward] = a.nav_at.get().unwrap();
-        assert_eq!((plus.x, plus.y, plus.width), (forward.right() + toolbox::GAP, 2, toolbox::BUTTON));
+        assert_eq!((plus.x, plus.y, plus.width), (forward.right() + toolbox::GAP, 3, toolbox::BUTTON));
         // Its two bars are the colour of the layer on screen. Every twenty seconds they
         // go toward white and back — the plus and its ground as they are — the loop woken
         // a frame at a time while they do and not before.
@@ -24400,9 +24472,9 @@ mod tests {
             a.began = Instant::now();
         }
         // A button: held, nothing yet; let go on it, the palette is shown and that is kept.
-        mouse(&mut a, down, plus.x + 1, 2);
+        mouse(&mut a, down, plus.x + 1, 3);
         assert!(!a.toolbox && a.doc.elements.is_empty(), "the press only takes hold of it");
-        mouse(&mut a, up, plus.x + 1, 2);
+        mouse(&mut a, up, plus.x + 1, 3);
         assert!(a.toolbox);
         assert_eq!(crate::config::load_from(&config).toolbox, Some(true));
         let rows = rows_on_screen(&mut a, 120, 30);
@@ -24420,7 +24492,7 @@ mod tests {
         assert!(!a.toolbox);
         assert_eq!(crate::config::load_from(&config).toolbox, Some(false));
         let rows = rows_on_screen(&mut a, 120, 30);
-        assert!(rows[2].starts_with("  ▌≡ workbench▐  ▌◀▐ ▌▶▐  ▌+▐") && a.toolbox_at.get().is_none(), "{:?}", rows[2]);
+        assert!(rows[3].starts_with("  ▌≡ workbench▐  ▌◀▐ ▌▶▐  ▌+▐") && a.toolbox_at.get().is_none(), "{:?}", rows[3]);
         // Too narrow for the column, there is no plus to ask for it.
         rows_on_screen(&mut a, toolbox::WIDTH + toolbox::LEAVES - 1, 30);
         assert!(a.tools_open_at.get().is_none());
@@ -25993,6 +26065,8 @@ mod tests {
         diagram_of(&wb.root.join("elsewhere.json"), &["Other"]);
         a.rescan_workbench();
         a.user_home = Some(wb.root.join("home"));
+        // Opening the folder, as `main` sets it: here a mark left beside the folder opened.
+        a.reveal = Some(|folder| std::fs::write(folder.with_extension("opened"), "").map_err(|e| e.to_string()));
         press(&mut a, "W");
         // E on the folder's row: the export dialog, for the folder, over the panel.
         let row = bench_row(&mut a, "audit");
@@ -26015,6 +26089,7 @@ mod tests {
         let mut names: Vec<String> = std::fs::read_dir(&made).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
         names.sort();
         assert_eq!(names, ["1-billing-ontology.svg", "2-orders-ontology.svg"]);
+        assert!(made.with_extension("opened").is_file(), "the folder written is opened");
         let second = std::fs::read_to_string(made.join("2-orders-ontology.svg")).unwrap();
         assert!(second.contains(">EVIDENCE<") && second.contains(">2 of 2<") && second.contains(">audit<") && second.contains(">Order<"));
         // By name, into a folder that is typed; left blank, the usual one again.
@@ -26035,6 +26110,7 @@ mod tests {
         key(&mut a, KeyCode::Enter);
         a.settle();
         assert!(wb.root.join("handover").join("audit").join("1-billing-ontology.png").is_file(), "{:?}", a.status);
+        assert!(wb.root.join("handover").join("audit.opened").is_file(), "the folder typed is the one opened");
         // A folder with no diagrams in it is no portfolio, and no dialog is raised for it.
         a.run_excmd("portfolio handover".into());
         assert!(a.export.is_none() && matches!(&a.status, Some((m, Tone::Bad)) if m.contains("no diagrams under")), "{:?}", a.status);

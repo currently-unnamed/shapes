@@ -24,7 +24,8 @@
 //! does not answer holds no key. The upgrade is not — it is run by `main` after the app
 //! has quit and the terminal is the shell's again (`App::take_upgrade`): brew and the
 //! updater write to the terminal, and Windows does not let a running program's file be
-//! replaced under it.
+//! replaced under it. Once it has worked, the new version is started in this process's
+//! place (`upgrade_and_reopen`), so the app comes back as the quit left it.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -89,6 +90,17 @@ impl How {
         }
         let updater = exe.with_file_name(format!("{NAME}-update{}", std::env::consts::EXE_SUFFIX));
         if there(&updater) { How::Updater(updater) } else { How::Other }
+    }
+
+    /// Where this copy is started from once it is upgraded, given where the running
+    /// executable is: brew's link in the prefix's `bin`, for a copy in the `Cellar` —
+    /// brew removes the old version's folder as it upgrades, so the file running now is
+    /// gone — and for any other copy the same file, which the updater writes over.
+    pub fn launcher(exe: &Path) -> PathBuf {
+        match exe.ancestors().find(|a| a.file_name().is_some_and(|n| n == "Cellar")).and_then(Path::parent) {
+            Some(prefix) => prefix.join("bin").join(format!("{NAME}{}", std::env::consts::EXE_SUFFIX)),
+            None => exe.to_path_buf(),
+        }
     }
 
     /// The formula, as brew is told it: `owner/tap/shapes`, or the bare name with no tap known.
@@ -250,7 +262,46 @@ pub fn run(how: &How) -> i32 {
             }
         }
     }
-    eprintln!("run shapes to start the new version");
+    0
+}
+
+/// `:upgrade`, after the quit: upgrade, and on success start the new version in this
+/// process's place, with the arguments this one was started with — the app comes back as
+/// a quit leaves it, the new version in front. Where it is started from is asked before
+/// the upgrade (`How::launcher`): brew takes the running file away. What to exit with,
+/// where the new version is not started.
+pub fn upgrade_and_reopen(how: &How) -> i32 {
+    let launcher = std::env::current_exe().and_then(|exe| exe.canonicalize()).ok().map(|exe| How::launcher(&exe));
+    let code = run(how);
+    if code != 0 {
+        return code;
+    }
+    match launcher {
+        Some(launcher) => reopen(&launcher),
+        None => {
+            eprintln!("{START}");
+            0
+        }
+    }
+}
+
+/// What is said where the new version is not started here.
+const START: &str = "run shapes to start the new version";
+
+/// Start the new version in this process's place. On Windows the updater is still
+/// writing the file when shapes ends (`run`), so it is not started there.
+#[cfg(unix)]
+fn reopen(launcher: &Path) -> i32 {
+    use std::os::unix::process::CommandExt;
+    // `exec` returns only when the new version could not be started.
+    let why = Command::new(launcher).args(std::env::args_os().skip(1)).exec();
+    eprintln!("{}: {why} — {START}", launcher.display());
+    1
+}
+
+#[cfg(not(unix))]
+fn reopen(_: &Path) -> i32 {
+    eprintln!("{START}");
     0
 }
 
@@ -270,7 +321,13 @@ pub fn from_the_command_line() -> i32 {
             println!("{}", unmanaged(&found));
             0
         }
-        Ok(_) => run(&how),
+        Ok(_) => match run(&how) {
+            0 => {
+                eprintln!("{START}");
+                0
+            }
+            code => code,
+        },
     }
 }
 
@@ -340,6 +397,10 @@ mod tests {
         let updater = exe.with_file_name(format!("shapes-update{}", std::env::consts::EXE_SUFFIX));
         assert_eq!(How::of(exe, |p| p == updater), How::Updater(updater.clone()));
         assert_eq!(How::Updater(updater.clone()).steps(), vec![(updater, Vec::new())]);
+        // Started again from brew's link, since brew takes the old version's folder away;
+        // any other copy from where it is.
+        assert_eq!(How::launcher(Path::new("/opt/homebrew/Cellar/shapes/1.19.5/bin/shapes")), Path::new(&format!("/opt/homebrew/bin/shapes{}", std::env::consts::EXE_SUFFIX)));
+        assert_eq!(How::launcher(exe), exe);
         // Neither: nothing is run.
         assert_eq!(How::of(exe, none), How::Other);
         assert!(How::Other.steps().is_empty());
