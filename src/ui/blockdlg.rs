@@ -374,7 +374,7 @@ impl State {
             return false;
         }
         let frame = canvas::text_box(at.x as f64, at.y as f64 - top as f64, at.width as usize);
-        let place = canvas::edit_place(&frame, &ed.text(), (col as f64, row as f64));
+        let place = canvas::edit_place(&frame, &ed.text(), (col as f64, row as f64), (0.0, 0.0));
         match what {
             AreaMouse::Click => ed.put_cursor(place),
             AreaMouse::Word => ed.mark_word(place),

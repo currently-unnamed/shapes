@@ -940,7 +940,8 @@ fn build_pages() -> Vec<Page> {
              >  gp  gu       up to the grouping this is inside; dissolve the one you are on\n\
              >  t            type the label — text (esc or enter when done). A\n\
              >               cursor blinks where the next letter goes: ← → home end\n\
-             >               move it, delete takes the letter under it, a click puts\n\
+             >               move it, option+← → (or ctrl) a word at a time, delete\n\
+             >               takes the letter under it, a click puts\n\
              >               it on a letter, a double click marks a word and a drag\n\
              >               a stretch — what is typed then takes its place. A\n\
              >               name opened by a double click is selected, with the\n\
@@ -950,14 +951,16 @@ fn build_pages() -> Vec<Page> {
              >               new diagram's name, the two workbenches, the planes'\n\
              >               file), the command line, a search, a name typed in\n\
              >               the workbench, the drawing layers or the schema, and\n\
-             >               a colour's hex. ← → home end move it, delete takes\n\
-             >               the letter under it, and a click puts it on a letter.\n\
+             >               a colour's hex. ← → home end move it, option+← →\n\
+             >               (or ctrl) a word at a time, delete takes the letter\n\
+             >               under it, and a click puts it on a letter.\n\
              >               In the tree's search ← and → fold the tree: home, end,\n\
              >               delete and the mouse move the cursor there.\n\
              >               On a NOTE or a TEXT the label is edited as text, over\n\
              >               several lines. It opens in INSERT: type, enter is a new\n\
              >               line, esc is NORMAL. In NORMAL: h j k l, w b, 0 $, gg G\n\
-             >               move; i a I A o O insert; x deletes a character, dd a\n\
+             >               move; option+← → a word at a time, in INSERT too;\n\
+             >               i a I A o O insert; x deletes a character, dd a\n\
              >               line; yy copies a line and p puts it; u undoes. esc in\n\
              >               NORMAL keeps the text and returns to the diagram. The\n\
              >               shape is made taller to hold every line.\n\
@@ -2538,6 +2541,7 @@ fn build_pages() -> Vec<Page> {
              \n\
              >  h j k l, arrows  a character, a line\n\
              >  w / b            the next word / the word before\n\
+             >  option+→ / ←     the next word's start / this word's (or ctrl)\n\
              >  0  ^  $          the line's start, its first letter, its end\n\
              >  gg / G           the first line / the last\n\
              >  ^d / ^u, wheel   half a page; three lines\n\
@@ -2560,6 +2564,7 @@ fn build_pages() -> Vec<Page> {
              >  backspace        delete back; at a line's start, join it to the one above\n\
              >  tab              four spaces\n\
              >  arrows           move\n\
+             >  option+→ / ←     the next word's start / this word's (or ctrl)\n\
              >  esc              NORMAL\n\
              \n\
              # VISUAL — mark\n\

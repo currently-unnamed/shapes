@@ -337,6 +337,14 @@ impl State {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let half = (self.view.1 as usize / 2).max(1);
         let typing = self.mode == Mode::Insert;
+        // A word at a time, in every mode — ctrl or alt (option) with an arrow, or alt+b
+        // and alt+f, as a field steps (`input::by_word`).
+        if let Some(on) = super::input::by_word(&k) {
+            self.cur = if on { self.space_after(self.cur) } else { self.space_before(self.cur) };
+            self.clamp();
+            self.want = self.cur.1;
+            return true;
+        }
         let across = match k.code {
             KeyCode::Left => Some(-1),
             KeyCode::Right => Some(1),
@@ -388,6 +396,44 @@ impl State {
         self.clamp();
         self.want = self.cur.1;
         true
+    }
+
+    /// The start of the next word, words being what spaces part — what option+→ goes to
+    /// in a field (`Input`), so it goes to the same in a note. Past the end of the last
+    /// word on a line where nothing follows it, and at a line's end on to the next line's
+    /// first word. `w` keeps vi's words, which stop at a mark.
+    fn space_after(&self, (mut line, mut col): (usize, usize)) -> (usize, usize) {
+        let chars = |line: usize| self.lines[line].chars().collect::<Vec<char>>();
+        let mut row = chars(line);
+        if col >= row.len() && line + 1 < self.lines.len() {
+            (line, col, row) = (line + 1, 0, chars(line + 1));
+        } else {
+            while col < row.len() && !row[col].is_whitespace() {
+                col += 1;
+            }
+        }
+        while col < row.len() && row[col].is_whitespace() {
+            col += 1;
+        }
+        (line, col)
+    }
+
+    /// The start of this word, or of the one before where the cursor is at a word's
+    /// start: [`State::space_after`] the other way, and from a line's start back to the
+    /// last word of the line above.
+    fn space_before(&self, (mut line, mut col): (usize, usize)) -> (usize, usize) {
+        if col == 0 && line > 0 {
+            (line, col) = (line - 1, self.len(line - 1));
+        }
+        let row: Vec<char> = self.lines[line].chars().collect();
+        col = col.min(row.len());
+        while col > 0 && row[col - 1].is_whitespace() {
+            col -= 1;
+        }
+        while col > 0 && !row[col - 1].is_whitespace() {
+            col -= 1;
+        }
+        (line, col)
     }
 
     /// What kind of character is at a place, for `w` and `b`: a word's, a mark's, or space.

@@ -194,7 +194,14 @@ fn frame(doc: &Document, border: u32) -> (f64, f64, f64, f64) {
         let (w, h) = doc.metadata.page.size();
         return (0.0, 0.0, w, h);
     }
-    let (bx, by, br, bb) = doc.bounds().unwrap_or((0.0, 0.0, 20.0, 5.0));
+    let (bx, mut by, br, mut bb) = doc.bounds().unwrap_or((0.0, 0.0, 20.0, 5.0));
+    // A figure's words are outside its box — its type a row over its head, its name under
+    // its feet (`clean::picture`) — and are on the sheet with it: a figure at the foot of
+    // a diagram had its name cut by the edge of the picture.
+    for e in doc.elements.iter().filter(|e| e.kind.shape() == crate::ontology::Shape::StickFigure) {
+        by = by.min(e.y - 1.0);
+        bb = bb.max(e.bottom() + crate::ui::canvas::label_rows(e, &e.label) as f64 + 1.0);
+    }
     let b = border as f64;
     ((bx - b).floor(), (by - b).floor(), (br - bx + 2.0 * b).ceil().max(8.0), (bb - by + 2.0 * b).ceil().max(3.0))
 }

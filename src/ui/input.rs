@@ -58,6 +58,24 @@ pub fn blink_wait() -> Duration {
 }
 
 /// What is marked in text being typed, wherever it is typed: dark on the typing's green.
+/// Whether a key is a step by a word, and which way: `Some(true)` on to the start of the
+/// next word, `Some(false)` back to the start of this one. Ctrl or alt (option on a Mac)
+/// with an arrow — and alt+b and alt+f, which are what a Mac's Terminal and iTerm2 send
+/// for option+← and option+→ unless set otherwise: those came in as a `b` or an `f` with
+/// alt held, and were typed. The one place it is decided, for a field ([`Input::key`])
+/// and for a note's or a page's words (`markdown::State`).
+pub fn by_word(k: &KeyEvent) -> Option<bool> {
+    let held = k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    let alt = k.modifiers.contains(KeyModifiers::ALT) && !k.modifiers.contains(KeyModifiers::CONTROL);
+    match k.code {
+        KeyCode::Left if held => Some(false),
+        KeyCode::Right if held => Some(true),
+        KeyCode::Char('b') if alt => Some(false),
+        KeyCode::Char('f') if alt => Some(true),
+        _ => None,
+    }
+}
+
 /// The words themselves are left as they are read — their own ink on their own ground —
 /// so that what is being edited looks like what it will be, and the green is only ever
 /// what is marked or where the cursor is.
@@ -193,14 +211,14 @@ impl Input {
     }
 
     /// A key that moves the cursor or takes a character from under it: the arrows —
-    /// with ctrl or alt a word at a time, with shift marking what is gone over — `home`,
+    /// a word at a time as [`by_word`] says, with shift marking what is gone over — `home`,
     /// `end` and `delete`. Whether it was one; a letter and backspace are the caller's,
     /// who gives them to [`Input::push`] and [`Input::pop`].
     pub fn key(&mut self, k: KeyEvent) -> bool {
-        let word = k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let word = by_word(&k);
         let to = match k.code {
-            KeyCode::Left if word => self.word_before(),
-            KeyCode::Right if word => self.word_after(),
+            _ if word == Some(false) => self.word_before(),
+            _ if word == Some(true) => self.word_after(),
             // A move off a marked stretch goes to the end of it that way.
             KeyCode::Left => self.marked().filter(|_| !k.modifiers.contains(KeyModifiers::SHIFT)).map_or(self.cur.saturating_sub(1), |(from, _)| from),
             KeyCode::Right => self.marked().filter(|_| !k.modifiers.contains(KeyModifiers::SHIFT)).map_or((self.cur + 1).min(self.len()), |(_, to)| to),
@@ -408,6 +426,14 @@ mod tests {
         i.key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
         i.key(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
         assert_eq!(i.cursor(), 0);
+        // And with option, by either of the two things a terminal sends for it: the
+        // arrow with alt, or alt+f and alt+b.
+        i.key(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        assert_eq!(i.cursor(), 3);
+        assert!(i.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT)));
+        assert_eq!(i.cursor(), 8);
+        assert!(i.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT)));
+        assert_eq!((i.as_str(), i.cursor()), ("no owner", 3), "a step, and no letter typed");
         // A key that is neither is not this field's.
         assert!(!i.key(key(KeyCode::Enter)) && !i.key(key(KeyCode::Char('x'))));
         assert_eq!(&*i, "no owner", "and it reads as the text it holds");

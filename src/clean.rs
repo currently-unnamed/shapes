@@ -467,6 +467,40 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
             }
             continue;
         }
+        // A figure has no inside to set words in: what is inside its box is the figure. Its
+        // type over its head and its name under its feet, each about its middle, as draw.io
+        // sets an actor's; what it refers to under the name. In its box, the tag sat across
+        // the head and the name across the arms.
+        if e.kind.shape() == Shape::StickFigure {
+            let middle = px(e.x + e.w / 2.0);
+            let small_size = CORNER * s;
+            if !e.kind.is_sketch() {
+                let tag = doc.kind_tag(e);
+                let mark = e.status.mark(true);
+                let tag_w = measure_small(&tag, small_size) + mark.map_or(0.0, |m| small_size * 0.4 + measure(m, small_size));
+                let (x, y) = (middle - tag_w / 2.0, py(e.y) - small_size * 1.3);
+                items.push(Item::Text { x, y, text: tag.clone(), color: ink, font: small(), size: small_size, bold: false, italic: false, underline: false, band: None });
+                if let Some(m) = mark {
+                    let x = x + measure_small(&tag, small_size) + small_size * 0.4;
+                    items.push(Item::Text { x, y, text: m.into(), color: paint_rgb(Paint::Red.into(), !dark), font: None, size: small_size, bold: true, italic: false, underline: false, band: None });
+                }
+            }
+            let t = &e.text;
+            let mut y = py(e.bottom()) + 2.0 * s;
+            for line in canvas::label_lines(e, &e.label).into_iter().map(|(_, _, line)| line) {
+                let x = middle - measure(&line, size) / 2.0;
+                items.push(Item::Text { x, y, text: line, color: t.color.map(|c| c.on(!dark)).unwrap_or(ink), font: t.font.clone(), size, bold: t.bold, italic: t.italic, underline: t.underline, band: t.band.then_some(paper) });
+                y += CELL_H * s;
+            }
+            for r in o.referred.iter().filter(|r| r.from == e.id) {
+                let color = if r.says.is_err() { paint_rgb(Paint::Red.into(), !dark) } else { crate::ui::theme::layer_rgb(r.to.layer, !dark) };
+                let text = r.name.clone().unwrap_or_else(|| "?".into());
+                let x = middle - measure_small(&text, small_size) / 2.0;
+                items.push(Item::Text { x, y, text, color, font: small(), size: small_size, bold: false, italic: false, underline: false, band: None });
+                y += small_size * 1.15;
+            }
+            continue;
+        }
         // The kind's tag in the top-left corner, over the name, the way draw.io sets a shape's
         // type; what the shape refers to in the bottom-left. Both start *inside the shape*:
         // where its outline actually is at the height of the text, and a pad in from that. A
@@ -1419,6 +1453,34 @@ mod tests {
     }
 
     #[test]
+    fn a_stakeholder_s_type_is_over_its_head_and_its_name_under_its_feet() {
+        use crate::model::{Ref, Referred};
+        let o = Options { style: crate::export::Style::Clean, appearance: Appearance::Light, grid: false, ..Options::default() };
+        let mut d = Document::on(crate::ontology::View::Business);
+        let id = d.add(ShapeKind::Stakeholder, "Applications", 4.0, 4.0);
+        // It refers to nothing; one drawn all the same is said, under the name.
+        let refused = Referred { from: id, to: Ref { layer: crate::ontology::Layer::Application, id: 0 }, name: Some("Portal".into()), says: Err("refers to nothing") };
+        let o = Options { referred: vec![refused], ..o };
+        let p = picture(&d, &o);
+        let e = d.element(id).unwrap();
+        let (ox, oy, _, _) = crate::export::frame_of(&d, o.border);
+        let s = o.scale();
+        let (top, foot, middle) = ((e.y - oy) * CELL_H * s, (e.bottom() - oy) * CELL_H * s, (e.x + e.w / 2.0 - ox) * CELL_W * s);
+        let text = |t: &str| p.items.iter().find_map(|i| match i { Item::Text { text, x, y, size, .. } if text == t => Some((*x, *y, *size)), _ => None }).unwrap_or_else(|| panic!("no {t}"));
+        let (tx, ty, tsize) = text("stakeholder");
+        let (nx, ny, nsize) = text("Applications");
+        assert!(ty + tsize <= top, "the type is over the figure's head");
+        assert!(ny >= foot, "the name is under its feet");
+        assert!((tx + measure_small("stakeholder", tsize) / 2.0 - middle).abs() < 1.0, "the type about the figure's middle");
+        assert!((nx + measure("Applications", nsize) / 2.0 - middle).abs() < 1.0, "and the name");
+        let (_, ry, _) = text("Portal");
+        assert!(ry > ny, "what it refers to is under the name");
+        // The sheet holds the words: the name under the figure is not cut by its edge.
+        let (_, _, _, hc) = crate::export::frame_of(&d, o.border);
+        assert!(ny + nsize <= (hc * CELL_H * s), "the name is on the sheet");
+    }
+
+    #[test]
     fn the_type_and_the_reference_are_draw_io_s_nine_the_name_its_twelve_at_our_scale_and_centred() {
         use crate::model::{Ref, Referred};
         use crate::ontology::Layer;
@@ -1483,7 +1545,9 @@ mod tests {
         for k in ShapeKind::ALL {
             // A cloud is drawn as its bumps and wears its name alone: it has no one outline to
             // be inside of, and no corner. (It is the external network, which refers to nothing.)
-            if k.is_sketch() || k.is_composite() || k.shape() == Shape::Cloud {
+            // A figure has no inside to set words in: they are over and under it
+            // (`a_stakeholder_s_type_is_over_its_head_and_its_name_under_its_feet`).
+            if k.is_sketch() || k.is_composite() || matches!(k.shape(), Shape::Cloud | Shape::StickFigure) {
                 continue;
             }
             let mut d = Document::on(View::of(k.layer()));

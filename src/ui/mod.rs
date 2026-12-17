@@ -287,7 +287,9 @@ fn type_over_marked(ed: &mut markdown::State, k: KeyEvent, lines: bool) -> bool 
     }
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     match k.code {
-        KeyCode::Char(c) if !ctrl => ed.type_over(c.encode_utf8(&mut [0; 4])),
+        // Option+← and option+→ come from some terminals as alt+b and alt+f: a step by a
+        // word off the stretch, not a letter typed over it.
+        KeyCode::Char(c) if !ctrl && input::by_word(&k).is_none() => ed.type_over(c.encode_utf8(&mut [0; 4])),
         KeyCode::Enter if lines => ed.type_over("\n"),
         KeyCode::Backspace | KeyCode::Delete => ed.type_over(""),
         KeyCode::Esc => ed.unmark(markdown::Mode::Normal),
@@ -839,6 +841,10 @@ pub struct App {
     /// Where the workbench's button was drawn, on the diagram's first row, for a click to
     /// find. Read through [`App::bench_button`].
     bench_at: std::cell::Cell<Option<Rect>>,
+    /// How far the draw moved the words of the shape being edited to keep them on screen
+    /// (`canvas::Scene::edit_moved`), written by the draw: a click in them is read by it
+    /// (`App::text_mouse`).
+    edit_moved: std::cell::Cell<(f64, f64)>,
     /// Where the header drew the app's name, top left: a click there raises the app's menu.
     brand_at: std::cell::Cell<Rect>,
     /// Where each word of the menu bar was drawn, the app's name first.
@@ -1105,6 +1111,7 @@ impl App {
             read_ahead_for: None,
             new_at: Default::default(),
             bench_at: Default::default(),
+            edit_moved: Default::default(),
             brand_at: Default::default(),
             bar_at: Default::default(),
             bench_drag: None,
@@ -8773,7 +8780,9 @@ impl App {
         let Some(e) = self.edited_shape().and_then(|id| self.doc.element(id)) else { return };
         let Some(ins) = &mut self.insert else { return };
         let Some(ed) = &mut ins.editor else { return };
-        let place = canvas::edit_place(e, &ins.buf, at);
+        // The words are where the draw put them, which is not where they are set when they
+        // run off the view.
+        let place = canvas::edit_place(e, &ins.buf, at, self.edit_moved.get());
         match what {
             TextMouse::Click => ed.put_cursor(place),
             TextMouse::Word => ed.mark_word(place),
@@ -11219,15 +11228,14 @@ impl App {
         let Some(sh) = &mut self.sheet else { return };
         if let Some(buf) = &mut sh.editing {
             match k.code {
+                // The cursor's keys first: alt+b and alt+f are a step by a word, not a letter.
+                _ if buf.key(k) => {}
                 KeyCode::Backspace => {
                     buf.pop();
                 }
                 KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => buf.push(c),
                 // Enter commits and stays on an invalid value; esc commits, or reverts one
                 // that will not go — leaving is always allowed.
-                KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End | KeyCode::Delete => {
-                    buf.key(k);
-                }
                 KeyCode::Enter | KeyCode::Esc => {
                     let value = buf.to_string();
                     let (Some(target), Some(f)) = (sh.target, sh.field()) else {
@@ -11465,6 +11473,8 @@ impl App {
         let Some(line) = &mut ins.line else { return };
         let all = std::mem::take(&mut ins.all);
         match k.code {
+            // The cursor's keys first: alt+b and alt+f are a step by a word, not a letter.
+            _ if line.key(k) => {}
             KeyCode::Backspace if all => line.clear(),
             KeyCode::Backspace => line.pop(),
             KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -11473,9 +11483,7 @@ impl App {
                 }
                 line.push(c);
             }
-            _ => {
-                line.key(k);
-            }
+            _ => {}
         }
         ins.buf = line.to_string();
     }
@@ -13334,6 +13342,8 @@ impl App {
             }
         } else if let Some(buf) = &mut d.editing {
             match k.code {
+                // The cursor's keys first: alt+b and alt+f are a step by a word, not a letter.
+                _ if buf.key(k) => {}
                 KeyCode::Backspace => {
                     buf.pop();
                 }
@@ -13342,10 +13352,7 @@ impl App {
                     let text = buf.to_string();
                     d.commit(&text);
                 }
-                // The arrows, home, end and delete: the cursor's.
-                _ => {
-                    buf.key(k);
-                }
+                _ => {}
             }
         } else {
             match k.code {
@@ -13471,6 +13478,8 @@ impl App {
         let Some(d) = &mut self.export else { return };
         if let Some(buf) = &mut d.editing {
             match k.code {
+                // The cursor's keys first: alt+b and alt+f are a step by a word, not a letter.
+                _ if buf.key(k) => {}
                 KeyCode::Backspace => {
                     buf.pop();
                 }
@@ -13484,9 +13493,7 @@ impl App {
                         self.say(why, Tone::Bad);
                     }
                 }
-                _ => {
-                    buf.key(k);
-                }
+                _ => {}
             }
             return;
         }
@@ -13905,8 +13912,7 @@ impl App {
         let insert = self.insert.as_ref().zip(shown.as_deref()).map(|(i, shown)| (i.target, shown));
         let only = self.detailed();
         let pulled = self.pulled_route();
-        f.render_widget(
-            canvas::Scene {
+        let scene = canvas::Scene {
                 doc: &self.doc,
                 cursor: self.cursor,
                 focus_rel: self.focused_relation(),
@@ -13932,9 +13938,10 @@ impl App {
                 open_schema: self.props.as_ref().map(|p| p.target),
                 details: only.as_deref(),
                 fills: true,
-            },
-            body,
-        );
+            };
+        // Where the words being edited are drawn, for a click in them to be read by.
+        self.edit_moved.set(scene.edit_moved(body));
+        f.render_widget(scene, body);
         // The buttons of the diagram's first row start a little in from its left edge
         // (`toolbox::EDGE`) and the one at its right end stops as far short of that edge.
         // Past a workbench that is not pinned, and past the palette where it is drawn at
@@ -17906,6 +17913,85 @@ mod tests {
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 0, 29);
         mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 0, 29);
         assert!(a.about.is_none());
+    }
+
+    #[test]
+    fn zoomed_out_a_name_of_several_lines_is_written_on_one_row() {
+        let mut a = app();
+        a.run_excmd("tabnew freeform lines".into());
+        let id = a.doc.add(ShapeKind::Box, "first\nsecond", 0.0, 0.0);
+        a.doc.element_mut(id).unwrap().w = 60.0;
+        a.doc.element_mut(id).unwrap().h = 12.0;
+        a.zoom = 2;
+        // A line break set in a cell went to the terminal as one, and everything after it
+        // on the frame was drawn a row low (ratatui's own check panics on it in a test).
+        let drawn = drawn(&mut a);
+        assert!(drawn.contains("first second"), "{drawn}");
+    }
+
+    #[test]
+    fn option_and_an_arrow_step_a_note_s_cursor_a_word_at_a_time() {
+        let mut a = app();
+        a.run_excmd("add note".into());
+        press(&mut a, "alpha beta");
+        key(&mut a, KeyCode::Enter);
+        press(&mut a, "gamma");
+        let at = |a: &App| a.insert.as_ref().unwrap().editor.as_ref().unwrap().cursor();
+        let typed = |a: &App| a.insert.as_ref().unwrap().buf.clone();
+        let opt = |a: &mut App, code| a.on_key(KeyEvent::new(code, KeyModifiers::ALT));
+        // Back by the arrow with option, and by alt+b, which is what a Mac's Terminal
+        // sends for it: to this word's start, then across the line's end to the last word
+        // of the line above.
+        opt(&mut a, KeyCode::Left);
+        assert_eq!(at(&a), (1, 0));
+        opt(&mut a, KeyCode::Char('b'));
+        assert_eq!(at(&a), (0, 6));
+        opt(&mut a, KeyCode::Left);
+        assert_eq!(at(&a), (0, 0));
+        assert_eq!(typed(&a), "alpha beta\ngamma", "a step, and nothing typed");
+        // On, by the arrow and by alt+f: to the next word's start, and past the last one
+        // on its line, where a word can be typed after it.
+        opt(&mut a, KeyCode::Right);
+        assert_eq!(at(&a), (0, 6));
+        opt(&mut a, KeyCode::Char('f'));
+        assert_eq!(at(&a), (0, 10));
+        press(&mut a, "!");
+        assert_eq!(typed(&a), "alpha beta!\ngamma");
+        opt(&mut a, KeyCode::Right);
+        assert_eq!(at(&a), (1, 0));
+        // A stretch marked with the mouse is left by it, not typed over with a b.
+        a.insert.as_mut().unwrap().editor.as_mut().unwrap().mark_word((0, 1));
+        opt(&mut a, KeyCode::Char('b'));
+        assert_eq!(typed(&a), "alpha beta!\ngamma");
+    }
+
+    #[test]
+    fn a_click_in_a_note_wider_than_the_screen_puts_the_cursor_under_the_pointer() {
+        let mut a = app();
+        a.run_excmd("add note".into());
+        let note = a.cursor.unwrap();
+        let words: String = (0..30).map(|i| format!("w{i:02} ")).collect();
+        press(&mut a, &words);
+        a.doc.element_mut(note).unwrap().w = 220.0;
+        let (down, up) = (MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left));
+        // Looked at from its left edge, then from further along it: the words that are
+        // drawn are drawn where the view is, and a click on one is that one.
+        let mut clicked = 0;
+        for along in [0.0, 30.0, 90.0] {
+            a.camera.0 = a.doc.element(note).unwrap().x + along;
+            for word in ["w05", "w12", "w20"] {
+                let rows = rows_on_screen(&mut a, 140, 30);
+                let Some((row, col)) = rows.iter().enumerate().find_map(|(y, r)| r.find(word).map(|b| (y, r[..b].chars().count()))) else { continue };
+                a.last_click = None;
+                mouse(&mut a, down, col as u16 + 1, row as u16);
+                mouse(&mut a, up, col as u16 + 1, row as u16);
+                let at = a.insert.as_ref().unwrap().editor.as_ref().unwrap().cursor();
+                let want = words.find(word).unwrap() + 1;
+                assert_eq!(at, (0, want), "{word} looked at from {along} cells along");
+                clicked += 1;
+            }
+        }
+        assert!(clicked >= 6, "the words were found on screen to be clicked: {clicked}");
     }
 
     #[test]

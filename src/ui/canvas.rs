@@ -361,10 +361,16 @@ impl Scene<'_> {
                 }
             }
             let room = (x1 - x0 - 1).max(0) as usize;
-            if e.label.is_empty() || room < 2 {
+            // A name is one row here, set a character a cell: a label's line breaks and
+            // tabs are spaces. A `\n` written into a cell went to the terminal as one —
+            // the cursor went down a row, everything after it on the frame landed a row
+            // below where it was meant, and what was left there was never drawn over:
+            // panning zoomed out left a trail of the names of notes.
+            let one = e.label.split_whitespace().collect::<Vec<_>>().join(" ");
+            if one.is_empty() || room < 2 {
                 continue;
             }
-            let name: String = super::chrome::fit(&e.label, room);
+            let name: String = super::chrome::fit(&one, room);
             // A grouping's name on its top edge, at the left; a shape's in its middle — or
             // as near that as is on screen, as at full size ([`kept`]), here in screen cells.
             let (x, y) = match composite {
@@ -387,6 +393,47 @@ impl Scene<'_> {
                 }
             }
         }
+    }
+
+    /// Where a shape's kind is written, if it is written inside: top centre of its first
+    /// row, kept on screen as [`kept`] keeps it.
+    fn tag_kept(&self, e: &Element, view_x: (f64, f64), view_y: (f64, f64)) -> Option<(f64, f64)> {
+        if !e.tag_fits() {
+            return None;
+        }
+        let tw = e.tag().chars().count() as f64;
+        Some((kept(e.x + (e.w - tw) / 2.0, tw, (e.x + 1.0, e.right()), view_x), kept(e.y + 1.0, 1.0, (e.y + 1.0, e.bottom()), view_y)))
+    }
+
+    /// How far a shape's words are moved from where they are set, across and down, to be
+    /// kept on screen: run off the view, they are written at its edge (`kept`), and under
+    /// its kind where that was moved down. The one place it is decided — the draw moves
+    /// them by it, and a click in words being edited is read by it
+    /// ([`Scene::edit_moved`]). A click once read the words where they were set while the
+    /// draw had moved them: in a note wider than the screen it landed letters to the left
+    /// of the pointer, as far as the words had been slid back into view.
+    fn words_moved(&self, e: &Element, lines: &Lines, view_x: (f64, f64), view_y: (f64, f64)) -> (f64, f64) {
+        let inside = ((e.x + 1.0, e.right()), (e.y + 1.0, e.bottom()));
+        let under = self.tag_kept(e, view_x, view_y).and_then(|(_, y)| (y != e.y + 1.0).then_some(y + 1.0));
+        let left = lines.iter().map(|l| l.0).fold(f64::INFINITY, f64::min);
+        let right = lines.iter().map(|l| l.0 + l.2.chars().count() as f64).fold(f64::NEG_INFINITY, f64::max);
+        let top = lines.first().map_or(0.0, |l| l.1);
+        let dx = kept(left, right - left, inside.0, view_x) - left;
+        let dy = kept(top, lines.len() as f64, inside.1, (under.unwrap_or(view_y.0), view_y.1)) - top;
+        (dx, dy)
+    }
+
+    /// How far the words of the shape being edited are moved on screen in `area`, as the
+    /// draw moves them: what a click there is read by
+    /// (`edit_place`). Nothing while no shape's words are edited, or looked at from further
+    /// off, where words are not written.
+    pub fn edit_moved(&self, area: Rect) -> (f64, f64) {
+        let (Some((Target::Element(id), label)), Some((at, _))) = (self.insert, self.caret) else { return (0.0, 0.0) };
+        let Some(e) = self.doc.element(id).filter(|e| self.zoom <= 1.0 && !self.selected && !e.kind.is_composite()) else { return (0.0, 0.0) };
+        let (in_x, in_y) = self.headroom((2.0, 1.0), |b| if b.label.is_empty() { 1.0 } else { 2.0 }).get(&id).copied().unwrap_or((0.0, 0.0));
+        let (cx, cy) = self.camera;
+        let (lines, _) = edit_lines(e, label, at);
+        self.words_moved(e, &lines, (cx + in_x, cx + area.width as f64), (cy + in_y, cy + area.height as f64))
     }
 
     /// How far in from the view's left and top edges each shape's words are kept, when they
@@ -857,18 +904,11 @@ impl Scene<'_> {
                 // an ellipse's included, has room for it — and never on a plain shape, whose
                 // kind is its outline.
                 let tag = e.tag();
-                let inside = ((e.x + 1.0, e.right()), (e.y + 1.0, e.bottom()));
-                // The row the kind was moved to, if it was: the name is kept under it.
-                let mut under = None;
-                if e.tag_fits() {
-                    let tw = tag.chars().count() as f64;
-                    let x = kept(e.x + (e.w - tw) / 2.0, tw, inside.0, view_x);
-                    let y = kept(e.y + 1.0, 1.0, inside.1, view_y);
+                if let Some((x, y)) = self.tag_kept(e, view_x, view_y) {
                     put(buf, x, y, &tag, tag_style);
                     if let Some(m) = e.status.mark(false) {
-                        put(buf, x + tw - 1.0, y, m, tag_style.fg(theme::t().red));
+                        put(buf, x + tag.chars().count() as f64 - 1.0, y, m, tag_style.fg(theme::t().red));
                     }
-                    under = (y != e.y + 1.0).then_some(y + 1.0);
                 }
                 if self.labels || typing {
                     // The lines move as the block they were set as, so a wrapped name keeps
@@ -884,11 +924,7 @@ impl Scene<'_> {
                         }
                         None => (label_lines(e, &label), None),
                     };
-                    let left = lines.iter().map(|l| l.0).fold(f64::INFINITY, f64::min);
-                    let right = lines.iter().map(|l| l.0 + l.2.chars().count() as f64).fold(f64::NEG_INFINITY, f64::max);
-                    let top = lines.first().map_or(0.0, |l| l.1);
-                    let dx = kept(left, right - left, inside.0, view_x) - left;
-                    let dy = kept(top, lines.len() as f64, inside.1, (under.unwrap_or(view_y.0), view_y.1)) - top;
+                    let (dx, dy) = self.words_moved(e, &lines, view_x, view_y);
                     for (x, y, l) in &lines {
                         put(buf, x + dx, y + dy, l, label_style);
                     }
@@ -1199,9 +1235,12 @@ fn edit_rows(e: &Element, text: &str) -> Vec<(usize, usize, String)> {
 /// line of the text and a character of it — [`edit_lines`] asked the other way. A place
 /// over or under the words is on the first or the last row, and one beside a row is at
 /// that row's start or just past its end, as a click beside a line is in any editor.
-pub fn edit_place(e: &Element, text: &str, (x, y): (f64, f64)) -> (usize, usize) {
+///
+/// `moved` is how far the draw moved the words to keep them on screen
+/// (`Scene::edit_moved`): the rows are where they were drawn, not where they were set.
+pub fn edit_place(e: &Element, text: &str, (x, y): (f64, f64), moved: (f64, f64)) -> (usize, usize) {
     let rows = edit_rows(e, text);
-    let lines = placed(e, rows.iter().map(|(_, _, row)| row.clone()).collect());
+    let lines: Lines = placed(e, rows.iter().map(|(_, _, row)| row.clone()).collect()).into_iter().map(|(x, y, l)| (x + moved.0, y + moved.1, l)).collect();
     let Some(top) = lines.first().map(|l| l.1) else { return (0, 0) };
     // A row set half way between two cells is drawn on the nearer, so that is where it
     // is clicked: the rows' own places are rounded as the draw rounds them.
