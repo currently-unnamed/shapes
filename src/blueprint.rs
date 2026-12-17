@@ -12,6 +12,9 @@
 //! the workbench, the file, the layer — is given by whoever renders, in a [`Stamp`], and
 //! is never stored.
 
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use image::RgbaImage;
 
 use crate::export::{Item, Picture, CELL_W};
@@ -107,6 +110,48 @@ pub fn digest<'a>(layers: impl IntoIterator<Item = &'a crate::model::Document>) 
         h.update(serde_json::to_vec(&d.elements).unwrap_or_default());
         h.update([0]);
         h.update(serde_json::to_vec(&d.relations).unwrap_or_default());
+        h.update([0]);
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The digest of a diagram file: [`digest`] over every tab's layers, tab after tab. What
+/// a portfolio's review holds of each diagram under its folder
+/// (`model::PortfolioReview.diagrams`).
+pub fn file_digest(ws: &crate::model::Workspace) -> String {
+    digest(ws.tabs.iter().flat_map(|t| &t.layers))
+}
+
+/// Whether a diagram file's drawings are not the ones its own review was of: some tab's
+/// review has a decision and a digest, and the tab's drawings now have another. A tab with
+/// no decision, or one whose digest was never recorded, has nothing to have changed from.
+pub fn changed_since_review(ws: &crate::model::Workspace) -> bool {
+    ws.tabs.iter().any(|t| t.review.decision != Decision::Pending && !t.review.of.is_empty() && t.review.of != digest(&t.layers))
+}
+
+/// A path under `folder` as a portfolio's review names it: from the folder, `/` between
+/// on every system — the file is shared.
+pub fn path_from(folder: &Path, path: &Path) -> String {
+    let rest = path.strip_prefix(folder).unwrap_or(path);
+    rest.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect::<Vec<_>>().join("/")
+}
+
+/// The diagrams of the portfolio under `folder` (`portfolio::diagrams`) as they are on
+/// disk, each by its path from the folder with its digest. A file that does not open has
+/// no digest and is not in the list: nobody can have reviewed it.
+pub fn portfolio_digests(folder: &Path) -> BTreeMap<String, String> {
+    crate::portfolio::diagrams(folder).iter().filter_map(|path| crate::persistence::load(path).ok().map(|ws| (path_from(folder, path), file_digest(&ws)))).collect()
+}
+
+/// The digest of a portfolio: SHA-256 over its diagrams' paths and digests, in the
+/// paths' order. What a portfolio's review is of (`PortfolioReview.review.of`).
+pub fn set_digest(diagrams: &BTreeMap<String, String>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for (path, digest) in diagrams {
+        h.update(path.as_bytes());
+        h.update([0]);
+        h.update(digest.as_bytes());
         h.update([0]);
     }
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
@@ -458,23 +503,57 @@ pub struct Reviewed<'a> {
     pub review: &'a Review,
     /// What the sheets before it are of, in their order: `business`, `application`.
     pub sheets: Vec<String>,
-    /// The digest of the drawings as they are exported ([`digest`]).
+    /// The digest of the drawings as they are exported ([`digest`]) — or, of a
+    /// portfolio's review, of its diagrams ([`set_digest`]).
     pub now: String,
+    /// Of a portfolio's review, the diagrams it is of: each under the folder now, and
+    /// each that was reviewed and is gone. `None` for a tab's review, which is of sheets.
+    pub diagrams: Option<Vec<Diagram>>,
+}
+
+/// One diagram on a portfolio's review sheet: its path from the folder, where its own
+/// review is — nothing for one that is no longer there — and how it stands against the
+/// portfolio's review.
+pub struct Diagram {
+    pub path: String,
+    pub state: Option<crate::model::ReviewState>,
+    pub drift: crate::model::Drift,
+}
+
+impl<'a> Reviewed<'a> {
+    /// A tab's review: of `sheets`, whose drawings' digest is `now`.
+    pub fn tab(review: &'a Review, sheets: Vec<String>, now: String) -> Reviewed<'a> {
+        Reviewed { review, sheets, now, diagrams: None }
+    }
+
+    /// The review of the portfolio under `folder`, as the folder is on disk now.
+    pub fn portfolio(kept: &'a crate::model::PortfolioReview, folder: &Path) -> Reviewed<'a> {
+        let now = portfolio_digests(folder);
+        let state = |path: &str| crate::persistence::load(&folder.join(path)).ok().map(|ws| ws.review_state());
+        let diagrams = kept.drift(&now).into_iter().map(|(path, drift)| Diagram { state: if drift == crate::model::Drift::Removed { None } else { state(&path) }, path, drift }).collect();
+        Reviewed { review: &kept.review, sheets: Vec::new(), now: set_digest(&now), diagrams: Some(diagrams) }
+    }
 }
 
 impl Reviewed<'_> {
     /// Whether the drawings exported are the drawings reviewed, in words; and whether
-    /// they are not.
-    pub fn standing(&self) -> (&'static str, bool) {
+    /// they are not. Of a portfolio's review, the diagrams: and where they are not, how
+    /// many have changed, are new and are gone.
+    pub fn standing(&self) -> (String, bool) {
+        use crate::model::Drift;
         let r = self.review;
+        let what = if self.diagrams.is_some() { "diagrams" } else { "drawings" };
         if r.decision == Decision::Pending {
-            ("no decision is recorded", false)
+            ("no decision is recorded".into(), false)
         } else if r.of.is_empty() {
-            ("the drawings reviewed are not recorded", true)
+            (format!("the {what} reviewed are not recorded"), true)
         } else if r.of == self.now {
-            ("unchanged since the review", false)
+            ("unchanged since the review".into(), false)
+        } else if let Some(diagrams) = &self.diagrams {
+            let counted: Vec<String> = [Drift::Changed, Drift::Added, Drift::Removed].into_iter().filter_map(|d| Some(diagrams.iter().filter(|x| x.drift == d).count()).filter(|n| *n > 0).map(|n| format!("{n} {}", d.name()))).collect();
+            (format!("CHANGED SINCE THE REVIEW — {} — the decision is of the diagrams reviewed", counted.join(", ")), true)
         } else {
-            ("CHANGED SINCE THE REVIEW — the decision is of the drawings reviewed", true)
+            ("CHANGED SINCE THE REVIEW — the decision is of the drawings reviewed".into(), true)
         }
     }
 }
@@ -496,6 +575,9 @@ const NOTE_INDENT: f64 = 6.0;
 const NOTE_GAP: f64 = 1.0;
 /// The history's columns: where each starts, as a share of the sheet, and what it is.
 const HISTORY: [(f64, &str); 6] = [(0.0, "review"), (0.06, "reviewed on"), (0.2, "revision"), (0.3, "reviewed by"), (0.52, "decision"), (0.76, "drawings — sha-256, first 16")];
+
+/// The columns of a portfolio's diagrams: where each starts, as a share of the sheet.
+const DIAGRAMS: [(f64, &str); 3] = [(0.0, "diagram"), (0.58, "its review"), (0.78, "since this review")];
 
 /// The review sheet: the last sheet of a tab's set, on the sheet every drawing is on —
 /// the same border, strip and title block, from the same [`layout`] — with the review
@@ -519,18 +601,25 @@ pub fn review(r: &Reviewed, s: &Stamp, scale: f64, dark: bool, ground: Option<[u
 
     let (standing, differs) = r.standing();
     // Which review of the tab's this is: the one after those in its history.
-    let nth = format!("architecture review {} — decision", review.history.len() + 1);
+    // A portfolio's review is the same sheet, of diagrams where a tab's is of drawings.
+    let (whose, what) = if r.diagrams.is_some() { ("portfolio", "diagrams") } else { ("architecture", "drawings") };
+    let nth = format!("{whose} review {} — decision", review.history.len() + 1);
     pen.cell(&mut items, 0.0, y, w * 0.5, REVIEW_DECISION * u, &nth, &review.decision.name().to_uppercase(), STATUS, true);
-    pen.cell(&mut items, w * 0.5, y, w * 0.5, REVIEW_DECISION * u, "drawings", standing, VALUE, differs);
+    pen.cell(&mut items, w * 0.5, y, w * 0.5, REVIEW_DECISION * u, what, &standing, VALUE, differs);
     y += REVIEW_DECISION * u;
 
     let mut x = 0.0;
     // Who drafted it is a cell only where someone other than the reviewer did, so a
     // review a reviewer wrote is the sheet it was.
-    let sheets = r.sheets.join(", ");
-    let mut facts = vec![(0.25, "reviewed by", review.reviewer.as_str()), (0.2, "role", review.role.as_str()), (0.15, "reviewed on", review.date.as_str()), (0.4, "sheets reviewed", sheets.as_str())];
+    // What was reviewed: a tab's sheets by name, or how many diagrams the portfolio's
+    // decision was entered of — they are listed below, a row each.
+    let (of, sheets) = match &r.diagrams {
+        Some(diagrams) => ("diagrams reviewed", diagrams.iter().filter(|d| d.drift != crate::model::Drift::Added).count().to_string()),
+        None => ("sheets reviewed", r.sheets.join(", ")),
+    };
+    let mut facts = vec![(0.25, "reviewed by", review.reviewer.as_str()), (0.2, "role", review.role.as_str()), (0.15, "reviewed on", review.date.as_str()), (0.4, of, sheets.as_str())];
     if !review.drafted_by.is_empty() {
-        facts = vec![(0.2, "reviewed by", review.reviewer.as_str()), (0.15, "role", review.role.as_str()), (0.2, "drafted by", review.drafted_by.as_str()), (0.15, "reviewed on", review.date.as_str()), (0.3, "sheets reviewed", sheets.as_str())];
+        facts = vec![(0.2, "reviewed by", review.reviewer.as_str()), (0.15, "role", review.role.as_str()), (0.2, "drafted by", review.drafted_by.as_str()), (0.15, "reviewed on", review.date.as_str()), (0.3, of, sheets.as_str())];
     }
     for (share, caption, value) in facts {
         pen.cell(&mut items, x, y, w * share, REVIEW_FACTS * u, caption, value, VALUE, false);
@@ -538,8 +627,8 @@ pub fn review(r: &Reviewed, s: &Stamp, scale: f64, dark: bool, ground: Option<[u
     }
     y += REVIEW_FACTS * u;
 
-    pen.cell(&mut items, 0.0, y, w * 0.5, REVIEW_FACTS * u, "drawings reviewed — sha-256", &eights(&review.of), VALUE, false);
-    pen.cell(&mut items, w * 0.5, y, w * 0.5, REVIEW_FACTS * u, "drawings exported — sha-256", &eights(&r.now), VALUE, false);
+    pen.cell(&mut items, 0.0, y, w * 0.5, REVIEW_FACTS * u, &format!("{what} reviewed — sha-256"), &eights(&review.of), VALUE, false);
+    pen.cell(&mut items, w * 0.5, y, w * 0.5, REVIEW_FACTS * u, &format!("{what} exported — sha-256"), &eights(&r.now), VALUE, false);
     y += REVIEW_FACTS * u;
 
     // A box of the sheet's width from `top` to `y`, at least a row of facts tall.
@@ -594,6 +683,35 @@ pub fn review(r: &Reviewed, s: &Stamp, scale: f64, dark: bool, ground: Option<[u
         }
         y = boxed(&mut items, top, y);
     }
+    // Of a portfolio: the diagrams, a row each — the file, where its own review is, and
+    // whether it is as it was when this review's decision was entered. Those under the
+    // folder first, then the ones that were reviewed and are gone.
+    if let Some(diagrams) = &r.diagrams {
+        let top = y;
+        pen.say(&mut items, 1.2 * u, y + 0.8 * u, "DIAGRAMS".into(), pen.grey, CAPTION * u, false);
+        y += 3.2 * u;
+        if diagrams.is_empty() {
+            pen.say(&mut items, 1.2 * u, y, "No diagram is under the folder.".into(), ink, NOTE * u, false);
+            y += NOTE * ROW * u;
+        } else {
+            for (share, caption) in DIAGRAMS {
+                pen.say(&mut items, share * w + 1.2 * u, y, caption.to_uppercase(), pen.grey, CAPTION * u, false);
+            }
+            y += CAPTION * ROW * u + 0.6 * u;
+        }
+        // With no decision there is nothing a diagram has changed from.
+        let decided = review.decision != Decision::Pending && !review.of.is_empty();
+        for d in diagrams {
+            let said = [d.path.clone(), d.state.map_or("", |s| s.name()).to_string(), if decided { d.drift.name().to_string() } else { String::new() }];
+            let differs = decided && d.drift != crate::model::Drift::Unchanged;
+            for (i, ((share, _), text)) in DIAGRAMS.into_iter().zip(said).enumerate() {
+                let room = DIAGRAMS.get(i + 1).map_or(1.0, |next| next.0) - share;
+                pen.say(&mut items, share * w + 1.2 * u, y, cut(&text, NOTE * u, false, false, room * w - 2.0 * u), ink, NOTE * u, i == 2 && differs);
+            }
+            y += NOTE * ROW * u;
+        }
+        y = boxed(&mut items, top, y);
+    }
     // The reviews before this one, the earliest first: a line each — its number, when,
     // of which revision, by whom, what it came to, and the start of the digest of the
     // drawings it was of — and its summary under it.
@@ -605,7 +723,7 @@ pub fn review(r: &Reviewed, s: &Stamp, scale: f64, dark: bool, ground: Option<[u
         y += NOTE * ROW * u;
     } else {
         for (share, caption) in HISTORY {
-            pen.say(&mut items, share * w + 1.2 * u, y, caption.to_uppercase(), pen.grey, CAPTION * u, false);
+            pen.say(&mut items, share * w + 1.2 * u, y, caption.replace("drawings", what).to_uppercase(), pen.grey, CAPTION * u, false);
         }
         y += CAPTION * ROW * u + 0.6 * u;
     }
@@ -868,7 +986,7 @@ mod tests {
         let now = "ab".repeat(32);
         for place in [Place::Bottom, Place::Side] {
             let review = reviewed(Decision::Conditional, &now);
-            let said = Reviewed { review: &review, sheets: vec!["application".into(), "data".into()], now: now.clone() };
+            let said = Reviewed::tab(&review, vec!["application".into(), "data".into()], now.clone());
             let s = Stamp { layer: "review".into(), sheet: "3 of 3".into(), ..stamp(false, place) };
             let p = super::review(&said, &s, 1.0, false, Some([255, 255, 255]));
             let all = texts(&p.items);
@@ -904,16 +1022,16 @@ mod tests {
     #[test]
     fn a_review_sheet_grows_with_its_notes_and_cuts_none() {
         let mut review = reviewed(Decision::Approved, "");
-        let short = Reviewed { review: &review, sheets: vec![], now: String::new() };
+        let short = Reviewed::tab(&review, vec![], String::new());
         let before = super::review(&short, &stamp(false, Place::Bottom), 1.0, false, None).height;
         review.findings = (0..40).map(|n| format!("Finding {n}: the service has no owner recorded and no route from the gateway is drawn to it.").into()).collect();
-        let long = Reviewed { review: &review, sheets: vec![], now: String::new() };
+        let long = Reviewed::tab(&review, vec![], String::new());
         let p = super::review(&long, &stamp(false, Place::Bottom), 1.0, false, None);
         assert!(p.height > before + 40 * (NOTE * ROW * CELL_W) as u32, "a line at least for every note");
         let all = texts(&p.items);
         assert!(all.iter().any(|t| t == "40") && all.iter().any(|t| t.starts_with("Finding 39:")));
         review = Review::default();
-        let none = Reviewed { review: &review, sheets: vec![], now: String::new() };
+        let none = Reviewed::tab(&review, vec![], String::new());
         let said = texts(&super::review(&none, &stamp(false, Place::Bottom), 1.0, false, None).items);
         for want in ["No summary is recorded.", "No findings are recorded.", "No recommendations are recorded.", "No earlier review is recorded.", "ARCHITECTURE REVIEW 1 — DECISION"] {
             assert!(said.iter().any(|t| t == want), "{want:?}: {said:?}");
@@ -924,7 +1042,7 @@ mod tests {
     fn a_review_says_whether_the_drawings_exported_are_the_drawings_reviewed() {
         let standing = |decision, of: &str, now: &str| {
             let review = reviewed(decision, of);
-            let r = Reviewed { review: &review, sheets: vec![], now: now.into() };
+            let r = Reviewed::tab(&review, vec![], now.into());
             let (said, differs) = r.standing();
             (said.to_string(), differs)
         };
@@ -971,7 +1089,7 @@ mod tests {
         let mut review = reviewed(Decision::Conditional, &"3fa9c1d2".repeat(8));
         review.findings.push("The claims service is deployed to one node. A second is to be drawn, and the route from the gateway to both, before this is approved without conditions.".into());
         for (name, dark, place, now) in [("light-bottom", false, Place::Bottom, "3fa9c1d2".repeat(8)), ("dark-side", true, Place::Side, "77e0b1aa".repeat(8))] {
-            let said = Reviewed { review: &review, sheets: vec!["business".into(), "application".into(), "data".into()], now };
+            let said = Reviewed::tab(&review, vec!["business".into(), "application".into(), "data".into()], now);
             let s = Stamp { layer: "review".into(), sheet: "4 of 4".into(), ..stamp(name == "dark-side", place) };
             let p = super::review(&said, &s, 2.0, dark, Some(if dark { [29, 32, 33] } else { [255, 255, 255] }));
             crate::clean::raster(&p).save(std::path::Path::new(&out).join(format!("review-{name}.png"))).unwrap();

@@ -391,6 +391,7 @@ fn build_pages() -> Vec<Page> {
              |idioms|       worked shapes to start from\n\
              |rules|        the rules, in words\n\
              |review-rules|  what a review is held to\n\
+             |portfolio-review-rules|  what a portfolio's review is held to\n\
              |files|        saving, opening, exporting\n\
              |workbench|    a folder of diagrams, docked on the left, kept as it is on disk\n\
              |markdown|     a markdown file: read it, scroll it, edit it\n\
@@ -400,6 +401,7 @@ fn build_pages() -> Vec<Page> {
              |ink|          how the diagram is drawn on screen, and with which characters\n\
              |palette|      the ten colours\n\
              |ontology-kind| the ontology layer: object types, properties, links, actions\n\
+             |upgrade|      a newer release: when it is asked for, and how it is installed\n\
              |commands|     every : command\n\
              \n\
              Press ? anywhere for the command menu — every key, and whether it works\n\
@@ -1783,6 +1785,54 @@ fn build_pages() -> Vec<Page> {
              nothing drawn has no sheet. A file that does not open is named in the\n\
              status line and left out. Files already in the folder stay.\n\
              \n\
+             # :portfolioreview — the review of a portfolio\n\
+             \n\
+             A folder has a review of its portfolio: of every diagram under it,\n\
+             the folders in it included. It is a review as a tab's is — one\n\
+             reviewer, one decision, a summary, findings, recommendations and\n\
+             the reviews before it — and is kept in the folder, in the file\n\
+             portfolio.review. The file moves with its folder and is not a row.\n\
+             \n\
+             >  :portfolioreview (:prv)     the folder of the file on screen\n\
+             >  :portfolioreview <folder>   a folder, by its path or its name in\n\
+             >                              the workbench\n\
+             >  R                           in the workbench: the folder the\n\
+             >                              cursor is in\n\
+             \n\
+             The dialog has the review's rows and keys. Its title names the\n\
+             folder and counts the diagrams under it by their own reviews. The\n\
+             review is written to portfolio.review when the dialog closes: esc,\n\
+             Done or s. It is not part of a diagram's file: :w does not write it\n\
+             and u does not undo it.\n\
+             \n\
+             >  REVIEW SHEET   on or off. On, :portfolio writes the review as the\n\
+             >                 last sheet of the portfolio.\n\
+             >  N              New review: file this review in the history and\n\
+             >                 begin the next.\n\
+             \n\
+             Each time a decision is entered or changed, the SHA-256 digest of\n\
+             every diagram under the folder is saved with it, as the diagrams\n\
+             are on disk: save first (:wall). A diagram's digest is of the shapes\n\
+             and lines of all its tabs.\n\
+             \n\
+             The folder's row in the workbench ends in the review's mark, before\n\
+             the count: ✓ approved, ✗ not approved, ✎ in progress. A decision of\n\
+             NOT APPROVED changes nothing else: the diagrams stay in the\n\
+             workbench's shapes and in :portfolio. A diagram is left out by its\n\
+             own review.\n\
+             \n\
+             The sheet is the review sheet, of diagrams: DIAGRAMS says unchanged\n\
+             since the review, or CHANGED SINCE THE REVIEW with how many diagrams\n\
+             have changed, been added and been removed. Under the recommendations\n\
+             DIAGRAMS lists each diagram by its path: its own review, and whether\n\
+             it has changed since this review. The sheet has the last evidence\n\
+             number; its file is named <n>-<folder>-portfolio-review. In a pdf\n\
+             collated as evidence it is the last page. A folder's review is\n\
+             exported with that folder, not with the folder above it.\n\
+             \n\
+             shapes --check <folder> lists what the review does not hold to: see\n\
+             |portfolio-review-rules|.\n\
+             \n\
              :render <out.png> writes the terminal's own picture of the layer on\n\
              screen — its cells, dark — on the same sheet.\n\
              \n\
@@ -1794,6 +1844,43 @@ fn build_pages() -> Vec<Page> {
              written there. Type another path in the dialog, or pick another folder in\n\
              the planes exporter, to save somewhere else. A path typed after :export or\n\
              :render is used as typed.\n"
+                .to_string(),
+        ),
+        page(
+            "upgrade",
+            "*upgrade*  a newer release\n\
+             \n\
+             >  :upgrade          quit and install the newest release\n\
+             >  :upgrade!         the same, without asking about unsaved work\n\
+             >  :updates          say whether a newer release is asked for\n\
+             >  :updates off      do not ask; :updates on asks again\n\
+             >  :updates check    ask once, now\n\
+             >  shapes --upgrade  from the shell: install the newest release and exit\n\
+             \n\
+             At startup, and every six hours while it runs, shapes asks what the\n\
+             newest release is — once a day at most across starts. A newer one is\n\
+             said on the status line and after the version in :about. Nothing is\n\
+             said when there is none, or no network. The request is one page\n\
+             fetched with curl; it sends nothing about you or your diagrams.\n\
+             \n\
+             :upgrade quits and then installs the release, in the terminal:\n\
+             \n\
+             >  installed with brew           brew update, then brew upgrade\n\
+             >  installed with the installer  shapes-update, beside the program\n\
+             >  installed any other way       nothing is run: the status line\n\
+             >                                names the version and where to get it\n\
+             \n\
+             With unsaved work a dialog asks first, as :q does — |questions|.\n\
+             Start shapes again when the upgrade ends. If no newer release is\n\
+             known, :upgrade asks for one and says what it found; type it again\n\
+             to install.\n\
+             \n\
+             Where the installer put no shapes-update beside the program, run the\n\
+             installer once more; :upgrade installs every release after that.\n\
+             \n\
+             To ask nothing on a machine, set SHAPES_NO_UPDATE_CHECK in its\n\
+             environment; :updates off does the same for one config file, as\n\
+             \"check_updates\": false. :upgrade and :updates check still ask.\n"
                 .to_string(),
         ),
         page(
@@ -1994,14 +2081,23 @@ fn build_pages() -> Vec<Page> {
              every finding weighed has a line that names the decision its findings\n\
              are those of. A tab with no review has no such line.\n\
              \n\
+             --check <folder> then lists, under portfolio review of <folder>:,\n\
+             what each folder's review of its portfolio does not hold to\n\
+             (|portfolio-review-rules|) — the folder checked is named . and a\n\
+             folder in it by its path. The last line counts the reviews with\n\
+             anything listed.\n\
+             \n\
              In the JSON, files is a list of file, clean, error, findings, reviews and\n\
              between_diagrams (the names of its shapes listed for the workbench). A\n\
              finding has scope file, tab, layer, kind (relation, element, position,\n\
              reference or schema) and says; one of a review has scope review, no\n\
              layer, and the rule's name as its kind. reviews lists each tab's review\n\
              that is begun: tab, decision and findings_support. between_diagrams at the top has scope\n\
-             workbench, shape, places (box, file, tab, layer) and why; it is null for a\n\
-             file checked with no workbench.\n\
+             workbench, shape, says (the line as it is printed), places (box, file,\n\
+             tab, layer) and why; it is null for a file checked with no workbench.\n\
+             portfolio_reviews lists each folder's review that is begun: folder,\n\
+             clean, error, decision, findings_support and findings, each with scope\n\
+             portfolio, the rule's name as its kind, and says.\n\
              >  shapes --ontology        the whole ontology, as JSON\n\
              >  shapes --version         the version\n"
                 .to_string(),
@@ -2022,7 +2118,8 @@ fn build_pages() -> Vec<Page> {
              A folder's row ends in / — Billing/ — and an empty one is listed too.\n\
              At its right-hand end is how many diagrams are under it, in it and in\n\
              the folders of the portfolio below it. A page is not counted, and\n\
-             neither is a diagram a review did not approve.\n\
+             neither is a diagram a review did not approve. Before the count is the\n\
+             mark of the folder's own review, where one is begun (R).\n\
              A .json file is a row, and so is a markdown file (.md) — enter on\n\
              one opens it to read: |markdown|. Anything else is not listed. :workbench\n\
              on a file is refused: name the folder. shapes <folder> at the shell is\n\
@@ -2073,6 +2170,8 @@ fn build_pages() -> Vec<Page> {
              >  → personal   the button at the diagram's top right corner, named for\n\
              >  → home       the workbench it switches to: click it, as gw\n\
              >  E            EXPORT the folder the cursor is in as a portfolio — see |render|\n\
+             >  R            REVIEW the portfolio of the folder the cursor is in: every\n\
+             >               diagram under it — see |render|\n\
              >  U            on a row of the personal workbench: PROMOTE it into home —\n\
              >               the diagram, or the folder and all in it, moved to the same\n\
              >               place under home's folder. A tab open on it follows it.\n\
@@ -2749,6 +2848,39 @@ fn build_pages() -> Vec<Page> {
             asked while the decision is pending. The rules of a decision are asked\n\
             once one is chosen.\n");
         pages.push(page("review-rules", t));
+
+        // And a portfolio's: the same table's other rows.
+        let mut t = String::from("*portfolio-review-rules*  what a portfolio's review is held to\n\n\
+            shapes --check <folder> lists, under portfolio review of <folder>:, each\n\
+            rule the folder's review does not hold to. shapes --ontology has the\n\
+            same rules under review, portfolio, with the fields of the file. The\n\
+            review is entered in :portfolioreview (|render|), or written into\n\
+            portfolio.review in the folder as a first draft and decided in\n\
+            :portfolioreview. The weights are a tab's review's: |review-rules|.\n\n\
+            # a first draft\n\n");
+        for (n, step) in review::PORTFOLIO_STEPS.iter().enumerate() {
+            for (i, l) in chrome::wrap(step, 70).iter().enumerate() {
+                let _ = writeln!(t, ">  {:<3} {l}", if i == 0 { format!("{}", n + 1) } else { String::new() });
+            }
+        }
+        t.push_str("\n# decisions\n\n");
+        for d in Decision::ALL {
+            let _ = writeln!(t, ">  {}", d.name());
+            for l in chrome::wrap(review::decided_portfolio(d), 68) {
+                let _ = writeln!(t, ">      {l}");
+            }
+        }
+        t.push_str("\n# rules\n\n");
+        for r in review::PORTFOLIO_RULES {
+            let _ = writeln!(t, ">  {}", r.name);
+            for l in chrome::wrap(r.holds, 68) {
+                let _ = writeln!(t, ">      {l}");
+            }
+        }
+        t.push_str("\nThe rules of a finding's weight and of a recommendation's answers are\n\
+            asked while the decision is pending. The rules of a decision, and of\n\
+            the diagrams under an approved portfolio, are asked once one is chosen.\n");
+        pages.push(page("portfolio-review-rules", t));
     }
 
     // commands

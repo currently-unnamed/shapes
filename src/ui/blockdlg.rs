@@ -1,8 +1,11 @@
-//! The title block's dialog and the review's — `:settings` and `:review`.
+//! The title block's dialog and the review's — `:settings`, `:review` and
+//! `:portfolioreview`.
 //!
-//! What a tab says of itself on what is exported of it, in two dialogs of one grammar
+//! What a tab says of itself on what is exported of it, in dialogs of one grammar
 //! ([`Part`]): the title block, drawn on every sheet, and the review, a sheet of its own
-//! after the diagrams. Rows — `j`/`k` to a row, `i` or `enter` to type into it, `h`/`l` on
+//! after the diagrams — and the review of a folder's portfolio, which is the review's
+//! dialog over a folder in place of a tab (`Part::Portfolio`): its rows, its pane and its
+//! keys, with nothing of the tab's read or written. Rows — `j`/`k` to a row, `i` or `enter` to type into it, `h`/`l` on
 //! a row that is chosen. Under the rows of the review is a pane with the whole of what the
 //! cursor's row says, wrapped, and what is being typed into it: a summary or a finding is
 //! a paragraph, and a row shows a line of it. The state holds a copy of the tab's block
@@ -21,13 +24,25 @@ use crate::model::{Decision, Document, Place, Review, TitleBlock, Weight};
 use ratatui::prelude::*;
 use ratatui::widgets::Paragraph;
 
-/// Which of the two dialogs this is.
+/// Which of the dialogs this is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
     /// `:settings`: the title block.
     Block,
     /// `:review`: the review.
     Review,
+    /// `:portfolioreview`: the review of every diagram under a folder
+    /// (`model::PortfolioReview`). The same rows as the tab's; what it is of is
+    /// `State.folder`, and `App::set_portfolio_review` writes it when the dialog closes.
+    Portfolio,
+}
+
+impl Part {
+    /// Whether the dialog is a review's — a tab's or a folder's: the review's rows, its
+    /// pane, its history and its buttons.
+    pub fn reviews(self) -> bool {
+        self != Part::Block
+    }
 }
 
 /// What a click in the dialog lands on: a row, or a button.
@@ -146,6 +161,10 @@ pub struct State {
     pub area_marking: bool,
     /// Where each row and button was drawn, written by the draw and read by a click.
     pub drawn: std::cell::RefCell<Vec<(Rect, Hit)>>,
+    /// The folder a portfolio's review is of, and what the strip says of the diagrams
+    /// under it — how many, and how many in each state of review — as they were when the
+    /// dialog was raised. `None` for a tab's dialog.
+    pub folder: Option<(std::path::PathBuf, String)>,
 }
 
 /// What the mouse did in the summary's text.
@@ -158,7 +177,13 @@ pub enum AreaMouse {
 
 impl State {
     pub fn new(part: Part, block: TitleBlock, review: Review) -> State {
-        State { part, block, review, sel: 0, editing: None, adding: None, area: None, area_at: Default::default(), area_marking: false, drawn: Default::default() }
+        State { part, block, review, sel: 0, editing: None, adding: None, area: None, area_at: Default::default(), area_marking: false, drawn: Default::default(), folder: None }
+    }
+
+    /// The review of the portfolio under `folder`: the review's dialog, of a folder.
+    /// `under` is what its strip says of the diagrams there.
+    pub fn portfolio(folder: std::path::PathBuf, under: String, review: Review) -> State {
+        State { folder: Some((folder, under)), ..State::new(Part::Portfolio, TitleBlock::default(), review) }
     }
 
     /// The rows, top to bottom. The block's six; or the review's five, its summary, a
@@ -280,6 +305,9 @@ impl State {
                 if let Some(f) = self.review.findings.get(n) {
                     if f.weight != Weight::None {
                         said.push(format!("{}: {}", f.weight.name(), f.weight.what()));
+                    }
+                    if !f.files.is_empty() {
+                        said.push(format!("about {}", f.files.join(", ")));
                     }
                     if !f.about.is_empty() {
                         let names: Vec<String> = f.about.iter().map(|r| crate::ontology::review::named(layers, r).unwrap_or_else(|| "a shape that is not there".into())).collect();
@@ -423,7 +451,7 @@ impl State {
 
     /// Whether the review can be filed and the next begun: it has a decision.
     pub fn renewable(&self) -> bool {
-        self.part == Part::Review && self.review.decision != Decision::Pending
+        self.part.reviews() && self.review.decision != Decision::Pending
     }
 
     /// `N`: file this review in the history, as it stands and with the revision it was
@@ -450,7 +478,7 @@ impl State {
             }
             lines.push(Lay::Row(i, f));
         }
-        if self.part == Part::Review && !self.review.history.is_empty() {
+        if self.part.reviews() && !self.review.history.is_empty() {
             lines.extend([Lay::Blank, Lay::Part("history — the reviews before this one, on the sheet".into())]);
             for (n, past) in self.review.history.iter().enumerate() {
                 let revision = if past.revision.is_empty() { String::new() } else { format!("revision {}   ", past.revision) };
@@ -462,7 +490,7 @@ impl State {
 
     /// The rows the pane under the review's rows has.
     fn pane(&self) -> u16 {
-        if self.part == Part::Review { PANE } else { 0 }
+        if self.part.reviews() { PANE } else { 0 }
     }
 
     /// How tall the dialog is with every row shown.
@@ -488,7 +516,7 @@ const PANE: u16 = 6;
 
 pub struct Dialog<'a> {
     pub state: &'a State,
-    /// The tab's name, for the review's strip.
+    /// The tab's name, for the review's strip — or, of a portfolio's review, the folder's.
     pub tab: &'a str,
     /// The tab's diagrams: what the shapes a finding is about are called.
     pub layers: Vec<&'a Document>,
@@ -501,6 +529,7 @@ impl Widget for Dialog<'_> {
         let title = match s.part {
             Part::Block => "diagram settings — the title block of this tab".to_string(),
             Part::Review => format!("review {} — {}{}", s.review.history.len() + 1, self.tab, if s.review.in_progress() { " — in progress" } else { "" }),
+            Part::Portfolio => format!("portfolio review {} — {}{}{}", s.review.history.len() + 1, self.tab, s.folder.as_ref().map(|(_, under)| format!(" — {under}")).unwrap_or_default(), if s.review.in_progress() { " — in progress" } else { "" }),
         };
         let inner = chrome::panel(buf, area, &title, t.green);
         let hint = match (s.typing(), s.part) {
@@ -508,6 +537,7 @@ impl Widget for Dialog<'_> {
             (true, _) => " type   ← → home end, click: move   double click: mark a word   enter or esc: done",
             (false, Part::Block) => " click a row to change it   j/k field   i type   h/l choose   esc close",
             (false, Part::Review) => " click or i: type   j/k row   h/l choose   1-9 answers   d delete   s save draft   N new review   esc close",
+            (false, Part::Portfolio) => " click or i: type   j/k row   h/l choose   1-9 answers   d delete   N new review   s or esc: save and close",
         };
         let body = chrome::hint(buf, inner, hint);
         // The rows that fit, with the cursor's among them: a review with many findings is

@@ -38,11 +38,14 @@ pub enum Op {
     Review,
     Export,
     Portfolio,
+    PortfolioReview,
     Markdown,
     Toolbox,
     Details,
     Help,
     About,
+    Upgrade,
+    Updates,
     TabNew,
     TabRename,
     TabClose,
@@ -100,7 +103,7 @@ impl Op {
     /// finished. Every command has an answer: a new one will not compile without.
     pub fn menu(self) -> (Menu, bool) {
         match self {
-            Op::Write | Op::Wq | Op::WriteAll | Op::WqAll | Op::New | Op::Quit | Op::Import | Op::Export | Op::Portfolio | Op::Preferences | Op::Recover => (Menu::File, true),
+            Op::Write | Op::Wq | Op::WriteAll | Op::WqAll | Op::New | Op::Quit | Op::Import | Op::Export | Op::Portfolio | Op::PortfolioReview | Op::Preferences | Op::Recover => (Menu::File, true),
             Op::TitleBlock | Op::Review => (Menu::Tabs, true),
             Op::Open | Op::NewDiagram | Op::Render | Op::Markdown => (Menu::File, false),
             Op::TabNew | Op::TabClose | Op::TabOnly | Op::Tabs => (Menu::Tabs, true),
@@ -111,7 +114,7 @@ impl Op {
             Op::Layout | Op::Lint | Op::Problems | Op::Diagram => (Menu::Diagram, true),
             Op::Title => (Menu::Diagram, false),
             Op::Workbench | Op::Tree | Op::Home | Op::Personal => (Menu::Workbench, true),
-            Op::Help | Op::About => (Menu::Help, true),
+            Op::Help | Op::About | Op::Upgrade | Op::Updates => (Menu::Help, true),
         }
     }
 }
@@ -136,6 +139,7 @@ impl Op {
             Op::Quit => "Quit",
             Op::Export => "Export blueprint",
             Op::Portfolio => "Export portfolio",
+            Op::PortfolioReview => "Review portfolio",
             Op::Markdown => "Markdown",
             Op::Render => "Terminal PNG",
             Op::TabNew => "New",
@@ -174,6 +178,8 @@ impl Op {
             Op::Tree => "Model tree",
             Op::Help => "Manual",
             Op::About => "About",
+            Op::Upgrade => "Upgrade",
+            Op::Updates => "Update checks",
             Op::Preferences => "Preferences",
             Op::Home => "Home",
             Op::Personal => "Personal",
@@ -249,9 +255,12 @@ pub static COMMANDS: &[ExCmd] = &[
     ExCmd { name: "title", aliases: &["t"], op: Op::Title, arg: Arg::Text, what: "name the diagram" },
     ExCmd { name: "markdown", aliases: &["md"], op: Op::Markdown, arg: Arg::Path, what: "open a markdown file to read: j/k, the wheel and ^d/^u scroll it; i turns to its source to edit — NORMAL moves, INSERT types, v marks; :w saves and :q closes; a file not there yet is made by :w" },
     ExCmd { name: "portfolio", aliases: &[], op: Op::Portfolio, arg: Arg::Path, what: "export a folder of diagrams as a portfolio — every sheet of every diagram under it, written to a new folder named after it and numbered as evidence, 3 of 12, each diagram's top layer first; as a pdf the dialog's collate row puts a diagram's sheets, or all of them, in one file; bare, the folder of the file on screen; :portfolio <folder> names one; the dialog asks the format and the folder to make it in, ~/shapes unless another is typed" },
+    ExCmd { name: "portfolioreview", aliases: &["prv"], op: Op::PortfolioReview, arg: Arg::Path, what: "the review of a folder's portfolio — of every diagram under the folder: the reviewer, the decision, a summary, findings each with a weight, recommendations each with the findings it answers, the reviews before it, and whether the review is exported as the portfolio's last sheet; kept in the folder as portfolio.review; bare, the folder of the file on screen; :portfolioreview <folder> names one" },
     ExCmd { name: "export", aliases: &["E"], op: Op::Export, arg: Arg::Path, what: "export the tab as blueprints — the clean picture on its sheet, one file a layer that has anything drawn, named <file>-<layer>, numbered from the top layer down; bare opens the dialog (png, svg, pdf, html, light or dark, draft or final, a pdf's sheets collated in one file); :export <file.ext> writes them outright; .drawio, .md and .json write the layer on screen" },
     ExCmd { name: "help", aliases: &["h"], op: Op::Help, arg: Arg::Topic, what: "the manual — :help <topic> jumps to a page" },
     ExCmd { name: "about", aliases: &[], op: Op::About, arg: Arg::None, what: "the version, the day it was released, whose it is, its licence, and its repository — c copies the repository's address" },
+    ExCmd { name: "upgrade", aliases: &[], op: Op::Upgrade, arg: Arg::None, what: "quit and install the newest release, the way this copy was installed — by brew, or by the installer's updater; with unsaved work a dialog asks first, and :upgrade! does not; with no newer release known, asks for one and says what it found (|upgrade|)" },
+    ExCmd { name: "updates", aliases: &[], op: Op::Updates, arg: Arg::Verb(&["on", "off", "check"]), what: "whether a newer release is asked for at startup and every few hours — on or off, kept in the config file; check asks once now; bare, says which" },
     ExCmd { name: "tabnew", aliases: &["tn"], op: Op::TabNew, arg: Arg::Verb(&["architecture", "frame", "freeform"]), what: "a new tab — architecture, frame or freeform, then its name; with no name the dialog asks for it (^t)" },
     ExCmd { name: "tabrename", aliases: &["tr"], op: Op::TabRename, arg: Arg::Text, what: "rename this tab" },
     ExCmd { name: "settings", aliases: &["titleblock", "tb"], op: Op::TitleBlock, arg: Arg::None, what: "the tab's diagram settings — the title block drawn on every sheet: title, description, project, revision, drawn by, and where the block is put" },

@@ -72,6 +72,17 @@ pub struct Config {
     /// off, and they are then written only under the shape the pointer is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<bool>,
+    /// Whether the app asks, now and then, what the newest release is: set by `:updates`.
+    /// Absent until it has been turned off or on, and it then asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_updates: Option<bool>,
+    /// When the newest release was last found, in seconds since 1970: an app started many
+    /// times a day asks once (`update::FRESH`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_checked: Option<u64>,
+    /// The newest release, as it was then found: said at the next start without asking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_latest: Option<String>,
 }
 
 /// What was left open in one workbench, at the last quit.

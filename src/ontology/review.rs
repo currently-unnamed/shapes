@@ -20,8 +20,15 @@
 //! weight is not listed for having none. What a finding points at (a shape, a line of
 //! the check, a finding's number) is asked whenever a review is begun: it is true or it
 //! is not. What a decision asks of the findings is asked once there is a decision.
+//!
+//! A folder has a review too (`model::PortfolioReview`): of every diagram under it, as
+//! one body of work. It is the same record and is held to the same rules of form and of
+//! decision — [`held`] says them once, for both — and to its own of what it points at:
+//! diagrams in place of shapes, the lines the check lists between diagrams in place of
+//! those it lists of one, and the reviews of the diagrams under it ([`PORTFOLIO_RULES`],
+//! [`judge_portfolio`]).
 
-use crate::model::{Decision, Document, Ref, Review, Weight};
+use crate::model::{Decision, Document, Finding, Ref, Review, ReviewState, Weight};
 use crate::ontology::View;
 
 /// A rule a review is held to: its name, the rule in a sentence, and what `--check` says
@@ -97,6 +104,52 @@ pub static REFUSED: Rule = Rule {
 /// decision.
 pub static RULES: &[&Rule] = &[&WEIGHED, &ABOUT, &CARRIED, &LISTED, &ANSWERED, &ANSWERS, &ANSWERS_ONE, &SEALED, &APPROVED, &IN_THE_WAY, &CONDITION, &REFUSED];
 
+pub static NAMES: Rule = Rule {
+    name: "names",
+    holds: "A finding of a portfolio's review names the diagrams it is about, each by its path from the folder. A finding of the portfolio as a whole names none.",
+    says: "is about a file that is not a diagram under this folder — name a diagram by its path from the folder, or take the entry out of files",
+};
+pub static CARRIED_BETWEEN: Rule = Rule {
+    name: "carried between",
+    holds: "Every line shapes --check lists between the diagrams under the folder is carried by a finding: the line, as it is printed, is the finding's check.",
+    says: "two diagrams under the folder contradict each other and no finding carries it — add a finding whose check is this line",
+};
+pub static LISTED_BETWEEN: Rule = Rule {
+    name: "listed between",
+    holds: "A finding's check is a line shapes --check lists between the diagrams under the folder now.",
+    says: "carries a line the check does not list — remove the finding if the diagrams were put right, or copy the line as it is printed now",
+};
+pub static PORTFOLIO_SEALED: Rule = Rule {
+    name: "sealed",
+    holds: "A review written into the file is left pending. A decision is entered in the app, in :portfolioreview, which records the digest of every diagram under the folder with it.",
+    says: "has no digest of the diagrams — set the decision to pending in the file, or enter it in :portfolioreview",
+};
+pub static REVIEWED: Rule = Rule {
+    name: "reviewed",
+    holds: "Every diagram under an approved portfolio has a review of its own that is approved, with conditions or without.",
+    says: "has no approved review of its own and the portfolio is approved — review the diagram, or decide the portfolio again",
+};
+pub static STANDS: Rule = Rule {
+    name: "stands",
+    holds: "No diagram under an approved portfolio has been changed since its own review.",
+    says: "has changed since its own review and the portfolio is approved — review the diagram again, or decide the portfolio again",
+};
+
+/// Every rule a portfolio's review is held to, in the order a draft meets them. The rules
+/// of form and of decision are the tab's own rows; what a finding points at, and what an
+/// approval asks of the diagrams under the folder, are the portfolio's.
+pub static PORTFOLIO_RULES: &[&Rule] = &[&WEIGHED, &NAMES, &CARRIED_BETWEEN, &LISTED_BETWEEN, &ANSWERED, &ANSWERS, &ANSWERS_ONE, &PORTFOLIO_SEALED, &APPROVED, &IN_THE_WAY, &CONDITION, &REFUSED, &REVIEWED, &STANDS];
+
+/// What each decision of a portfolio's review asks — or, of pending, what it is.
+pub fn decided_portfolio(d: Decision) -> &'static str {
+    match d {
+        Decision::Pending => "no decision is recorded: a draft, or a review in progress",
+        Decision::Approved => "no finding weighs must or should, and every diagram under the folder is approved and unchanged since its own review",
+        Decision::Conditional => "a finding weighs should and none weighs must, and every diagram under the folder is approved and unchanged since its own review",
+        Decision::Rejected => "a finding weighs must; the diagrams stay in the workbench's model",
+    }
+}
+
 /// What each decision asks of the findings — or, of pending, what it is.
 pub fn decided(d: Decision) -> &'static str {
     match d {
@@ -135,6 +188,42 @@ pub const FILE_RECOMMENDATION: &[(&str, &str)] = &[
     ("answers", "the numbers of the findings it answers, from one"),
 ];
 
+/// A portfolio's review in its file (`workbench::REVIEW`), and what goes in each field.
+pub const FILE_PORTFOLIO_REVIEW: &[(&str, &str)] = &[
+    ("version", "1"),
+    ("enabled", "true to export the review as the last sheet of the portfolio"),
+    ("reviewer", "the reviewer's name: the person who decides"),
+    ("role", "the reviewer's role"),
+    ("drafted_by", "who or what wrote the first draft, where that is not the reviewer: a model's name"),
+    ("date", "the day of the review: 2026-12-15"),
+    ("decision", "one of the decisions, by its file name; left out while pending"),
+    ("summary", "what the portfolio is of, what was found across its diagrams, and which decision the findings are those of, in a paragraph or several"),
+    ("findings", "a list of findings; a finding's number is its place, from one"),
+    ("recommendations", "a list of recommendations, numbered the same way"),
+    ("of", "the digest of the diagrams the decision is of: written by the app when a decision is entered, and by nothing else"),
+    ("diagrams", "each diagram under the folder by its path, with its digest when the decision was entered: written by the app, and by nothing else"),
+    ("history", "the reviews before this one, each as it stood: written by the app when the next review is begun"),
+];
+
+pub const FILE_PORTFOLIO_FINDING: &[(&str, &str)] = &[
+    ("says", "the finding: what is so, of which diagrams or of which thing by its name, and what follows from it for the portfolio — a sentence or several"),
+    ("weight", "must, should or note"),
+    ("files", "the diagrams it is about: a list, each by its path from the folder, with / between"),
+    ("check", "the line shapes --check lists between diagrams that this finding carries, as it is printed (says, in the JSON); left out of a finding the check did not make"),
+];
+
+/// A first draft of a portfolio's review, step by step.
+pub const PORTFOLIO_STEPS: &[&str] = &[
+    "Run shapes --check <folder> --json and read every finding listed between diagrams, and the review of each diagram.",
+    "Write a finding for each line listed between diagrams: copy the line into check, name in files the diagrams it concerns, and say in says what is wrong and what follows from it.",
+    "Add a finding for each thing no one diagram shows and a reviewer would list: a system drawn in one diagram and missing from the one that depends on it, two diagrams that name one thing differently, a diagram with no review of its own. Name in files the diagrams it concerns.",
+    "Weigh every finding: must, should or note.",
+    "Write a recommendation for every finding that weighs must or should, with the finding's number in answers.",
+    "Write the summary: what the portfolio is of, what was found, and which decision the findings are those of.",
+    "Set drafted_by to your name. Leave decision, of, diagrams and history out: the reviewer enters the decision in :portfolioreview.",
+    "Run the check again. Nothing is listed under portfolio review when the draft follows the rules.",
+];
+
 /// A first draft, step by step, for whoever writes one from the diagram and the spec.
 pub const STEPS: &[&str] = &[
     "Run shapes --check <file> --workbench <folder> --json and read every finding listed of the tab.",
@@ -156,11 +245,17 @@ pub struct Problem {
 }
 
 impl Problem {
-    /// As `--check` prints it.
+    /// As `--check` prints it of a tab's review.
     pub fn line(&self) -> String {
-        match self.rule.name == CARRIED.name {
-            true => format!("review: {} — {}", self.rule.says, self.of),
-            false => format!("review: {} {}", self.of, self.rule.says),
+        self.line_of("review")
+    }
+
+    /// As `--check` prints it, after whose review it is: `review`, `portfolio review`.
+    pub fn line_of(&self, whose: &str) -> String {
+        // A line nothing carries is said after the instruction: it is what to copy.
+        match [CARRIED.says, CARRIED_BETWEEN.says].contains(&self.rule.says) {
+            true => format!("{whose}: {} — {}", self.rule.says, self.of),
+            false => format!("{whose}: {} {}", self.of, self.rule.says),
         }
     }
 }
@@ -200,8 +295,66 @@ pub fn supports(review: &Review) -> Option<Decision> {
 
 /// A tab's review, held to the rules: everything that does not hold, in the rules' own
 /// order. `layers` are the tab's diagrams and `refused` the lines `--check` lists of
-/// them. The one place a review is judged.
+/// them. The one place a tab's review is judged.
 pub fn judge(review: &Review, layers: &[&Document], refused: &[String]) -> Vec<Problem> {
+    held(review, &Points { about: &ABOUT, there: &|f| f.about.iter().all(|r| named(layers, r).is_some()), carried: &CARRIED, listed: &LISTED, sealed: &SEALED }, refused)
+}
+
+/// One diagram under a folder, as a portfolio's review is held to it.
+pub struct Diagram {
+    /// Its path from the folder, `/` between.
+    pub path: String,
+    /// Where its own review is (`Workspace::review_state`).
+    pub state: ReviewState,
+    /// Whether its drawings are not the ones its own review was of.
+    pub changed: bool,
+}
+
+/// What is under a folder, for its review to be held to: the diagrams, and the lines
+/// `--check` lists between them. Handed in whole — the judge reads no disk.
+#[derive(Default)]
+pub struct Under {
+    pub diagrams: Vec<Diagram>,
+    pub between: Vec<String>,
+}
+
+/// A portfolio's review, held to its rules: everything that does not hold, in the rules'
+/// own order. The one place a portfolio's review is judged.
+pub fn judge_portfolio(review: &Review, under: &Under) -> Vec<Problem> {
+    let is_under = |f: &Finding| f.files.iter().all(|file| under.diagrams.iter().any(|d| d.path == *file));
+    let mut out = held(review, &Points { about: &NAMES, there: &is_under, carried: &CARRIED_BETWEEN, listed: &LISTED_BETWEEN, sealed: &PORTFOLIO_SEALED }, &under.between);
+    // What an approval asks of the diagrams: each approved, and as it was approved.
+    if matches!(review.decision, Decision::Approved | Decision::Conditional) {
+        for d in &under.diagrams {
+            if d.state != ReviewState::Approved {
+                out.push(Problem { rule: &REVIEWED, of: d.path.clone() });
+            }
+        }
+        for d in &under.diagrams {
+            if d.changed {
+                out.push(Problem { rule: &STANDS, of: d.path.clone() });
+            }
+        }
+    }
+    out
+}
+
+/// What a review's findings point at, which is where a tab's review and a portfolio's
+/// differ: the rule for what a finding is about and whether what it names is there, the
+/// rules for the lines of the check, and the rule for the seal.
+struct Points<'a> {
+    about: &'static Rule,
+    there: &'a dyn Fn(&Finding) -> bool,
+    carried: &'static Rule,
+    listed: &'static Rule,
+    sealed: &'static Rule,
+}
+
+/// A review held to the rules both kinds share — the form of a finding and of a
+/// recommendation, and what a decision asks of the findings — and to what `points` says
+/// of what its findings point at. `refused` are the lines the check lists of what is
+/// reviewed. Said once, so that a rule of form cannot hold for a tab and not for a folder.
+fn held(review: &Review, points: &Points, refused: &[String]) -> Vec<Problem> {
     if !begun(review) {
         return Vec::new();
     }
@@ -217,18 +370,18 @@ pub fn judge(review: &Review, layers: &[&Document], refused: &[String]) -> Vec<P
         if draft && f.weight == Weight::None {
             said(&WEIGHED, finding(n));
         }
-        if f.about.iter().any(|r| named(layers, r).is_none()) {
-            said(&ABOUT, finding(n));
+        if !(points.there)(f) {
+            said(points.about, finding(n));
         }
     }
     for line in refused {
         if !review.findings.iter().any(|f| f.check == *line) {
-            said(&CARRIED, line.clone());
+            said(points.carried, line.clone());
         }
     }
     for (n, f) in review.findings.iter().enumerate() {
         if !f.check.is_empty() && !refused.contains(&f.check) {
-            said(&LISTED, finding(n));
+            said(points.listed, finding(n));
         }
     }
     for (n, f) in review.findings.iter().enumerate() {
@@ -245,7 +398,7 @@ pub fn judge(review: &Review, layers: &[&Document], refused: &[String]) -> Vec<P
         }
     }
     if !draft && review.of.is_empty() {
-        said(&SEALED, "the decision".into());
+        said(points.sealed, "the decision".into());
     }
     // A decision that wants a finding of some weight is not asked for one while a
     // finding has no weight: it may be that one.
@@ -281,7 +434,7 @@ pub fn judge(review: &Review, layers: &[&Document], refused: &[String]) -> Vec<P
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Finding, Recommendation};
+    use crate::model::{PortfolioReview, Recommendation};
     use crate::ontology::{Layer, ShapeKind};
 
     fn weighed(says: &str, weight: Weight) -> Finding {
@@ -302,7 +455,7 @@ mod tests {
             drafted_by: "a model".into(),
             summary: "One node, and one line the rules refuse.".into(),
             findings: vec![
-                Finding { weight: Weight::Must, about: vec![Ref { layer: Layer::Infrastructure, id: node }], check: line.clone(), says: "The call is refused.".into() },
+                Finding { weight: Weight::Must, about: vec![Ref { layer: Layer::Infrastructure, id: node }], check: line.clone(), says: "The call is refused.".into(), files: Vec::new() },
                 weighed("The worker is the only node.", Weight::Should),
                 weighed("The node is named for what it does.", Weight::Note),
             ],
@@ -428,7 +581,7 @@ mod tests {
             names.sort();
             names
         };
-        let finding = Finding { says: "x".into(), weight: Weight::Must, about: vec![Ref { layer: Layer::Data, id: 1 }], check: "y".into() };
+        let finding = Finding { says: "x".into(), weight: Weight::Must, about: vec![Ref { layer: Layer::Data, id: 1 }], check: "y".into(), files: Vec::new() };
         let recommendation = Recommendation { says: "x".into(), answers: vec![1] };
         assert_eq!(keys(serde_json::to_value(&finding).unwrap()), sorted(FILE_FINDING));
         assert_eq!(keys(serde_json::to_value(&recommendation).unwrap()), sorted(FILE_RECOMMENDATION));
@@ -455,6 +608,132 @@ mod tests {
         let old: Review = serde_json::from_str(r#"{"reviewer":"Ada","findings":["One zone."],"recommendations":["Add one."]}"#).unwrap();
         assert_eq!((old.findings[0].says.as_str(), old.findings[0].weight, old.recommendations[0].answers.len()), ("One zone.", Weight::None, 0));
         assert_eq!(serde_json::to_string(&old).unwrap(), r#"{"reviewer":"Ada","findings":["One zone."],"recommendations":["Add one."]}"#);
+    }
+
+    /// A draft of a portfolio's review that follows every rule, and what is under its
+    /// folder: two approved diagrams and one line the check lists between them.
+    fn portfolio() -> (Review, Under) {
+        let line = "position: Review is drawn in Approver and in Clerk".to_string();
+        let review = Review {
+            reviewer: "R. E. Viewer".into(),
+            summary: "Two diagrams, and one task they put in two lanes.".into(),
+            findings: vec![Finding { weight: Weight::Must, files: vec!["a.json".into(), "team/b.json".into()], check: line.clone(), ..Finding::from("Review is in two lanes.") }, weighed("Both name the approver.", Weight::Note)],
+            recommendations: vec![Recommendation { says: "Move Review into one lane in both.".into(), answers: vec![1] }],
+            ..Review::default()
+        };
+        let diagram = |path: &str| Diagram { path: path.into(), state: ReviewState::Approved, changed: false };
+        (review, Under { diagrams: vec![diagram("a.json"), diagram("team/b.json")], between: vec![line] })
+    }
+
+    #[test]
+    fn every_portfolio_rule_is_one_the_judge_can_say_and_each_is_said_of_the_part_it_is_about() {
+        let (good, under) = portfolio();
+        assert!(judge_portfolio(&good, &under).is_empty(), "{:?}", names(&judge_portfolio(&good, &under)));
+        assert!(judge_portfolio(&Review::default(), &under).is_empty(), "a folder nobody has reviewed is held to nothing");
+        let mut seen: Vec<&'static str> = Vec::new();
+        let mut expect = |r: &Review, under: &Under, rule: &Rule, line: &str| {
+            let found = judge_portfolio(r, under);
+            assert_eq!(names(&found), [rule.name], "{line}");
+            assert_eq!(found[0].line_of("portfolio review"), line);
+            seen.push(rule.name);
+        };
+
+        let mut r = good.clone();
+        r.findings[1].weight = Weight::None;
+        expect(&r, &under, &WEIGHED, &format!("portfolio review: finding 2 {}", WEIGHED.says));
+
+        let mut r = good.clone();
+        r.findings[0].files.push("gone.json".into());
+        expect(&r, &under, &NAMES, &format!("portfolio review: finding 1 {}", NAMES.says));
+
+        let mut r = good.clone();
+        r.findings[0].check.clear();
+        expect(&r, &under, &CARRIED_BETWEEN, &format!("portfolio review: {} — position: Review is drawn in Approver and in Clerk", CARRIED_BETWEEN.says));
+
+        let mut r = good.clone();
+        r.findings[1].check = "position: gone".into();
+        expect(&r, &under, &LISTED_BETWEEN, &format!("portfolio review: finding 2 {}", LISTED_BETWEEN.says));
+
+        let mut r = good.clone();
+        r.recommendations[0].answers = vec![2];
+        expect(&r, &under, &ANSWERED, &format!("portfolio review: finding 1 {}", ANSWERED.says));
+
+        let mut r = good.clone();
+        r.recommendations.push("Name an owner.".into());
+        expect(&r, &under, &ANSWERS, &format!("portfolio review: recommendation 2 {}", ANSWERS.says));
+
+        let mut r = good.clone();
+        r.recommendations[0].answers.push(3);
+        expect(&r, &under, &ANSWERS_ONE, &format!("portfolio review: recommendation 1 {}", ANSWERS_ONE.says));
+
+        let mut r = good.clone();
+        r.decision = Decision::Rejected;
+        expect(&r, &under, &PORTFOLIO_SEALED, &format!("portfolio review: the decision {}", PORTFOLIO_SEALED.says));
+
+        let sealed = Review { of: "abc".into(), ..good.clone() };
+        let r = Review { decision: Decision::Approved, ..sealed.clone() };
+        expect(&r, &under, &APPROVED, &format!("portfolio review: finding 1 {}", APPROVED.says));
+
+        let mut r = Review { decision: Decision::Conditional, ..sealed.clone() };
+        r.findings[1].weight = Weight::Should;
+        expect(&r, &under, &IN_THE_WAY, &format!("portfolio review: finding 1 {}", IN_THE_WAY.says));
+        r.findings[0].weight = Weight::Note;
+        r.findings[1].weight = Weight::Note;
+        expect(&r, &under, &CONDITION, &format!("portfolio review: the review {}", CONDITION.says));
+
+        let mut r = Review { decision: Decision::Rejected, ..sealed.clone() };
+        r.findings[0].weight = Weight::Should;
+        expect(&r, &under, &REFUSED, &format!("portfolio review: the review {}", REFUSED.says));
+
+        // What an approval asks of the diagrams under the folder: of each, by its path.
+        let mut approved = Review { decision: Decision::Conditional, ..sealed.clone() };
+        approved.findings[0].weight = Weight::Should;
+        let mut one = portfolio().1;
+        one.diagrams[1].state = ReviewState::InProgress;
+        expect(&approved, &one, &REVIEWED, &format!("portfolio review: team/b.json {}", REVIEWED.says));
+        let mut one = portfolio().1;
+        one.diagrams[0].changed = true;
+        expect(&approved, &one, &STANDS, &format!("portfolio review: a.json {}", STANDS.says));
+        // A review that is not approved, or not decided, asks nothing of them.
+        one.diagrams[1].state = ReviewState::NoReview;
+        assert!(judge_portfolio(&Review { decision: Decision::Rejected, ..sealed.clone() }, &one).is_empty());
+        assert!(judge_portfolio(&good, &one).is_empty());
+
+        for rule in PORTFOLIO_RULES {
+            assert!(seen.contains(&rule.name), "no portfolio review was listed for {:?}", rule.name);
+        }
+    }
+
+    #[test]
+    fn a_portfolio_s_rules_are_sentences_and_its_fields_are_the_fields_its_file_has() {
+        for (i, rule) in PORTFOLIO_RULES.iter().enumerate() {
+            assert!(rule.holds.split_whitespace().count() >= 8 && rule.holds.ends_with('.'), "{}: {}", rule.name, rule.holds);
+            assert!(rule.says.split_whitespace().count() >= 8 && rule.says.contains(" — "), "{}: {}", rule.name, rule.says);
+            assert!(PORTFOLIO_RULES[..i].iter().all(|other| other.name != rule.name), "{}", rule.name);
+        }
+        assert!(PORTFOLIO_STEPS.len() >= 6);
+        let keys = |v: serde_json::Value| -> Vec<String> { v.as_object().unwrap().keys().cloned().collect() };
+        let sorted = |fields: &[(&str, &str)]| -> Vec<String> {
+            let mut names: Vec<String> = fields.iter().map(|(n, _)| n.to_string()).collect();
+            names.sort();
+            names
+        };
+        let finding = Finding { weight: Weight::Must, files: vec!["a.json".into()], check: "y".into(), ..Finding::from("x") };
+        assert_eq!(keys(serde_json::to_value(&finding).unwrap()), sorted(FILE_PORTFOLIO_FINDING));
+        let mut review = Review { enabled: true, reviewer: "a".into(), role: "b".into(), drafted_by: "c".into(), date: "d".into(), decision: Decision::Approved, summary: "e".into(), findings: vec![finding], recommendations: vec![Recommendation { says: "x".into(), answers: vec![1] }], of: "f".into(), history: Vec::new() };
+        review.renew("");
+        review = Review { date: "d".into(), decision: Decision::Approved, summary: "e".into(), findings: vec!["g".into()], recommendations: vec!["h".into()], drafted_by: "c".into(), of: "f".into(), ..review };
+        let whole = PortfolioReview { review, diagrams: [("a.json".to_string(), "0".to_string())].into(), ..PortfolioReview::default() };
+        let written = serde_json::to_value(&whole).unwrap();
+        assert_eq!(keys(written.clone()), sorted(FILE_PORTFOLIO_REVIEW));
+        // And it is read back as it was written: the review's fields are the file's own.
+        assert_eq!(serde_json::from_value::<PortfolioReview>(written).unwrap(), whole);
+    }
+
+    #[test]
+    fn a_tab_s_finding_is_the_bytes_it_was_now_that_a_portfolio_s_names_files() {
+        let shape = Finding { weight: Weight::Must, about: vec![Ref { layer: Layer::Data, id: 1 }], check: "y".into(), ..Finding::from("x") };
+        assert_eq!(serde_json::to_string(&shape).unwrap(), r#"{"says":"x","weight":"must","about":[{"layer":"data","id":1}],"check":"y"}"#);
     }
 
     #[test]

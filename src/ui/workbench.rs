@@ -885,7 +885,14 @@ impl Widget for Browser<'_> {
             // it: a tick, a cross, a pencil or a dash at the row's end, in its colour.
             let mut marks = marks;
             let renaming = on && matches!(s.editing, Some((Typing::Rename, _)));
-            if let (true, RowKind::Diagram, false, Some(state)) = (s.as_files, &row.kind, renaming, self.registry.and_then(|r| r.reviews.get(&row.path))) {
+            // A diagram's own review — or, on a folder's row, the folder's review of its
+            // portfolio, where one is begun.
+            let reviewed = match &row.kind {
+                RowKind::Diagram if s.as_files => self.registry.and_then(|r| r.reviews.get(&row.path)),
+                RowKind::Folder { .. } if !outside => self.registry.and_then(|r| r.folder_reviews.get(&row.path)),
+                _ => None,
+            };
+            if let (false, Some(state)) = (renaming, reviewed) {
                 use crate::model::ReviewState as R;
                 marks.push((state.mark(), match state {
                     R::Approved => theme::t().green,
@@ -905,10 +912,19 @@ impl Widget for Browser<'_> {
             };
             if let Some(count) = count {
                 let count = format!("{count} ");
-                if room >= count.chars().count() + 8 {
-                    let name = fit(&text, room - count.chars().count() - 1);
-                    let pad = " ".repeat(room - count.chars().count() - name.chars().count());
-                    lines.push(Line::from(vec![Span::styled(name, style), Span::styled(pad, ground.unwrap_or_default()), Span::styled(count, ground.unwrap_or(Style::new().fg(theme::t().muted)))]));
+                // A folder's review of its portfolio is marked before the count: the mark
+                // is the folder's, and the numbers still read down as a column.
+                let marked: usize = marks.iter().map(|(word, _)| word.chars().count() + 1).sum();
+                let ends = count.chars().count() + marked;
+                if room >= ends + 8 {
+                    let name = fit(&text, room - ends - 1);
+                    let pad = " ".repeat(room - ends - name.chars().count());
+                    let mut spans = vec![Span::styled(name, style), Span::styled(pad, ground.unwrap_or_default())];
+                    for (word, colour) in &marks {
+                        spans.push(Span::styled(format!("{word} "), ground.unwrap_or(Style::new().fg(*colour))));
+                    }
+                    spans.push(Span::styled(count, ground.unwrap_or(Style::new().fg(theme::t().muted))));
+                    lines.push(Line::from(spans));
                     continue;
                 }
             }

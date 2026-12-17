@@ -4,7 +4,8 @@
 //! `reference_findings`; what two diagrams of a workbench say against each other is
 //! `Registry::disagreements`; what a tab's review does not hold to is
 //! `ontology::review::judge`, asked with the lines the tab's diagrams were just given, so
-//! a review is held to the check it is a review of. This module puts the two side by side and keeps them apart,
+//! a review is held to the check it is a review of; what a folder's review of its
+//! portfolio does not hold to is `ontology::review::judge_portfolio`. This module puts the two side by side and keeps them apart,
 //! because they are findings of two different things: one is a file's, and is put right in
 //! that file; the other is the workbench's, and no one file has it.
 //!
@@ -66,6 +67,40 @@ impl File {
     }
 }
 
+/// One folder's review of its portfolio, checked.
+struct Portfolio {
+    /// The folder as it is printed: from the workbench's root, `.` for the root itself.
+    shown: String,
+    /// Why its file would not read.
+    error: Option<String>,
+    /// What the review does not hold to (`review::judge_portfolio`).
+    findings: Vec<Finding>,
+    /// Its decision, and the decision its findings as weighed are those of.
+    reviewed: Option<(Decision, Option<Decision>)>,
+}
+
+impl Portfolio {
+    fn clean(&self) -> bool {
+        self.error.is_none() && self.findings.is_empty()
+    }
+}
+
+/// The review of the portfolio under `folder`, held to its rules — `None` where the
+/// folder keeps none, or one nobody has begun. `registry` is the folder's own, where it
+/// is the folder that was asked.
+fn check_portfolio(folder: &Path, shown: String, registry: Option<&registry::Registry>) -> Option<Portfolio> {
+    let kept = match crate::workbench::review_of(folder) {
+        Ok(kept) => kept?,
+        Err(e) => return Some(Portfolio { shown, error: Some(e), findings: Vec::new(), reviewed: None }),
+    };
+    let r = &kept.review;
+    if !r.in_progress() && r.decision == Decision::Pending {
+        return None;
+    }
+    let findings = review::judge_portfolio(r, &crate::portfolio::under(folder, registry)).into_iter().map(|p| Finding { kind: p.rule.name, line: p.line_of("portfolio review") }).collect();
+    Some(Portfolio { shown, error: None, findings, reviewed: Some((r.decision, review::supports(r))) })
+}
+
 /// What was asked to be checked, checked.
 pub struct Checked {
     asked: PathBuf,
@@ -75,6 +110,9 @@ pub struct Checked {
     /// The workbench the diagrams were compared in, and what was found — `None` for a
     /// file checked alone, which is compared with nothing.
     between: Option<(PathBuf, Vec<Disagreement>)>,
+    /// The reviews of the portfolios under a workbench that was asked: its own, and that
+    /// of each folder in it that keeps one. None for a file checked alone.
+    portfolios: Vec<Portfolio>,
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -151,7 +189,17 @@ pub fn run(path: &Path, workbench: Option<&Path>) -> Result<Checked, String> {
         for f in &mut files {
             f.party_to = found.iter().filter(|d| d.places.iter().any(|p| p.path == f.path)).map(|d| d.thing.clone()).collect();
         }
-        return Ok(Checked { asked: path.to_path_buf(), folder: true, files, between: Some((path.to_path_buf(), found)) });
+        // Each folder's review of its portfolio: the root's against the registry just
+        // built, a folder's under it against that folder read as a workbench — the lines
+        // its review carries are the ones a check of that folder lists.
+        let portfolios = crate::portfolio::folders(path)
+            .iter()
+            .filter_map(|folder| match folder == path {
+                true => check_portfolio(folder, ".".into(), Some(&built)),
+                false => check_portfolio(folder, crate::blueprint::path_from(path, folder), None),
+            })
+            .collect();
+        return Ok(Checked { asked: path.to_path_buf(), folder: true, files, between: Some((path.to_path_buf(), found)), portfolios });
     }
     // In a workbench the file is read against what the workbench has; alone, against
     // nothing.
@@ -172,13 +220,13 @@ pub fn run(path: &Path, workbench: Option<&Path>) -> Result<Checked, String> {
             Some((root.to_path_buf(), found))
         }
     };
-    Ok(Checked { asked: path.to_path_buf(), folder: false, files: vec![file], between })
+    Ok(Checked { asked: path.to_path_buf(), folder: false, files: vec![file], between, portfolios: Vec::new() })
 }
 
 impl Checked {
     /// Nothing refused in any file, and nothing two diagrams say against each other.
     pub fn clean(&self) -> bool {
-        self.files.iter().all(File::clean) && self.between.as_ref().is_none_or(|(_, found)| found.is_empty())
+        self.files.iter().all(File::clean) && self.between.as_ref().is_none_or(|(_, found)| found.is_empty()) && self.portfolios.iter().all(Portfolio::clean)
     }
 
     /// A place as it is written: the file from the workbench's root, the tab where the
@@ -246,14 +294,7 @@ impl Checked {
                 let tabs = self.tab_counts(found);
                 out.push_str(&format!("\nbetween diagrams of {}:\n", root.display()));
                 for d in found {
-                    let mut boxes: Vec<&str> = Vec::new();
-                    for p in &d.places {
-                        if !boxes.contains(&p.boundary.as_str()) {
-                            boxes.push(&p.boundary);
-                        }
-                    }
-                    let boxes: Vec<String> = boxes.iter().map(|b| format!("in {b}")).collect();
-                    out.push_str(&format!("position: {} is drawn {}\n", d.thing, boxes.join(" and ")));
+                    out.push_str(&format!("{}\n", d.line()));
                     for p in &d.places {
                         let (file, tab) = self.place(root, p, &tabs);
                         let tab = tab.map(|t| format!(", tab {t}")).unwrap_or_default();
@@ -261,6 +302,23 @@ impl Checked {
                     }
                 }
                 out.push_str(&format!("  {CONTRADICTED}\n"));
+            }
+        }
+        // A folder's review of its portfolio: a block of its own, as what is between
+        // diagrams is — it is no one file's.
+        for p in &self.portfolios {
+            out.push_str(&format!("\nportfolio review of {}:\n", p.shown));
+            if let Some(e) = &p.error {
+                out.push_str(&format!("{e}\n"));
+            }
+            if let Some((Decision::Pending, Some(supported))) = p.reviewed {
+                out.push_str(&format!("portfolio review: no decision — the findings as weighed are those of a review that is {}\n", supported.name()));
+            }
+            for f in &p.findings {
+                out.push_str(&format!("{}\n", f.line));
+            }
+            if p.clean() {
+                out.push_str("portfolio review: nothing the rules refuse\n");
             }
         }
         if self.folder {
@@ -271,7 +329,14 @@ impl Checked {
             if self.clean() {
                 out.push_str(&format!("ok: {}, nothing the rules refuse\n", files(self.files.len())));
             } else {
-                out.push_str(&format!("refused: {refused} of {}, {between} shape{} between diagrams\n", files(self.files.len()), if between == 1 { "" } else { "s" }));
+                // The portfolios' reviews are counted only where one is refused: a workbench
+                // with none says what it always said.
+                let reviews = match self.portfolios.iter().filter(|p| !p.clean()).count() {
+                    0 => String::new(),
+                    1 => ", 1 portfolio review".to_string(),
+                    n => format!(", {n} portfolio reviews"),
+                };
+                out.push_str(&format!("refused: {refused} of {}, {between} shape{} between diagrams{reviews}\n", files(self.files.len()), if between == 1 { "" } else { "s" }));
             }
         }
         out
@@ -279,7 +344,8 @@ impl Checked {
 
     /// The same as JSON, for a script: every finding with its scope — `file` for one that
     /// is put right in the file it is listed under, `review` for one that is put right in
-    /// a tab's review, `workbench` for one that no one file has. Every object is a sorted map, as `--ontology`'s are, so the same workbench is
+    /// a tab's review, `workbench` for one that no one file has, `portfolio` for one that
+    /// is put right in a folder's review of its portfolio. Every object is a sorted map, as `--ontology`'s are, so the same workbench is
     /// the same bytes.
     pub fn json(&self) -> Value {
         let files: Vec<Value> = self
@@ -313,12 +379,21 @@ impl Checked {
                             json!({ "box": p.boundary, "file": file, "tab": p.tab, "layer": p.layer })
                         })
                         .collect();
-                    json!({ "scope": "workbench", "kind": "position", "shape": d.thing, "places": places, "why": CONTRADICTED })
+                    json!({ "scope": "workbench", "kind": "position", "shape": d.thing, "says": d.line(), "places": places, "why": CONTRADICTED })
                 })
                 .collect::<Vec<Value>>()
         });
+        let portfolios: Vec<Value> = self
+            .portfolios
+            .iter()
+            .map(|p| {
+                let findings: Vec<Value> = p.findings.iter().map(|x| json!({ "scope": "portfolio", "kind": x.kind, "says": x.line })).collect();
+                json!({ "folder": p.shown, "clean": p.clean(), "error": p.error, "decision": p.reviewed.map(|(d, _)| d.name()), "findings_support": p.reviewed.and_then(|(_, s)| s).map(Decision::name), "findings": findings })
+            })
+            .collect();
         json!({
             "checked": self.asked.display().to_string(),
+            "portfolio_reviews": portfolios,
             "workbench": self.between.as_ref().map(|(root, _)| root.display().to_string()),
             "clean": self.clean(),
             "files": files,
@@ -414,6 +489,62 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_s_review_of_its_portfolio_is_held_to_its_rules_in_a_block_of_its_own() {
+        use crate::model::{Finding as Found, PortfolioReview, Recommendation, Review, Weight};
+        let root = tmp("portfolio");
+        lane(&root.join("a.json"), "Clerk", "File");
+        lane(&root.join("b.json"), "Approver", "File");
+        std::fs::create_dir_all(root.join("team")).unwrap();
+        lane(&root.join("team").join("c.json"), "Auditor", "Audit");
+        // Nobody has reviewed either folder: nothing is said of a review.
+        let none = run(&root, None).unwrap();
+        assert!(!none.text().contains("portfolio review") && none.json()["portfolio_reviews"] == json!([]));
+        let between = "position: File is drawn in Clerk and in Approver".to_string();
+        assert!(none.text().contains(&format!("{between}\n")), "{}", none.text());
+        assert_eq!(none.json()["between_diagrams"][0]["says"], between);
+
+        // A draft that carries nothing: the line between the diagrams is to be carried.
+        let keep = |folder: &Path, review: Review| crate::workbench::save_review(folder, &PortfolioReview { review, ..Default::default() }).unwrap();
+        keep(&root, Review { drafted_by: "a model".into(), findings: vec!["The clerk files.".into()], ..Review::default() });
+        let checked = run(&root, None).unwrap();
+        let text = checked.text();
+        assert!(text.contains("\nportfolio review of .:\n"), "{text}");
+        assert!(text.contains(&format!("portfolio review: finding 1 {}\n", review::WEIGHED.says)), "{text}");
+        assert!(text.contains(&format!("portfolio review: {} — {between}\n", review::CARRIED_BETWEEN.says)), "{text}");
+        assert!(text.ends_with("refused: 0 of 3 files, 1 shape between diagrams, 1 portfolio review\n"), "{text}");
+        let j = checked.json();
+        assert_eq!((j["portfolio_reviews"][0]["folder"].as_str(), j["portfolio_reviews"][0]["decision"].as_str(), j["portfolio_reviews"][0]["clean"].as_bool()), (Some("."), Some("pending"), Some(false)));
+        let kinds: Vec<&str> = j["portfolio_reviews"][0]["findings"].as_array().unwrap().iter().map(|f| f["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["weighed", "carried between"]);
+        assert_eq!(j["portfolio_reviews"][0]["findings"][0]["scope"], "portfolio");
+
+        // The draft as the steps have it: nothing listed, and it says what it supports.
+        let good = Review {
+            drafted_by: "a model".into(),
+            findings: vec![Found { weight: Weight::Must, files: vec!["a.json".into(), "b.json".into()], check: between.clone(), ..Found::from("File is in two lanes.") }],
+            recommendations: vec![Recommendation { says: "Move File into one lane in both.".into(), answers: vec![1] }],
+            ..Review::default()
+        };
+        keep(&root, good.clone());
+        let text = run(&root, None).unwrap().text();
+        assert!(text.contains("portfolio review of .:\nportfolio review: no decision — the findings as weighed are those of a review that is not approved\nportfolio review: nothing the rules refuse\n"), "{text}");
+        assert!(text.ends_with("refused: 0 of 3 files, 1 shape between diagrams\n"), "{text}");
+
+        // A decision written into the file has no digest; and one that approves is asked
+        // for the diagrams' own reviews. A folder under the root has its review judged
+        // against what a check of that folder lists.
+        keep(&root.join("team"), Review { decision: Decision::Approved, ..Review::default() });
+        let checked = run(&root, None).unwrap();
+        let text = checked.text();
+        assert!(text.contains(&format!("\nportfolio review of team:\nportfolio review: the decision {}\nportfolio review: c.json {}\n", review::PORTFOLIO_SEALED.says, review::REVIEWED.says)), "{text}");
+        assert_eq!(checked.json()["portfolio_reviews"][1]["folder"], "team");
+        // The same workbench is the same bytes.
+        assert_eq!(serde_json::to_string(&checked.json()).unwrap(), serde_json::to_string(&run(&root, None).unwrap().json()).unwrap());
+        // A file checked alone is not held to its folder's review.
+        assert!(!run(&root.join("a.json"), Some(&root)).unwrap().text().contains("portfolio review"));
+    }
+
+    #[test]
     fn a_file_checked_alone_says_it_was_not_compared_and_in_its_workbench_lists_only_its_own() {
         let root = tmp("alone");
         lane(&root.join("a.json"), "Clerk", "File");
@@ -477,7 +608,7 @@ mod tests {
         // The draft as the rules have it: only the diagram's own line is left, and the
         // check says which decision the findings are those of.
         ws.tabs[0].review.findings = vec![
-            Found { says: "The relationship is a line of the data layer.".into(), weight: Weight::Must, about: vec![Ref { layer: On::Infrastructure, id: node }], check: line.clone() },
+            Found { says: "The relationship is a line of the data layer.".into(), weight: Weight::Must, about: vec![Ref { layer: On::Infrastructure, id: node }], check: line.clone(), files: Vec::new() },
             Found { weight: Weight::Note, ..Found::from("The worker is named for what it does.") },
         ];
         ws.tabs[0].review.recommendations = vec![Recommendation { says: "Draw a network link.".into(), answers: vec![1] }];

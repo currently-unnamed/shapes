@@ -19,7 +19,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::model::{Document, Workspace};
+use crate::model::{Document, PortfolioReview, Workspace};
 use crate::ontology::View;
 use crate::persistence;
 
@@ -261,6 +261,40 @@ pub const EXPORT: &str = "foundry.ontology";
 
 pub fn export_path(root: &Path) -> PathBuf {
     root.join(EXPORT)
+}
+
+/// The file a folder keeps the review of its portfolio in (`model::PortfolioReview`): of
+/// every diagram under the folder, as one body of work. In the folder it is of, and not
+/// beside the app, so that it is the team's and goes where the folder goes — moved,
+/// renamed or promoted, the review is still in it. Not a `.json`: [`scan`] lists every
+/// `.json` as a diagram.
+pub const REVIEW: &str = "portfolio.review";
+
+/// The review of the portfolio under `folder`, as its file has it. `Ok(None)` where the
+/// folder keeps none; `Err` is a file that is there and does not read, in words.
+pub fn review_of(folder: &Path) -> Result<Option<PortfolioReview>, String> {
+    let path = folder.join(REVIEW);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    serde_json::from_str(&text).map(Some).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Write the review of the portfolio under `folder`. One that says nothing is no file:
+/// a review opened and left as it was leaves the folder as it was, and one emptied takes
+/// its file away.
+pub fn save_review(folder: &Path, review: &PortfolioReview) -> io::Result<()> {
+    let path = folder.join(REVIEW);
+    if *review == PortfolioReview::default() {
+        return match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    let json = serde_json::to_string_pretty(review).expect("a review always serializes");
+    persistence::write_atomic(&path, json.as_bytes())
 }
 
 /// A name typed for a new folder, a new diagram, or a rename, made safe as a single path

@@ -83,6 +83,8 @@ pub fn terms_room(area: Rect) -> (usize, usize) {
 
 pub struct Dialog<'a> {
     pub state: &'a State,
+    /// A release newer than this one, when the app has found one: said after the version.
+    pub latest: Option<&'a str>,
 }
 
 impl Widget for Dialog<'_> {
@@ -97,7 +99,10 @@ impl Widget for Dialog<'_> {
             Line::raw(""),
             Line::from(vec![Span::raw("  "), Span::styled("shapes", Style::new().fg(t.bright).bold()), Span::styled(format!("  {}", env!("CARGO_PKG_DESCRIPTION")), Style::new().fg(t.muted))]),
             Line::raw(""),
-            Line::from(vec![label("version"), value(VERSION)]),
+            Line::from(match self.latest {
+                Some(found) => vec![label("version"), value(VERSION), Span::styled(format!("  {found} is available — :upgrade installs it"), Style::new().fg(t.aqua))],
+                None => vec![label("version"), value(VERSION)],
+            }),
             Line::from(vec![label("released"), value(RELEASED)]),
             Line::from(vec![label("by"), value(BY)]),
             Line::from(vec![label("licence"), value(LICENCE)]),
@@ -136,7 +141,8 @@ mod tests {
         let area = Rect::new(0, 0, WIDTH, height(40));
         let mut buf = Buffer::empty(area);
         let state = State::default();
-        Dialog { state: &state }.render(area, &mut buf);
+        Dialog { state: &state, latest: None }.render(area, &mut buf);
+        assert!(!(0..area.height).any(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect::<String>().contains("is available")), "nothing newer is known");
         let out: Vec<String> = (0..area.height).map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect()).collect();
         let all = out.join("\n");
         for said in [VERSION, RELEASED, BY, LICENCE, REPOSITORY, "GNU GENERAL PUBLIC LICENSE", "Version 3, 29 June 2007", "⧉ copy →", " Close "] {

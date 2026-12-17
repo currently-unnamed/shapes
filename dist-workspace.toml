@@ -13,8 +13,10 @@ installers = ["shell", "homebrew", "powershell"]
 targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 # Path that installers should place binaries in
 install-path = "CARGO_HOME"
-# Whether to install an updater program
-install-updater = false
+# Whether to install an updater program: `shapes-update`, beside the binary, for the
+# shell and PowerShell installers. `:upgrade` and `shapes --upgrade` run it (src/update.rs);
+# a Homebrew install has none and is upgraded by brew.
+install-updater = true
 # Homebrew tap the formula is published to (brew install currently-unnamed/tap/shapes)
 tap = "currently-unnamed/homebrew-tap"
 # Publish jobs to run in CI

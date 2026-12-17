@@ -26,6 +26,13 @@ fn main() {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     let released = committed.unwrap_or_else(|| date(epoch.unwrap_or(now).div_euclid(86_400)));
     println!("cargo:rustc-env=SHAPES_RELEASED={released}");
+    // The tap the formula is published to, for the update check (`update.rs`): read from
+    // `dist`'s own file, so that the app and the release agree without it written twice.
+    let dist = std::fs::read_to_string(std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default()).join("dist-workspace.toml")).unwrap_or_default();
+    if let Some(tap) = dist.lines().find_map(|l| l.trim().strip_prefix("tap = ")).map(|t| t.trim().trim_matches('"')).filter(|t| !t.is_empty()) {
+        println!("cargo:rustc-env=SHAPES_TAP={tap}");
+    }
+    println!("cargo:rerun-if-changed=dist-workspace.toml");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=.git/HEAD");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");

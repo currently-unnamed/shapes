@@ -261,6 +261,53 @@ fn review() -> Value {
             .collect(),
     );
     m.insert("check".into(), json!("shapes --check <file> --workbench <folder> --json lists each rule a review does not hold to, with the scope review"));
+    m.insert("portfolio".into(), portfolio_review());
+    Value::Object(m)
+}
+
+/// A folder's review of its portfolio, for whoever drafts one: the file it is kept in and
+/// its fields, what each decision asks, the steps of a draft and the rules. Read off
+/// `review` as a tab's is; the weights are the tab's and are not said again.
+fn portfolio_review() -> Value {
+    use super::review::{decided_portfolio, FILE_PORTFOLIO_FINDING, FILE_PORTFOLIO_REVIEW, FILE_RECOMMENDATION, PORTFOLIO_RULES, PORTFOLIO_STEPS};
+    use crate::model::Decision;
+    let fields = |fields: &[(&str, &str)]| Value::Object(fields.iter().map(|(name, what)| (name.to_string(), json!(what))).collect());
+    let mut file = Map::new();
+    file.insert("review".into(), fields(FILE_PORTFOLIO_REVIEW));
+    file.insert("finding".into(), fields(FILE_PORTFOLIO_FINDING));
+    file.insert("recommendation".into(), fields(FILE_RECOMMENDATION));
+    let mut m = Map::new();
+    m.insert("of".into(), json!("every diagram under a folder, as one body of work: what shapes --check <folder> reads"));
+    m.insert("in".into(), json!(format!("the file {} in the folder reviewed: the review's fields are the file's own", crate::workbench::REVIEW)));
+    m.insert("file".into(), Value::Object(file));
+    m.insert(
+        "decisions".into(),
+        Decision::ALL
+            .into_iter()
+            .map(|d| {
+                let mut one = Map::new();
+                one.insert("file".into(), serde_json::to_value(d).unwrap_or_default());
+                one.insert("name".into(), json!(d.name()));
+                one.insert("when".into(), json!(decided_portfolio(d)));
+                Value::Object(one)
+            })
+            .collect(),
+    );
+    m.insert("steps".into(), PORTFOLIO_STEPS.iter().map(|s| json!(s)).collect());
+    m.insert(
+        "rules".into(),
+        PORTFOLIO_RULES
+            .iter()
+            .map(|r| {
+                let mut one = Map::new();
+                one.insert("name".into(), json!(r.name));
+                one.insert("rule".into(), json!(r.holds));
+                one.insert("listed_as".into(), json!(r.says));
+                Value::Object(one)
+            })
+            .collect(),
+    );
+    m.insert("check".into(), json!("shapes --check <folder> --json lists each rule a portfolio's review does not hold to, under portfolio_reviews, with the scope portfolio"));
     Value::Object(m)
 }
 

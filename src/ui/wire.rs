@@ -1198,25 +1198,9 @@ pub fn paint(scene: &Scene, area: Rect, buf: &mut Buffer) {
         if !doc.relation_visible(r.id) {
             continue;
         }
-        let n = r.notation();
-        let colour = scene.relation_colour(r);
         let Some(pts) = doc.route(r) else { continue };
-        let w = Weight::of(n.line, n.width);
         let cells: Vec<(i64, i64)> = pts.iter().map(|p| cell(*p)).collect();
-        for pair in cells.windows(2) {
-            g.segment(pair[0], pair[1], w, colour);
-        }
-        // Rounded elbows where an orthogonal route turns.
-        for turn in cells.windows(3) {
-            g.round(turn[1].0, turn[1].1);
-        }
-        if cells.len() >= 2 {
-            let last = cells.len() - 1;
-            let head_dir = (cells[last].0 - cells[last - 1].0, cells[last].1 - cells[last - 1].1);
-            draw_end(&mut g, n.head, cells[last], head_dir, colour);
-            let tail_dir = (cells[0].0 - cells[1].0, cells[0].1 - cells[1].1);
-            draw_end(&mut g, n.tail, cells[0], tail_dir, colour);
-        }
+        relation(&mut g, &cells, &r.notation(), scene.relation_colour(r));
     }
     // Where lines join: a dot in the cell, over the tee the two lines made there — a tee
     // and a crossing are one glyph apart, and a dot is not mistaken for either.
@@ -1261,15 +1245,29 @@ pub fn paint(scene: &Scene, area: Rect, buf: &mut Buffer) {
         g.rect(0, 0, w as i64, h as i64, Weight::Dashed, false, theme::t().structure);
     }
 
-    // The focused relation's nodes, and the handles inside a shape, as marks.
-    if let Some(rid) = scene.focus_rel
-        && let Some(r) = doc.relation(rid)
-        && let Some(marks) = doc.node_marks(r)
+    // The focused relation again, by itself on a grid of its own that is laid over the
+    // rest: its whole path, end to end, in its own glyphs and its own colour, whatever
+    // crosses it, runs along it or was drawn after it. One grid has one colour a cell and
+    // joins every arm in it, so in the diagram's own grid a line crossing the focused one
+    // took the cell — the crossing was the other line's colour, a stretch shared with
+    // another line was that line's, and on a diagram of many lines the one selected could
+    // not be followed from one end to the other.
+    let mut over: Option<(Grid, [(i64, i64); 2])> = None;
+    if let Some(r) = scene.focus_rel.and_then(|id| doc.relation(id)).filter(|r| doc.relation_visible(r.id))
+        && let Some(pts) = doc.route(r)
     {
-        for (node, at) in marks {
-            let p = cell(at);
-            let on = node == scene.focus_node;
-            g.fixed(p.0, p.1, if on { '◆' } else { '◇' }, if on { theme::t().yellow } else { theme::t().bright });
+        let cells: Vec<(i64, i64)> = pts.iter().map(|p| cell(*p)).collect();
+        if let (Some(first), Some(last)) = (cells.first(), cells.last()) {
+            let mut top = Grid::new(area.width, area.height, scene.camera);
+            top.rich = g.rich;
+            relation(&mut top, &cells, &r.notation(), scene.relation_colour(r));
+            // Its nodes, as marks: on its own grid, so the line does not cover them.
+            for (node, at) in doc.node_marks(r).unwrap_or_default() {
+                let p = cell(at);
+                let on = node == scene.focus_node;
+                top.fixed(p.0, p.1, if on { '◆' } else { '◇' }, if on { theme::t().yellow } else { theme::t().bright });
+            }
+            over = Some((top, [*first, *last]));
         }
     }
     if let Some((id, on, held)) = scene.reshape
@@ -1290,7 +1288,16 @@ pub fn paint(scene: &Scene, area: Rect, buf: &mut Buffer) {
 
     for y in 0..g.height {
         for x in 0..g.width {
-            let c = g.get(x, y);
+            let under = g.get(x, y);
+            // The focused line's cell, where it has one. Where the line meets a shape with
+            // no mark of its own — a plain end — the cell keeps the glyph that joins it to
+            // the outline, and takes the line's colour.
+            let lit = over.as_ref().map(|(top, ends)| (top.get(x, y), ends)).filter(|(c, _)| c.glyph().is_some());
+            let c = match lit {
+                Some((top, ends)) if top.fixed.is_none() && ends.contains(&(x as i64 + g.ox, y as i64 + g.oy)) && under.glyph().is_some() => Cell { colour: top.colour, ..under },
+                Some((top, _)) => top,
+                None => under,
+            };
             if let Some(ch) = c.glyph() {
                 let cell = &mut buf[(area.x + x as u16, area.y + y as u16)];
                 let mut s = String::new();
@@ -1299,8 +1306,30 @@ pub fn paint(scene: &Scene, area: Rect, buf: &mut Buffer) {
                 if let Some(col) = c.colour {
                     cell.set_fg(col);
                 }
+                if lit.is_some() {
+                    cell.modifier.insert(ratatui::style::Modifier::BOLD);
+                }
             }
         }
+    }
+}
+
+/// One relation into a grid: its segments, its elbows rounded, and its two ends.
+fn relation(g: &mut Grid, cells: &[(i64, i64)], n: &crate::ontology::Notation, colour: Color) {
+    let w = Weight::of(n.line, n.width);
+    for pair in cells.windows(2) {
+        g.segment(pair[0], pair[1], w, colour);
+    }
+    // Rounded elbows where an orthogonal route turns.
+    for turn in cells.windows(3) {
+        g.round(turn[1].0, turn[1].1);
+    }
+    if cells.len() >= 2 {
+        let last = cells.len() - 1;
+        let head_dir = (cells[last].0 - cells[last - 1].0, cells[last].1 - cells[last - 1].1);
+        draw_end(g, n.head, cells[last], head_dir, colour);
+        let tail_dir = (cells[0].0 - cells[1].0, cells[0].1 - cells[1].1);
+        draw_end(g, n.tail, cells[0], tail_dir, colour);
     }
 }
 

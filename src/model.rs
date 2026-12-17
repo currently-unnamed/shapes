@@ -43,6 +43,9 @@ pub type RelationId = u32;
 ///    older build does not open a file whose review has a finding written as an object.
 /// 4 (amended): a file may carry `deprecated` — the diagram is kept, and marked as no longer
 ///    the one to use. Absent means not, so every earlier file opens as it did. No bump.
+/// 4 (amended): a finding may carry `files` — the diagrams it is about, by path from the
+///    folder. Only a portfolio's review writes it (`PortfolioReview`), so a tab's review
+///    is the bytes it was. No bump.
 pub const WORKSPACE_VERSION: u32 = 4;
 
 /// What a file holds: the tabs, plus the two things that belong to the whole workspace
@@ -113,16 +116,10 @@ impl Workspace {
     /// nobody has reviewed it. The one place it is decided: the workbench's sections,
     /// a row's mark and what the model leaves out all ask it.
     pub fn review_state(&self) -> ReviewState {
-        let any = |is: &dyn Fn(&Review) -> bool| self.tabs.iter().any(|t| is(&t.review));
-        if any(&|r| r.decision == Decision::Rejected) {
-            ReviewState::NotApproved
-        } else if any(&|r| r.in_progress()) {
-            ReviewState::InProgress
-        } else if any(&|r| matches!(r.decision, Decision::Approved | Decision::Conditional)) {
-            ReviewState::Approved
-        } else {
-            ReviewState::NoReview
-        }
+        // What one review says is `Review::state`; a file is the furthest along of its tabs,
+        // a refusal before anything.
+        let states: Vec<ReviewState> = self.tabs.iter().map(|t| t.review.state()).collect();
+        [ReviewState::NotApproved, ReviewState::InProgress, ReviewState::Approved].into_iter().find(|s| states.contains(s)).unwrap_or(ReviewState::NoReview)
     }
 
     /// Whether the file's diagram has been reviewed and not approved — explicitly: a
@@ -323,6 +320,10 @@ pub struct Finding {
     /// The line `--check` lists that this finding carries, as it is printed. Empty for a
     /// finding the rules did not make.
     pub check: String,
+    /// The diagrams it is about, each by its path from the folder reviewed, with `/`
+    /// between. A portfolio's review only (`PortfolioReview`): a tab's finding is about
+    /// shapes, and names them in `about`.
+    pub files: Vec<String>,
 }
 
 /// One thing a review says is to be done, and the findings it answers, by their numbers
@@ -385,7 +386,7 @@ macro_rules! text_or_object {
     };
 }
 
-text_or_object!(Finding, WholeFinding { weight: Weight => "Weight::is_default", about: Vec<Ref> => "Vec::is_empty", check: String => "String::is_empty" });
+text_or_object!(Finding, WholeFinding { weight: Weight => "Weight::is_default", about: Vec<Ref> => "Vec::is_empty", check: String => "String::is_empty", files: Vec<String> => "Vec::is_empty" });
 text_or_object!(Recommendation, WholeRecommendation { answers: Vec<usize> => "Vec::is_empty" });
 
 impl Decision {
@@ -411,6 +412,18 @@ impl Review {
     pub fn in_progress(&self) -> bool {
         let written = [&self.reviewer, &self.role, &self.date, &self.summary, &self.drafted_by].into_iter().any(|s| !s.is_empty()) || !self.findings.is_empty() || !self.recommendations.is_empty();
         self.decision == Decision::Pending && (written || !self.history.is_empty())
+    }
+
+    /// Where this review is: not approved, in progress, approved — with conditions or
+    /// without — or not begun. The one place one review's state is read: a file's
+    /// (`Workspace::review_state`) and a folder's (`PortfolioReview`) both ask it.
+    pub fn state(&self) -> ReviewState {
+        match self.decision {
+            Decision::Rejected => ReviewState::NotApproved,
+            Decision::Approved | Decision::Conditional => ReviewState::Approved,
+            Decision::Pending if self.in_progress() => ReviewState::InProgress,
+            Decision::Pending => ReviewState::NoReview,
+        }
     }
 
     /// Begin the next review: this one is filed in the history as it stands, with the
@@ -441,6 +454,88 @@ impl Review {
                 }
             }
         }
+    }
+}
+
+/// The version of a portfolio's review file (`workbench::REVIEW`).
+///
+/// 1: the review of a folder — a [`Review`], its fields at the top of the file, and
+///    `diagrams`, the digest of each diagram under the folder when the decision was entered.
+pub const PORTFOLIO_REVIEW_VERSION: u32 = 1;
+
+fn portfolio_review_version() -> u32 {
+    PORTFOLIO_REVIEW_VERSION
+}
+
+/// A review of a portfolio: of every diagram under a folder, as one body of work. It is
+/// a [`Review`] — one reviewer, one decision, a summary, findings, recommendations and
+/// the reviews before it — of a folder in place of a tab, and is kept in that folder
+/// (`workbench::REVIEW`), so it is the team's and goes where the folder goes.
+///
+/// Where a tab's review is sealed to the tab's drawings, this is sealed to the folder's
+/// diagrams: `diagrams` has the digest of each as it was on disk when the decision was
+/// entered, by its path from the folder, and `review.of` is the digest of that list. Both
+/// are stored for the reason `Review.of` is — a decision is of what the reviewer had in
+/// front of them — and the list is kept as well as its digest so that a sheet can say
+/// which diagram has changed, which is new and which is gone. Written only by
+/// `App::set_portfolio_review`.
+///
+/// It decides nothing about the model: a diagram is left out of a workbench by its own
+/// review (`Workspace::not_approved`), never by its folder's.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct PortfolioReview {
+    #[serde(default = "portfolio_review_version")]
+    pub version: u32,
+    #[serde(flatten)]
+    pub review: Review,
+    /// The diagrams reviewed: path from the folder, `/` between → the file's digest
+    /// (`blueprint::file_digest`). Empty while no decision is recorded.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub diagrams: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for PortfolioReview {
+    fn default() -> PortfolioReview {
+        PortfolioReview { version: PORTFOLIO_REVIEW_VERSION, review: Review::default(), diagrams: Default::default() }
+    }
+}
+
+/// How a diagram under a folder stands against the folder's review: as it was when the
+/// decision was entered, or not. Read off the digests each time, never stored.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Drift {
+    Unchanged,
+    Changed,
+    /// Under the folder now, and not when the decision was entered.
+    Added,
+    /// Reviewed, and no longer under the folder.
+    Removed,
+}
+
+impl Drift {
+    pub fn name(self) -> &'static str {
+        match self {
+            Drift::Unchanged => "unchanged",
+            Drift::Changed => "changed",
+            Drift::Added => "added",
+            Drift::Removed => "removed",
+        }
+    }
+}
+
+impl PortfolioReview {
+    /// Every diagram reviewed or under the folder `now`, by path, and how each stands:
+    /// those under the folder first, in their order, then the ones that are gone. The one
+    /// place a diagram's drift is decided — the sheet and the dialog ask it.
+    pub fn drift(&self, now: &std::collections::BTreeMap<String, String>) -> Vec<(String, Drift)> {
+        let stands = |path: &String, digest: &String| match self.diagrams.get(path) {
+            Some(was) if was == digest => Drift::Unchanged,
+            Some(_) => Drift::Changed,
+            None => Drift::Added,
+        };
+        let here = now.iter().map(|(path, digest)| (path.clone(), stands(path, digest)));
+        let gone = self.diagrams.keys().filter(|path| !now.contains_key(*path)).map(|path| (path.clone(), Drift::Removed));
+        here.chain(gone).collect()
     }
 }
 

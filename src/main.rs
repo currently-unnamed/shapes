@@ -23,6 +23,7 @@ mod render;
 mod shapes;
 mod tree;
 mod ui;
+mod update;
 mod watch;
 mod workbench;
 
@@ -48,6 +49,7 @@ shapes — architecture diagrams in five layers, in the terminal
   shapes <folder>           open that folder as a workbench, its panel up
   shapes --light | --dark   the palette for this run; :theme sets and keeps one
   shapes --version          the version, and exit
+  shapes --upgrade          install the newest release, if it is newer than this one, and exit
   shapes --check <file>     lint a file and exit: 0 clean, 1 if the rules refuse anything
   shapes --check <folder>   lint every diagram of that workbench, then list under between
                             diagrams each shape two of them draw in different boxes of a kind;
@@ -56,7 +58,8 @@ shapes — architecture diagrams in five layers, in the terminal
                             lint the file, and list what other diagrams of that workbench
                             draw in a different box
   shapes --check ... --json the same as JSON: each finding with its scope — file, review
-                            (a tab's review, held to its rules) or workbench
+                            (a tab's review, held to its rules), workbench or portfolio
+                            (a folder's review of every diagram under it)
   shapes --mock <file> [order | source]
                             write a mock architecture — a shop's order-to-cash on all five layers, or
                             with `source` a source system and the path its data takes into Foundry, or
@@ -84,6 +87,8 @@ fn main() -> io::Result<()> {
             println!("shapes {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
+        // The upgrade `:upgrade` runs, with no app to quit first.
+        Some("--upgrade") => std::process::exit(update::from_the_command_line()),
         Some("--ontology") => {
             println!("{}", serde_json::to_string_pretty(&ontology::emit::spec()).expect("the spec serializes"));
             return Ok(());
@@ -345,6 +350,11 @@ fn main() -> io::Result<()> {
     app.toolbox = config.toolbox.unwrap_or(true);
     app.bench_files = config.workbench_files.unwrap_or(true);
     app.details = config.details.unwrap_or(false);
+    // Asked on a thread, so the app is up before the network answers — and not at all
+    // where the config or the environment says not to.
+    app.update_ask = Some(update::latest);
+    app.installed = update::How::here();
+    app.check_updates(config.check_updates.unwrap_or(true) && std::env::var_os(update::OFF).is_none(), config.update_checked, config.update_latest);
     app.remember_workbench_pair([config.home_workbench, config.personal_workbench], [std::env::var(config::HOME_WORKBENCH).ok(), std::env::var(config::PERSONAL_WORKBENCH).ok()]);
     if let Some(path) = args.first() {
         // A file on the command line skips the title screen and the start dialog: you asked
@@ -372,6 +382,8 @@ fn main() -> io::Result<()> {
     // A picture still being written when the app was quit: waited for below, once the
     // terminal is the shell's again. A file cut short opens as nothing.
     let job = app.take_job();
+    // An upgrade asked for by `:upgrade`: run below, for the same reason.
+    let upgrade = app.take_upgrade();
     // The lock on the draft goes with the app: the next start is free to offer it.
     drop(app);
     let result = match result {
@@ -380,6 +392,9 @@ fn main() -> io::Result<()> {
             if let Some(job) = job {
                 eprintln!("{} — shapes closes when it is written", job.what());
                 eprintln!("{}", job.wait().0);
+            }
+            if let (Ok(()), Some(how)) = (&result, upgrade) {
+                std::process::exit(update::run(&how));
             }
             result
         }
@@ -421,6 +436,8 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
         // The same for the workbench's folder: what was found changed on disk is taken
         // before the draw.
         app.watch_tick();
+        // And for a newer release: what the check found is said on this frame.
+        app.update_tick();
         terminal.draw(|frame| app.draw(frame))?;
         // After the draw, which is what says where the workbench's edge is.
         let wanted = app.pointer_shape();
@@ -492,7 +509,8 @@ enum Waited {
     Event,
     /// The time ran out with none.
     Out,
-    /// The watch on the workbench's folder has found something changed.
+    /// The watch on the workbench's folder has found something changed, or the check for
+    /// a newer release has its answer.
     Found,
 }
 
@@ -500,12 +518,16 @@ enum Waited {
 /// workbench's folder is watched the wait is a glance at a time, asking the watch between
 /// glances whether it has anything — which is a look at a queue, not a turn of the loop:
 /// an app left idle on a shared folder draws nothing and serializes nothing until there
-/// is something to show.
+/// is something to show. The check for a newer release is asked after the same way.
 fn waited(app: &App, wait: Option<std::time::Duration>) -> io::Result<Waited> {
     let until = wait.map(|w| std::time::Instant::now() + w);
     loop {
         let left = until.map(|u| u.saturating_duration_since(std::time::Instant::now()));
-        let glance = match (app.watch_waiting(), left) {
+        let found = match (app.watch_waiting(), app.update_waiting()) {
+            (watch, None) => watch,
+            (watch, Some(update)) => Some(update || watch.unwrap_or(false)),
+        };
+        let glance = match (found, left) {
             // Nothing watched: one wait, for all of it.
             (None, None) => return Ok(Waited::Event),
             (None, Some(left)) => return Ok(if event::poll(left)? { Waited::Event } else { Waited::Out }),
@@ -620,7 +642,8 @@ fn install_panic_hook() {
         // A job's thread panicking is the job not finishing, which the app says when it
         // finds it ended; the app itself is still running, on a terminal it still needs.
         // The same for the thread that watches the workbench's folder: the watching ends.
-        if matches!(std::thread::current().name(), Some(ui::job::THREAD | watch::THREAD)) {
+        // And for the one that asks after a newer release.
+        if matches!(std::thread::current().name(), Some(ui::job::THREAD | watch::THREAD | update::THREAD)) {
             return;
         }
         let _ = restore_terminal();

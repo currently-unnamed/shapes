@@ -174,6 +174,8 @@ enum Pending {
     Import(PathBuf),
     /// `:tabonly`: close every tab but the one on screen.
     CloseOthers,
+    /// `:upgrade`: quit, and install the newer release.
+    Upgrade,
 }
 
 impl Pending {
@@ -184,6 +186,7 @@ impl Pending {
             Pending::Open(_) => "open another",
             Pending::Import(_) => "import another",
             Pending::CloseOthers => "close the other tabs",
+            Pending::Upgrade => "quit to upgrade",
         }
     }
 }
@@ -742,6 +745,20 @@ pub struct App {
     /// When it was last copied: `about::COPIED` is said beside the button for
     /// `COPIED_FOR` after.
     copied_at: Option<Instant>,
+    /// What is asked for the newest release (see [`crate::update`]). `None` asks nothing:
+    /// `main` sets it, so an `App` made by a test starts no thread and uses no network.
+    pub update_ask: Option<crate::update::Ask>,
+    /// How this copy was installed, which is how `:upgrade` upgrades it. Set by `main`.
+    pub installed: crate::update::How,
+    /// The asking that goes on while the app runs, started by [`App::check_updates`].
+    update_check: Option<crate::update::Check>,
+    /// The one asking `:upgrade` or `:updates check` began: its answer is said whatever it is.
+    update_asked: Option<crate::update::Check>,
+    /// The newest release, where it is newer than this one.
+    latest: Option<String>,
+    /// Set by `:upgrade` as it quits: how `main` is to upgrade, once the terminal is the
+    /// shell's again ([`App::take_upgrade`]).
+    upgrade: Option<crate::update::How>,
     /// The home workbench, as the config file has it: where the app opens to when it is
     /// started with nothing named. Kept here so the preferences dialog can mark it without
     /// reading the file; `App::set_home` is the only thing that changes it, and writes both.
@@ -1031,6 +1048,12 @@ impl App {
             about: None,
             copied: None,
             copied_at: None,
+            update_ask: None,
+            installed: crate::update::How::Other,
+            update_check: None,
+            update_asked: None,
+            latest: None,
+            upgrade: None,
             home: None,
             home_env: None,
             personal: None,
@@ -5733,6 +5756,126 @@ impl App {
         }
     }
 
+    // ─── a newer release ────────────────────────────────────────────────────
+
+    /// Begin asking after a newer release, at startup: `on` is whether the config and the
+    /// environment allow it, `checked` and `latest` what the last answer was and when, as
+    /// the config keeps them. A newer release already known is said without asking; the
+    /// first asking waits until that answer is a day old.
+    pub fn check_updates(&mut self, on: bool, checked: Option<u64>, latest: Option<String>) {
+        if let Some(found) = latest.filter(|found| crate::update::newer(found, crate::update::VERSION)) {
+            self.say(crate::update::available(&found), Tone::Note);
+            self.latest = Some(found);
+        }
+        self.update_check = match (on, self.update_ask) {
+            (true, Some(ask)) => crate::update::Check::start(ask, self.installed.clone(), crate::update::first_after(checked, crate::update::now()), Some(crate::update::EVERY)),
+            _ => None,
+        };
+    }
+
+    /// Take what a check has found — once a turn of the loop in `main.rs`, before the
+    /// draw. A release newer than this one is said, once for each; an answer `:upgrade`
+    /// asked for is said whatever it is, and one nobody asked for that found nothing, or
+    /// no network, is not. The answer and its time are kept in the config file, so the
+    /// next start need not ask.
+    pub fn update_tick(&mut self) {
+        let asked = self.update_asked.as_ref().and_then(|check| check.take());
+        if asked.is_some() {
+            self.update_asked = None;
+        }
+        let Some((answer, asked)) = asked.map(|a| (a, true)).or_else(|| self.update_check.as_ref().and_then(|check| check.take()).map(|a| (a, false))) else { return };
+        let found = match answer {
+            Ok(found) => found,
+            Err(why) => {
+                if asked {
+                    self.say(format!("the newest release was not found: {why}"), Tone::Bad);
+                }
+                return;
+            }
+        };
+        if let Some(file) = &self.config_file {
+            let _ = crate::config::save_to(file, |c| (c.update_checked, c.update_latest) = (Some(crate::update::now()), Some(found.clone())));
+        }
+        if !crate::update::newer(&found, crate::update::VERSION) {
+            self.latest = None;
+            if asked {
+                self.say(format!("shapes {} is the newest release", crate::update::VERSION), Tone::Good);
+            }
+        } else if asked || self.latest.as_deref() != Some(found.as_str()) {
+            self.say(crate::update::available(&found), Tone::Note);
+            self.latest = Some(found);
+        }
+    }
+
+    /// Whether a check has an answer for [`Self::update_tick`] to take — `None` with
+    /// nothing asking. The loop asks while it waits for a key, and turns when it has.
+    pub fn update_waiting(&self) -> Option<bool> {
+        let checks = [&self.update_asked, &self.update_check];
+        checks.iter().any(|c| c.is_some()).then(|| checks.iter().any(|c| c.as_ref().is_some_and(|c| c.waiting())))
+    }
+
+    /// Ask now, off the loop's thread; the answer is said when it comes.
+    fn ask_for_the_newest_release(&mut self) {
+        let Some(ask) = self.update_ask else {
+            self.say("the newest release cannot be asked for here", Tone::Bad);
+            return;
+        };
+        self.update_asked = crate::update::Check::start(ask, self.installed.clone(), Duration::ZERO, None);
+        self.say("asking for the newest release", Tone::Note);
+    }
+
+    /// `:upgrade`: quit and install the newer release — asked first over unsaved work, as
+    /// a quit is; `:upgrade!` does not ask. With no newer release known it asks for one,
+    /// and the answer says whether to type it again. A copy nothing here knows how to
+    /// upgrade is told the version and where to get it.
+    fn upgrade_asked(&mut self, bang: bool) {
+        let Some(found) = self.latest.clone() else {
+            self.ask_for_the_newest_release();
+            return;
+        };
+        if self.installed == crate::update::How::Other {
+            self.say(crate::update::unmanaged(&found), Tone::Note);
+        } else if self.dirty() && !bang {
+            self.ask(Confirm::Discard(Pending::Upgrade));
+        } else {
+            self.quit_to_upgrade();
+        }
+    }
+
+    /// Quit, with the upgrade left for `main` to run. The one place an upgrade is set off.
+    fn quit_to_upgrade(&mut self) {
+        (self.upgrade, self.should_quit) = (Some(self.installed.clone()), true);
+    }
+
+    /// The upgrade `:upgrade` asked for, handed over: `main` runs it after the quit.
+    pub fn take_upgrade(&mut self) -> Option<crate::update::How> {
+        self.upgrade.take()
+    }
+
+    /// `:updates on | off | check`: whether the app asks after a newer release on its own
+    /// — kept in the config file — or ask once now. Bare, says which it is.
+    fn updates_asked(&mut self, word: &str) {
+        let on = match word {
+            "" => {
+                self.say(format!("update checks are {} — :updates on, off, or check", if self.update_check.is_some() { "on" } else { "off" }), Tone::Note);
+                return;
+            }
+            "check" => return self.ask_for_the_newest_release(),
+            "on" => true,
+            "off" => false,
+            _ => return self.say("usage: :updates on | off | check", Tone::Bad),
+        };
+        if on && self.update_check.is_none() {
+            self.check_updates(true, None, None);
+        } else if !on {
+            self.update_check = None;
+        }
+        match self.config_file.as_ref().and_then(|file| crate::config::save_to(file, |c| c.check_updates = Some(on)).err()) {
+            Some(why) => self.say(format!("not saved: {why}"), Tone::Bad),
+            None => self.say(format!("update checks are {}", if on { "on" } else { "off" }), Tone::Note),
+        }
+    }
+
     /// Whether the watch has something for [`Self::watch_tick`] to take — `None` with no
     /// folder watched. The loop asks while it waits for a key, and turns when it has.
     pub fn watch_waiting(&self) -> Option<bool> {
@@ -6427,7 +6570,8 @@ impl App {
             return false;
         }
         let Some(at) = self.pages.iter().position(|p| p.dirty()) else { return true };
-        self.should_quit = false;
+        // An upgrade waits on the quit: one held back is asked for again.
+        (self.should_quit, self.upgrade) = (false, None);
         (self.page_on, self.page_focus) = (at, true);
         let name = self.pages[at].name();
         self.pages[at].refuse(format!("{name} has unsaved changes — :w saves it, :q! closes it without saving; then quit"));
@@ -6684,13 +6828,13 @@ impl App {
                 [("Open", "enter", enter), ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), (if deprecated { "Unmark deprecated" } else { "Mark deprecated" }, "D", ch('D')), ("Delete…", "d", ch('d'))].into_iter().chain(promote).chain(new).collect(),
             ),
             Some((K::Page, name)) => (name, [("Open", "enter", enter), ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), ("Delete…", "d", ch('d'))].into_iter().chain(promote).chain(new).collect()),
-            Some((K::Folder { .. }, name)) => (name, new.into_iter().chain([("Export portfolio…", "E", ch('E')), listed, ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), ("Delete…", "d", ch('d'))]).chain(promote).chain([rest]).collect()),
+            Some((K::Folder { .. }, name)) => (name, new.into_iter().chain([("Export portfolio…", "E", ch('E')), ("Review portfolio…", "R", ch('R')), listed, ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), ("Delete…", "d", ch('d'))]).chain(promote).chain([rest]).collect()),
             Some((K::Element { key, .. }, name)) => {
                 let listed = st.lists(&workbench::GroupId::Drawn(key.token()));
                 (name, vec![("Open in a tab of its own", "enter", enter), ("Put in the diagram open", "i", ch('i')), (if listed { "Hide its diagrams" } else { "List its diagrams" }, "o", ch('o'))])
             }
             Some((K::Sighting { .. }, name)) => (name, vec![("Open at the shape", "enter", enter), ("Hide its diagrams", "o", ch('o'))]),
-            _ => ("workbench".into(), new.into_iter().chain([("Export portfolio…", "E", ch('E')), rest]).collect()),
+            _ => ("workbench".into(), new.into_iter().chain([("Export portfolio…", "E", ch('E')), ("Review portfolio…", "R", ch('R')), rest]).collect()),
         };
         // And on every row's menu, the other way of listing the diagrams: a hand that
         // turned to one view by this menu turns back by it, whatever row it is on.
@@ -6916,6 +7060,11 @@ impl App {
             KeyCode::Char('E') => match dir {
                 Some(dir) => self.open_portfolio(dir),
                 None => self.say("no folder to export — open a workbench", Tone::Bad),
+            },
+            // The same folder's review: of every diagram under it.
+            KeyCode::Char('R') => match dir {
+                Some(dir) => self.open_portfolio_review(dir),
+                None => self.say("no folder to review — open a workbench", Tone::Bad),
             },
             KeyCode::Char('U') => match on_disk {
                 Some(entry) => self.workbench_promote(entry),
@@ -10974,8 +11123,7 @@ impl App {
             (Confirm::RemoveFromReview { finding, n }, 'y') => {
                 let Some(d) = &mut self.titleblock else { return };
                 d.remove(finding, n);
-                let review = d.review.clone();
-                self.set_review(review);
+                self.keep_review();
                 self.say(format!("{} {} deleted", if finding { "finding" } else { "recommendation" }, n + 1), Tone::Note);
             }
             (Confirm::DeleteDraft(files), 'y') => {
@@ -11002,6 +11150,7 @@ impl App {
     fn discard_then(&mut self, p: Pending) {
         match p {
             Pending::Quit => self.should_quit = true,
+            Pending::Upgrade => self.quit_to_upgrade(),
             Pending::CloseOthers => self.close_others(),
             Pending::New => self.new_document(),
             Pending::Open(path) => {
@@ -12023,18 +12172,14 @@ impl App {
                 let o = crate::export::Options { format, grid: self.doc.metadata.page.grid, ..crate::export::Options::blueprint() };
                 self.export_now(&o, &path);
             }
-            excmd::Op::Portfolio => {
-                // The folder named; or the one the tab on screen was opened from; or the workbench.
-                let base = self.workbench_root.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-                let folder = match arg.trim() {
-                    "" => self.tabs[self.tab].source.as_deref().and_then(Path::parent).map(Path::to_path_buf).or(self.workbench_root.clone()),
-                    named => Some(crate::workbench::typed_folder(named, &base, self.user_home.clone())),
-                };
-                match folder {
-                    Some(folder) => self.open_portfolio(folder),
-                    None => self.say("which folder? :portfolio <folder> — or open a workbench, and E on a folder there", Tone::Bad),
-                }
-            }
+            excmd::Op::Portfolio => match self.portfolio_folder(&arg) {
+                Some(folder) => self.open_portfolio(folder),
+                None => self.say("which folder? :portfolio <folder> — or open a workbench, and E on a folder there", Tone::Bad),
+            },
+            excmd::Op::PortfolioReview => match self.portfolio_folder(&arg) {
+                Some(folder) => self.open_portfolio_review(folder),
+                None => self.say("which folder? :portfolioreview <folder> — or open a workbench, and R on a folder there", Tone::Bad),
+            },
             excmd::Op::TitleBlock => self.titleblock = Some(blockdlg::State::new(blockdlg::Part::Block, self.tabs[self.tab].block.clone(), self.tabs[self.tab].review.clone())),
             excmd::Op::Review => self.titleblock = Some(blockdlg::State::new(blockdlg::Part::Review, self.tabs[self.tab].block.clone(), self.tabs[self.tab].review.clone())),
             excmd::Op::TabNew => {
@@ -12141,6 +12286,8 @@ impl App {
             },
             excmd::Op::Preferences => self.open_prefs(false),
             excmd::Op::About => self.about = Some(about::State::default()),
+            excmd::Op::Upgrade => self.upgrade_asked(bang),
+            excmd::Op::Updates => self.updates_asked(arg.trim()),
             excmd::Op::Home => self.go_workbench(false),
             excmd::Op::Personal => self.go_workbench(true),
             excmd::Op::Stack => {
@@ -12300,7 +12447,7 @@ impl App {
         let review: Option<(crate::export::Picture, String, PathBuf)> = reviewed.then(|| {
             let docs = self.layer_docs();
             let tab = &self.tabs[self.tab];
-            let said = crate::blueprint::Reviewed { review: &tab.review, sheets: which.iter().map(|&i| crate::blueprint::layers_on(docs[i])).collect(), now: crate::blueprint::digest(docs.iter().copied()) };
+            let said = crate::blueprint::Reviewed::tab(&tab.review, which.iter().map(|&i| crate::blueprint::layers_on(docs[i])).collect(), crate::blueprint::digest(docs.iter().copied()));
             // Of the tab and of no one layer: the block's title or the tab's name.
             let stamp = crate::blueprint::Stamp {
                 title: if tab.block.title.trim().is_empty() { tab.name.clone() } else { tab.block.title.clone() },
@@ -12384,6 +12531,108 @@ impl App {
             },
             Err(e) => (e, Tone::Bad),
         });
+    }
+
+    /// The folder a portfolio is of, as a command names it: the folder typed; or, with
+    /// none, the one the tab on screen was opened from; or the workbench. The one place
+    /// it is decided — the export and the review ask it.
+    fn portfolio_folder(&self, arg: &str) -> Option<PathBuf> {
+        let base = self.workbench_root.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        match arg.trim() {
+            "" => self.tabs[self.tab].source.as_deref().and_then(Path::parent).map(Path::to_path_buf).or(self.workbench_root.clone()),
+            named => Some(crate::workbench::typed_folder(named, &base, self.user_home.clone())),
+        }
+    }
+
+    /// The review of the portfolio under `folder`, in the review's own dialog: what the
+    /// folder's file has, or a review not yet begun. A file that does not read is said
+    /// and left alone — closing the dialog would write over it.
+    fn open_portfolio_review(&mut self, folder: PathBuf) {
+        if !folder.is_dir() {
+            return self.say(format!("{} is not a folder — a portfolio is a folder of diagrams", folder.display()), Tone::Bad);
+        }
+        let kept = match crate::workbench::review_of(&folder) {
+            Ok(kept) => kept.unwrap_or_default(),
+            Err(why) => return self.say(format!("{why} — put the file right, or delete it to begin the review again"), Tone::Bad),
+        };
+        // What is under it, said on the strip: how many diagrams, and how many in each
+        // state of review, in the order a diagram goes through them.
+        let states: Vec<crate::model::ReviewState> = crate::portfolio::diagrams(&folder).iter().filter_map(|path| persistence::load(path).ok()).map(|ws| ws.review_state()).collect();
+        if states.is_empty() {
+            return self.say(format!("no diagrams under {} — a portfolio is a folder with diagram files in it", folder.display()), Tone::Bad);
+        }
+        let mut under = format!("{} diagram{}", states.len(), if states.len() == 1 { "" } else { "s" });
+        let counted: Vec<String> = crate::model::ReviewState::ALL.into_iter().filter_map(|state| Some(states.iter().filter(|s| **s == state).count()).filter(|n| *n > 0).map(|n| format!("{n} {}", state.name()))).collect();
+        under.push_str(&format!(": {}", counted.join(", ")));
+        self.hover = None;
+        self.titleblock = Some(blockdlg::State::portfolio(folder, under, kept.review));
+    }
+
+    /// The one writer of a folder's review of its portfolio, and where it is sealed —
+    /// `set_review`'s rule, of a folder: a review entered or changed with a decision is of
+    /// the diagrams under the folder as they are on disk now, so the digest of each is
+    /// taken here and kept with it (`PortfolioReview.diagrams`, and `Review.of` of them
+    /// all); with no decision there is nothing it is of. Turning the sheet on or off
+    /// seals nothing.
+    ///
+    /// It is written at once, to the folder's own file: a folder's review is no tab's, so
+    /// it is not unsaved work, has no draft and is no undo step. What is sealed is what is
+    /// on disk — as a portfolio's export is of what is on disk — and where this session
+    /// has work under the folder that is not saved, that is said.
+    fn set_portfolio_review(&mut self, folder: &Path, mut review: crate::model::Review) {
+        use crate::model::{Decision, PortfolioReview, Review};
+        let was = match crate::workbench::review_of(folder) {
+            Ok(kept) => kept.unwrap_or_default(),
+            Err(why) => return self.say(format!("the review is not saved — {why}"), Tone::Bad),
+        };
+        review.of = was.review.of.clone();
+        let mut diagrams = was.diagrams.clone();
+        let entered = Review { enabled: was.review.enabled, ..review.clone() } != was.review;
+        let sealed = review.decision != Decision::Pending && entered;
+        if review.decision == Decision::Pending {
+            review.of.clear();
+            diagrams.clear();
+        } else if entered {
+            diagrams = crate::blueprint::portfolio_digests(folder);
+            review.of = crate::blueprint::set_digest(&diagrams);
+        }
+        let now = PortfolioReview { review, diagrams, ..PortfolioReview::default() };
+        if now == was {
+            return;
+        }
+        let called = crate::portfolio::name(folder);
+        if let Err(e) = crate::workbench::save_review(folder, &now) {
+            return self.say(format!("could not save the review of portfolio {called}: {e}"), Tone::Bad);
+        }
+        // The folder's row wears the review's mark: the workbench is read again for it.
+        if self.workbench_root.as_ref().is_some_and(|root| folder.starts_with(root)) {
+            self.rescan_workbench();
+        }
+        let mut said = format!("review of portfolio {called} saved in {}", folder.join(crate::workbench::REVIEW).display());
+        if sealed && self.unsaved().iter().flatten().any(|file| file.starts_with(folder)) {
+            said.push_str(" — the decision is of the diagrams as saved; unsaved work is not in it, :wall saves it");
+        }
+        self.say(said, Tone::Good);
+    }
+
+    /// Put the title block's dialog or a review's away. A tab's is kept on its tab as it
+    /// is typed, so there is nothing more to do; a portfolio's is kept in its folder's
+    /// file, and this is where it is written (`set_portfolio_review`). The one place the
+    /// dialog is closed.
+    fn close_titleblock(&mut self) {
+        let Some(d) = self.titleblock.take() else { return };
+        if let Some((folder, _)) = &d.folder {
+            self.set_portfolio_review(folder, d.review);
+        }
+    }
+
+    /// What the dialog holds, kept where it belongs after a change: the block and the
+    /// review on the tab. A portfolio's review stays in the dialog until it closes.
+    fn keep_review(&mut self) {
+        let Some(d) = self.titleblock.as_ref().filter(|d| d.folder.is_none()) else { return };
+        let (block, review) = (d.block.clone(), d.review.clone());
+        self.set_block(block);
+        self.set_review(review);
     }
 
     /// The export dialog, for a portfolio: every diagram under `folder`. It asks what an
@@ -12501,7 +12750,7 @@ impl App {
             return self.say("this diagram has no file yet — esc, then :w <path>: the review is saved in the diagram's file", Tone::Bad);
         }
         if self.write("") {
-            self.titleblock = None;
+            self.close_titleblock();
             let what = if self.tabs[self.tab].review.in_progress() { "review draft" } else { "review" };
             self.say(format!("{what} of {} saved in its diagram's file — :review opens it again", self.tab_name()), Tone::Good);
         }
@@ -12538,15 +12787,14 @@ impl App {
             }
         } else {
             match k.code {
-                KeyCode::Esc | KeyCode::Char('q') => {
-                    self.titleblock = None;
-                    return;
-                }
+                KeyCode::Esc | KeyCode::Char('q') => return self.close_titleblock(),
                 KeyCode::Char(':') => {
-                    self.titleblock = None;
+                    self.close_titleblock();
                     self.cmdline = Some(cmdline::State::new(':'));
                     return;
                 }
+                // A portfolio's review is written when its dialog closes: `s` closes it.
+                KeyCode::Char('s') if d.part == blockdlg::Part::Portfolio => return self.close_titleblock(),
                 KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => d.move_by(1),
                 KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => d.move_by(-1),
                 KeyCode::Char('i') | KeyCode::Enter => d.step_in(),
@@ -12562,8 +12810,7 @@ impl App {
                 // The review saved as it stands: kept on the tab as every key keeps it,
                 // and then the tab's file written.
                 KeyCode::Char('s') if d.part == blockdlg::Part::Review => {
-                    let review = d.review.clone();
-                    self.set_review(review);
+                    self.keep_review();
                     return self.save_review_draft();
                 }
                 KeyCode::Char('h') | KeyCode::Left => d.cycle(-1),
@@ -12574,9 +12821,7 @@ impl App {
                 _ => {}
             }
         }
-        let (block, review) = (d.block.clone(), d.review.clone());
-        self.set_block(block);
-        self.set_review(review);
+        self.keep_review();
     }
 
     /// What the pointer is on in the export dialog or the title block's — a row or a
@@ -13394,7 +13639,14 @@ impl App {
         }
         if let Some(d) = &self.titleblock {
             let area = chrome::centered(body, blockdlg::WIDTH, d.height());
-            f.render_widget(blockdlg::Dialog { state: d, tab: &self.tabs[self.tab].name, layers: self.layer_docs() }, area);
+            // A portfolio's review is named for its folder, and its findings are about
+            // files: the tab's diagrams are not asked.
+            let folder = d.folder.as_ref().map(|(folder, _)| crate::portfolio::name(folder));
+            let dialog = match &folder {
+                Some(folder) => blockdlg::Dialog { state: d, tab: folder, layers: Vec::new() },
+                None => blockdlg::Dialog { state: d, tab: &self.tabs[self.tab].name, layers: self.layer_docs() },
+            };
+            f.render_widget(dialog, area);
             self.dialog_area = Some(area);
         }
         if let Some(d) = &self.planesdlg {
@@ -13486,7 +13738,7 @@ impl App {
         // About: on the whole screen, as the preferences are.
         self.about_at = self.about.as_ref().map(|_| chrome::centered(whole, about::WIDTH, about::height(whole.height)));
         if let (Some(d), Some(area)) = (&self.about, self.about_at) {
-            f.render_widget(about::Dialog { state: d }, area);
+            f.render_widget(about::Dialog { state: d, latest: self.latest.as_deref() }, area);
             // Copied: said beside the button for a moment, and then gone.
             if self.copied_lately()
                 && let Some((button, _)) = d.drawn.borrow().iter().copied().find(|(_, hit)| *hit == about::Hit::Copy)
@@ -16915,6 +17167,98 @@ mod tests {
         // v again: the files, as they were.
         press(&mut a, "v");
         assert!(a.bench_files && names(&a).contains(&"billing".to_string()));
+    }
+
+    /// Take what a check has found, when it has: the loop's turn, waited for.
+    fn until_answered(a: &mut App) {
+        let began = Instant::now();
+        while a.update_waiting() != Some(true) && began.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        a.update_tick();
+    }
+
+    fn said(a: &App) -> String {
+        a.status.as_ref().map(|(said, _)| said.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_newer_release_is_said_once_and_upgrade_quits_to_install_it_asking_first_over_unsaved_work() {
+        let mut a = app();
+        // A test's app asks nothing: no thread, no network.
+        assert!(a.update_waiting().is_none() && a.take_upgrade().is_none());
+        a.run_excmd("upgrade".into());
+        assert!(said(&a).contains("cannot be asked for") && !a.should_quit, "{}", said(&a));
+        // Started as `main` starts it: the answer comes in off the thread and is said.
+        a.update_ask = Some(|_| Ok("999.0.0".into()));
+        a.installed = crate::update::How::Updater("shapes-update".into());
+        a.check_updates(true, None, None);
+        until_answered(&mut a);
+        assert_eq!(said(&a), "shapes 999.0.0 is available — :upgrade installs it");
+        // And after the version in About.
+        a.run_excmd("about".into());
+        assert!(drawn(&mut a).contains("999.0.0 is available"));
+        key(&mut a, KeyCode::Esc);
+        // Nothing unsaved: it quits, and the upgrade is handed to `main` once.
+        a.run_excmd("upgrade".into());
+        assert!(a.quitting());
+        assert_eq!(a.take_upgrade(), Some(crate::update::How::Updater("shapes-update".into())));
+        assert_eq!(a.take_upgrade(), None);
+        // Unsaved work is asked about as a quit asks; cancelled, nothing is upgraded.
+        a.should_quit = false;
+        press(&mut a, "a");
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Esc);
+        assert!(a.dirty());
+        a.run_excmd("upgrade".into());
+        assert!(a.confirm == Some(Confirm::Discard(Pending::Upgrade)) && !a.should_quit && a.take_upgrade().is_none());
+        press(&mut a, "y");
+        assert!(a.should_quit && a.take_upgrade().is_some(), "y lets the changes go and upgrades");
+        // :upgrade! does not ask.
+        a.should_quit = false;
+        a.run_excmd("upgrade!".into());
+        assert!(a.should_quit && a.confirm.is_none() && a.take_upgrade().is_some());
+    }
+
+    #[test]
+    fn a_copy_nothing_here_upgrades_is_told_the_version_and_does_not_quit() {
+        let mut a = app();
+        a.update_ask = Some(|_| Ok("999.0.0".into()));
+        // Known from the last run, by the config: said at once, and nothing is asked.
+        a.check_updates(false, None, Some("999.0.0".into()));
+        assert!(said(&a).contains("999.0.0 is available") && a.update_waiting().is_none());
+        a.run_excmd("upgrade".into());
+        assert!(said(&a).contains("install it the way this copy was installed") && !a.should_quit && a.take_upgrade().is_none(), "{}", said(&a));
+    }
+
+    #[test]
+    fn upgrade_with_nothing_newer_known_asks_and_says_what_it_found() {
+        let mut a = app();
+        a.installed = crate::update::How::Updater("shapes-update".into());
+        // This release is the newest: said, since it was asked for, and nothing quits.
+        a.update_ask = Some(|_| Ok(crate::update::VERSION.into()));
+        a.run_excmd("upgrade".into());
+        assert_eq!(said(&a), "asking for the newest release");
+        until_answered(&mut a);
+        assert!(said(&a).ends_with("is the newest release") && !a.should_quit && a.update_waiting().is_none(), "{}", said(&a));
+        // No network: said when asked for…
+        a.update_ask = Some(|_| Err("no answer from the network".into()));
+        a.run_excmd("updates check".into());
+        until_answered(&mut a);
+        assert_eq!(said(&a), "the newest release was not found: no answer from the network");
+        // …and not when the app asked on its own.
+        a.status = None;
+        a.check_updates(true, None, None);
+        until_answered(&mut a);
+        assert!(a.status.is_none(), "{}", said(&a));
+        // :updates says which, and off stops the asking.
+        a.run_excmd("updates".into());
+        assert!(said(&a).starts_with("update checks are on"));
+        a.run_excmd("updates off".into());
+        assert!(said(&a) == "update checks are off" && a.update_waiting().is_none());
+        // Both are on the Help menu.
+        assert_eq!((excmd::Op::Upgrade.menu(), excmd::Op::Upgrade.label()), ((excmd::Menu::Help, true), "Upgrade"));
+        assert_eq!(excmd::Op::Updates.menu().0, excmd::Menu::Help);
     }
 
     #[test]
@@ -25274,6 +25618,112 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_s_portfolio_is_reviewed_from_its_row_sealed_to_its_diagrams_and_kept_in_the_folder() {
+        use crate::model::{Decision, Drift, ReviewState};
+        let mut a = app();
+        let wb = in_bench(&mut a, "portfolioreview");
+        key(&mut a, KeyCode::Esc);
+        crate::workbench::new_folder(&wb.root, "Billing").unwrap();
+        let billing = wb.root.join("Billing");
+        diagram_of(&billing.join("orders.json"), &["Order", "Customer"]);
+        diagram_of(&billing.join("ledger.json"), &["Ledger"]);
+        a.rescan_workbench();
+        let kept = |folder: &Path| crate::workbench::review_of(folder).unwrap();
+        let on = |a: &mut App, f: blockdlg::Field| {
+            while a.titleblock.as_ref().unwrap().field() != f {
+                press(a, "j");
+            }
+        };
+        let decide = |a: &mut App, d: Decision| {
+            on(a, blockdlg::Field::Decision);
+            while a.titleblock.as_ref().unwrap().review.decision != d {
+                press(a, "l");
+            }
+        };
+        let row = |a: &mut App| {
+            let rows = rows_on_screen(a, 120, 30);
+            rows.iter().find(|r| r.contains("Billing/")).map(|r| r.chars().take(a.workbench_area.unwrap().width as usize).collect::<String>().trim_end().to_string()).unwrap()
+        };
+
+        // R on the folder's row: the review's dialog, of the folder.
+        press(&mut a, "W");
+        let i = a.workbench.as_ref().unwrap().rows(a.registry.as_ref()).iter().position(|r| r.name == "Billing").unwrap();
+        a.workbench.as_mut().unwrap().sel = i;
+        press(&mut a, "R");
+        assert_eq!(a.titleblock.as_ref().map(|d| d.part), Some(blockdlg::Part::Portfolio), "{:?}", a.status);
+        assert!(drawn(&mut a).contains("portfolio review 1 — Billing — 2 diagrams: 2 no review"));
+        // Leaving it as it was found writes nothing.
+        key(&mut a, KeyCode::Esc);
+        assert!(a.titleblock.is_none() && kept(&billing).is_none() && !billing.join(crate::workbench::REVIEW).exists());
+
+        // A finding typed, and the dialog closed: a draft in the folder's own file, of
+        // no diagrams yet, and nothing of the tab's.
+        a.run_excmd("portfolioreview Billing".into());
+        on(&mut a, blockdlg::Field::AddFinding);
+        press(&mut a, "i");
+        for c in "Both name the customer differently".chars() {
+            key(&mut a, KeyCode::Char(c));
+        }
+        key(&mut a, KeyCode::Enter);
+        assert!(!billing.join(crate::workbench::REVIEW).exists(), "kept in the dialog until it closes");
+        key(&mut a, KeyCode::Esc);
+        let draft = kept(&billing).expect("written when the dialog closed");
+        assert_eq!(draft.review.findings, ["Both name the customer differently"]);
+        assert!(draft.review.of.is_empty() && draft.diagrams.is_empty() && draft.review.in_progress());
+        assert!(a.tabs.iter().all(|t| t.review == crate::model::Review::default()) && !a.dirty(), "no tab's review, and no unsaved work");
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.starts_with("review of portfolio Billing saved in ")), "{:?}", a.status);
+        // It is no row of the workbench — the panel is still up, under where the dialog
+        // was — and the folder's row wears the pencil before its count.
+        assert!(a.workbench.as_ref().unwrap().rows(a.registry.as_ref()).iter().all(|r| r.name != crate::workbench::REVIEW));
+        assert!(row(&mut a).ends_with("✎ 2"), "{:?}", row(&mut a));
+        key(&mut a, KeyCode::Esc);
+
+        // A decision entered: sealed to each diagram under the folder as it is on disk.
+        a.run_excmd("portfolioreview Billing".into());
+        decide(&mut a, Decision::Approved);
+        press(&mut a, "s");
+        assert!(a.titleblock.is_none());
+        let sealed = kept(&billing).unwrap();
+        let now = crate::blueprint::portfolio_digests(&billing);
+        assert_eq!(sealed.diagrams.keys().map(String::as_str).collect::<Vec<_>>(), ["ledger.json", "orders.json"]);
+        assert_eq!((sealed.diagrams == now, sealed.review.of == crate::blueprint::set_digest(&now)), (true, true));
+        assert_eq!(a.registry.as_ref().unwrap().folder_reviews.get(&billing), Some(&ReviewState::Approved));
+        // Opened and closed with nothing changed, it is not sealed again; nor by the sheet turned on.
+        diagram_of(&billing.join("orders.json"), &["Order", "Customer", "Invoice"]);
+        a.run_excmd("portfolioreview Billing".into());
+        on(&mut a, blockdlg::Field::Sheet);
+        press(&mut a, "l");
+        key(&mut a, KeyCode::Esc);
+        let after = kept(&billing).unwrap();
+        assert!(after.review.enabled && after.diagrams == sealed.diagrams && after.review.of == sealed.review.of, "a sheet turned on is no review entered");
+
+        // The diagram changed since, one added: said of each, and the decision stands.
+        diagram_of(&billing.join("refunds.json"), &["Refund"]);
+        let drift = after.drift(&crate::blueprint::portfolio_digests(&billing));
+        assert_eq!(drift, [("ledger.json".to_string(), Drift::Unchanged), ("orders.json".to_string(), Drift::Changed), ("refunds.json".to_string(), Drift::Added)]);
+        let (said, differs) = crate::blueprint::Reviewed::portfolio(&after, &billing).standing();
+        assert_eq!((said.as_str(), differs), ("CHANGED SINCE THE REVIEW — 1 changed, 1 added — the decision is of the diagrams reviewed", true));
+        assert_eq!(after.review.decision, Decision::Approved);
+
+        // Not approved: said, and nothing leaves the model.
+        a.run_excmd("portfolioreview Billing".into());
+        decide(&mut a, Decision::Rejected);
+        key(&mut a, KeyCode::Esc);
+        let reg = a.registry.as_ref().unwrap();
+        assert_eq!(reg.folder_reviews.get(&billing), Some(&ReviewState::NotApproved));
+        assert!(reg.not_approved.is_empty() && reg.entries.values().any(|e| e.name == "Ledger") && crate::portfolio::diagrams(&billing).len() == 3);
+        assert_eq!(kept(&billing).unwrap().diagrams.len(), 3, "and a decision changed is of the diagrams as they are now");
+
+        // Filed, and the next begun: the history has it, and the next is of nothing yet.
+        a.run_excmd("portfolioreview Billing".into());
+        press(&mut a, "N");
+        key(&mut a, KeyCode::Esc);
+        let next = kept(&billing).unwrap();
+        assert_eq!((next.review.history.len(), next.review.history[0].decision, next.review.decision), (1, Decision::Rejected, Decision::Pending));
+        assert!(next.diagrams.is_empty() && next.review.of.is_empty() && !next.review.history[0].of.is_empty());
+    }
+
+    #[test]
     fn a_folder_s_row_ends_in_how_many_diagrams_are_under_it() {
         let mut a = app();
         let wb = in_bench(&mut a, "foldercount");
@@ -25303,7 +25753,7 @@ mod tests {
         // On a folder: what goes in it, and what can be done to it.
         let folder = bench_row(&mut a, "Billing");
         mouse(&mut a, MouseEventKind::Down(MouseButton::Right), folder.x + 4, folder.y);
-        assert_eq!(labels(&a), ["New diagram here… [n]", "New frame here… [F]", "New folder here… [N]", "Export portfolio… [E]", "Take out of portfolio [-]", "Rename… [r]", "Move: then p on a folder [m]", "Delete… [d]", "Show other folders [.]", "View by review [v]"]);
+        assert_eq!(labels(&a), ["New diagram here… [n]", "New frame here… [F]", "New folder here… [N]", "Export portfolio… [E]", "Review portfolio… [R]", "Take out of portfolio [-]", "Rename… [r]", "Move: then p on a folder [m]", "Delete… [d]", "Show other folders [.]", "View by review [v]"]);
         // New folder: the panel's own N, so the name is typed where it always is.
         press(&mut a, "jj");
         key(&mut a, KeyCode::Enter);

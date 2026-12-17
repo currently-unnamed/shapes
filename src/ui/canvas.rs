@@ -654,19 +654,7 @@ impl Scene<'_> {
             let p2 = shapes::edge_point(b.x, b.y, b.w, b.h, a.center());
             paint_relation(ctx, &[p1, p2], &hand, theme::t().yellow, flip);
         }
-        // The focused relation's three nodes, in braille: a small hollow diamond at each, and
-        // at the one the cursor is on a filled diamond inside a ring — a mark you can stand on
-        // and see, not a character in a block.
-        if let Some(rid) = self.focus_rel
-            && let Some(r) = self.doc.relation(rid)
-            && let Some(marks) = self.doc.node_marks(r)
-        {
-            for (node, at) in marks {
-                let on = node == self.focus_node;
-                paint_mark(ctx, at, if on { Mark::Focused(theme::t().yellow) } else { Mark::Plain(theme::t().bright) }, flip);
-            }
-        }
-        // Inside a shape, its eight handles the same way: a diamond at each, a ring where a
+        // Inside a shape, its eight handles as marks: a diamond at each, a ring where a
         // relation is attached, and the one under the cursor filled — green once in hand.
         if let Some((id, on, held)) = self.reshape
             && let Some(e) = self.doc.element(id)
@@ -707,6 +695,25 @@ impl Scene<'_> {
             let (w, h) = page.size();
             for (a, b) in [((0.0, 0.0), (w, 0.0)), ((w, 0.0), (w, h)), ((w, h), (0.0, h)), ((0.0, h), (0.0, 0.0))] {
                 paint_primitive(ctx, CurvePrimitive::Points(shapes::dashed_line(a, b, 1.5, 1.0)), theme::t().structure, flip);
+            }
+        }
+        // The focused relation again, last and on a layer of its own: a layer is laid over
+        // the ones before it a cell at a time, so every cell of its path is its own dots in
+        // its own colour — whatever crosses it, runs along it or was drawn after it. In
+        // the one layer a cell has one colour, the last painter's: a line crossing the
+        // focused one took the crossing, an outline took the cell it ended in, and on a
+        // diagram of many lines the one selected could not be followed end to end. Its
+        // three nodes go on that layer too, over the line, in braille: a small hollow
+        // diamond at each, and at the one the cursor is on a filled diamond inside a ring
+        // — a mark you can stand on and see, not a character in a block.
+        if let Some(r) = self.focus_rel.and_then(|id| self.doc.relation(id)).filter(|r| self.doc.relation_visible(r.id))
+            && let Some(pts) = self.doc.route(r)
+        {
+            ctx.layer();
+            paint_relation(ctx, &pts, &r.notation(), self.relation_colour(r), flip);
+            for (node, at) in self.doc.node_marks(r).unwrap_or_default() {
+                let on = node == self.focus_node;
+                paint_mark(ctx, at, if on { Mark::Focused(theme::t().yellow) } else { Mark::Plain(theme::t().bright) }, flip);
             }
         }
     }
@@ -1681,6 +1688,50 @@ mod tests {
             .filter(|&(x, y)| buf[(x, y)].fg == theme::t().yellow && buf[(x, y)].symbol().chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)))
             .count();
         assert!(yellow_braille >= 4, "the focused node is a braille mark, several cells of it: {yellow_braille}");
+    }
+
+    /// The focused line was drawn in its turn, among the others: a line drawn after it
+    /// took the cell where they crossed, an outline the cell it ended in, and on a diagram
+    /// of many lines the one selected went dark wherever another passed.
+    #[test]
+    fn the_focused_line_is_lit_along_its_whole_path_over_whatever_crosses_it() {
+        let mut doc = Document::default();
+        let left = doc.add(ShapeKind::Box, "", 2.0, 10.0);
+        let right = doc.add(ShapeKind::Box, "", 60.0, 10.0);
+        let top = doc.add(ShapeKind::Box, "", 31.0, 1.0);
+        let bottom = doc.add(ShapeKind::Box, "", 31.0, 20.0);
+        let across = doc.connect(RelationKind::Link, left, right).unwrap();
+        // Drawn after it, and crossing it.
+        doc.connect(RelationKind::Link, top, bottom).unwrap();
+        let pts = doc.route(doc.relation(across).unwrap()).unwrap();
+        let (from, to) = (pts[0], pts[pts.len() - 1]);
+        assert_eq!(from.1.round(), to.1.round(), "the line runs straight across");
+        let row = from.1.round() as u16;
+        let between = (from.0.round() as u16 + 1)..(to.0.round() as u16);
+        for ink in [crate::ui::wire::Ink::Lines, crate::ui::wire::Ink::Braille] {
+            let draw = |focus_rel| {
+                let mut buf = Buffer::empty(Rect::new(0, 0, 80, 26));
+                Scene { focus_rel, grid: false, ..plain(&doc, ink) }.render(buf.area, &mut buf);
+                buf
+            };
+            // Not focused, the crossing is the later line's: the cell is not this line's alone.
+            // The braille's dots for a line through a cell's middle fall in the row above.
+            let row = if ink == crate::ui::wire::Ink::Braille { row - 1 } else { row };
+            let lit = |buf: &Buffer| between.clone().filter(|x| [theme::t().bright, theme::t().yellow].contains(&buf[(*x, row)].fg)).count();
+            assert_eq!(lit(&draw(None)), 0, "{ink:?}");
+            // Focused: every cell of it, end to end, in the focused line's colour — the
+            // yellow is the node the cursor is on.
+            let buf = draw(Some(across));
+            assert_eq!(lit(&buf), between.len(), "{ink:?}: every cell between its ends is lit");
+            if ink == crate::ui::wire::Ink::Lines {
+                assert!(between.clone().all(|x| ["─", "◆", "◇"].contains(&buf[(x, row)].symbol())), "{ink:?}: its own glyph in every cell, the crossing too");
+                assert!(between.clone().all(|x| buf[(x, row)].modifier.contains(Modifier::BOLD)));
+            }
+            // The line that crosses it is still drawn either side of it.
+            let crossing = (pts[0].0 + pts[pts.len() - 1].0) / 2.0;
+            let column = (0..80u16).find(|x| buf[(*x, row - 2)].symbol() != " " && (*x as f64 - crossing).abs() < 12.0 && buf[(*x, row + 2)].symbol() != " ").is_some();
+            assert!(column, "{ink:?}: the other line is above and below it");
+        }
     }
 
     /// A document's cells as the screen lays them, fills and all.

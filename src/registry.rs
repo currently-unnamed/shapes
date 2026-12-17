@@ -324,6 +324,22 @@ pub struct Disagreement {
     pub places: Vec<Place>,
 }
 
+impl Disagreement {
+    /// The disagreement in a line, as `--check` prints it: the thing, and each box it is
+    /// drawn in once, in the order they are met. The one place the line is put together
+    /// — a portfolio's review carries it word for word (`ontology::review::CARRIED_BETWEEN`).
+    pub fn line(&self) -> String {
+        let mut boxes: Vec<&str> = Vec::new();
+        for p in &self.places {
+            if !boxes.contains(&p.boundary.as_str()) {
+                boxes.push(&p.boundary);
+            }
+        }
+        let boxes: Vec<String> = boxes.iter().map(|b| format!("in {b}")).collect();
+        format!("position: {} is drawn {}", self.thing, boxes.join(" and "))
+    }
+}
+
 /// Where one diagram draws a thing: the box by name, the file, and the tab and the layer
 /// of it. The tab and the layer are what a reader opens the file at — a file of five
 /// layers was named and the reader left to find which of them drew the box.
@@ -369,6 +385,11 @@ pub struct Registry {
     /// the file as it is compiled: what the panel files it under, or marks its row with.
     /// A file that would not load is not here.
     pub reviews: HashMap<PathBuf, crate::model::ReviewState>,
+    /// Where each folder's review of its portfolio is (`model::PortfolioReview`), by the
+    /// folder's path: read off the folder's own file as the workbench is compiled, for
+    /// the panel to mark the folder's row with. A folder whose review is not begun, or
+    /// whose file does not read, is not here.
+    pub folder_reviews: HashMap<PathBuf, crate::model::ReviewState>,
     /// What kinds of diagram each file holds — architecture, frame, freeform — one for each
     /// kind of tab in it, in the file's own order: read off the file as it is compiled, as
     /// `deprecated` is, so the panel can mark a row without opening the file again. A file
@@ -1026,7 +1047,15 @@ pub fn build(root: &Path) -> Registry {
             }
         }
     }
-    Registry { entries, edges, deprecated, not_approved, reviews, kinds, nestings, ..Registry::default() }
+    // Each folder's review of its portfolio: the root's own, and those of its folders.
+    let folder_reviews = crate::portfolio::folders(root)
+        .into_iter()
+        .filter_map(|folder| {
+            let state = crate::workbench::review_of(&folder).ok()??.review.state();
+            (state != crate::model::ReviewState::NoReview).then_some((folder, state))
+        })
+        .collect();
+    Registry { entries, edges, deprecated, not_approved, reviews, folder_reviews, kinds, nestings, ..Registry::default() }
 }
 
 #[cfg(test)]

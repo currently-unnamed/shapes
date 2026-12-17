@@ -29,6 +29,17 @@ cargo install --path .
 
 Run `shapes` to start, and `:help` inside it for the manual.
 
+### Upgrade
+
+`:upgrade` inside the app, or `shapes --upgrade` from the shell, installs the newest
+release the way the copy was installed: with `brew upgrade` for a Homebrew install, and
+with `shapes-update` — which the Windows and shell installers put beside `shapes` — for
+theirs. A copy built from the source is told the version; pull and `cargo install` again.
+
+The app asks for the newest release at startup, once a day at most, and says when there
+is one. `:updates off` in the app, or `SHAPES_NO_UPDATE_CHECK` set in the environment,
+stops it asking.
+
 ## Gallery
 
 One diagram, a notional multi-account cloud landing zone, on the infrastructure layer:
