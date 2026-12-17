@@ -545,6 +545,17 @@ fn walk(nodes: &[wb::Node], depth: usize, expanded: &HashSet<PathBuf>, filter: &
     }
 }
 
+impl State {
+    /// Every diagram and page in the portfolio, each with whether it is a page, in the
+    /// tree's order — what `^p` finds among. Not the folders `.` shows beside them: those
+    /// are on the disk and not in the workbench.
+    pub fn portfolio_files(&self) -> Vec<(PathBuf, bool)> {
+        let mut files = Vec::new();
+        listed(&self.nodes, &|folder| self.portfolio.has(folder), &mut files);
+        files
+    }
+}
+
 /// Every diagram and page under the folders `shown` says yes to, each with whether it is
 /// a page: the files, out of their folders, for a panel that files them another way.
 fn listed(nodes: &[wb::Node], shown: &dyn Fn(&Path) -> bool, out: &mut Vec<(PathBuf, bool)>) {

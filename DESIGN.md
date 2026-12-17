@@ -50,7 +50,7 @@ src/
     refpick.rs       the reference picker: what a shape refers to on the other layers
     tree.rs          :tree — an export's resources by group, to start a diagram from
     expandpick.rs    e — what a placed shape is really connected to, to add
-    grep.rs          g/ in the workbench — a search of what every diagram draws
+    grep.rs          g/ and ^p — a search of what every diagram draws, and a fuzzy finder of the portfolio's files
     conflictpick.rs  a newer export: what changed, and keep or take for each type drawn differently
     browse.rs        a folder, walked — the start dialog's and :import's
     importdlg.rs     :import with no path

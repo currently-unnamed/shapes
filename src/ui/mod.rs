@@ -3781,32 +3781,60 @@ impl App {
         }
     }
 
-    /// The content search's keys — a query and a flat list of hits; `enter` on one opens
-    /// that file and drops both the search and the workbench under it, as `enter` on a
-    /// diagram's row in the workbench does: go and look at it.
+    /// The keys of the two searches that list hits — `g/`'s and `^p`'s: a query and a flat
+    /// list; `enter` on one opens that file and drops the search and the workbench under it,
+    /// as `enter` on a diagram's or a page's row in the workbench does: go and look at it.
+    /// `^n` and `^p` move as the arrows do, as in an editor's finder — and so `^p` pressed
+    /// again, with the finder up, is up the list.
     fn grep_key(&mut self, k: KeyEvent) {
         let Some(st) = &mut self.grep else { return };
         if st.cursor_key(k) {
             return;
         }
-        let hits = self.registry.as_ref().map(|r| grep::results(&st.query, r)).unwrap_or_default();
+        let hits = st.hits(self.registry.as_ref(), self.workbench_root.as_deref());
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
             KeyCode::Esc => self.grep = None,
             KeyCode::Backspace => st.retype(|q| {
                 q.pop();
             }),
-            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => st.retype(|q| q.push(c)),
+            KeyCode::Char('p' | 'k') if ctrl => st.move_by(-1, hits.len()),
+            KeyCode::Char('n' | 'j') if ctrl => st.move_by(1, hits.len()),
+            KeyCode::Char(c) if !ctrl => st.retype(|q| q.push(c)),
             KeyCode::Up => st.move_by(-1, hits.len()),
             KeyCode::Down => st.move_by(1, hits.len()),
             KeyCode::Enter => {
-                if let Some(hit) = hits.into_iter().nth(st.sel) {
-                    self.grep = None;
+                let Some(hit) = hits.into_iter().nth(st.sel) else { return };
+                self.grep = None;
+                let page = matches!(hit.found, grep::Found::File { page: true, .. });
+                // Raised from the diagram there is no panel to leave — and leaving one that
+                // is not up would put away the one kept for `W` to bring back.
+                let from_the_panel = self.workbench.is_some();
+                let opened = match page {
+                    true => self.open_page(hit.path),
+                    false => {
+                        self.workbench_open_diagram(hit.path);
+                        true
+                    }
+                };
+                if opened && from_the_panel {
                     self.leave_workbench();
-                    self.workbench_open_diagram(hit.path);
                 }
             }
             _ => {}
         }
+    }
+
+    /// `^p`, from the diagram or the workbench's panel: the finder, over the portfolio's
+    /// files as the panel last read them — up or put away — or as the disk has them, for a
+    /// workbench whose panel has not been raised this run.
+    fn open_finder(&mut self) {
+        let files = match (self.workbench.as_ref().or(self.workbench_parked.as_ref()).filter(|st| st.root.is_some()), &self.workbench_root) {
+            (Some(st), _) => st.portfolio_files(),
+            (None, Some(root)) => workbench::State::opened(root.clone()).portfolio_files(),
+            (None, None) => Vec::new(),
+        };
+        self.grep = Some(grep::State::files(files));
     }
 
     // ─── the document ───────────────────────────────────────────────────────
@@ -7385,6 +7413,13 @@ impl App {
             return;
         }
 
+        // `^p` here as on the diagram: the finder. Before `p`, which puts what `m` took.
+        if ctrl && k.code == KeyCode::Char('p') {
+            st.pending_g = false;
+            self.open_finder();
+            return;
+        }
+
         // A bare `g` arms the chord, and the very next key spends it whatever it is: `/`
         // opens the search of what is drawn, and anything else just drops it — as the
         // diagram's own prefixes do with a key that names nothing.
@@ -10654,6 +10689,8 @@ impl App {
                 self.look_at(views[to]);
             }
             (_, KeyCode::Char('t')) if ctrl => self.tabpick = Some(tabpick::State::new()),
+            // Before `p`, which pastes and does not ask whether ctrl is down.
+            (None, KeyCode::Char('p')) if ctrl => self.open_finder(),
             // Close the tab, by the same path as `gc` and `:tabclose`: unsaved work is asked about.
             (None, KeyCode::Char('w')) if ctrl => self.run_excmd("tabclose".into()),
             // The workbench from anywhere in the diagram. Up and pinned with the keys over
@@ -20316,7 +20353,7 @@ mod tests {
     fn a_click_off_any_dialog_backs_out_of_it_and_a_click_on_it_does_not() {
         type Open = fn(&mut App);
         type Up = fn(&App) -> bool;
-        let dialogs: [(&str, Open, Up); 12] = [
+        let dialogs: [(&str, Open, Up); 13] = [
             ("add", |a| press(a, "a"), |a| a.palette.is_some()),
             ("references", |a| press(a, "R"), |a| a.refpick.is_some()),
             ("commands", |a| press(a, "?"), |a| a.help.is_some()),
@@ -20328,6 +20365,7 @@ mod tests {
             ("start", |a| a.start = Some(start::State::new()), |a| a.start.is_some()),
             ("model tree", |a| a.tree = Some(tree::State::new()), |a| a.tree.is_some()),
             ("search", |a| a.grep = Some(grep::State::new()), |a| a.grep.is_some()),
+            ("find", |a| a.on_key(Stroke::ctrl('p').event()), |a| a.grep.is_some()),
             ("expand", |a| a.expandpick = Some(expandpick::State::new(Vec::new())), |a| a.expandpick.is_some()),
             ("trace", |a| a.trace = Some(trace::State::new(&crate::planes::compose(&a.layer_docs()), crate::ontology::Layer::Application, 1, &[])), |a| a.trace.is_some()),
             ("conflict", |a| a.conflictpick = Some(conflictpick::State::new(Default::default(), Vec::new())), |a| a.conflictpick.is_some()),
@@ -27258,6 +27296,51 @@ mod tests {
         assert!(a.grep.is_none(), "picking a hit closes the search");
         assert!(a.workbench.is_none(), "and the workbench it was searching");
         assert_eq!(a.tab_name(), "a", "the first of the two files this one shape is seen in");
+    }
+
+    #[test]
+    fn ctrl_p_finds_a_diagram_or_a_page_by_a_fuzzy_path_from_the_diagram_and_from_the_panel() {
+        let wb = bench("finder");
+        std::fs::create_dir_all(wb.root.join("Janus UI")).unwrap();
+        std::fs::create_dir_all(wb.root.join(".hidden")).unwrap();
+        for file in ["Janus UI/07-janus-ui-delivery.json", "billing.json", ".hidden/secret.json"] {
+            persistence::save(&Workspace::single("t".into(), crate::model::Document::on(View::Ontology)), &wb.root.join(file)).unwrap();
+        }
+        std::fs::write(wb.root.join("Janus UI/notes.md"), "# notes\n").unwrap();
+
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        key(&mut a, KeyCode::Esc);
+        assert!(a.workbench.is_none(), "the panel put away: ^p is the diagram's now");
+
+        a.on_key(Stroke::ctrl('p').event());
+        assert!(a.grep.as_ref().is_some_and(|g| matches!(g.search, grep::Search::Files(_))), "^p opens the finder");
+        let drawn = screen(&mut a);
+        assert!(drawn.contains("Janus UI/07-janus-ui-delivery.json") && drawn.contains("billing.json") && drawn.contains("notes.md"), "nothing typed lists the portfolio: {drawn}");
+        assert!(!drawn.contains("secret.json"), "a folder that is not in the portfolio is not looked in: {drawn}");
+
+        // The letters in order, words apart: the delivery diagram, and not billing.
+        press(&mut a, "jan del");
+        let drawn = screen(&mut a);
+        assert!(drawn.contains("07-janus-ui-delivery.json") && !drawn.contains("billing.json"), "{drawn}");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.grep.is_none(), "enter opens the hit and closes the finder");
+        assert_eq!(a.tab_name(), "07-janus-ui-delivery");
+        assert_eq!(a.tabs[a.tab].source.as_deref(), Some(wb.root.join("Janus UI/07-janus-ui-delivery.json").as_path()));
+        assert!(a.workbench.is_none() && a.workbench_parked.is_some(), "raised from the diagram, the panel kept for W is left as it was");
+
+        // From the panel, ^n / ^p move as the arrows do, and a page opens in the pane.
+        a.run_excmd("workbench".into());
+        assert!(a.workbench.is_some());
+        a.on_key(Stroke::ctrl('p').event());
+        press(&mut a, "notes");
+        assert_eq!(a.grep.as_ref().unwrap().hits(a.registry.as_ref(), a.workbench_root.as_deref()).len(), 1);
+        a.on_key(Stroke::ctrl('n').event());
+        a.on_key(Stroke::ctrl('p').event());
+        assert!(a.grep.is_some(), "^p in the finder is up the list, not a second finder");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.grep.is_none() && a.workbench.is_none(), "the page opened, and the panel under the finder with it");
+        assert!(a.pages.iter().any(|p| p.path == wb.root.join("Janus UI/notes.md")), "a page opens in the markdown pane");
     }
 
     #[test]

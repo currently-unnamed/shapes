@@ -1343,6 +1343,16 @@ pub static COMMANDS: &[Cmd] = &[
         avail: |w| need(w.normal(), ONLY_NORMAL),
         run: &[Stroke::k('W')],
     },
+    Cmd {
+        keys: "^p",
+        short: "",
+        what: |_| "find a diagram or a page of the workbench by its path: type part of it — the letters in order, words apart by a space — and enter opens it; works in the workbench's panel too",
+        section: Section::File,
+        on: &[Stroke::ctrl('p')],
+        prefix: None,
+        avail: |w| need(w.normal(), ONLY_NORMAL),
+        run: &[Stroke::ctrl('p')],
+    },
     // ── modes ───────────────────────────────────────────────────────────────
     Cmd {
         keys: "esc",

@@ -1,4 +1,8 @@
-//! `g/` from the workbench — a content search over every diagram under its root, not just the
+//! The two searches of a workbench that open over it as a list of hits, each one `enter` away
+//! from opening a file: `g/` and `^p`. One dialog, because they are one grammar — a query, a
+//! flat list, ↑/↓ and enter — and what differs is only what is looked through ([`Search`]).
+//!
+//! `g/` from the workbench is a content search over every diagram under its root, not just the
 //! names already on screen. `workbench.rs`'s own `/` only ever sees a row's name; this reads
 //! `registry::Entry` instead, so a query matches a shape's label, its `ShapeKind`, its
 //! `api_name`, or a property's — "which diagrams touch `orderId`" answers with the object
@@ -6,6 +10,11 @@
 //! `(entry, file)` pair, grep's own grain: a shape seen in three files is three rows, each
 //! one `enter` away from opening that file, so a match is never a name you still have to go
 //! find a file for by hand.
+//!
+//! `^p` is the file finder an editor has under the same key: every diagram and page of the
+//! portfolio, by its path from the workbench's folder, narrowed by a fuzzy match ([`fuzzy`])
+//! as letters are typed. The files are taken once, as it opens, from the panel's reading of
+//! the folder — not read off the disk at every key; the watch reads the folder again behind it.
 
 use std::path::{Path, PathBuf};
 
@@ -20,7 +29,17 @@ pub fn height(avail: u16) -> u16 {
     avail.saturating_sub(2).clamp(8, 30)
 }
 
+/// What a search looks through.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Search {
+    /// `g/`: what the registry says every diagram draws.
+    Shapes,
+    /// `^p`: the portfolio's files, each with whether it is a page, as the panel read them.
+    Files(Vec<(PathBuf, bool)>),
+}
+
 pub struct State {
+    pub search: Search,
     pub query: super::input::Input,
     pub sel: usize,
     /// How far the hits are scrolled: the wheel's to move, the selection's to bring back.
@@ -31,8 +50,14 @@ pub struct State {
 }
 
 impl State {
+    /// `g/`: the search of what is drawn.
     pub fn new() -> State {
-        State { query: Default::default(), sel: 0, scroll: Default::default(), drawn: Default::default() }
+        State { search: Search::Shapes, query: Default::default(), sel: 0, scroll: Default::default(), drawn: Default::default() }
+    }
+
+    /// `^p`: the finder, over these files.
+    pub fn files(files: Vec<(PathBuf, bool)>) -> State {
+        State { search: Search::Files(files), ..State::new() }
     }
 
     /// The hit at a screen cell, and where it is.
@@ -64,6 +89,16 @@ impl State {
         }
         self.sel = (self.sel as isize + delta).rem_euclid(n as isize) as usize;
     }
+
+    /// What the query finds, in the order it is listed: the one place either search is
+    /// answered, for the draw, a key and a click alike. `root` is where a file's path is
+    /// named from — what the finder matches against.
+    pub fn hits(&self, registry: Option<&registry::Registry>, root: Option<&Path>) -> Vec<Hit> {
+        match &self.search {
+            Search::Shapes => registry.map(|r| results(&self.query, r)).unwrap_or_default(),
+            Search::Files(files) => found_files(&self.query, files, root),
+        }
+    }
 }
 
 impl Default for State {
@@ -72,11 +107,20 @@ impl Default for State {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Hit {
-    pub name: String,
-    pub kind: crate::ontology::ShapeKind,
     pub path: PathBuf,
+    pub found: Found,
+}
+
+/// What a hit is, beside the file it opens.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Found {
+    /// A shape `g/` found drawn in the file.
+    Shape { name: String, kind: crate::ontology::ShapeKind },
+    /// A file `^p` found: whether it is a page, its path as listed, and which of that
+    /// path's characters the query matched, by place, to be lit.
+    File { page: bool, named: String, marks: Vec<usize> },
 }
 
 /// Every `(matching entry, file it is in)` pair, sorted by name then kind, an entry's files
@@ -89,9 +133,117 @@ pub fn results(query: &str, registry: &registry::Registry) -> Vec<Hit> {
     entries.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.key.kind.name().cmp(b.key.kind.name())));
     let mut out = Vec::new();
     for e in entries {
-        out.extend(e.seen_paths.iter().map(|path| Hit { name: e.name.clone(), kind: e.key.kind, path: path.clone() }));
+        out.extend(e.seen_paths.iter().map(|path| Hit { path: path.clone(), found: Found::Shape { name: e.name.clone(), kind: e.key.kind } }));
     }
     out
+}
+
+/// The files the finder's query matches, best first; ties go to the shorter path and then
+/// to the folder's order. Unlike `g/`, nothing typed lists every file: a finder is browsed
+/// before it is narrowed, and the portfolio is the list there is.
+pub fn found_files(query: &str, files: &[(PathBuf, bool)], root: Option<&Path>) -> Vec<Hit> {
+    let mut scored: Vec<(i64, usize, Hit)> = Vec::new();
+    for (at, (path, page)) in files.iter().enumerate() {
+        let named = root.and_then(|r| path.strip_prefix(r).ok()).unwrap_or(path).display().to_string();
+        let Some((score, marks)) = fuzzy(query, &named) else { continue };
+        scored.push((score, at, Hit { path: path.clone(), found: Found::File { page: *page, named, marks } }));
+    }
+    let len = |h: &Hit| match &h.found {
+        Found::File { named, .. } => named.chars().count(),
+        Found::Shape { .. } => 0,
+    };
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| len(&a.2).cmp(&len(&b.2))).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, h)| h).collect()
+}
+
+/// Whether `query` is found in `text` the way an editor's file finder finds it, how well,
+/// and which characters of `text` it lit. Each word of the query, split at spaces, must be
+/// found in order — its letters in `text` in that order, anything between them — and all
+/// of the words must be: `jan del` finds `Janus UI/07-janus-ui-delivery.json`. Case is
+/// ignored, unless the word has a capital in it (as fzf's smart case).
+///
+/// A word is placed where it scores best, not where it is first found: letters that run
+/// together, a letter at the start of a word of the path (after `/`, `-`, `_`, a space or
+/// a dot, or a capital after a small letter), and letters in the file's own name rather
+/// than its folders all score more; each letter skipped between two of the word's scores
+/// less. Taken where each letter is first found, `ui` in `Janus/07-janus-ui-delivery.json`
+/// would light the `u` of `Janus` and the next `i`, and score that path no better than any
+/// other with a `u` and then an `i` in it. An empty query finds everything, lighting nothing.
+pub fn fuzzy(query: &str, text: &str) -> Option<(i64, Vec<usize>)> {
+    let chars: Vec<char> = text.chars().collect();
+    let name_from = chars.iter().rposition(|c| *c == '/' || *c == '\\').map_or(0, |i| i + 1);
+    let mut total = 0i64;
+    let mut marks: Vec<usize> = Vec::new();
+    for word in query.split_whitespace() {
+        let (score, lit) = place(word, &chars, name_from)?;
+        total += score;
+        marks.extend(lit);
+    }
+    marks.sort_unstable();
+    marks.dedup();
+    Some((total, marks))
+}
+
+/// What each letter matched is worth, and what each skipped costs. The start of a word is
+/// worth most, more than a run: a finder is typed by the first letters of the words of a
+/// path (`jud` for `janus-ui-delivery`) at least as often as by a stretch of one.
+const MATCHED: i64 = 16;
+const RUN: i64 = 12;
+const WORD_START: i64 = 24;
+const IN_NAME: i64 = 8;
+const GAP: i64 = 1;
+
+/// One word placed in `chars` at its best: a table a letter of the word by a place in the
+/// text, of the best score with that letter there, filled a row at a time.
+fn place(word: &str, chars: &[char], name_from: usize) -> Option<(i64, Vec<usize>)> {
+    let exact = word.chars().any(char::is_uppercase);
+    let same = |a: char, b: char| if exact { a == b } else { a.to_lowercase().eq(b.to_lowercase()) };
+    let want: Vec<char> = word.chars().collect();
+    let n = chars.len();
+    let starts = |i: usize| i == 0 || matches!(chars[i - 1], '/' | '\\' | '-' | '_' | ' ' | '.') || (chars[i - 1].is_lowercase() && chars[i].is_uppercase());
+    let worth = |i: usize| MATCHED + if starts(i) { WORD_START } else { 0 } + if i >= name_from { IN_NAME } else { 0 };
+    // best[j][i]: the best score for the word's first j+1 letters with the last at i, and
+    // where the one before it was.
+    let mut best: Vec<Vec<Option<(i64, usize)>>> = vec![vec![None; n]; want.len()];
+    for i in 0..n {
+        if same(want[0], chars[i]) {
+            best[0][i] = Some((worth(i), usize::MAX));
+        }
+    }
+    for j in 1..want.len() {
+        // `carry` is the best of the row before at a place two or more back, less what
+        // the gap from there to here costs — taken a step further each turn, so each
+        // place is looked at once. The place just before is a run, and asked apart.
+        let mut carry: Option<(i64, usize)> = None;
+        for i in 1..n {
+            if let Some(c) = carry.as_mut() {
+                c.0 -= GAP;
+            }
+            if let Some((s, _)) = (i >= 2).then(|| best[j - 1][i - 2]).flatten()
+                && carry.is_none_or(|(c, _)| s - GAP > c)
+            {
+                carry = Some((s - GAP, i - 2));
+            }
+            if !same(want[j], chars[i]) {
+                continue;
+            }
+            let run = best[j - 1][i - 1].map(|(s, _)| (s + RUN, i - 1));
+            best[j][i] = match (run, carry) {
+                (Some(r), Some(c)) => Some(if r.0 >= c.0 { r } else { c }),
+                (r, c) => r.or(c),
+            }
+            .map(|(s, from)| (s + worth(i), from));
+        }
+    }
+    let last = want.len() - 1;
+    let (mut at, (score, _)) = best[last].iter().enumerate().filter_map(|(i, b)| b.map(|b| (i, b))).max_by_key(|(i, (s, _))| (*s, std::cmp::Reverse(*i)))?;
+    let mut lit = vec![at];
+    for j in (1..=last).rev() {
+        at = best[j][at].expect("a placed letter has one placed before it").1;
+        lit.push(at);
+    }
+    lit.reverse();
+    Some((score, lit))
 }
 
 pub struct Browser<'a> {
@@ -105,25 +257,36 @@ pub struct Browser<'a> {
 impl Widget for Browser<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         self.state.drawn.borrow_mut().clear();
-        let inner = chrome::panel(buf, area, "grep — search inside every diagram", theme::t().aqua);
-        let hint = " type to search   ↑/↓ pick   enter opens the file   esc";
+        let files = matches!(self.state.search, Search::Files(_));
+        let (title, hint, prompt) = match files {
+            false => ("grep — search inside every diagram", " type to search   ↑/↓ pick   enter opens the file   esc", " g/"),
+            true => ("find — a diagram or a page by its path", " type part of a path   ↑/↓ or ^n/^p pick   enter opens it   esc", " ^p "),
+        };
+        let inner = chrome::panel(buf, area, title, theme::t().aqua);
         let body = chrome::hint(buf, inner, hint);
         if body.height < 2 {
             return;
         }
-        let prompt = " g/";
         Paragraph::new(Line::styled(prompt, Style::new().fg(theme::t().aqua).bold())).render(Rect { height: 1, ..body }, buf);
         let from = body.x + prompt.chars().count() as u16;
         self.state.query.paint(buf, from, body.y, body.right().saturating_sub(from) as usize, super::input::typed());
         let body = Rect { y: body.y + 1, height: body.height.saturating_sub(1), ..body };
 
-        let Some(reg) = self.registry else {
+        let missing = match files {
+            false => self.registry.is_none(),
+            true => self.root.is_none(),
+        };
+        if missing {
             Paragraph::new(Line::styled(" no workbench open — open one with :workbench", Style::new().fg(theme::t().red))).render(body, buf);
             return;
-        };
-        let all = results(&self.state.query, reg);
+        }
+        let all = self.state.hits(self.registry, self.root);
         if all.is_empty() {
-            let msg = if self.state.query.trim().is_empty() { " type a label, kind, api name or property".to_string() } else { format!(" nothing matches {:?}", self.state.query) };
+            let msg = match () {
+                _ if files && self.state.query.trim().is_empty() => " no diagram or page in the portfolio — n in the workbench makes one".to_string(),
+                _ if self.state.query.trim().is_empty() => " type a label, kind, api name or property".to_string(),
+                _ => format!(" nothing matches {:?}", self.state.query),
+            };
             Paragraph::new(Line::styled(msg, Style::new().fg(theme::t().red))).render(body, buf);
             return;
         }
@@ -134,13 +297,49 @@ impl Widget for Browser<'_> {
         for (k, (i, hit)) in all.iter().enumerate().skip(off).take(view).enumerate() {
             let on = i == cur;
             self.state.drawn.borrow_mut().push((Rect { y: body.y + k as u16, height: 1, ..body }, i));
-            let file = self.root.and_then(|root| hit.path.strip_prefix(root).ok()).unwrap_or(&hit.path);
-            let text = format!(" {} — {} — {}", hit.name, hit.kind.name(), file.display());
             let style = if on { Style::new().fg(theme::t().inverse).bg(theme::t().aqua).bold() } else { Style::new().fg(theme::t().ink) };
-            lines.push(Line::styled(fit(&text, body.width as usize), style));
+            lines.push(match &hit.found {
+                Found::Shape { name, kind } => {
+                    let file = self.root.and_then(|root| hit.path.strip_prefix(root).ok()).unwrap_or(&hit.path);
+                    Line::styled(fit(&format!(" {} — {} — {}", name, kind.name(), file.display()), body.width as usize), style)
+                }
+                Found::File { page, named, marks } => file_line(named, marks, *page, body.width as usize, style, on),
+            });
         }
         Paragraph::new(lines).render(body, buf);
     }
+}
+
+/// A file's row: its path, the letters the query matched lit, and `md` at the end of a
+/// page's, as the workbench's rows end. A path too long for the row loses its start, not
+/// its end: the file's own name is what is being looked for.
+fn file_line(named: &str, marks: &[usize], page: bool, room: usize, style: Style, on: bool) -> Line<'static> {
+    let tail = if page { "  md" } else { "" };
+    let chars: Vec<char> = named.chars().collect();
+    let fits = room.saturating_sub(1 + tail.chars().count());
+    let skip = chars.len().saturating_sub(fits);
+    let lit = if on { style.underlined() } else { style.fg(theme::t().aqua).bold() };
+    let mut spans = vec![Span::styled(if skip > 0 { "…".to_string() } else { " ".to_string() }, style)];
+    let from = if skip > 0 { skip + 1 } else { 0 };
+    let mut run = String::new();
+    let mut run_lit = false;
+    for (i, c) in chars.iter().enumerate().skip(from) {
+        let m = marks.binary_search(&i).is_ok();
+        if m != run_lit && !run.is_empty() {
+            spans.push(Span::styled(std::mem::take(&mut run), if run_lit { lit } else { style }));
+        }
+        run_lit = m;
+        run.push(*c);
+    }
+    if !run.is_empty() {
+        spans.push(Span::styled(run, if run_lit { lit } else { style }));
+    }
+    if page {
+        spans.push(Span::styled(tail, if on { style } else { Style::new().fg(theme::t().dim) }));
+    }
+    let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    spans.push(Span::styled(" ".repeat(room.saturating_sub(used)), style));
+    Line::from(spans)
 }
 
 fn fit(s: &str, room: usize) -> String {
@@ -229,5 +428,37 @@ mod tests {
         assert_eq!(st.hovered(5, 4), None, "under the last hit");
         st.move_by(-1, 2);
         assert_eq!(st.sel, 1, "the selection comes round");
+    }
+
+    #[test]
+    fn the_finder_takes_the_letters_in_order_and_every_word_and_prefers_the_start_of_a_word() {
+        assert!(fuzzy("jdl", "Janus UI/07-janus-ui-delivery.json").is_some());
+        assert!(fuzzy("ldj", "Janus UI/07-janus-ui-delivery.json").is_none(), "out of order");
+        assert!(fuzzy("jan zzz", "Janus UI/07-janus-ui-delivery.json").is_none(), "every word must be found");
+        assert!(fuzzy("Jan", "janus.json").is_none(), "a capital asks for case");
+        assert!(fuzzy("jan", "Janus.json").is_some(), "no capital ignores it");
+        assert_eq!(fuzzy("", "a.json"), Some((0, Vec::new())), "nothing typed finds everything and lights nothing");
+        // `ui` is the word `ui`, not the u of Janus and the next i.
+        let (_, lit) = fuzzy("ui", "Janus/07-janus-ui-delivery.json").unwrap();
+        assert_eq!(lit, vec![15, 16]);
+        let files: Vec<(PathBuf, bool)> = ["/r/Janus/11-janus-deployment-pipeline.json", "/r/Janus UI/07-janus-ui-delivery.json", "/r/dashboard.md"].iter().map(|p| (PathBuf::from(p), p.ends_with(".md"))).collect();
+        let named = |q: &str| found_files(q, &files, Some(Path::new("/r"))).into_iter().map(|h| h.path.display().to_string()).collect::<Vec<_>>();
+        assert_eq!(named("del"), ["/r/Janus UI/07-janus-ui-delivery.json", "/r/Janus/11-janus-deployment-pipeline.json"], "a word's start in the file's name first");
+        assert_eq!(named("").len(), 3, "nothing typed lists them all");
+        assert_eq!(named("dash"), ["/r/dashboard.md"]);
+    }
+
+    #[test]
+    fn a_found_file_is_drawn_from_the_workbench_s_folder_with_its_page_marked() {
+        let st = State { query: "notes".into(), ..State::files(vec![(PathBuf::from("/r/x/notes.md"), true), (PathBuf::from("/r/a.json"), false)]) };
+        let area = Rect::new(0, 0, 60, 10);
+        let mut buf = Buffer::empty(area);
+        Browser { state: &st, registry: None, root: Some(Path::new("/r")) }.render(area, &mut buf);
+        let out: String = (0..10).flat_map(|y| (0..60).map(move |x| (x, y))).map(|at| buf[at].symbol().to_string()).collect();
+        assert!(out.contains("x/notes.md  md") && !out.contains("a.json"), "{out}");
+        let mut buf = Buffer::empty(area);
+        Browser { state: &st, registry: None, root: None }.render(area, &mut buf);
+        let out: String = (0..10).flat_map(|y| (0..60).map(move |x| (x, y))).map(|at| buf[at].symbol().to_string()).collect();
+        assert!(out.contains("no workbench open"), "{out}");
     }
 }

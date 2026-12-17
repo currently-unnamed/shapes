@@ -2309,6 +2309,7 @@ fn build_pages() -> Vec<Page> {
              >                 dialog asks first and opens on keeping it: y deletes\n\
              >  /              search: narrow the tree by name (below)\n\
              >  g/             grep: search what is drawn inside every diagram (below)\n\
+             >  ^p             find a diagram or a page by its path (below)\n\
              >  :              the command line, the panel hidden\n\
              >  esc / q / W    hide the panel (esc first lets go of a row in hand, then\n\
              >                 of the rows picked, then clears a search)\n\
@@ -2368,7 +2369,7 @@ fn build_pages() -> Vec<Page> {
              what is left. While the panel has the keys, the letters above are its\n\
              commands and do not reach the diagram.\n\
              \n\
-             # / and g/ — finding something in a big workbench\n\
+             # /, g/ and ^p — finding something in a big workbench\n\
              \n\
              Letters here are commands. / starts a search, and from then letters go\n\
              into it. Backspace edits it; enter keeps it, and the keys above\n\
@@ -2389,6 +2390,21 @@ fn build_pages() -> Vec<Page> {
              rows. Enter\n\
              opens that file, closing the search and the panel under it, as enter on a\n\
              diagram's row does; esc backs out to the tree with nothing opened.\n\
+             \n\
+             ^p finds a file: every diagram and page of the portfolio, by its path\n\
+             from the workbench's folder. Press it on the diagram or in the panel.\n\
+             Nothing typed, every file is listed. Type part of a path: the letters in\n\
+             order, anything between them — jdl finds Janus UI/07-janus-ui-delivery.json.\n\
+             Words apart by a space must each be found: jan del. A capital asks for\n\
+             case; with none, case is ignored. The best match is first: letters that\n\
+             start a word of the path, letters in a run, and letters in the file's own\n\
+             name come before the rest, and the letters matched are lit.\n\
+             \n\
+             >  type         narrow the list\n\
+             >  ↑ / ↓        pick — ^n / ^p and ^j / ^k do the same\n\
+             >  enter        open it: a diagram as tabs, a page in the markdown pane\n\
+             >  click        open the row clicked; the wheel scrolls the list\n\
+             >  esc          close the finder, nothing opened\n\
              \n\
              # shapes — every distinct thing, once\n\
              \n\
