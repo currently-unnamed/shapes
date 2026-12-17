@@ -144,7 +144,7 @@ pub fn results(query: &str, registry: &registry::Registry) -> Vec<Hit> {
 pub fn found_files(query: &str, files: &[(PathBuf, bool)], root: Option<&Path>) -> Vec<Hit> {
     let mut scored: Vec<(i64, usize, Hit)> = Vec::new();
     for (at, (path, page)) in files.iter().enumerate() {
-        let named = root.and_then(|r| path.strip_prefix(r).ok()).unwrap_or(path).display().to_string();
+        let named = slashed(root.and_then(|r| path.strip_prefix(r).ok()).unwrap_or(path));
         let Some((score, marks)) = fuzzy(query, &named) else { continue };
         scored.push((score, at, Hit { path: path.clone(), found: Found::File { page: *page, named, marks } }));
     }
@@ -154,6 +154,15 @@ pub fn found_files(query: &str, files: &[(PathBuf, bool)], root: Option<&Path>) 
     };
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| len(&a.2).cmp(&len(&b.2))).then_with(|| a.1.cmp(&b.1)));
     scored.into_iter().map(|(_, _, h)| h).collect()
+}
+
+/// A path under the workbench as the finder names it: its parts joined by `/` on every
+/// machine. `display` writes Windows' `\`, so the same workbench read `Janus UI\notes.md`
+/// there and `Janus UI/notes.md` everywhere else, and a `/` typed into the finder lit
+/// nothing on Windows.
+fn slashed(path: &Path) -> String {
+    let named = path.display().to_string();
+    if std::path::MAIN_SEPARATOR == '/' { named } else { named.replace(std::path::MAIN_SEPARATOR, "/") }
 }
 
 /// Whether `query` is found in `text` the way an editor's file finder finds it, how well,
@@ -301,7 +310,7 @@ impl Widget for Browser<'_> {
             lines.push(match &hit.found {
                 Found::Shape { name, kind } => {
                     let file = self.root.and_then(|root| hit.path.strip_prefix(root).ok()).unwrap_or(&hit.path);
-                    Line::styled(fit(&format!(" {} — {} — {}", name, kind.name(), file.display()), body.width as usize), style)
+                    Line::styled(fit(&format!(" {} — {} — {}", name, kind.name(), slashed(file)), body.width as usize), style)
                 }
                 Found::File { page, named, marks } => file_line(named, marks, *page, body.width as usize, style, on),
             });
