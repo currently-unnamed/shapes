@@ -1325,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "shapes"
-version = "1.24.5"
+version = "1.24.6"
 dependencies = [
  "crossterm",
  "fontdue",

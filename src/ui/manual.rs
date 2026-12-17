@@ -2298,8 +2298,10 @@ fn build_pages() -> Vec<Page> {
              >                 — the list moves only when the selection walks off an\n\
              >                 edge; a click on a row in view leaves every row where it is\n\
              >  ^d / ^u        a screen down / up (it stops at either end)\n\
-             >  enter          on a diagram, open it as tabs; on a folder, fold or unfold;\n\
-             >                 on a shape, a fresh tab holding only it (below)  \n\
+             >  enter          on a diagram, open it as tabs — as the preview (below);\n\
+             >                 on a folder, fold or unfold; on a shape, a fresh tab\n\
+             >                 holding only it (below)\n\
+             >  O              on a diagram, open it in a new tab: kept, not the preview\n\
              >  i              on a shape, put it in the tab already open instead —\n\
              >                 with the lines it has to what is already drawn there\n\
              >  o              on a shape, list the diagrams that draw it under its row,\n\
@@ -2325,10 +2327,11 @@ fn build_pages() -> Vec<Page> {
              >  D              on a diagram: mark it deprecated, or take the mark off —\n\
              >                 it stays and still opens, its row struck through\n\
              >  click          on a diagram or a shape: stand on it, and no more. A\n\
-             >                 double click brings it in — a diagram is opened; a\n\
-             >                 shape is put in the diagram that is open, as i does,\n\
-             >                 joined to what it belongs with there. Ctrl+click opens\n\
-             >                 a shape in a tab of its own, as enter does. A folder\n\
+             >                 double click brings it in — a diagram is opened as the\n\
+             >                 preview; a shape is put in the diagram that is open, as\n\
+             >                 i does, joined to what it belongs with there. Ctrl+click\n\
+             >                 or ctrl+double click opens a diagram in a new tab, kept,\n\
+             >                 and a shape in a tab of its own, as enter does. A folder\n\
              >                 or a group folds on the click. A double click on a\n\
              >                 diagram listed under a shape opens it at the shape\n\
              >  drag           a diagram's, a page's or a folder's row onto a folder\n\
@@ -2352,6 +2355,15 @@ fn build_pages() -> Vec<Page> {
              >                 right to set the panel's width. The edge is tinted while\n\
              >                 the pointer is on it. The width is saved to the config\n\
              >                 file when the mouse lets go.\n\
+             \n\
+             # preview\n\
+             \n\
+             A diagram opened from the panel — a click, enter, ^p, a shape's diagram, a\n\
+             problem's file — opens as the preview: its tab's name is in italics. The\n\
+             next diagram opened the same way takes its place, so looking through a\n\
+             folder leaves one tab open. The preview is kept, and the next one opens\n\
+             beside it, once you change it, open it with O or with ctrl held on the\n\
+             click, or double click its name in the header.\n\
              \n\
              # pinned, or not\n\
              \n\

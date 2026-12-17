@@ -524,13 +524,20 @@ struct TabSlot {
     /// have changed: `App::mark_tabs` asks, before a draw. The tab in front is asked
     /// every frame, as the header's count is, and this is not read for it.
     refused: std::cell::Cell<Option<bool>>,
+    /// Opened from the workbench to look at and not yet kept: the next diagram opened the
+    /// same way takes its place (`App::open_diagram_as`), as an editor's preview tab does,
+    /// so a folder looked through does not leave a tab a file. Kept — `false` — once it is
+    /// changed (`App::checkpoint`, and at the moment of replacing, any unsaved work at
+    /// all), once it is opened with ctrl held, or once its name is double clicked. Drawn
+    /// in italics. The session's, never the file's.
+    preview: bool,
 }
 
 impl TabSlot {
     fn of(tab: Tab) -> TabSlot {
         let layer = tab.layer.min(tab.layers.len().saturating_sub(1));
         let frame = tab.layers.len() == 1 && tab.layers[0].metadata.view.is_frame();
-        TabSlot { name: tab.name, layers: tab.layers.into_iter().map(|doc| Parked { doc, ..Default::default() }).collect(), layer, source: None, frame, block: tab.block, review: tab.review, refused: Default::default() }
+        TabSlot { name: tab.name, layers: tab.layers.into_iter().map(|doc| Parked { doc, ..Default::default() }).collect(), layer, source: None, frame, block: tab.block, review: tab.review, refused: Default::default(), preview: false }
     }
 
     /// A file being opened shows, on each tab, the layer with the most shapes on it — not
@@ -903,6 +910,8 @@ pub struct App {
     /// Whether the press that took hold of that row was one that opens it when let go — the
     /// second of a double click, or a click with ctrl held — and not one that only selects.
     bench_open: bool,
+    /// Whether that press had ctrl held: the diagram it opens is kept, not a preview.
+    bench_keep: bool,
     sheet: Option<sheet::State>,
     layers: Option<layers::State>,
     /// The model tree — the type groups the workbench's Foundry ontology export came in,
@@ -1152,6 +1161,7 @@ impl App {
             bench_room: 0,
             config_file: None,
             bench_open: false,
+            bench_keep: false,
             sheet: None,
             layers: None,
             model_tree: Vec::new(),
@@ -2161,7 +2171,7 @@ impl App {
         // file that draws it differently is opened, as its row in the workbench opens it.
         if let Some((_, files)) = &row.thing {
             if let Some(file) = files.first() {
-                self.workbench_open_diagram(file.clone());
+                self.workbench_preview_diagram(file.clone());
             }
             return self.say(format!("{}: {}", row.who, row.why), if row.fixes.is_empty() { Tone::Note } else { Tone::Bad });
         }
@@ -3850,7 +3860,7 @@ impl App {
                 let opened = match page {
                     true => self.open_page(hit.path),
                     false => {
-                        self.workbench_open_diagram(hit.path);
+                        self.workbench_preview_diagram(hit.path);
                         true
                     }
                 };
@@ -4140,6 +4150,10 @@ impl App {
     fn checkpoint(&mut self) {
         // Something is being drawn: the canvas is a diagram again, and stays one.
         self.vacated = false;
+        // And a preview changed is kept: the next diagram looked at does not take its place.
+        if let Some(t) = self.tabs.get(self.tab).filter(|t| t.preview).and_then(|t| t.source.clone()) {
+            self.keep_file(&t);
+        }
         self.undo.push(self.doc.clone());
         if self.undo.len() > UNDO_DEPTH {
             self.undo.remove(0);
@@ -6393,13 +6407,44 @@ impl App {
     /// A diagram's row picked in the workbench: every tab of that file, added — not only
     /// the one that was showing when it was saved — since a row is one file, and a file may
     /// hold a whole family of diagrams. Nothing here is replaced, so unlike `:open` this
-    /// never has to ask about unsaved work.
+    /// never has to ask about unsaved work. Opened kept: what is opened here on purpose — a
+    /// session restored, a draft's files, a diagram just made — is not a preview.
     fn workbench_open_diagram(&mut self, path: PathBuf) {
+        self.open_diagram_as(path, false);
+    }
+
+    /// A diagram's row opened to look at — a click, `enter`, the finder, a shape's
+    /// diagram, a problem's file: a preview, which the next one opened so takes the place
+    /// of unless it has been changed. Ctrl held on the click opens it kept.
+    fn workbench_preview_diagram(&mut self, path: PathBuf) {
+        self.open_diagram_as(path, true);
+    }
+
+    /// The file whose tabs are the preview, among the workbench's shown — none, or one.
+    fn previewing(&self) -> Option<PathBuf> {
+        self.tabs_of_the_workbench().into_iter().find(|&i| self.tabs[i].preview).and_then(|i| self.tabs[i].source.clone())
+    }
+
+    /// Keep a file's tabs: they are a preview no longer, and nothing opened takes their place.
+    fn keep_file(&mut self, path: &Path) {
+        for t in self.tabs.iter_mut().filter(|t| t.source.as_deref() == Some(path)) {
+            t.preview = false;
+        }
+    }
+
+    /// Open a workbench file's tabs, kept or as the preview. The one place a preview is
+    /// made or replaced: a preview standing with nothing unsaved is closed and the file
+    /// opened takes its place in the row; one with unsaved work is kept, and the file
+    /// opened goes after the rest.
+    fn open_diagram_as(&mut self, path: PathBuf, preview: bool) {
         // Noted before anything changes: if the tab on screen is still blank (the one the
         // app started with, most often), the diagram opened takes its place rather than
         // piling up beside a tab nobody was going to use.
-        let blank = self.tab_is_blank(self.tab).then_some(self.tab);
+        let mut blank = self.tab_is_blank(self.tab).then_some(self.tab);
         if let Some(i) = self.tabs.iter().position(|t| t.source.as_deref() == Some(path.as_path())) {
+            if !preview {
+                self.keep_file(&path);
+            }
             self.switch_tab(i);
             self.say(format!("{} — already open", path.display()), Tone::Note);
         } else {
@@ -6408,6 +6453,25 @@ impl App {
                 Err(e) => return self.say(e.to_string(), Tone::Bad),
             };
             TabSlot::fullest_first(&mut ws);
+            // Where the file's tabs go: in place of the preview's, if there is one to let
+            // go of, else after the rest. Decided only once the file has read — a file that
+            // does not read takes nothing's place.
+            let at = match self.previewing() {
+                Some(was) if preview && !self.unsaved().contains(&Some(was.clone())) => {
+                    let at = self.close_preview(&was);
+                    // The blank tab is no preview's, so it is still the one on screen, and
+                    // `close_preview` has moved its place to where it now is.
+                    blank = blank.map(|_| self.tab);
+                    at
+                }
+                // Changed since it was opened, by a way `checkpoint` does not see: kept.
+                Some(was) if preview => {
+                    self.keep_file(&was);
+                    self.tabs.len()
+                }
+                // A diagram opened kept leaves the preview as it is.
+                _ => self.tabs.len(),
+            };
             // A file of one tab is named after the file, whatever name it carries inside:
             // `new_diagram` writes that name anyway, and a file made elsewhere might not.
             let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string());
@@ -6415,11 +6479,24 @@ impl App {
             // On the tab that was showing when the file was saved, as `:open` lands — not
             // the first of them, which for a file saved from its third tab might be an
             // empty one, and look as if the file had nothing in it.
-            let land_on = self.tabs.len() + ws.current.min(ws.tabs.len().saturating_sub(1));
-            for slot in TabSlot::all_of(ws) {
+            let land_on = at + ws.current.min(ws.tabs.len().saturating_sub(1));
+            let slots = TabSlot::all_of(ws);
+            let n = slots.len();
+            for (k, slot) in slots.into_iter().enumerate() {
                 let name = if single { stem.clone() } else { slot.name };
-                self.tabs.push(TabSlot { name, source: Some(path.clone()), ..slot });
+                self.tabs.insert(at + k, TabSlot { name, source: Some(path.clone()), preview, ..slot });
             }
+            // The places remembered after where they went are each `n` along.
+            for list in [&mut self.back, &mut self.forward] {
+                for p in list.iter_mut().filter(|p| p.tab >= at) {
+                    p.tab += n;
+                }
+            }
+            self.trail.clear();
+            if self.tab != usize::MAX && self.tab >= at {
+                self.tab += n;
+            }
+            blank = blank.map(|b| if b >= at { b + n } else { b });
             self.switch_tab(land_on);
             // What was added is what is on disk: this file is saved, and no other is
             // made any more or less so by its coming.
@@ -6432,12 +6509,37 @@ impl App {
         }
     }
 
+    /// Close the preview's tabs, which have nothing unsaved, without asking: where they
+    /// stood, for what takes their place. Leaves no tab on screen when the one in front
+    /// was among them (`self.tab` is then `usize::MAX`, and the caller turns to a tab).
+    fn close_preview(&mut self, was: &Path) -> usize {
+        let closing: Vec<usize> = (0..self.tabs.len()).filter(|&i| self.tabs[i].source.as_deref() == Some(was)).collect();
+        let Some(&first) = closing.first() else { return self.tabs.len() };
+        let in_front = closing.contains(&self.tab);
+        if in_front {
+            // Parked, so that what is on screen is in its slot as it is taken away.
+            self.park();
+        }
+        for &i in closing.iter().rev() {
+            self.forget_tab(i);
+            self.tabs.remove(i);
+        }
+        self.trail.clear();
+        self.saved.remove(&Some(was.to_path_buf()));
+        if in_front {
+            self.tab = usize::MAX;
+        } else if self.tab > first {
+            self.tab -= closing.iter().filter(|&&i| i < self.tab).count();
+        }
+        first
+    }
+
     /// `enter` on one of a shape's diagrams: the file opened as its row opens it, and then
     /// the tab, the layer and the cursor turned to the shape — the tab the file lands on
     /// asked first, then its others. The file as it is open here is what is searched, so
     /// one changed since it was saved may no longer draw the shape, and that is said.
-    fn workbench_open_at(&mut self, path: PathBuf, key: &crate::registry::Key) {
-        self.workbench_open_diagram(path.clone());
+    fn workbench_open_at(&mut self, path: PathBuf, key: &crate::registry::Key, preview: bool) {
+        self.open_diagram_as(path.clone(), preview);
         let here = self.tab;
         let of_file: Vec<usize> = std::iter::once(here).chain((0..self.tabs.len()).filter(|&i| i != here)).filter(|&i| self.tabs[i].source.as_deref() == Some(path.as_path())).collect();
         // Not opened: the reading failed, and that has been said.
@@ -7351,7 +7453,7 @@ impl App {
         let (title, wanted): (String, Vec<(&str, &'static str, KeyCode)>) = match row.as_ref().map(|r| (&r.kind, r.name.clone())) {
             Some((K::Diagram, name)) => (
                 name,
-                [("Open", "enter", enter), ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), (if deprecated { "Unmark deprecated" } else { "Mark deprecated" }, "D", ch('D')), ("Delete…", "d", ch('d'))].into_iter().chain(promote).chain(new).collect(),
+                [("Open", "enter", enter), ("Open in a new tab", "O", ch('O')), ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), (if deprecated { "Unmark deprecated" } else { "Mark deprecated" }, "D", ch('D')), ("Delete…", "d", ch('d'))].into_iter().chain(promote).chain(new).collect(),
             ),
             Some((K::Page, name)) => (name, [("Open", "enter", enter), ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), ("Delete…", "d", ch('d'))].into_iter().chain(promote).chain(new).collect()),
             Some((K::Folder { .. }, name)) => (name, new.into_iter().chain([("Export portfolio…", "E", ch('E')), ("Review portfolio…", "R", ch('R')), listed, ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), ("Delete…", "d", ch('d'))]).chain(promote).chain([rest]).collect()),
@@ -7359,7 +7461,7 @@ impl App {
                 let listed = st.lists(&workbench::GroupId::Drawn(key.token()));
                 (name, vec![("Open in a tab of its own", "enter", enter), ("Put in the diagram open", "i", ch('i')), (if listed { "Hide its diagrams" } else { "List its diagrams" }, "o", ch('o'))])
             }
-            Some((K::Sighting { .. }, name)) => (name, vec![("Open at the shape", "enter", enter), ("Hide its diagrams", "o", ch('o'))]),
+            Some((K::Sighting { .. }, name)) => (name, vec![("Open at the shape", "enter", enter), ("Open in a new tab", "O", ch('O')), ("Hide its diagrams", "o", ch('o'))]),
             _ => ("workbench".into(), new.into_iter().chain([("Export portfolio…", "E", ch('E')), ("Review portfolio…", "R", ch('R')), rest]).collect()),
         };
         // And on every row's menu, the other way of listing the diagrams: a hand that
@@ -7389,6 +7491,7 @@ impl App {
             return;
         }
         self.bench_open = false;
+        self.bench_keep = false;
         let Some(st) = &mut self.workbench else { return };
         st.grabbed = None;
         let on_panel = self.workbench_area.is_some_and(|a| m.column >= a.x && m.column < a.right() && m.row >= a.y && m.row < a.bottom());
@@ -7524,6 +7627,14 @@ impl App {
             KeyCode::Char('d') if ctrl => st.page_by(page, registry),
             KeyCode::Char('u') if ctrl => st.page_by(-page, registry),
             KeyCode::Enter => self.workbench_enter(sel),
+            // Enter, kept: the diagram opens in a tab of its own, not as the preview.
+            KeyCode::Char('O') => match sel.as_ref().map(|row| &row.kind) {
+                Some(workbench::RowKind::Diagram | workbench::RowKind::Sighting { .. }) => {
+                    self.bench_keep = true;
+                    self.workbench_enter(sel);
+                }
+                _ => self.say("O opens a diagram in a new tab — stand on a diagram's row", Tone::Bad),
+            },
             KeyCode::Char('i') => match sel.map(|row| row.kind) {
                 Some(workbench::RowKind::Element { key, .. }) => {
                     self.place_registry_resource(&key);
@@ -7649,6 +7760,8 @@ impl App {
     /// wanted straight after. A click on a row comes here too, once it has put the cursor
     /// there, so a row means the same whichever pressed it.
     fn workbench_enter(&mut self, sel: Option<workbench::Row>) {
+        // Ctrl held on the click that brought it here: a diagram opened is kept.
+        let keep = std::mem::take(&mut self.bench_keep);
         let Some(row) = sel else { return };
         match row.kind {
             workbench::RowKind::Folder { .. } => {
@@ -7657,7 +7770,7 @@ impl App {
                 }
             }
             workbench::RowKind::Diagram => {
-                self.workbench_open_diagram(row.path);
+                self.open_diagram_as(row.path, !keep);
                 self.leave_workbench();
             }
             workbench::RowKind::Page => {
@@ -7675,7 +7788,7 @@ impl App {
                 self.leave_workbench();
             }
             workbench::RowKind::Sighting { key } => {
-                self.workbench_open_at(row.path, &key);
+                self.workbench_open_at(row.path, &key, !keep);
                 self.leave_workbench();
             }
             workbench::RowKind::Gap => {}
@@ -7737,6 +7850,7 @@ impl App {
                         // A folder let go where it was pressed folds, as it did on the press.
                         Some(kind @ (workbench::RowKind::Diagram | workbench::RowKind::Page | workbench::RowKind::Folder { .. })) => {
                             self.bench_open = double || ctrl || matches!(kind, workbench::RowKind::Folder { .. });
+                            self.bench_keep = ctrl;
                             self.bench_drag = on_disk.map(|entry| (entry, i, false));
                         }
                         Some(workbench::RowKind::Element { .. }) if ctrl => self.workbench_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
@@ -7744,7 +7858,10 @@ impl App {
                         Some(workbench::RowKind::Element { .. }) => {}
                         // One of a shape's diagrams is brought in as a diagram is: by
                         // the second click, or ctrl held.
-                        Some(workbench::RowKind::Sighting { .. }) if double || ctrl => self.workbench_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                        Some(workbench::RowKind::Sighting { .. }) if double || ctrl => {
+                            self.bench_keep = ctrl;
+                            self.workbench_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                        }
                         Some(workbench::RowKind::Sighting { .. }) => {}
                         _ => self.workbench_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
                     }
@@ -8556,7 +8673,7 @@ impl App {
     /// A press on a tab in the header, carried out: whether it was one. The one place a
     /// tab answers the mouse — with the workbench's panel up as without, since the header
     /// is above the panel.
-    fn tab_mouse(&mut self, m: &MouseEvent) -> bool {
+    fn tab_mouse(&mut self, m: &MouseEvent, double: bool) -> bool {
         let (left, right) = (m.kind == MouseEventKind::Down(MouseButton::Left), m.kind == MouseEventKind::Down(MouseButton::Right));
         if !left && !right {
             return false;
@@ -8569,6 +8686,10 @@ impl App {
         let turned = i != self.tab;
         if turned {
             self.switch_tab(i);
+        }
+        // A double click on a preview's name keeps it.
+        if double && left && let Some(path) = self.tabs[i].source.clone().filter(|_| self.tabs[i].preview) {
+            self.keep_file(&path);
         }
         // Turned to by a click on its name: the hand has gone to that diagram, so the
         // workbench's panel goes as it does for a click on the diagram — hidden if it is
@@ -9747,7 +9868,7 @@ impl App {
             // was nothing while the panel was up, and a tab could not be closed until the
             // panel had been put away. Turning to another tab puts the panel away
             // (`tab_mouse`); its ✕ and its menu leave it up.
-            if !typing && self.confirm.is_none() && self.tab_mouse(&m) {
+            if !typing && self.confirm.is_none() && self.tab_mouse(&m, double) {
                 return;
             }
             // A diagram's row in hand: it is being carried once the pointer is off the row
@@ -9987,7 +10108,7 @@ impl App {
             }
             return;
         }
-        if self.tab_mouse(&m) {
+        if self.tab_mouse(&m, double) {
             return;
         }
         // A click on the button at the menu bar's end is `:upgrade`, by the command's own
@@ -14686,6 +14807,8 @@ impl App {
             } else {
                 Style::new().fg(theme::t().dim)
             };
+            // A preview's name is in italics: the next diagram opened takes its place.
+            let style = if self.tabs[i].preview { style.italic() } else { style };
             tabs.push((at, Span::styled(text, style)));
         }
         // The rest, a click away.
@@ -25794,8 +25917,8 @@ mod tests {
         // Raising the panel on the same workbench must leave the tabs alone.
         press(&mut a, "W");
         walk_to(&mut a, "b.json");
-        key(&mut a, KeyCode::Enter);
-        assert_eq!(a.tabs.len(), 2, "both open, the second beside the first rather than in its place");
+        press(&mut a, "O");
+        assert_eq!(a.tabs.len(), 2, "both open, the second kept beside the first rather than in its place");
         press(&mut a, "gT");
         assert_eq!(a.tab_name(), "a", "standing on a — the one that should come back in front");
 
@@ -25832,6 +25955,108 @@ mod tests {
         let mut c = app();
         c.run_excmd(format!("workbench {}", wb.root.display()));
         assert!(c.workbench.is_some() && c.tabs.len() == 1, "the panel, and the tab the session started with");
+    }
+
+    #[test]
+    fn a_diagram_looked_at_from_the_workbench_is_replaced_by_the_next_until_it_is_changed_or_kept() {
+        let wb = bench("preview");
+        for name in ["a", "b", "c", "d"] {
+            diagram_of(&wb.root.join(format!("{name}.json")), &["Order"]);
+        }
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        let names = |a: &App| a.tabs_of_the_workbench().into_iter().map(|i| a.tabs[i].name.clone()).collect::<Vec<_>>();
+        walk_to(&mut a, "a.json");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.tabs[a.tab].preview, "opened to look at");
+        press(&mut a, "W");
+        walk_to(&mut a, "b.json");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(names(&a), ["b"], "b took a's place: a was not changed");
+        assert!(!a.dirty());
+        // Changed, it is kept, and the next opens beside it.
+        press(&mut a, "J");
+        assert!(!a.tabs[a.tab].preview, "a change keeps it");
+        press(&mut a, "W");
+        walk_to(&mut a, "c.json");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(names(&a), ["b", "c"]);
+        assert!(a.tabs[a.tab].preview);
+        // Kept with O: the next opens beside it again.
+        press(&mut a, "W");
+        walk_to(&mut a, "c.json");
+        press(&mut a, "O");
+        assert_eq!(names(&a), ["b", "c"], "already open: kept where it is");
+        assert!(!a.tabs[a.tab].preview);
+        press(&mut a, "W");
+        walk_to(&mut a, "d.json");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(names(&a), ["b", "c", "d"]);
+        // A double click on a preview's name keeps it.
+        shown(&mut a);
+        let d = a.tabs_at.borrow()[2];
+        a.last_click = None;
+        for _ in 0..2 {
+            click(&mut a, d.x + 2, d.y);
+        }
+        assert!(!a.tabs[a.tab].preview, "kept by a double click on its name");
+    }
+
+    #[test]
+    fn a_preview_in_front_of_other_tabs_is_replaced_where_it_stands() {
+        let wb = bench("preview-middle");
+        for name in ["a", "b", "c"] {
+            diagram_of(&wb.root.join(format!("{name}.json")), &["Order"]);
+        }
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        a.workbench_open_diagram(wb.root.join("a.json"));
+        a.workbench_preview_diagram(wb.root.join("b.json"));
+        a.workbench_open_diagram(wb.root.join("c.json"));
+        assert!(a.tabs.iter().any(|t| t.preview), "a diagram opened kept leaves the preview a preview");
+        a.close_workbench();
+        press(&mut a, "gT");
+        assert_eq!(a.tab_name(), "b");
+        a.workbench_preview_diagram(wb.root.join("a.json"));
+        assert_eq!(a.tab_name(), "a", "one already open is turned to, and the preview stays");
+        let names = |a: &App| a.tabs_of_the_workbench().into_iter().map(|i| a.tabs[i].name.clone()).collect::<Vec<_>>();
+        diagram_of(&wb.root.join("e.json"), &["Customer"]);
+        a.workbench_preview_diagram(wb.root.join("e.json"));
+        assert_eq!(names(&a), ["a", "e", "c"], "e is where b stood");
+        assert_eq!(a.tab_name(), "e");
+        assert_eq!(a.doc.elements.iter().map(|e| e.display()).collect::<Vec<_>>(), ["Customer"], "and it is e's diagram on screen");
+        press(&mut a, "gt");
+        assert_eq!(a.tab_name(), "c");
+        assert_eq!(a.doc.elements.iter().map(|e| e.display()).collect::<Vec<_>>(), ["Order"]);
+        assert!(!a.dirty());
+    }
+
+    #[test]
+    fn ctrl_held_on_the_click_opens_a_diagram_from_the_workbench_kept() {
+        let wb = bench("preview-ctrl");
+        for name in ["a", "b"] {
+            diagram_of(&wb.root.join(format!("{name}.json")), &["Order"]);
+        }
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        let row = bench_row(&mut a, "a.json");
+        let ctrl_click = |a: &mut App, col, row| {
+            for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+                a.on_mouse(MouseEvent { kind, column: col, row, modifiers: KeyModifiers::CONTROL });
+            }
+        };
+        ctrl_click(&mut a, row.x + 4, row.y);
+        assert_eq!(a.tab_name(), "a");
+        assert!(!a.tabs[a.tab].preview, "ctrl held: kept");
+        press(&mut a, "W");
+        a.last_click = None;
+        let row = bench_row(&mut a, "b.json");
+        for _ in 0..2 {
+            click(&mut a, row.x + 4, row.y);
+        }
+        assert_eq!(a.tab_name(), "b");
+        assert!(a.tabs[a.tab].preview, "a double click without ctrl: the preview");
+        assert_eq!(a.tabs_of_the_workbench().len(), 2, "beside a, which was kept");
     }
 
     #[test]
@@ -26783,7 +27008,7 @@ mod tests {
         // On a diagram: its whole life, from opening it to deleting it.
         let row = bench_row(&mut a, "invoice.json");
         mouse(&mut a, MouseEventKind::Down(MouseButton::Right), row.x + 4, row.y);
-        assert_eq!(labels(&a), ["Open [enter]", "Rename… [r]", "Move: then p on a folder [m]", "Mark deprecated [D]", "Delete… [d]", "New diagram here… [n]", "New frame here… [F]", "New folder here… [N]", "View by review [v]"]);
+        assert_eq!(labels(&a), ["Open [enter]", "Open in a new tab [O]", "Rename… [r]", "Move: then p on a folder [m]", "Mark deprecated [D]", "Delete… [d]", "New diagram here… [n]", "New frame here… [F]", "New folder here… [N]", "View by review [v]"]);
         press(&mut a, "D");
         assert!(a.ctx.is_none(), "an entry's own key does it");
         let file = wb.root.join("invoice.json");
