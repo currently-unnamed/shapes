@@ -343,6 +343,7 @@ fn main() -> io::Result<()> {
     app.enhanced_keys = ENHANCED.load(Ordering::Relaxed);
     app.drafts = draft::folder();
     app.watch_every = Some(watch::EVERY);
+    app.record_writer = registry::Writer::start();
     app.remember_workbenches(config.workbenches);
     app.config_file = config::path();
     app.remember_bench_width(config.workbench_width);
@@ -382,6 +383,8 @@ fn main() -> io::Result<()> {
     // A picture still being written when the app was quit: waited for below, once the
     // terminal is the shell's again. A file cut short opens as nothing.
     let job = app.take_job();
+    // The registry's record, still being written: waited for below, for the same reason.
+    let writer = app.take_record_writer();
     // An upgrade asked for by `:upgrade`: run below, for the same reason.
     let upgrade = app.take_upgrade();
     // The lock on the draft goes with the app: the next start is free to offer it.
@@ -389,6 +392,14 @@ fn main() -> io::Result<()> {
     let result = match result {
         Ok(result) => {
             restore_terminal()?;
+            if let Some(writer) = writer {
+                if writer.writing() {
+                    eprintln!("the registry is being written — shapes closes when it is");
+                }
+                for why in writer.finish() {
+                    eprintln!("the registry is not written — {why}");
+                }
+            }
             if let Some(job) = job {
                 eprintln!("{} — shapes closes when it is written", job.what());
                 eprintln!("{}", job.wait().0);
@@ -399,6 +410,10 @@ fn main() -> io::Result<()> {
             result
         }
         Err(panic) => {
+            // What was handed over is still written: it is the record as it was decided.
+            if let Some(writer) = writer {
+                writer.finish();
+            }
             if kept {
                 eprintln!("{DRAFT_KEPT}");
             }
@@ -436,6 +451,8 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
         // The same for the workbench's folder: what was found changed on disk is taken
         // before the draw.
         app.watch_tick();
+        // And for the registry's record: a write that failed on its thread is said.
+        app.record_tick();
         // And for a newer release: what the check found is said on this frame.
         app.update_tick();
         terminal.draw(|frame| app.draw(frame))?;
@@ -642,8 +659,9 @@ fn install_panic_hook() {
         // A job's thread panicking is the job not finishing, which the app says when it
         // finds it ended; the app itself is still running, on a terminal it still needs.
         // The same for the thread that watches the workbench's folder: the watching ends.
-        // And for the one that asks after a newer release.
-        if matches!(std::thread::current().name(), Some(ui::job::THREAD | watch::THREAD | update::THREAD)) {
+        // And for the one that asks after a newer release, and the one that writes the
+        // registry's record.
+        if matches!(std::thread::current().name(), Some(ui::job::THREAD | watch::THREAD | update::THREAD | registry::WRITER)) {
             return;
         }
         let _ = restore_terminal();

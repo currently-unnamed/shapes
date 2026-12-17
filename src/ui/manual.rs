@@ -2611,10 +2611,17 @@ fn build_pages() -> Vec<Page> {
              m (Merge both). See |editing| for the list and its buttons.\n\
              \n\
              WHAT IS KEPT\n\
-             The registry is kept in the workbench's folder as workbench.registry.\n\
-             The file holds what is said of each shape and nothing else: which\n\
-             diagrams draw a shape, its lines and the boxes it is in are read from\n\
-             the diagrams. Share the file with the diagrams.\n\
+             The registry is kept in the workbench's folder, in the folder\n\
+             .registry: up to 256 files, each holding the shapes whose names fall\n\
+             in it. The files hold what is said of each shape and nothing else:\n\
+             which diagrams draw a shape, its lines and the boxes it is in are read\n\
+             from the diagrams. Share the folder with the diagrams, and commit it\n\
+             with them.\n\
+             \n\
+             A save writes only the files whose shapes changed. A workbench that\n\
+             keeps the registry in one file, workbench.registry, is read as it is,\n\
+             and the file is replaced by the folder the first time the registry is\n\
+             written.\n\
              \n\
              The file is written the first time a diagram is saved into the\n\
              workbench, a file in it is made, moved or deleted, or :registry is\n\
@@ -2637,8 +2644,11 @@ fn build_pages() -> Vec<Page> {
              A diagram a review did not approve adds nothing to the registry, and a\n\
              |frame| adds nothing: its shapes are copies.\n\
              \n\
-             A workbench.registry that does not read is left as it is and :registry\n\
-             says why. Put the file right, or delete it to start from the diagrams.\n\
+             A file of the registry that does not read — a merge left in it — is\n\
+             left as it is, and :registry names it. The shapes in that file are\n\
+             judged as the diagrams draw them, p and m are refused on them, and\n\
+             the rest of the registry stands. Put the file right, or delete it to\n\
+             start its shapes from the diagrams.\n\
              \n\
              shapes --check <folder> lists the same shapes, under registry of\n\
              <folder> (|files|).\n"

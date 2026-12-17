@@ -55,8 +55,10 @@
 //! it. Its shapes make no entries and its lines no edges; a shape on it that the layers
 //! have is counted as one more diagram that draws that thing.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -344,13 +346,105 @@ impl Thing {
     }
 }
 
-/// The record's format. 1: every thing the diagrams draw, with what is said of it.
-pub const RECORD_VERSION: u32 = 1;
+/// The record's format. 1: every thing the diagrams draw, with what is said of it, in one
+/// file (`workbench::LEGACY_RECORD`). 2: the same, shared out over a folder of buckets
+/// (`workbench::RECORD`), each a file of this shape holding the things whose key falls in
+/// it ([`bucket`]). A version-1 file still reads, and is split up the first time the record
+/// is written.
+pub const RECORD_VERSION: u32 = 2;
+
+/// What a bucket's file ends in. Not `.json`: the folder is no part of the portfolio, but
+/// a bucket must never be a diagram's row if somebody lists it.
+pub const BUCKET_ENDING: &str = "things";
+
+/// The bucket a thing is kept in: the first byte of SHA-256 of its kind and its key, as two
+/// hex digits — up to 256 files, each a thing's share of the record.
+///
+/// Why buckets, and why that many. One file for the whole record was one file every save
+/// rewrote and every teammate's change touched: a merge conflict anywhere in it left it
+/// unreadable, and the whole registry with it. A file a thing would be thousands of files,
+/// each opened at every reading, and home is a network folder. 256 keeps a conflict to a
+/// two-hundred-and-fifty-sixth of the record and a save to the buckets it changed, and
+/// reads as fast as one file on a share. SHA-256 and not `DefaultHasher`: a thing must be
+/// in the same bucket for every build of the app, and only a named hash promises that.
+pub fn bucket(key: &Key) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(key.kind.slug().as_bytes());
+    h.update([0]);
+    h.update(key.token().as_bytes());
+    format!("{:02x}", h.finalize()[0])
+}
+
+/// What the workbench's folder holds of the record, as it was last read or written: each
+/// bucket's file by its name with the digest of its bytes, each that would not read with
+/// why, and whether a version-1 file is there. A save writes only the buckets whose bytes
+/// would change, and never one that did not read — what is in it is somebody's, and a
+/// merge left half-done is put right by hand.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OnDisk {
+    buckets: BTreeMap<String, String>,
+    unreadable: BTreeMap<String, String>,
+    legacy: Legacy,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Legacy {
+    #[default]
+    None,
+    Read,
+    /// There and not read: nothing is written, since splitting the record up removes it.
+    Unreadable,
+}
+
+impl OnDisk {
+    /// Why what is said of `key` cannot be written, if it cannot: its bucket does not read,
+    /// or a version-1 file is there and does not.
+    pub fn refuses(&self, key: &Key) -> Option<&str> {
+        match self.legacy {
+            Legacy::Unreadable => self.unreadable.get(crate::workbench::LEGACY_RECORD).map(String::as_str),
+            _ => self.unreadable.get(&bucket(key)).map(String::as_str),
+        }
+    }
+
+    /// Whether a version-1 file is there to be split up: the next write is owed whether
+    /// or not anything said has changed. Without it the split waited for a decision — a
+    /// save or a move changes nothing the record says — and a workbench kept its one file,
+    /// and its conflicts, however often it was saved.
+    pub fn splitting(&self) -> bool {
+        self.legacy == Legacy::Read
+    }
+
+    /// Every file of the record that does not read, with why, in a line — `None` where all
+    /// of them read.
+    fn error(&self) -> Option<String> {
+        (!self.unreadable.is_empty()).then(|| self.unreadable.values().cloned().collect::<Vec<_>>().join("; "))
+    }
+}
+
+/// One file of the record as it was read: the digest of its bytes and the things in it,
+/// or why it does not read.
+type Read = Result<(String, Vec<Thing>), String>;
+
+fn read_record_file(path: &Path) -> Read {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let digest = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let record: Record = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((digest, record.things))
+}
+
+/// The record's files, as they were last read: a bucket nobody has written since is not
+/// read again (see [`Readings`]).
+static RECORD_FILES: std::sync::LazyLock<Readings<Read>> = std::sync::LazyLock::new(Readings::default);
 
 /// The workbench's registry as it is kept: what is said of each thing its diagrams draw,
-/// a thing once. The file is the workbench's and shared, as `portfolio.folders` is — in
-/// the folder, not beside the app — and is the same bytes for the same things: they are
-/// in the order of their kind and key, and every map in one is sorted.
+/// a thing once. The files are the workbench's and shared, as `portfolio.folders` is — in
+/// the folder, not beside the app — and are the same bytes for the same things: each
+/// bucket's things are in the order of their kind and key, and every map in one is sorted.
+///
+/// In memory it is the whole record; on disk it is shared out over buckets ([`bucket`]),
+/// and [`Record::save`] writes only those that changed.
 ///
 /// Only what is *said* is here. Which diagrams draw a thing, its lines and its boxes are
 /// read off the diagrams, so the file cannot disagree with them about what is drawn.
@@ -364,22 +458,133 @@ pub struct Record {
 
 impl Record {
     /// The record a workbench keeps. `Ok(None)` where it keeps none yet; `Err` is a file
-    /// that is there and does not read, in words — it is then left as it is, and nothing
-    /// is written over it.
+    /// of it that is there and does not read, in words.
+    #[cfg(test)]
     pub fn load(root: &Path) -> Result<Option<Record>, String> {
-        let path = root.join(crate::workbench::RECORD);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-        };
-        serde_json::from_str(&text).map(Some).map_err(|e| format!("{}: {e}", path.display()))
+        let (record, disk) = Record::read(root);
+        match disk.error() {
+            Some(why) => Err(why),
+            None => Ok(record),
+        }
     }
 
-    pub fn save(&self, root: &Path) -> std::io::Result<()> {
-        let mut json = serde_json::to_string_pretty(self).expect("a record always serializes");
-        json.push('\n');
-        persistence::write_atomic(&root.join(crate::workbench::RECORD), json.as_bytes())
+    /// The record a workbench keeps, of every file of it that reads, and what is on disk.
+    /// `None` where it keeps no file. A bucket that does not read is left out, and so the
+    /// things in it are the diagrams' own until it is put right; the rest of the record
+    /// stands. A version-1 file is read first and a bucket's thing stands over its own:
+    /// both are there only after a split was cut short, or an older copy of the app wrote
+    /// the old file again.
+    ///
+    /// A write the [`Writer`] has not finished is read as done ([`PENDING`]): what a save
+    /// planned is the record, whether or not its files have landed yet.
+    pub fn read(root: &Path) -> (Option<Record>, OnDisk) {
+        let mut disk = OnDisk::default();
+        let mut things: BTreeMap<(&'static str, String), Thing> = BTreeMap::new();
+        let mut kept = false;
+        let take = |found: &[Thing], things: &mut BTreeMap<(&'static str, String), Thing>| {
+            for t in found {
+                things.insert((t.kind.slug(), t.key().token()), t.clone());
+            }
+        };
+        let at = SystemTime::now();
+        let pending = pending_under(root);
+        // A file as it is, or as a write not yet finished will leave it: `None` where it
+        // is not there, or will not be.
+        let file = |path: &Path| -> Option<Arc<Read>> {
+            match pending.get(path) {
+                Some(planned) => planned.put.as_ref().map(|put| Arc::new(Ok((put.digest.clone(), put.things.clone())))),
+                None => RECORD_FILES.read(path, at, read_record_file),
+            }
+        };
+        let legacy = root.join(crate::workbench::LEGACY_RECORD);
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        if let Some(read) = file(&legacy) {
+            kept = true;
+            seen.insert(legacy.clone());
+            match &*read {
+                Ok((_, found)) => {
+                    disk.legacy = Legacy::Read;
+                    take(found, &mut things);
+                }
+                Err(why) => {
+                    disk.legacy = Legacy::Unreadable;
+                    disk.unreadable.insert(crate::workbench::LEGACY_RECORD.to_string(), why.clone());
+                }
+            }
+        }
+        let folder = root.join(crate::workbench::RECORD);
+        let mut names: BTreeSet<String> = std::fs::read_dir(&folder).into_iter().flatten().flatten().filter_map(|e| bucket_name(&e.file_name().to_string_lossy())).collect();
+        names.extend(pending.keys().filter(|p| p.parent() == Some(folder.as_path())).filter_map(|p| bucket_name(&p.file_name()?.to_string_lossy())));
+        for name in names {
+            let path = folder.join(format!("{name}.{BUCKET_ENDING}"));
+            let Some(read) = file(&path) else { continue };
+            kept = true;
+            seen.insert(path);
+            match &*read {
+                Ok((digest, found)) => {
+                    disk.buckets.insert(name, digest.clone());
+                    take(found, &mut things);
+                }
+                Err(why) => {
+                    disk.unreadable.insert(name, why.clone());
+                }
+            }
+        }
+        RECORD_FILES.forget_under(&folder, &seen);
+        let record = kept.then(|| Record { version: RECORD_VERSION, things: things.into_values().collect() });
+        (record, disk)
+    }
+
+    /// Write the record over what `disk` says is there, here and now, and say what is
+    /// there after: [`Record::plan`], carried out. What the app writes goes by a
+    /// [`Writer`] instead, off the loop's thread.
+    pub fn save(&self, root: &Path, disk: &OnDisk) -> std::io::Result<OnDisk> {
+        let (plan, now) = self.plan(root, disk)?;
+        carry_out(&plan)?;
+        Ok(now)
+    }
+
+    /// What writing the record over what `disk` says is there comes to, file by file, and
+    /// what is there after — worked out, and nothing written: each bucket whose bytes would
+    /// change, and no other; a bucket nothing is in any more removed; a bucket that did not
+    /// read left as it is, with what would go in it. A version-1 file is split up — every
+    /// bucket written — and then removed, last. With a version-1 file that does not read
+    /// nothing is planned, and why is the error.
+    pub fn plan(&self, root: &Path, disk: &OnDisk) -> std::io::Result<(Vec<Arc<Planned>>, OnDisk)> {
+        use sha2::{Digest, Sha256};
+        if disk.legacy == Legacy::Unreadable {
+            return Err(std::io::Error::other(disk.error().unwrap_or_default()));
+        }
+        let mut shared: BTreeMap<String, Vec<Thing>> = BTreeMap::new();
+        for t in &self.things {
+            shared.entry(bucket(&t.key())).or_default().push(t.clone());
+        }
+        let folder = root.join(crate::workbench::RECORD);
+        let mut plan: Vec<Arc<Planned>> = Vec::new();
+        let mut now = OnDisk { unreadable: disk.unreadable.clone(), ..OnDisk::default() };
+        for (name, mut things) in shared {
+            if disk.unreadable.contains_key(&name) {
+                continue;
+            }
+            things.sort_by_cached_key(|t| (t.kind.slug(), t.key().token()));
+            let mut json = serde_json::to_string_pretty(&Record { version: RECORD_VERSION, things: things.clone() }).expect("a record always serializes");
+            json.push('\n');
+            let digest: String = Sha256::digest(json.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+            if disk.buckets.get(&name) != Some(&digest) {
+                plan.push(Arc::new(Planned { path: folder.join(format!("{name}.{BUCKET_ENDING}")), put: Some(Put { bytes: json.into_bytes(), digest: digest.clone(), things }) }));
+            }
+            now.buckets.insert(name, digest);
+        }
+        for name in disk.buckets.keys().filter(|name| !now.buckets.contains_key(*name)) {
+            plan.push(Arc::new(Planned { path: folder.join(format!("{name}.{BUCKET_ENDING}")), put: None }));
+        }
+        // Not while a bucket does not read: what that bucket was to hold of the old file
+        // is still only in the old file.
+        match disk.legacy {
+            Legacy::Read if disk.unreadable.is_empty() => plan.push(Arc::new(Planned { path: root.join(crate::workbench::LEGACY_RECORD), put: None })),
+            legacy => now.legacy = legacy,
+        }
+        Ok((plan, now))
     }
 
     /// The record of a registry as it now stands: every thing some diagram draws, with
@@ -427,6 +632,294 @@ impl Record {
             }
         }
         changed
+    }
+}
+
+/// One file a save of the record comes to: its bytes, with the digest and the things
+/// they are, or nothing — the file removed.
+pub struct Planned {
+    path: PathBuf,
+    put: Option<Put>,
+}
+
+struct Put {
+    bytes: Vec<u8>,
+    digest: String,
+    things: Vec<Thing>,
+}
+
+/// Carry out a plan: the buckets written at once, across threads — each is a file of its
+/// own, and writing one waits on the disk — then the files that go, the version-1 file
+/// last, once everything it held is in its bucket.
+fn carry_out(plan: &[Arc<Planned>]) -> std::io::Result<()> {
+    let puts: Vec<&Arc<Planned>> = plan.iter().filter(|p| p.put.is_some()).collect();
+    if let Some(folder) = puts.first().and_then(|p| p.path.parent()) {
+        std::fs::create_dir_all(folder)?;
+    }
+    let paths: Vec<PathBuf> = puts.iter().map(|p| p.path.clone()).collect();
+    let bytes: HashMap<&Path, &[u8]> = puts.iter().filter_map(|p| Some((p.path.as_path(), p.put.as_ref()?.bytes.as_slice()))).collect();
+    // More than the cores: a write is mostly waiting, and on a share it is a round trip.
+    const AT_ONCE: usize = 16;
+    for written in read_all(&paths, AT_ONCE, |path| persistence::write_atomic(path, bytes[path])) {
+        written?;
+    }
+    for gone in plan.iter().filter(|p| p.put.is_none()) {
+        match std::fs::remove_file(&gone.path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// What the [`Writer`] has been handed and not yet written, by path: read by
+/// [`Record::read`] as written. A save's files are only the record once they land, and the
+/// app reads the folder again at once — after a decision, to show it — so without this a
+/// reading begun before the write finished would find the record as it was and, kept,
+/// write that back over the decision.
+static PENDING: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, Arc<Planned>>>> = std::sync::LazyLock::new(Default::default);
+
+fn pending() -> std::sync::MutexGuard<'static, HashMap<PathBuf, Arc<Planned>>> {
+    PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What is pending of the workbench at `root`: its record's buckets and its version-1 file.
+fn pending_under(root: &Path) -> HashMap<PathBuf, Arc<Planned>> {
+    let (folder, legacy) = (root.join(crate::workbench::RECORD), root.join(crate::workbench::LEGACY_RECORD));
+    pending().iter().filter(|(path, _)| path.parent() == Some(folder.as_path()) || **path == legacy).map(|(p, w)| (p.clone(), w.clone())).collect()
+}
+
+/// A plan handed over: read as written from now on.
+fn hold(plan: &[Arc<Planned>]) {
+    let mut held = pending();
+    for p in plan {
+        held.insert(p.path.clone(), p.clone());
+    }
+}
+
+/// A plan written, or given up: what the folder says is the record again — but not where
+/// a later plan for the same file is still to be written.
+fn release(plan: &[Arc<Planned>]) {
+    let mut held = pending();
+    for p in plan {
+        if held.get(&p.path).is_some_and(|now| Arc::ptr_eq(now, p)) {
+            held.remove(&p.path);
+        }
+    }
+}
+
+/// The name of the writer's thread, for the panic hook in `main`: a panic there loses a
+/// write, and must not put the terminal back under a running app.
+pub const WRITER: &str = "shapes-record";
+
+/// The record written off the loop's thread. Writing every bucket of a record of
+/// thousands of things takes a second on a laptop's disk and longer on a share, and the
+/// app stood still for it: on the split of a version-1 file, on an import that changed
+/// many things, on a folder of diagrams moved or deleted. A save is now worked out on the
+/// loop's thread ([`Record::plan`], milliseconds), held as written ([`PENDING`]) and
+/// handed to one thread, which writes the plans in the order given.
+///
+/// `App.record_writer` is `None` unless `main` starts one, so a test's app writes where
+/// it stands and can read the files back at once.
+pub struct Writer {
+    send: Option<std::sync::mpsc::Sender<Vec<Arc<Planned>>>>,
+    /// Plans handed over and not yet written.
+    writing: Arc<std::sync::atomic::AtomicUsize>,
+    /// Why a write failed, for the loop to say.
+    failed: Arc<std::sync::Mutex<Vec<String>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Writer {
+    pub fn start() -> Option<Writer> {
+        let (send, plans) = std::sync::mpsc::channel::<Vec<Arc<Planned>>>();
+        let writing = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let failed: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let (count, said) = (writing.clone(), failed.clone());
+        let thread = std::thread::Builder::new()
+            .name(WRITER.into())
+            .spawn(move || {
+                for plan in plans {
+                    if let Err(why) = carry_out(&plan) {
+                        said.lock().unwrap_or_else(|p| p.into_inner()).push(why.to_string());
+                    }
+                    release(&plan);
+                    count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+            .ok()?;
+        Some(Writer { send: Some(send), writing, failed, thread: Some(thread) })
+    }
+
+    /// Write `record` over what `disk` says is there, and say what will be there. Returns
+    /// at once: the files are written on the thread, and read as written until they are.
+    /// `Err` is a record that is not to be written at all (a version-1 file that does not
+    /// read); a write that fails is said later ([`Writer::failures`]).
+    pub fn write(&self, record: &Record, root: &Path, disk: &OnDisk) -> std::io::Result<OnDisk> {
+        let (plan, now) = record.plan(root, disk)?;
+        if plan.is_empty() {
+            return Ok(now);
+        }
+        hold(&plan);
+        self.writing.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let handed = self.send.as_ref().map(|send| send.send(plan.clone()));
+        if !matches!(handed, Some(Ok(()))) {
+            // The thread is gone: written here, as with no writer.
+            self.writing.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            let written = carry_out(&plan);
+            release(&plan);
+            written?;
+        }
+        Ok(now)
+    }
+
+    /// Whether a write is still to land.
+    pub fn writing(&self) -> bool {
+        self.writing.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    /// Whether a write has failed since the last asking — a look, which takes nothing.
+    pub fn has_failed(&self) -> bool {
+        !self.failed.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+    }
+
+    /// Why each write that failed did, since the last asking.
+    pub fn failures(&self) -> Vec<String> {
+        std::mem::take(&mut *self.failed.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// Wait for every write handed over to land, and say why any did not.
+    pub fn finish(mut self) -> Vec<String> {
+        self.send = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        self.failures()
+    }
+}
+
+/// The bucket a file of the record's folder is, by its name: two hex digits and the
+/// ending. Anything else in the folder — a merge's `.orig`, a save's file beside — is not.
+fn bucket_name(file: &str) -> Option<String> {
+    let name = file.strip_suffix(BUCKET_ENDING)?.strip_suffix('.')?;
+    (name.len() == 2 && name.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))).then(|| name.to_string())
+}
+
+/// What a file looks like from outside: its size, when it was written, and — where the
+/// system says — which file it is and when that last changed. Two the same is the same
+/// bytes, by the same rule `watch.rs` looks at a folder with.
+///
+/// The node and the time it changed are a Unix system's: a save is a rename
+/// (`persistence::write_atomic`), so a file saved is a new node, and the time a node
+/// changed is set by the system and by no tool — `touch` and an unpacked archive set the
+/// time written, not that. Where there is no node a file is known by size and time alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    written: SystemTime,
+    #[cfg(unix)]
+    node: (u64, u64, i64, i64),
+}
+
+impl Stamp {
+    /// The stamp of the file at `path`, or `None` where it is not there or the system
+    /// does not say when it was written — such a file is read every time.
+    fn of(path: &Path) -> Option<Stamp> {
+        let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+        #[cfg(unix)]
+        let node = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+        };
+        Some(Stamp {
+            len: meta.len(),
+            written: meta.modified().ok()?,
+            #[cfg(unix)]
+            node,
+        })
+    }
+
+    /// Whether `other` is this file under another name: the same node, of the same size,
+    /// written at the same time. Not the time the node changed, which a rename sets on
+    /// some systems. Never where there is no node: two files of one size written in one
+    /// moment are two files.
+    fn moved_to(&self, other: &Stamp) -> bool {
+        #[cfg(unix)]
+        return self.len == other.len && self.written == other.written && (self.node.0, self.node.1) == (other.node.0, other.node.1);
+        #[cfg(not(unix))]
+        return { let _ = other; false };
+    }
+}
+
+/// How long ago a file must have been written, when it is read, for what was read to be
+/// kept on its stamp. A file written inside this may be written again inside the same
+/// tick of a coarse clock — a share keeps the time to two seconds — and look as it did;
+/// it is read again until it is older. A file just saved is so read twice, which is the
+/// one file there was to read.
+const SETTLED: std::time::Duration = std::time::Duration::from_secs(3);
+
+struct Kept<T> {
+    stamp: Stamp,
+    settled: bool,
+    value: Arc<T>,
+}
+
+/// What was read of each file, by its path, with the stamp it had: a file whose stamp is
+/// the same is not read again. One for the whole app, and not one a registry, so that the
+/// watch's thread, a switch's reading ahead, `--check` and a portfolio export all have
+/// what the others read. A file that has gone from under the folder being read is
+/// forgotten as it is read.
+///
+/// It is what lets a workbench of thousands of shapes be read again at every save, rename
+/// and move: the files that changed are read, and what the others said is folded in again
+/// from here (`build`), which is a moment's work beside opening and parsing them.
+struct Readings<T> {
+    kept: std::sync::Mutex<HashMap<PathBuf, Kept<T>>>,
+}
+
+impl<T> Default for Readings<T> {
+    fn default() -> Self {
+        Readings { kept: std::sync::Mutex::new(HashMap::new()) }
+    }
+}
+
+impl<T> Readings<T> {
+    fn kept(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Kept<T>>> {
+        // A panic while holding it leaves nothing half-done: a value is put in whole.
+        self.kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// What was read of `path`, if it has not changed since.
+    fn fresh(&self, path: &Path, stamp: Stamp) -> Option<Arc<T>> {
+        self.kept().get(path).filter(|k| k.settled && k.stamp == stamp).map(|k| k.value.clone())
+    }
+
+    /// What was read of the file whose stamp is `stamp` under another path — a file
+    /// renamed or moved is the node it was, with the bytes it had ([`Stamp::moved_to`]).
+    fn moved(&self, stamp: Stamp) -> Option<Arc<T>> {
+        self.kept().values().find(|k| k.settled && k.stamp.moved_to(&stamp)).map(|k| k.value.clone())
+    }
+
+    /// Keep what was read of `path`, whose stamp was `stamp` before it was read at `at`.
+    fn keep(&self, path: PathBuf, stamp: Stamp, at: SystemTime, value: Arc<T>) {
+        let settled = stamp.written.checked_add(SETTLED).is_some_and(|by| by <= at);
+        self.kept().insert(path, Kept { stamp, settled, value });
+    }
+
+    /// One file, read only if it has changed: `None` where it is not there.
+    fn read(&self, path: &Path, at: SystemTime, read: impl FnOnce(&Path) -> T) -> Option<Arc<T>> {
+        let stamp = Stamp::of(path)?;
+        if let Some(value) = self.fresh(path, stamp) {
+            return Some(value);
+        }
+        let value = Arc::new(read(path));
+        self.keep(path.to_path_buf(), stamp, at, value.clone());
+        Some(value)
+    }
+
+    /// Forget every file under `folder` that is not one of `there`.
+    fn forget_under(&self, folder: &Path, there: &HashSet<PathBuf>) {
+        self.kept().retain(|path, _| !path.starts_with(folder) || there.contains(path));
     }
 }
 
@@ -597,6 +1090,11 @@ pub struct Registry {
     /// Why the record's file would not read, where it is there and does not. The entries
     /// are then the diagrams' own, and nothing is written over the file.
     pub record_error: Option<String>,
+    /// What the folder holds of the record, file by file: what a save is written over.
+    pub record_disk: OnDisk,
+    /// How many diagram files were opened and parsed to compile this: the rest had not
+    /// changed since they were last read, and what they say was taken from then.
+    pub files_read: usize,
     /// Some diagram file would not read: what it draws is not known, so a thing the
     /// record has and nothing read draws is not taken for gone.
     pub unread: bool,
@@ -1133,23 +1631,22 @@ fn plain(via: Via, from: &Key, to: &Key) -> Edge {
     Edge { via, from: from.token(), to: to.token(), tail_label: None, head_label: None, center_label: None, facts: Default::default(), many_to_many: false, fk_property_api_name: None }
 }
 
-/// Every file read and parsed, in the order given: `None` for one that would not load.
+/// `read` of every file, in the order given.
 ///
 /// Reading a workbench is mostly this — opening each file and parsing its JSON — and each
 /// file is independent of the rest, so they are shared out over `threads` threads, each
-/// taking the next file nobody has. It happens when a workbench opens and after every save,
-/// rename and move, with the app waiting on it; a few files are not worth a thread, and are
-/// read where they stand.
-fn load_all(paths: &[PathBuf], threads: usize) -> Vec<Option<crate::model::Workspace>> {
+/// taking the next file nobody has. A few files are not worth a thread, and are read where
+/// they stand.
+fn read_all<T: Send>(paths: &[PathBuf], threads: usize, read: impl Fn(&Path) -> T + Sync) -> Vec<T> {
     /// Fewer than this, and starting threads costs more than the reading.
     const WORTH_SHARING: usize = 8;
     let threads = threads.min(paths.len());
     if threads < 2 || paths.len() < WORTH_SHARING {
-        return paths.iter().map(|p| persistence::load(p).ok()).collect();
+        return paths.iter().map(|p| read(p)).collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut loaded: Vec<Option<crate::model::Workspace>> = paths.iter().map(|_| None).collect();
-    let read: Vec<Vec<(usize, crate::model::Workspace)>> = std::thread::scope(|scope| {
+    let read = &read;
+    let done: Vec<Vec<(usize, T)>> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 scope.spawn(|| {
@@ -1157,9 +1654,7 @@ fn load_all(paths: &[PathBuf], threads: usize) -> Vec<Option<crate::model::Works
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(path) = paths.get(i) else { break };
-                        if let Ok(ws) = persistence::load(path) {
-                            mine.push((i, ws));
-                        }
+                        mine.push((i, read(path)));
                     }
                     mine
                 })
@@ -1167,61 +1662,64 @@ fn load_all(paths: &[PathBuf], threads: usize) -> Vec<Option<crate::model::Works
             .collect();
         workers.into_iter().map(|w| w.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
     });
-    for (i, ws) in read.into_iter().flatten() {
-        loaded[i] = Some(ws);
-    }
-    loaded
+    let mut done: Vec<(usize, T)> = done.into_iter().flatten().collect();
+    done.sort_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, t)| t).collect()
 }
 
-/// Read every diagram under `root` once and compile the registry — called when a workbench
-/// opens and after every rescan. A file that fails to load (mid-edit, or not really this
-/// app's format despite the `.json` extension) is skipped, not refused — the same leniency
-/// `workbench::scan` already reads the folder with.
-pub fn build(root: &Path) -> Registry {
-    let mut entries: HashMap<Key, Entry> = HashMap::new();
-    let mut edges = Vec::new();
-    let mut nestings = Vec::new();
-    let mut deprecated = HashSet::new();
-    let mut not_approved = HashSet::new();
-    let mut reviews = HashMap::new();
-    let mut kinds: HashMap<PathBuf, Vec<&'static str>> = HashMap::new();
-    // What the frames draw, by file: looked up once every layer has been read.
-    let mut framed: Vec<(PathBuf, Key)> = Vec::new();
-    let paths = diagram_files(root);
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    // Read and parsed across the cores; folded together here, on one, in the files' own
-    // order — which sighting of an element stands for it depends on that order.
-    let mut unread = false;
-    for (path, ws) in paths.iter().cloned().zip(load_all(&paths, threads)) {
-        let Some(ws) = ws else {
-            unread = true;
-            continue;
-        };
-        if ws.deprecated {
-            deprecated.insert(path.clone());
-        }
-        let held = kinds.entry(path.clone()).or_default();
+/// One shape as a file draws it: what it is known as, its name, its RID and API name as
+/// the file has them — empty or not, since that is what an entry first takes — and what
+/// it says.
+struct Sighting {
+    key: Key,
+    name: String,
+    rid: Option<String>,
+    api_name: Option<String>,
+    said: Said,
+}
+
+/// What one diagram file says of the model, read off it alone: everything [`build`] takes
+/// from a file, in the file's own order, so that a file nobody has changed is not opened
+/// again. Nothing in it names the file: a file renamed or moved is the same reading under
+/// its new path ([`Readings::moved`]).
+struct Reading {
+    deprecated: bool,
+    kinds: Vec<&'static str>,
+    review: crate::model::ReviewState,
+    /// Turned down by a review: nothing below is read of it.
+    not_approved: bool,
+    /// Every shape on a layer, layer after layer, tab after tab.
+    shapes: Vec<Sighting>,
+    edges: Vec<Edge>,
+    /// Each nesting: the thing, the box, the tab and the layer.
+    nestings: Vec<(String, String, String, String)>,
+    /// What the frames draw, by what each shape is known as.
+    framed: Vec<Key>,
+}
+
+impl Reading {
+    fn of(ws: crate::model::Workspace) -> Reading {
+        let mut kinds: Vec<&'static str> = Vec::new();
         for kind in ws.tabs.iter().filter_map(|t| t.layers.first()).map(|d| d.metadata.view.kind()) {
-            if !held.contains(&kind) {
-                held.push(kind);
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
             }
         }
+        let mut out = Reading { deprecated: ws.deprecated, kinds, review: ws.review_state(), not_approved: ws.not_approved(), shapes: Vec::new(), edges: Vec::new(), nestings: Vec::new(), framed: Vec::new() };
         // A diagram a review did not approve is no part of the model: not a shape of
         // it, not a line, not a sighting. It is still a file of the workbench — its row
         // says what kinds of tab it holds — and is listed apart.
-        reviews.insert(path.clone(), ws.review_state());
-        if ws.not_approved() {
-            not_approved.insert(path);
-            continue;
+        if out.not_approved {
+            return out;
         }
         for tab in ws.tabs {
             // A frame re-presents the model and is no part of it: the model is the layers.
             // Read as one, a frame that says a service uses a database would make that an
             // edge of the workbench with nothing on any layer to bear it out, and a shape
             // sketched on a frame an element of it. What a frame draws of the model is
-            // counted below, as a sighting of something the layers have.
+            // counted by `build`, as a sighting of something the layers have.
             if tab.layers.first().is_some_and(|d| d.metadata.view.is_frame()) {
-                framed.extend(tab.layers[0].elements.iter().map(|e| (path.clone(), Key::of(e))));
+                out.framed.extend(tab.layers[0].elements.iter().map(Key::of));
                 continue;
             }
             // An id is a layer's own, so what an element is known as is kept a layer at a
@@ -1232,63 +1730,21 @@ pub fn build(root: &Path) -> Registry {
                 for e in &doc.elements {
                     let key = Key::of(e);
                     local.insert(e.id, key.clone());
-                    let sighting = (path.clone(), Said::of(e));
-                    match entries.get_mut(&key) {
-                        Some(existing) => {
-                            if !existing.drawn.contains(&sighting) {
-                                existing.drawn.push(sighting);
-                            }
-                            if e.properties.len() > existing.properties.len() {
-                                existing.name = e.display();
-                                existing.rid = e.rid.clone();
-                                existing.api_name = e.api_name.clone();
-                                existing.properties = e.properties.clone();
-                                existing.status = e.status;
-                            }
-                            for (k, v) in &e.facts {
-                                existing.facts.entry(k.clone()).or_insert_with(|| v.clone());
-                            }
-                            for (k, v) in &e.tags {
-                                existing.tags.entry(k.clone()).or_insert_with(|| v.clone());
-                            }
-                            existing.seen_in += 1;
-                            if !existing.seen_paths.contains(&path) {
-                                existing.seen_paths.push(path.clone());
-                            }
-                        }
-                        None => {
-                            entries.insert(
-                                key.clone(),
-                                Entry {
-                                    key,
-                                    name: e.display(),
-                                    rid: e.rid.clone(),
-                                    api_name: e.api_name.clone(),
-                                    properties: e.properties.clone(),
-                                    status: e.status,
-                                    facts: e.facts.clone(),
-                                    tags: e.tags.clone(),
-                                    seen_in: 1,
-                                    seen_paths: vec![path.clone()],
-                                    drawn: vec![sighting],
-                                },
-                            );
-                        }
-                    }
+                    out.shapes.push(Sighting { key, name: e.display(), rid: e.rid.clone(), api_name: e.api_name.clone(), said: Said::of(e) });
                 }
                 known.push(local);
             }
             for (doc, local) in tab.layers.iter().zip(&known) {
                 for r in &doc.relations {
                     let (Some(from_key), Some(to_key)) = (local.get(&r.from), local.get(&r.to)) else { continue };
-                    edges.push(Edge { tail_label: r.tail_label.clone(), head_label: r.head_label.clone(), center_label: r.label.clone(), facts: r.facts.clone(), ..plain(Via::Line(r.kind), from_key, to_key) });
+                    out.edges.push(Edge { tail_label: r.tail_label.clone(), head_label: r.head_label.clone(), center_label: r.label.clone(), facts: r.facts.clone(), ..plain(Via::Line(r.kind), from_key, to_key) });
                 }
                 // Where a shape is drawn is a statement too: each in the box it is directly
                 // in. Read off position here, as everywhere — nothing in the file says it.
                 for (thing, boundary) in doc.nested() {
                     if let (Some(from_key), Some(to_key)) = (local.get(&thing), local.get(&boundary)) {
-                        edges.push(plain(Via::Within, from_key, to_key));
-                        nestings.push(Nesting { thing: from_key.token(), boundary: to_key.token(), path: path.clone(), tab: tab.name.clone(), layer: doc.metadata.view.name().to_string() });
+                        out.edges.push(plain(Via::Within, from_key, to_key));
+                        out.nestings.push((from_key.token(), to_key.token(), tab.name.clone(), doc.metadata.view.name().to_string()));
                     }
                 }
                 // A reference whose target has been deleted names nothing, and is no edge.
@@ -1296,12 +1752,139 @@ pub fn build(root: &Path) -> Registry {
                     for to in &e.refs {
                         let target = tab.layers.iter().position(|d| d.metadata.view == View::of(to.layer)).and_then(|at| known[at].get(&to.id));
                         if let (Some(from_key), Some(to_key)) = (local.get(&e.id), target) {
-                            edges.push(plain(Via::Reference, from_key, to_key));
+                            out.edges.push(plain(Via::Reference, from_key, to_key));
                         }
                     }
                 }
             }
         }
+        out
+    }
+}
+
+/// What was read of one diagram file: `None` for one that would not load.
+type FileReading = Arc<Option<Reading>>;
+
+/// What was read of each diagram file.
+static DIAGRAMS: std::sync::LazyLock<Readings<Option<Reading>>> = std::sync::LazyLock::new(Readings::default);
+
+/// What every diagram file under `root` says, in the panel's order, each read only if it
+/// has changed since it was last read — and how many were. A file that changed is read
+/// on the cores; a file renamed or moved is the reading it had.
+fn readings(root: &Path) -> (Vec<(PathBuf, FileReading)>, usize) {
+    let paths = diagram_files(root);
+    let at = SystemTime::now();
+    let stamps: Vec<Option<Stamp>> = paths.iter().map(|p| Stamp::of(p)).collect();
+    let mut found: Vec<Option<FileReading>> = Vec::with_capacity(paths.len());
+    for (path, stamp) in paths.iter().zip(&stamps) {
+        let Some(stamp) = *stamp else {
+            found.push(None);
+            continue;
+        };
+        let here = DIAGRAMS.fresh(path, stamp).or_else(|| {
+            let moved = DIAGRAMS.moved(stamp)?;
+            DIAGRAMS.keep(path.clone(), stamp, at, moved.clone());
+            Some(moved)
+        });
+        found.push(here);
+    }
+    let missing: Vec<usize> = (0..paths.len()).filter(|i| found[*i].is_none()).collect();
+    let asked: Vec<PathBuf> = missing.iter().map(|i| paths[*i].clone()).collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let read = read_all(&asked, threads, |p| persistence::load(p).ok().map(Reading::of));
+    for (i, reading) in missing.iter().zip(read) {
+        let reading = Arc::new(reading);
+        if let Some(stamp) = stamps[*i] {
+            DIAGRAMS.keep(paths[*i].clone(), stamp, at, reading.clone());
+        }
+        found[*i] = Some(reading);
+    }
+    DIAGRAMS.forget_under(root, &paths.iter().cloned().collect());
+    (paths.into_iter().zip(found.into_iter().map(|r| r.expect("every file was found or read"))).collect(), missing.len())
+}
+
+/// Read every diagram under `root` and compile the registry — called when a workbench
+/// opens and after every rescan. A file that fails to load (mid-edit, or not really this
+/// app's format despite the `.json` extension) is skipped, not refused — the same leniency
+/// `workbench::scan` already reads the folder with.
+///
+/// Only the files that changed since they were last read are opened ([`readings`]); what
+/// each says is folded together here every time, in the files' order — which sighting of
+/// an element stands for it depends on that order, so nothing is folded in by itself.
+pub fn build(root: &Path) -> Registry {
+    let mut entries: HashMap<Key, Entry> = HashMap::new();
+    let mut edges = Vec::new();
+    let mut nestings = Vec::new();
+    let mut deprecated = HashSet::new();
+    let mut not_approved = HashSet::new();
+    let mut reviews = HashMap::new();
+    let mut kinds: HashMap<PathBuf, Vec<&'static str>> = HashMap::new();
+    // What the frames draw, by file: looked up once every layer has been read.
+    let mut framed: Vec<(PathBuf, Key)> = Vec::new();
+    let (read, files_read) = readings(root);
+    let mut unread = false;
+    for (path, reading) in read {
+        let Some(reading) = reading.as_ref() else {
+            unread = true;
+            continue;
+        };
+        if reading.deprecated {
+            deprecated.insert(path.clone());
+        }
+        kinds.insert(path.clone(), reading.kinds.clone());
+        reviews.insert(path.clone(), reading.review);
+        if reading.not_approved {
+            not_approved.insert(path);
+            continue;
+        }
+        for s in &reading.shapes {
+            let sighting = (path.clone(), s.said.clone());
+            match entries.get_mut(&s.key) {
+                Some(existing) => {
+                    if !existing.drawn.contains(&sighting) {
+                        existing.drawn.push(sighting);
+                    }
+                    if s.said.properties.len() > existing.properties.len() {
+                        existing.name = s.name.clone();
+                        existing.rid = s.rid.clone();
+                        existing.api_name = s.api_name.clone();
+                        existing.properties = s.said.properties.clone();
+                        existing.status = s.said.status;
+                    }
+                    for (k, v) in &s.said.facts {
+                        existing.facts.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                    for (k, v) in &s.said.tags {
+                        existing.tags.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                    existing.seen_in += 1;
+                    if !existing.seen_paths.contains(&path) {
+                        existing.seen_paths.push(path.clone());
+                    }
+                }
+                None => {
+                    entries.insert(
+                        s.key.clone(),
+                        Entry {
+                            key: s.key.clone(),
+                            name: s.name.clone(),
+                            rid: s.rid.clone(),
+                            api_name: s.api_name.clone(),
+                            properties: s.said.properties.clone(),
+                            status: s.said.status,
+                            facts: s.said.facts.clone(),
+                            tags: s.said.tags.clone(),
+                            seen_in: 1,
+                            seen_paths: vec![path.clone()],
+                            drawn: vec![sighting],
+                        },
+                    );
+                }
+            }
+        }
+        edges.extend(reading.edges.iter().cloned());
+        nestings.extend(reading.nestings.iter().map(|(thing, boundary, tab, layer)| Nesting { thing: thing.clone(), boundary: boundary.clone(), path: path.clone(), tab: tab.clone(), layer: layer.clone() }));
+        framed.extend(reading.framed.iter().map(|key| (path.clone(), key.clone())));
     }
     // A frame's shape is a sighting of the thing it is known as, where the layers have it:
     // "which diagrams draw this" lists the frame, and no entry is made for what they lack.
@@ -1324,10 +1907,8 @@ pub fn build(root: &Path) -> Registry {
     // What the record says of a thing stands over what its sightings say put together:
     // by its key, or — a shape that has not yet been given what identifies it — by its
     // kind and name, where the record names the thing more surely.
-    let (record, record_error) = match Record::load(root) {
-        Ok(record) => (record, None),
-        Err(why) => (None, Some(why)),
-    };
+    let (record, record_disk) = Record::read(root);
+    let record_error = record_disk.error();
     if let Some(record) = &record {
         let by_key: HashMap<Key, &Thing> = record.things.iter().map(|t| (t.key(), t)).collect();
         let mut by_name: HashMap<(ShapeKind, &str), Vec<(Key, &Thing)>> = HashMap::new();
@@ -1345,7 +1926,7 @@ pub fn build(root: &Path) -> Registry {
             }
         }
     }
-    Registry { entries, edges, deprecated, not_approved, reviews, folder_reviews, kinds, nestings, record, record_error, unread, ..Registry::default() }
+    Registry { entries, edges, deprecated, not_approved, reviews, folder_reviews, kinds, nestings, record, record_error, record_disk, files_read, unread, ..Registry::default() }
 }
 
 #[cfg(test)]
@@ -1359,6 +1940,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    fn load_all(paths: &[PathBuf], threads: usize) -> Vec<Option<Workspace>> {
+        read_all(paths, threads, |p| persistence::load(p).ok())
     }
 
     /// A file of one architecture tab, its ontology layer drawn by `build`.
@@ -1728,6 +2313,20 @@ mod tests {
             let read = load_all(&paths, threads).iter().filter(|w| w.is_some()).count();
             println!("{read} files on {threads} thread(s): {:?}", started.elapsed());
         }
+        // And what keeping each file's reading buys a workbench read again after a save:
+        // every file read, then one.
+        for p in &paths {
+            settle(p);
+        }
+        let started = std::time::Instant::now();
+        let cold = build(&root);
+        println!("build, every file read ({}): {:?}", cold.files_read, started.elapsed());
+        write_doc(&paths[0], |doc| {
+            doc.add(ShapeKind::ObjectType, "Saved", 0.0, 0.0);
+        });
+        let started = std::time::Instant::now();
+        let warm = build(&root);
+        println!("build after one file saved ({} read, {} shapes): {:?}", warm.files_read, warm.entries.len(), started.elapsed());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1815,7 +2414,7 @@ mod tests {
         let mut reg = reg;
         let key = Key::of(&shape("b.json"));
         assert!(reg.set(&key, &Said::of(&shape("b.json"))));
-        Record::of(&reg).save(&root).unwrap();
+        Record::of(&reg).save(&root, &reg.record_disk).unwrap();
         assert_eq!(drifting(&root), [("Encore".to_string(), vec!["a.json".to_string()])]);
         let reg = build(&root);
         assert!(reg.drawn_otherwise(&shape("b.json"), Some(&root.join("b.json"))).is_none());
@@ -1827,22 +2426,28 @@ mod tests {
         assert_eq!(shape("a.json").facts.get("owner").map(String::as_str), Some("payments"));
     }
 
+    /// Every file of the record's folder, by name, with its bytes.
+    fn buckets(root: &Path) -> BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(root.join(crate::workbench::RECORD)).into_iter().flatten().flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap())).collect()
+    }
+
     #[test]
     fn the_record_is_the_same_bytes_for_the_same_things_and_holds_what_the_diagrams_draw() {
         let root = tmp("record-bytes");
         system(&root.join("a.json"), "Encore", &[("owner", "platform"), ("vendor", "Encore Ltd")]);
         system(&root.join("b.json"), "Ledger", &[]);
-        Record::of(&build(&root)).save(&root).unwrap();
-        let bytes = || std::fs::read(root.join(crate::workbench::RECORD)).unwrap();
-        let first = bytes();
+        let first = build(&root);
+        Record::of(&first).save(&root, &first.record_disk).unwrap();
+        let written = buckets(&root);
+        assert!(!written.is_empty() && written.keys().all(|name| bucket_name(name).is_some()), "{written:?}");
         // Compiled again with the record in hand, and written again: the same bytes.
         let again = build(&root);
         assert_eq!(again.record.as_ref(), Some(&Record::of(&again)));
-        Record::of(&again).save(&root).unwrap();
-        assert_eq!(first, bytes());
+        Record::of(&again).save(&root, &again.record_disk).unwrap();
+        assert_eq!(written, buckets(&root));
         assert_eq!(again.record.unwrap().things.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Encore", "Ledger"]);
         // No sighting is in it: which files draw a thing is read off the files.
-        assert!(!String::from_utf8(first).unwrap().contains(".json"));
+        assert!(written.values().all(|bytes| !String::from_utf8_lossy(bytes).contains(".json")));
 
         // What no diagram draws any more is out of the record the next time it is made —
         // but not while a file does not read: the thing may be in that file.
@@ -1851,13 +2456,239 @@ mod tests {
         assert!(broken.unread);
         assert_eq!(Record::of(&broken).things.len(), 2);
         std::fs::remove_file(root.join("b.json")).unwrap();
-        assert_eq!(Record::of(&build(&root)).things.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Encore"]);
+        let gone = build(&root);
+        assert_eq!(Record::of(&gone).things.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Encore"]);
+        // And its bucket goes with it, unless Encore shares it.
+        Record::of(&gone).save(&root, &gone.record_disk).unwrap();
+        let ledger = Key { kind: ShapeKind::System, ident: Ident::Name("Ledger".into()) };
+        let encore = Key { kind: ShapeKind::System, ident: Ident::Name("Encore".into()) };
+        assert_eq!(buckets(&root).contains_key(&format!("{}.{BUCKET_ENDING}", bucket(&ledger))), bucket(&ledger) == bucket(&encore));
+        // The folder is no row of the workbench.
+        assert!(crate::workbench::scan(&root).iter().all(|n| n.name() != crate::workbench::RECORD));
+    }
 
-        // A record that does not read is said, and the entries are the diagrams' own.
-        std::fs::write(root.join(crate::workbench::RECORD), "<<<<<<< HEAD").unwrap();
-        let unread = build(&root);
-        assert!(unread.record.is_none() && unread.record_error.is_some_and(|why| why.contains(crate::workbench::RECORD)));
-        assert_eq!(unread.entries.len(), 1);
+    #[test]
+    fn a_thing_is_in_the_same_bucket_in_every_build_of_the_app() {
+        // Written down, so that a change to how a bucket is chosen is seen: every
+        // workbench's record would be in the wrong files after it.
+        let key = |kind, ident| bucket(&Key { kind, ident });
+        assert_eq!(key(ShapeKind::System, Ident::Name("Encore".into())), "2e");
+        assert_eq!(key(ShapeKind::ObjectType, Ident::Rid(CUSTOMER.into())), "96");
+        assert_eq!((bucket_name("3f.things"), bucket_name("3f.things.orig"), bucket_name(".3f.things.12.writing"), bucket_name("3F.things"), bucket_name("abc.things")), (Some("3f".into()), None, None, None, None));
+    }
+
+    /// A file of one application layer: a system of each name, saying who owns it.
+    fn systems(path: &Path, owned: &[(&str, &str)]) {
+        let mut doc = Document::on(View::Application);
+        for (n, (name, owner)) in owned.iter().enumerate() {
+            let id = doc.add(ShapeKind::System, *name, n as f64 * 20.0, 0.0);
+            doc.element_mut(id).unwrap().facts.insert("owner".into(), owner.to_string());
+        }
+        persistence::save(&Workspace::single("t".into(), doc), path).unwrap();
+    }
+
+    fn owner(reg: &Registry, name: &str) -> String {
+        reg.entries.values().find(|e| e.name == name).and_then(|e| e.facts.get("owner").cloned()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_save_writes_only_the_buckets_whose_things_changed() {
+        let root = tmp("record-few");
+        let names: Vec<String> = (0..40).map(|n| format!("System {n}")).collect();
+        let owned: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "platform")).collect();
+        systems(&root.join("estate.json"), &owned);
+        let reg = build(&root);
+        let disk = Record::of(&reg).save(&root, &reg.record_disk).unwrap();
+        let before = buckets(&root);
+        assert!(before.len() > 10, "forty things are in many buckets: {}", before.len());
+        let written = |root: &Path| -> BTreeMap<String, SystemTime> { std::fs::read_dir(root.join(crate::workbench::RECORD)).unwrap().flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.metadata().unwrap().modified().unwrap())).collect() };
+        let times = written(&root);
+
+        // Nothing changed: nothing written.
+        let mut reg = build(&root);
+        assert_eq!(reg.record_disk, disk);
+        let again = Record::of(&reg).save(&root, &reg.record_disk).unwrap();
+        assert_eq!((again, written(&root)), (disk, times.clone()));
+
+        // One thing decided: its bucket is written, and no other.
+        let shape = persistence::load(&root.join("estate.json")).unwrap().tabs[0].layers.iter().flat_map(|d| &d.elements).find(|e| e.display() == "System 7").unwrap().clone();
+        let mut said = Said::of(&shape);
+        said.facts.insert("owner".into(), "payments".into());
+        assert!(reg.set(&Key::of(&shape), &said));
+        Record::of(&reg).save(&root, &reg.record_disk).unwrap();
+        let after = buckets(&root);
+        let changed: Vec<&String> = after.keys().filter(|name| before.get(*name) != after.get(*name)).collect();
+        assert_eq!(changed, [&format!("{}.{BUCKET_ENDING}", bucket(&Key::of(&shape)))]);
+        let now = written(&root);
+        assert_eq!(now.iter().filter(|(name, at)| times.get(*name) != Some(at)).count(), 1, "the other buckets were not written over");
+        assert_eq!(owner(&build(&root), "System 7"), "payments");
+    }
+
+    #[test]
+    fn a_bucket_left_in_conflict_holds_back_its_own_shapes_and_no_others() {
+        let root = tmp("record-conflict");
+        let encore = Key { kind: ShapeKind::System, ident: Ident::Name("Encore".into()) };
+        // A second thing in another bucket.
+        let other = (0..).map(|n| format!("Ledger {n}")).find(|name| bucket(&Key { kind: ShapeKind::System, ident: Ident::Name(name.clone()) }) != bucket(&encore)).unwrap();
+        systems(&root.join("a.json"), &[("Encore", "platform"), (&other, "platform")]);
+        systems(&root.join("b.json"), &[("Encore", "payments"), (&other, "payments")]);
+        // Both decided for b.json.
+        let mut reg = build(&root);
+        for e in persistence::load(&root.join("b.json")).unwrap().tabs[0].layers.iter().flat_map(|d| &d.elements) {
+            assert!(reg.set(&Key::of(e), &Said::of(e)));
+        }
+        Record::of(&reg).save(&root, &reg.record_disk).unwrap();
+        let held = build(&root);
+        assert_eq!((owner(&held, "Encore"), owner(&held, &other)), ("payments".into(), "payments".into()));
+
+        // A merge leaves Encore's bucket in conflict.
+        let conflicted = root.join(crate::workbench::RECORD).join(format!("{}.{BUCKET_ENDING}", bucket(&encore)));
+        std::fs::write(&conflicted, "<<<<<<< HEAD\n").unwrap();
+        let reg = build(&root);
+        assert!(reg.record_error.as_deref().is_some_and(|why| why.contains(&*conflicted.to_string_lossy())), "{:?}", reg.record_error);
+        assert_eq!(owner(&reg, "Encore"), "platform", "Encore is the diagrams' own, the first read standing");
+        assert_eq!(owner(&reg, &other), "payments", "and the rest of the record still stands");
+        assert!(reg.record_disk.refuses(&encore).is_some());
+        assert!(reg.record_disk.refuses(&Key { kind: ShapeKind::System, ident: Ident::Name(other.clone()) }).is_none());
+        // Kept again, the bucket in conflict is left as it is.
+        Record::of(&reg).save(&root, &reg.record_disk).unwrap();
+        assert_eq!(std::fs::read_to_string(&conflicted).unwrap(), "<<<<<<< HEAD\n");
+        assert!(Record::load(&root).is_err());
+    }
+
+    #[test]
+    fn a_record_kept_in_one_file_is_read_and_shared_out_at_the_first_write() {
+        let root = tmp("record-legacy");
+        systems(&root.join("a.json"), &[("Encore", "platform"), ("Ledger", "platform")]);
+        let reg = build(&root);
+        // The record as a version-1 file had it, with a decision of its own.
+        let mut old = Record::of(&reg);
+        old.version = 1;
+        old.things[0].facts.insert("owner".into(), "payments".into());
+        let legacy = root.join(crate::workbench::LEGACY_RECORD);
+        std::fs::write(&legacy, serde_json::to_string_pretty(&old).unwrap()).unwrap();
+        let reg = build(&root);
+        assert_eq!(owner(&reg, &old.things[0].name), "payments", "the old file is read");
+        assert!(!root.join(crate::workbench::RECORD).exists(), "reading writes nothing");
+
+        Record::of(&reg).save(&root, &reg.record_disk).unwrap();
+        assert!(!legacy.exists() && !buckets(&root).is_empty(), "split up, and the old file gone");
+        let reg = build(&root);
+        assert_eq!((owner(&reg, &old.things[0].name), reg.record.unwrap().things.len()), ("payments".into(), 2));
+
+        // An old file that does not read is never split up, nor written over.
+        std::fs::write(&legacy, "<<<<<<< HEAD").unwrap();
+        let reg = build(&root);
+        assert!(reg.record_error.is_some());
+        let before = buckets(&root);
+        assert!(Record::of(&reg).save(&root, &reg.record_disk).is_err());
+        assert_eq!((std::fs::read_to_string(&legacy).unwrap(), buckets(&root)), ("<<<<<<< HEAD".to_string(), before));
+    }
+
+    #[test]
+    fn a_write_not_yet_landed_is_read_as_written_and_a_later_one_for_the_same_file_stands() {
+        let root = tmp("record-pending");
+        systems(&root.join("a.json"), &[("Encore", "platform"), ("Ledger", "platform")]);
+        let reg = build(&root);
+        let (plan, _) = Record::of(&reg).plan(&root, &reg.record_disk).unwrap();
+        assert!(!plan.is_empty());
+        hold(&plan);
+        assert!(!root.join(crate::workbench::RECORD).exists(), "nothing is on disk yet");
+        let (held, disk) = Record::read(&root);
+        assert_eq!(held.map(|r| r.things.len()), Some(2), "and the record is what was planned");
+        assert_eq!(build(&root).record_disk, disk, "for a reading of the folder too");
+
+        // A second plan for one of the same files, handed over before the first lands.
+        let mut later = Record::of(&reg);
+        later.things.retain(|t| t.name == "Encore");
+        later.things[0].facts.insert("owner".into(), "payments".into());
+        let (second, _) = later.plan(&root, &OnDisk::default()).unwrap();
+        hold(&second);
+        carry_out(&plan).unwrap();
+        release(&plan);
+        let encore = bucket(&Key { kind: ShapeKind::System, ident: Ident::Name("Encore".into()) });
+        let path = root.join(crate::workbench::RECORD).join(format!("{encore}.{BUCKET_ENDING}"));
+        assert!(pending_under(&root).contains_key(&path), "the first landing does not let go of the second");
+        assert_eq!(owner(&build(&root), "Encore"), "payments");
+        carry_out(&second).unwrap();
+        release(&second);
+        assert!(pending_under(&root).is_empty());
+        assert_eq!(owner(&build(&root), "Encore"), "payments", "and on disk it says the same");
+    }
+
+    #[test]
+    fn the_writer_writes_what_it_is_handed_off_the_callers_thread_and_finishes_before_it_goes() {
+        let root = tmp("record-writer");
+        let names: Vec<String> = (0..60).map(|n| format!("System {n}")).collect();
+        let owned: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "platform")).collect();
+        systems(&root.join("estate.json"), &owned);
+        let reg = build(&root);
+        let writer = Writer::start().unwrap();
+        let disk = writer.write(&Record::of(&reg), &root, &reg.record_disk).unwrap();
+        // Whether or not it has landed, the folder reads as written.
+        assert_eq!(build(&root).record_disk, disk);
+        assert!(writer.finish().is_empty());
+        assert!(pending_under(&root).is_empty(), "nothing is held once it is written");
+        assert_eq!(Record::load(&root).unwrap(), Some(Record::of(&reg)));
+        assert_eq!(buckets(&root).len(), disk.buckets.len());
+    }
+
+    /// Set a file's time written an hour back: settled, so what is read of it is kept.
+    fn settle(path: &Path) {
+        let hour_ago = SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(hour_ago).unwrap();
+    }
+
+    /// What a registry says, as a comparison of two: every entry, and the lines and boxes.
+    fn said(reg: &Registry) -> (Vec<(String, Vec<PathBuf>, usize)>, usize, usize) {
+        let mut entries: Vec<(String, Vec<PathBuf>, usize)> = reg.entries.values().map(|e| (e.key.token(), e.seen_paths.clone(), e.seen_in)).collect();
+        entries.sort();
+        (entries, reg.edges.len(), reg.nestings.len())
+    }
+
+    #[test]
+    fn a_file_nobody_has_changed_is_not_read_again_and_one_moved_is_the_reading_it_had() {
+        let root = many("unchanged", 3, 2);
+        for i in 0..3 {
+            settle(&root.join(format!("d{i:03}.json")));
+        }
+        assert_eq!(build(&root).files_read, 3);
+        let reg = build(&root);
+        assert_eq!((reg.files_read, reg.entries.len()), (0, 6), "nothing changed, nothing read");
+
+        // One changed: that one is read, and what it now says is what the registry says.
+        write_doc(&root.join("d001.json"), |doc| {
+            doc.add(ShapeKind::ObjectType, "Renamed", 0.0, 0.0);
+        });
+        settle(&root.join("d001.json"));
+        let reg = build(&root);
+        assert_eq!(reg.files_read, 1);
+        assert!(reg.entries.values().any(|e| e.name == "Renamed") && !reg.entries.values().any(|e| e.name == "T1-0"));
+
+        // One just written is read until it is settled: a coarse clock may not show the next.
+        write_doc(&root.join("d002.json"), |doc| {
+            doc.add(ShapeKind::ObjectType, "Fresh", 0.0, 0.0);
+        });
+        assert_eq!((build(&root).files_read, build(&root).files_read), (1, 1));
+        settle(&root.join("d002.json"));
+        build(&root);
+
+        // Renamed, a file is the node it was: read again only where the system cannot say so.
+        std::fs::rename(root.join("d000.json"), root.join("moved.json")).unwrap();
+        let reg = build(&root);
+        assert_eq!(reg.files_read, if cfg!(unix) { 0 } else { 1 });
+        let moved = reg.entries.values().find(|e| e.name == "T0-0").unwrap();
+        assert_eq!(moved.seen_paths, [root.join("moved.json")], "under its new name");
+
+        // Deleted, it is gone; and what was folded from what was kept is what a cold reading says.
+        std::fs::remove_file(root.join("d002.json")).unwrap();
+        let warm = build(&root);
+        assert!(!warm.entries.values().any(|e| e.name == "Fresh"));
+        DIAGRAMS.forget_under(&root, &HashSet::new());
+        let cold = build(&root);
+        assert_eq!(cold.files_read, 2);
+        assert_eq!(said(&warm), said(&cold));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1878,5 +2709,41 @@ mod tests {
         assert_eq!(rewrite_to_record(&reg, None, &root.join("by-hand.json")), Ok(1));
         let reg = build(&root);
         assert_eq!((reg.entries.len(), reg.drift().len()), (1, 0), "given the RID, it is the one thing");
+    }
+}
+
+#[cfg(test)]
+mod save_timing {
+    use super::*;
+    use crate::model::Workspace;
+
+    /// `cargo test --release timing_of_saving -- --ignored --nocapture`: what a save of a
+    /// record of 4000 things costs the loop's thread, with a writer and without.
+    #[test]
+    #[ignore]
+    fn timing_of_saving_the_record() {
+        let root = std::env::temp_dir().join(format!("shapes-save-timing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut doc = Document::on(View::Application);
+        for n in 0..4000 {
+            let id = doc.add(ShapeKind::System, format!("System {n}"), (n % 50) as f64 * 20.0, (n / 50) as f64 * 8.0);
+            doc.element_mut(id).unwrap().facts.insert("owner".into(), "platform".into());
+        }
+        persistence::save(&Workspace::single("t".into(), doc), &root.join("estate.json")).unwrap();
+        let reg = build(&root);
+        let writer = Writer::start().unwrap();
+        let t = std::time::Instant::now();
+        let disk = writer.write(&Record::of(&reg), &root, &reg.record_disk).unwrap();
+        println!("every bucket, handed to the writer: {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        assert!(writer.finish().is_empty());
+        println!("  and written, on its thread: {:?}", t.elapsed());
+        let mut rec = Record::of(&reg);
+        rec.things[0].facts.insert("owner".into(), "payments".into());
+        let t = std::time::Instant::now();
+        rec.save(&root, &disk).unwrap();
+        println!("one bucket written where it stands: {:?}", t.elapsed());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

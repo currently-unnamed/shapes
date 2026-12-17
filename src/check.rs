@@ -716,7 +716,7 @@ mod tests {
         let mut reg = registry::build(&root);
         let payments = persistence::load(&root.join("b.json")).unwrap().tabs[0].layers.iter().flat_map(|d| &d.elements).next().unwrap().clone();
         assert!(reg.set(&registry::Key::of(&payments), &registry::Said::of(&payments)));
-        registry::Record::of(&reg).save(&root).unwrap();
+        registry::Record::of(&reg).save(&root, &reg.record_disk).unwrap();
         let text = run(&root, None).unwrap().text();
         assert!(text.contains("registry: Encore (System) is drawn differently in a.json\n  a.json — facts\n"), "{text}");
     }

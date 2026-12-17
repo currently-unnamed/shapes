@@ -768,6 +768,10 @@ pub struct App {
     /// What is asked for the newest release (see [`crate::update`]). `None` asks nothing:
     /// `main` sets it, so an `App` made by a test starts no thread and uses no network.
     pub update_ask: Option<crate::update::Ask>,
+    /// The thread the registry's record is written on (`registry::Writer`). `None` writes
+    /// it where it stands: `main` starts one, so an `App` made by a test reads back at
+    /// once what it wrote.
+    pub record_writer: Option<crate::registry::Writer>,
     /// How this copy was installed, which is how `:upgrade` upgrades it. Set by `main`.
     pub installed: crate::update::How,
     /// The asking that goes on while the app runs, started by [`App::check_updates`].
@@ -1069,6 +1073,7 @@ impl App {
             copied: None,
             copied_at: None,
             update_ask: None,
+            record_writer: None,
             installed: crate::update::How::Other,
             update_check: None,
             update_asked: None,
@@ -1864,13 +1869,14 @@ impl App {
         if self.workbench_root.is_none() {
             return self.say("open a workbench — its registry is what its diagrams are held to (:workbench <folder>)", Tone::Bad);
         }
-        if let Some(why) = self.registry.as_ref().and_then(|r| r.record_error.clone()) {
-            return self.say(format!("the registry's file does not read — {why}"), Tone::Bad);
-        }
         // Asked for, it is kept: the file is there to be read from now.
         self.keep_record();
         self.reopen_registry(0);
-        if self.issues.is_none() {
+        // A file of the record that does not read holds back the shapes in it, and no
+        // others: the list is still the workbench's, and the footer says which file.
+        if let Some(why) = self.registry.as_ref().and_then(|r| r.record_error.clone()) {
+            self.say(format!("a file of the registry does not read, and the shapes in it are the diagrams' own until it is put right or deleted — {why}"), Tone::Bad);
+        } else if self.issues.is_none() {
             self.say("the registry is empty — the workbench's diagrams draw no shape yet", Tone::Note);
         }
     }
@@ -1972,15 +1978,46 @@ impl App {
     /// had differed in had a registry nobody could find. One that does not read is left
     /// as it is. A write that fails is not said: the registry in hand is still right,
     /// and the next save asks again.
+    ///
+    /// Only the buckets whose things changed are written (`Record::save`), and a bucket
+    /// that does not read is left as it is: the rest of the record is still kept.
     fn keep_record(&mut self) {
-        let (Some(root), Some(reg)) = (&self.workbench_root, &mut self.registry) else { return };
-        if reg.record_error.is_some() {
+        let (Some(root), Some(reg)) = (&self.workbench_root, &self.registry) else { return };
+        let now = crate::registry::Record::of(reg);
+        if reg.record.as_ref() == Some(&now) && !reg.record_disk.splitting() {
             return;
         }
-        let now = crate::registry::Record::of(reg);
-        if reg.record.as_ref() != Some(&now) && now.save(root).is_ok() {
+        let (root, disk) = (root.clone(), reg.record_disk.clone());
+        if let Ok(disk) = self.write_record(&now, &root, &disk)
+            && let Some(reg) = &mut self.registry
+        {
             reg.record = Some(now);
+            reg.record_disk = disk;
         }
+    }
+
+    /// Write the registry's record over what `disk` says is there, and say what will be
+    /// there: by the writer's thread where `main` started one, so that a save of many
+    /// buckets does not hold the screen; here otherwise. The one place the app writes it.
+    fn write_record(&self, record: &crate::registry::Record, root: &Path, disk: &crate::registry::OnDisk) -> std::io::Result<crate::registry::OnDisk> {
+        match &self.record_writer {
+            Some(writer) => writer.write(record, root, disk),
+            None => record.save(root, disk),
+        }
+    }
+
+    /// A write of the record that failed on the writer's thread, said once the loop
+    /// turns: the folder is read again, so what is in hand is what is on disk.
+    pub fn record_tick(&mut self) {
+        let Some(why) = self.record_writer.as_ref().map(|w| w.failures()).and_then(|f| f.into_iter().next()) else { return };
+        self.compile_registry();
+        self.say(format!("the registry is not written — {why}"), Tone::Bad);
+    }
+
+    /// The writer, handed over: a quit takes it to wait for, once the terminal is the
+    /// shell's again.
+    pub fn take_record_writer(&mut self) -> Option<crate::registry::Writer> {
+        self.record_writer.take()
     }
 
     /// A file of the workbench has just been saved: the record follows it for every
@@ -2028,8 +2065,8 @@ impl App {
         let (o, e) = (self.spread_of(id)?, self.doc.element(id).cloned()?);
         let root = self.workbench_root.clone()?;
         let name = e.display();
-        if let Some(why) = self.registry.as_ref().and_then(|r| r.record_error.clone()) {
-            self.say(format!("the registry's file does not read, and is not written over — {why}"), Tone::Bad);
+        if let Some(why) = self.registry.as_ref().and_then(|r| r.record_disk.refuses(&o.key).map(str::to_string)) {
+            self.say(format!("the registry's file for {name} does not read, and is not written over — put it right or delete it: {why}"), Tone::Bad);
             return None;
         }
         let mut said = crate::registry::Said::of(&e);
@@ -2047,7 +2084,8 @@ impl App {
         }
         let reg = self.registry.as_mut()?;
         reg.set(&o.key, &said);
-        if let Err(why) = crate::registry::Record::of(reg).save(&root) {
+        let (record, disk) = (crate::registry::Record::of(reg), reg.record_disk.clone());
+        if let Err(why) = self.write_record(&record, &root, &disk) {
             self.rescan_workbench();
             self.say(format!("{name}: the registry is not written — {why}"), Tone::Bad);
             return None;
@@ -3987,10 +4025,10 @@ impl App {
         }
         // The record follows the export for what was taken: left as it was, every shape
         // just brought up to date would differ from it.
-        if let Some((mut record, root)) = self.registry.as_ref().and_then(|r| r.record.clone()).zip(self.workbench_root.clone()) {
+        if let Some(((mut record, disk), root)) = self.registry.as_ref().and_then(|r| r.record.clone().map(|record| (record, r.record_disk.clone()))).zip(self.workbench_root.clone()) {
             let kept = match record.bring_up_to_date(&index, &rids) {
                 0 => Ok(()),
-                _ => record.save(&root),
+                _ => self.write_record(&record, &root, &disk).map(|_| ()),
             };
             failed.extend(kept.err().map(|why| format!("the registry: {why}")));
         }
@@ -6207,7 +6245,10 @@ impl App {
     /// Whether the watch has something for [`Self::watch_tick`] to take — `None` with no
     /// folder watched. The loop asks while it waits for a key, and turns when it has.
     pub fn watch_waiting(&self) -> Option<bool> {
-        self.watch.as_ref().map(|w| w.waiting())
+        // A write of the record that failed is said on the next turn, so it is asked
+        // after with the watch: a record is only written in a watched workbench.
+        let failed = self.record_writer.as_ref().is_some_and(|w| w.has_failed());
+        self.watch.as_ref().map(|w| failed || w.waiting())
     }
 
     /// Where `:newdiagram` puts a file: the workbench's folder, so that it is a row there —
@@ -14323,6 +14364,7 @@ impl App {
             ("diagram", format!("{} shapes  {} relations  {} refused  view {}", self.doc.elements.len(), self.doc.relations.len(), self.doc.lint().len(), self.doc.metadata.view.name())),
             ("ids", format!("next shape {}  next relation {}", self.doc.next_element_id, self.doc.next_relation_id)),
             ("fonts", format!("{} families · {}", crate::fonts::families().len(), crate::render::find_font(None).unwrap_or_else(|| "none found".into()))),
+            ("registry", self.registry.as_ref().map_or_else(|| "—".into(), |r| format!("{} shapes  {} files read at the last reading  record {}", r.entries.len(), r.files_read, if r.record_error.is_some() { "partly unread" } else if r.record.is_some() { "kept" } else { "not yet written" }))),
         ]
     }
 
@@ -27458,6 +27500,60 @@ mod tests {
         press(&mut a, "c");
         drawn(&mut a);
         assert!(a.issues.is_none() && a.problem_at.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_record_kept_in_one_file_is_shared_out_at_the_first_save_though_nothing_it_says_changed() {
+        let wb = bench("record-split");
+        let mut d = crate::model::Document::on(View::Application);
+        d.add(ShapeKind::System, "Encore", 0.0, 0.0);
+        persistence::save(&Workspace::single("estate".into(), d), &wb.root.join("estate.json")).unwrap();
+        // The record as the last release kept it: one file, saying what the diagram says.
+        let reg = crate::registry::build(&wb.root);
+        let old = crate::registry::Record { version: 1, ..crate::registry::Record::of(&reg) };
+        let legacy = wb.root.join(crate::workbench::LEGACY_RECORD);
+        std::fs::write(&legacy, serde_json::to_string_pretty(&old).unwrap()).unwrap();
+
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        key(&mut a, KeyCode::Esc);
+        a.workbench_open_diagram(wb.root.join("estate.json"));
+        assert!(legacy.exists() && !wb.root.join(crate::workbench::RECORD).exists(), "opening a workbench writes nothing to it");
+        // Saved with nothing said of a shape changed — a shape moved, say.
+        press(&mut a, "L");
+        a.run_excmd("w".into());
+        assert!(!legacy.exists(), "the one file is gone");
+        assert_eq!(crate::registry::Record::load(&wb.root).unwrap().map(|r| r.things), Some(old.things), "and the folder says what it said");
+    }
+
+    #[test]
+    fn with_a_writer_a_decision_stands_at_once_and_is_on_disk_when_the_writer_finishes() {
+        let wb = bench("record-writer");
+        let estate = |owner: &str| {
+            let mut d = crate::model::Document::on(View::Application);
+            let id = d.add(ShapeKind::System, "Encore", 0.0, 0.0);
+            d.element_mut(id).unwrap().facts.insert("owner".into(), owner.into());
+            d
+        };
+        persistence::save(&Workspace::single("estate".into(), estate("platform")), &wb.root.join("estate.json")).unwrap();
+        persistence::save(&Workspace::single("second".into(), estate("payments")), &wb.root.join("second.json")).unwrap();
+        let mut a = app();
+        a.record_writer = crate::registry::Writer::start();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        key(&mut a, KeyCode::Esc);
+        a.workbench_open_diagram(wb.root.join("second.json"));
+        a.run_excmd("w".into());
+        // Decided from second.json, and the folder read again at once: the decision
+        // stands whether or not its file has landed.
+        press(&mut a, "g!p");
+        press(&mut a, "y");
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.problems(), 0);
+        a.workbench_open_diagram(wb.root.join("estate.json"));
+        assert_eq!(a.problems(), 1, "estate.json is the one out of date");
+        assert!(a.take_record_writer().unwrap().finish().is_empty());
+        let kept = crate::registry::Record::load(&wb.root).unwrap().unwrap();
+        assert_eq!(kept.things[0].facts.get("owner").map(String::as_str), Some("payments"));
     }
 
     #[test]

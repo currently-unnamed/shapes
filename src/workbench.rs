@@ -83,7 +83,7 @@ fn walk(root: &Path, wanted: &dyn Fn(&Path) -> bool) -> Vec<Node> {
         let name = entry.file_name().to_string_lossy().to_string();
         let Ok(ty) = entry.file_type() else { continue };
         if ty.is_dir() {
-            if !wanted(&path) {
+            if !wanted(&path) || name == RECORD {
                 continue;
             }
             let children = walk(&path, wanted);
@@ -263,11 +263,18 @@ pub fn export_path(root: &Path) -> PathBuf {
     root.join(EXPORT)
 }
 
-/// The file a workbench keeps its registry's record in (`registry::Record`): what is said
-/// of each thing its diagrams draw, a thing once. In the workbench and shared, as the
-/// export is, so that a team is held to one record. Not a `.json`: [`scan`] lists every
-/// `.json` as a diagram.
-pub const RECORD: &str = "workbench.registry";
+/// The folder a workbench keeps its registry's record in (`registry::Record`): what is
+/// said of each thing its diagrams draw, a thing once, shared out over files of a bucket
+/// each (`registry::bucket`). In the workbench and shared, as the export is, so that a
+/// team is held to one record. Its name starts with a dot so that it is no folder of the
+/// portfolio — to this app and to an older one that shares the folder — and [`scan`] does
+/// not list it.
+pub const RECORD: &str = ".registry";
+
+/// The file the record was kept in before it was shared out (`registry::RECORD_VERSION`
+/// 1): read while it is there, and removed the first time the record is written. Not a
+/// `.json`: [`scan`] lists every `.json` as a diagram.
+pub const LEGACY_RECORD: &str = "workbench.registry";
 
 /// The file a folder keeps the review of its portfolio in (`model::PortfolioReview`): of
 /// every diagram under the folder, as one body of work. In the folder it is of, and not
