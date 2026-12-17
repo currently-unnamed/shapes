@@ -1396,6 +1396,9 @@ impl Widget for Page<'_> {
     }
 }
 
+/// What the page's command line begins with.
+const CMD: &str = " :";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1641,6 +1644,3 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
-
-/// What the page's command line begins with.
-const CMD: &str = " :";
