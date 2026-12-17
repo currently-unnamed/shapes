@@ -1332,7 +1332,10 @@ fn build_pages() -> Vec<Page> {
              The file holds every tab. The header\n\
              lists them, numbered; the one you are on is the solid block. Tabs that\n\
              do not fit go onto a second row of the header, and a third, and the\n\
-             diagram starts under them. A click on\n\
+             diagram starts under them. Past four rows, the last row ends in\n\
+             ▾ N more: a click on it lists the tabs that are not shown, and a click\n\
+             on one turns to it (:tab N). It is solid while the tab you are on is\n\
+             one of them. :tabs lists every tab. A click on\n\
              a name turns to that tab. ● after a tab's name says that tab has unsaved\n\
              changes; :w writes its file. ● after the file's name says there is\n\
              unsaved work in a file that is open. Undo back to the file as it was\n\

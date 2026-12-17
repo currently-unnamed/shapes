@@ -407,6 +407,30 @@ const HEADER_ROWS: u16 = 5;
 
 /// The header, laid out ([`App::header_plan`]): places are counted from its own top-left
 /// corner, a row for each line of it.
+/// How many of the tabs, `widths` cells wide in order, the header has room for, with
+/// `tail` cells still to come after the last of them: wrapped as `App::header_plan` sets
+/// them down — the first row from `lead` and up to `first_limit`, each row after from the
+/// edge to `width` — onto no more than `HEADER_ROWS` rows. The one place it is decided
+/// which tabs are on the header; those after are in the menu of the rest (`more`).
+fn tabs_that_fit(widths: &[u16], lead: u16, first_limit: u16, width: u16, tail: u16) -> usize {
+    let under = 1;
+    let limit = |row: u16| if row == under { first_limit } else { width };
+    let (mut x, mut row) = (lead, under);
+    for (n, &w) in widths.iter().enumerate() {
+        let start = if row == under { lead } else { 0 };
+        if x + w > limit(row) && x > start && row + 1 < HEADER_ROWS {
+            row += 1;
+            x = 0;
+        }
+        // On the last row it is whole, with room after it for the tail.
+        if row + 1 == HEADER_ROWS && x + w + tail > limit(row) {
+            return n;
+        }
+        x += w;
+    }
+    widths.len()
+}
+
 struct HeaderPlan {
     rows: u16,
     /// The file's name, with where it starts, on the row under the menu bar.
@@ -419,6 +443,8 @@ struct HeaderPlan {
     /// The red mark of each tab the rules refuse something on: the cell it is in.
     refused: Vec<(u16, u16)>,
     plus: (Rect, Span<'static>),
+    /// The button that drops the menu of the tabs there was no room for, when there were.
+    more: Option<(Rect, Span<'static>)>,
     freeform: Option<(Rect, Span<'static>)>,
     /// The run at the right-hand end of the first row, and where it starts — `None` when
     /// the screen is too narrow for it.
@@ -838,6 +864,9 @@ pub struct App {
     /// Where the header drew the `+` after the tabs, for a click to find — `None` when
     /// there was no room for it.
     new_at: std::cell::Cell<Option<Rect>>,
+    /// Where the header drew the button that drops the menu of the tabs it had no room
+    /// for, if it had to: written by the draw (`App::draw_header`).
+    more_at: std::cell::Cell<Option<Rect>>,
     /// Where the workbench's button was drawn, on the diagram's first row, for a click to
     /// find. Read through [`App::bench_button`].
     bench_at: std::cell::Cell<Option<Rect>>,
@@ -1110,6 +1139,7 @@ impl App {
             reading_ahead: None,
             read_ahead_for: None,
             new_at: Default::default(),
+            more_at: Default::default(),
             bench_at: Default::default(),
             edit_moved: Default::default(),
             brand_at: Default::default(),
@@ -6582,7 +6612,7 @@ impl App {
         }
         let [back, forward] = self.nav().map_or([None, None], |[b, f]| [Some(b), Some(f)]);
         let said = self.problem_at.borrow().iter().rev().map(|(r, _)| *r).find(on);
-        self.close_at(col, row).or_else(|| [self.new_at.get(), self.bench_button(), self.toolbox_at.get().map(toolbox::close), self.tools_open_at.get(), self.swap_at.get(), self.settings_at.get(), self.upgrade_at.get(), back, forward, said].into_iter().flatten().find(on))
+        self.close_at(col, row).or_else(|| [self.new_at.get(), self.more_at.get(), self.bench_button(), self.toolbox_at.get().map(toolbox::close), self.tools_open_at.get(), self.swap_at.get(), self.settings_at.get(), self.upgrade_at.get(), back, forward, said].into_iter().flatten().find(on))
     }
 
     /// The shapes of the model a name being typed on a frame could be: the workbench's
@@ -8556,6 +8586,28 @@ impl App {
         self.ctx = Some(ctxmenu::State::new(self.tab_name().to_string(), theme::t().ink, at, entries));
     }
 
+    /// The menu of the tabs the header had no room for, dropped from its button at `at`:
+    /// each by its number and name, the one in front marked, and chosen it is `:tab N`.
+    /// Which they are is what the header left off — those after the ones it drew.
+    fn open_more_tabs(&mut self, at: (u16, u16)) {
+        let drawn = self.tabs_at.borrow().len();
+        let entries: Vec<ctxmenu::Entry> = self
+            .tabs_of_the_workbench()
+            .into_iter()
+            .enumerate()
+            .skip(drawn)
+            .map(|(n, i)| ctxmenu::Entry {
+                label: format!("{}{}", if i == self.tab { "● " } else { "" }, self.tabs[i].name),
+                act: ctxmenu::Act::Ex { shown: format!(":tab {}", n + 1), line: format!("tab {}", n + 1), run: true },
+                avail: Avail::Yes,
+            })
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        self.ctx = Some(ctxmenu::State { dropped: true, ..ctxmenu::State::new("more tabs".into(), theme::t().ink, at, entries) }.fitted());
+    }
+
     /// Choose the menu's entry `at`: by `enter`'s own path, as if the cursor had been put
     /// there — it is run and the menu goes, or, if it is a menu itself, it opens.
     fn run_ctx(&mut self, at: usize) {
@@ -9975,6 +10027,13 @@ impl App {
                 let avail = (cmd.avail)(&self.whereami());
                 self.run_cmd(cmd, avail);
             }
+            return;
+        }
+        // A click on the button after the tabs that would not fit drops them as a menu,
+        // under it: each is `:tab N`, by the command's own path.
+        if left && let Some(r) = self.more_at.get().filter(|r| r.contains((m.column, m.row).into())) {
+            self.hover = None;
+            self.open_more_tabs((r.x, r.bottom()));
             return;
         }
         // A click on the `+` after the tabs asks what `^t` asks, on the same dialog — a
@@ -14545,23 +14604,45 @@ impl App {
         let open = if self.vacant() { Vec::new() } else { self.tabs_of_the_workbench() };
         // Asked only where there is something unsaved: every tab is read to answer it.
         let unsaved = if self.dirty() { self.unsaved_tabs() } else { Vec::new() };
-        for (n, i) in open.into_iter().enumerate() {
-            let t = &self.tabs[i];
-            // Each ends in the ✕ that closes it, as a markdown tab does: the same mark,
-            // in the same place, for the same thing — and before it the dot of a tab with
-            // unsaved changes, as a page's tab wears it.
-            let dot = if unsaved.get(i).copied().unwrap_or(false) { " ●" } else { "" };
-            // And before that the mark of a tab the rules refuse something on: the
-            // header's ⚠, in its red, so the tab to turn to is told from the row. The tab
-            // in front is the one the count beside it is of.
-            let flagged = if i == self.tab { problems > 0 } else { t.refused.get().unwrap_or(false) };
-            // After its name, the mark of a tab whose review is begun and not concluded
-            // (`Review::in_progress`): a pencil — the mark the property browser already
-            // uses for what is written, so a font that draws the app draws it. It was half
-            // a circle, which read as the dot of unsaved changes beside it, and then the
-            // words `· in review`, which made every such tab eleven cells wider.
-            let head = format!(" {} {}{}", n + 1, t.name, if t.review.in_progress() { REVIEWING } else { "" });
-            let text = format!("{head}{}{dot} {} ", if flagged { " ⚠" } else { "" }, markdown::CLOSE);
+        // Each tab's words. Each ends in the ✕ that closes it, as a markdown tab does: the
+        // same mark, in the same place, for the same thing — and before it the dot of a
+        // tab with unsaved changes, as a page's tab wears it. And before that the mark of
+        // a tab the rules refuse something on: the header's ⚠, in its red, so the tab to
+        // turn to is told from the row; the tab in front is the one the count beside it is
+        // of. After its name, the mark of a tab whose review is begun and not concluded
+        // (`Review::in_progress`): a pencil — the mark the property browser already uses
+        // for what is written, so a font that draws the app draws it. It was half a circle,
+        // which read as the dot of unsaved changes beside it, and then the words `· in
+        // review`, which made every such tab eleven cells wider.
+        let words: Vec<(usize, String, String, bool)> = open
+            .iter()
+            .enumerate()
+            .map(|(n, &i)| {
+                let t = &self.tabs[i];
+                let dot = if unsaved.get(i).copied().unwrap_or(false) { " ●" } else { "" };
+                let flagged = if i == self.tab { problems > 0 } else { t.refused.get().unwrap_or(false) };
+                let head = format!(" {} {}{}", n + 1, t.name, if t.review.in_progress() { REVIEWING } else { "" });
+                let text = format!("{head}{}{dot} {} ", if flagged { " ⚠" } else { "" }, markdown::CLOSE);
+                (i, head, text, flagged)
+            })
+            .collect();
+        // What comes after the tabs on their last row: the `+`, and the word for a
+        // freeform tab, a cell clear of it.
+        let freeform_word = (!self.doc.metadata.view.is_architecture()).then(|| format!(" {} ", self.doc.metadata.view.kind()));
+        let tail = 3 + freeform_word.as_ref().map_or(0, |w| 1 + w.chars().count() as u16);
+        let widths: Vec<u16> = words.iter().map(|(_, _, text, _)| Span::raw(text.as_str()).width() as u16).collect();
+        let first_limit = right_x.map_or(width, |r| r.saturating_sub(1));
+        // Tabs past the header's last row went off its end, and nothing said they were
+        // open. Where they would, the last row ends in a button that drops the rest as a
+        // menu — room kept for it as for the `+`, from as many tabs as that leaves.
+        let mut shown = tabs_that_fit(&widths, lead, first_limit, width, tail);
+        let more_text = |n: usize| format!(" ▾ {n} more ");
+        if shown < words.len() {
+            let wide = more_text(words.len()).chars().count() as u16 + 1;
+            shown = tabs_that_fit(&widths, lead, first_limit, width, tail + wide);
+        }
+        let hidden = words.len() - shown;
+        for (i, head, text, flagged) in words.into_iter().take(shown) {
             let at = place(0, Span::raw(text.as_str()).width() as u16);
             let mark = at.x + Span::raw(head.as_str()).width() as u16 + 1;
             if flagged && mark < at.right() {
@@ -14577,6 +14658,17 @@ impl App {
             };
             tabs.push((at, Span::styled(text, style)));
         }
+        // The rest, a click away.
+        // Solid, as the tab you are on is, when that tab is one of the rest.
+        let in_front_hidden = open.iter().skip(shown).any(|&i| i == self.tab);
+        let more = (hidden > 0).then(|| {
+            let text = more_text(hidden);
+            let at = place(1, text.chars().count() as u16);
+            let style = if in_front_hidden {
+                Style::new().fg(theme::t().inverse).bg(theme::t().ink).bold()
+            } else if over(at) { Style::new().fg(theme::t().ink).bg(theme::t().hover).bold() } else { Style::new().fg(theme::t().aqua).bold() };
+            (at, Span::styled(text, style))
+        });
         // After the last tab, where a new one goes: a click is `:newdiagram`, the line
         // open for the name.
         let new_at = place(0, 3);
@@ -14584,11 +14676,11 @@ impl App {
         // Which layer this is is the legend's to say, bottom right — the header was too
         // full with it. A freeform tab has no legend, so it says what it is here, in a word;
         // and a frame, whose legend names no layer it is on, says so here too.
-        let freeform = (!self.doc.metadata.view.is_architecture()).then(|| {
-            let word = Span::styled(format!(" {} ", self.doc.metadata.view.kind()), Style::new().fg(theme::t().inverse).bg(theme::t().sand).bold());
+        let freeform = freeform_word.map(|word| {
+            let word = Span::styled(word, Style::new().fg(theme::t().inverse).bg(theme::t().sand).bold());
             (place(1, word.width() as u16), word)
         });
-        HeaderPlan { rows: row + 1, fixed, under, brand_w, tabs, refused, plus: (new_at, plus), freeform, right, right_x, badge_w }
+        HeaderPlan { rows: row + 1, fixed, under, brand_w, tabs, refused, plus: (new_at, plus), more, freeform, right, right_x, badge_w }
     }
 
     fn draw_header(&self, f: &mut Frame, area: Rect, plan: HeaderPlan) {
@@ -14606,6 +14698,9 @@ impl App {
             put(*at, span);
         }
         put(plan.plus.0, &plan.plus.1);
+        if let Some((at, span)) = &plan.more {
+            put(*at, span);
+        }
         if let Some((at, span)) = &plan.freeform {
             put(*at, span);
         }
@@ -14656,6 +14751,7 @@ impl App {
         *self.bar_at.borrow_mut() = words;
         *self.tabs_at.borrow_mut() = plan.tabs.iter().map(|(at, _)| on_screen(*at)).collect();
         self.new_at.set(Some(on_screen(plan.plus.0)).filter(|r| r.width > 0));
+        self.more_at.set(plan.more.as_ref().map(|(at, _)| on_screen(*at)).filter(|r| r.width > 0));
         self.problems_at.set(None);
         if let Some(x) = plan.right_x {
             // On the row under the menu bar, which has the whole of the first.
@@ -20027,6 +20123,50 @@ mod tests {
         let words: Vec<usize> = excmd::COMMANDS.iter().map(|c| c.op.label().split_whitespace().count()).collect();
         assert!(words.iter().all(|n| (1..=4).contains(n)), "{words:?}");
         assert!(words.iter().filter(|n| **n == 1).count() * 2 > words.len(), "most are one word: {words:?}");
+    }
+
+    #[test]
+    fn the_header_has_room_for_as_many_tabs_as_fit_its_rows_and_keeps_room_after_them() {
+        // Four rows of tabs under the menu bar: the first from 10 to 50, the others 60 wide.
+        let widths = [20u16; 30];
+        assert_eq!(tabs_that_fit(&widths, 10, 50, 60, 0), 2 + 3 * 3, "two on the first row, three on each after");
+        assert_eq!(tabs_that_fit(&widths, 10, 50, 60, 3), 2 + 3 + 3 + 2, "the last row keeps room for the +");
+        assert_eq!(tabs_that_fit(&widths[..4], 10, 50, 60, 3), 4, "all of them, where they fit");
+    }
+
+    #[test]
+    fn tabs_past_the_header_s_rows_are_a_menu_dropped_from_a_button_after_the_last() {
+        let mut a = app();
+        for n in 0..30 {
+            a.run_excmd(format!("tabnew freeform a-diagram-with-a-long-name-{n:02}"));
+        }
+        let header = |a: &mut App| drawn(a).chars().collect::<Vec<_>>().chunks(140).take(HEADER_ROWS as usize + 1).map(|r| r.iter().collect::<String>()).collect::<Vec<_>>();
+        let rows = header(&mut a);
+        let more = a.more_at.get().expect("a button for the tabs that did not fit");
+        let drawn_tabs = a.tabs_at.borrow().len();
+        let hidden = a.tabs_of_the_workbench().len() - drawn_tabs;
+        assert!(hidden > 0 && rows[more.y as usize].contains(&format!("▾ {hidden} more")), "{rows:#?}");
+        assert!(more.y < HEADER_ROWS, "on the header's last row at most");
+        assert!(a.tabs_at.borrow().iter().filter(|r| r.y == more.y).all(|r| r.right() <= more.x), "no tab on its row runs into it");
+        assert!(rows.iter().all(|r| !r.contains(&a.tabs[a.tabs_of_the_workbench()[drawn_tabs]].name)), "the first of the rest is not on the header");
+        // Pressed and let go, it drops the rest, a row each, and a click on one turns to it.
+        click(&mut a, more.x + 1, more.y);
+        let menu = a.ctx.as_ref().expect("the menu of the rest");
+        assert_eq!(menu.entries.len(), hidden);
+        let last = a.tabs_of_the_workbench()[drawn_tabs + hidden - 1];
+        assert!(menu.entries.last().unwrap().label.ends_with(&a.tabs[last].name));
+        drawn(&mut a);
+        let box_at = a.ctx.as_ref().unwrap().drawn.get();
+        click(&mut a, box_at.x + 2, box_at.y + hidden as u16);
+        assert!(a.ctx.is_none() && a.tab == last, "turned to the last tab");
+        // The tab in front is one of the rest: the button is solid, as the tab in front is.
+        let _ = header(&mut a);
+        let at = a.more_at.get().unwrap();
+        let _theme = theme::test_lock();
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        assert_eq!(term.backend().buffer()[(at.x + 1, at.y)].bg, theme::t().ink);
     }
 
     #[test]
