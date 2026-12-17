@@ -7010,7 +7010,7 @@ impl App {
     fn draw_toolbar_hover(&self, buf: &mut Buffer) {
         let Some((col, row)) = self.pointer.filter(|_| self.pressed.is_none()) else { return };
         let Some(button) = self.button_at(col, row) else { return };
-        let nav = self.nav().map_or([None, None], |[b, f]| [Some(b).filter(|_| !self.back.is_empty()), Some(f).filter(|_| !self.forward.is_empty())]);
+        let nav = self.nav().map_or([None, None], |[b, f]| [(!self.back.is_empty()).then_some(b), (!self.forward.is_empty()).then_some(f)]);
         let row_of = [self.bench_at.get(), self.tools_open_at.get(), self.settings_at.get(), self.swap_at.get(), nav[0], nav[1]];
         if !row_of.contains(&Some(button)) {
             return;
