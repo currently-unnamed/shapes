@@ -57,7 +57,7 @@ fn slugs_are_unique_and_resolve_back_to_their_kind() {
 
 #[test]
 fn every_kind_lists_itself_exactly_once() {
-    assert_eq!(ShapeKind::ALL.len(), 77);
+    assert_eq!(ShapeKind::ALL.len(), 79);
     for (i, k) in ShapeKind::ALL.iter().enumerate() {
         assert!(!ShapeKind::ALL[i + 1..].contains(k), "{} appears twice", k.name());
     }
@@ -335,6 +335,33 @@ fn the_business_layer_is_sequence_and_what_triggers_it() {
     }
     assert_eq!(allowed_kinds(Event, Task), vec![Trigger, Link]);
     assert_eq!(allowed_kinds(Task, Task), vec![Sequence, Link]);
+}
+
+#[test]
+fn a_stakeholder_values_a_value_and_neither_is_work() {
+    ok(Values, Stakeholder, Value);
+    no(Values, Value, Stakeholder);
+    no(Values, Stakeholder, Stakeholder);
+    no(Values, Value, Value);
+    no(Values, Task, Value);
+    no(Values, Role, Value);
+    for r in [Sequence, Trigger] {
+        no(r, Stakeholder, Task);
+        no(r, Task, Value);
+        no(r, Event, Stakeholder);
+    }
+    no(Values, Task, Task);
+    assert_eq!(allowed_kinds(Stakeholder, Value), vec![Values, Link]);
+    assert!(allowed(Values, Value, Stakeholder).unwrap_err().contains("other way round"));
+    assert!(allowed(Sequence, Stakeholder, Task).unwrap_err().contains("values line"));
+    // Neither refers: what a stakeholder values is said by the line, on its own layer.
+    for k in [Stakeholder, Value] {
+        for d in ShapeKind::ALL {
+            assert!(refers(k, d).is_err(), "{} refers to {}", k.name(), d.name());
+        }
+    }
+    assert_eq!(ShapeKind::parse("value"), Some(ShapeKind::Value), "the whole slug wins over value type");
+    assert_eq!(ShapeKind::parse("value type"), Some(ValueType));
 }
 
 #[test]

@@ -74,7 +74,7 @@ The order — data, infrastructure, ontology, application, business — is the o
 
 ### Shapes carry the distinction
 
-A terminal cannot draw an icon in the corner of a box, so the *outline* has to do the work: an entity is the ruled box of every ER diagram, a node is a plain box, a database the cylinder everyone already reads as one, a gateway a hexagon because traffic comes at it from several sides, somebody else's network a cloud; a service is square and its API rounded; a process is a chevron, a task rounded, an event round, a decision a diamond; and every box around things, on every layer, is dashed and open. The short tag is printed inside as well, so nothing rests on the reader knowing the code.
+A terminal cannot draw an icon in the corner of a box, so the *outline* has to do the work: an entity is the ruled box of every ER diagram, a node is a plain box, a database the cylinder everyone already reads as one, a gateway a hexagon because traffic comes at it from several sides, somebody else's network a cloud; a service is square and its API rounded; a process is a chevron, a task rounded, an event round, a decision a diamond, a stakeholder a figure and a value a hexagon; and every box around things, on every layer, is dashed and open. The short tag is printed inside as well, so nothing rests on the reader knowing the code.
 
 ### The rules are one function, and they are advisory
 

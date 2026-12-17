@@ -226,6 +226,35 @@ pub static IDIOMS: &[Idiom] = &[
         relations: &[(Trigger, "signed", "onboard"), (Trigger, "onboard", "bill")],
     },
     Idiom {
+        name: "shared-values",
+        view: View::Business,
+        tagline: "three stakeholders who hold cost, delivery and risk in common",
+        story: "Stakeholders and what they value. Security, infrastructure and applications \
+                each have a values line to cost, to delivery and to risk. Each value is drawn \
+                once: three lines to one value say that the three stakeholders hold it in \
+                common. Draw a value only one stakeholder holds with a single line to it.",
+        elements: &[
+            ("security", Stakeholder, "Security"),
+            ("infrastructure", Stakeholder, "Infrastructure"),
+            ("applications", Stakeholder, "Applications"),
+            ("cost", Value, "Cost"),
+            ("delivery", Value, "Delivery"),
+            ("risk", Value, "Risk"),
+        ],
+        refs: &[],
+        relations: &[
+            (Values, "security", "cost"),
+            (Values, "security", "delivery"),
+            (Values, "security", "risk"),
+            (Values, "infrastructure", "cost"),
+            (Values, "infrastructure", "delivery"),
+            (Values, "infrastructure", "risk"),
+            (Values, "applications", "cost"),
+            (Values, "applications", "delivery"),
+            (Values, "applications", "risk"),
+        ],
+    },
+    Idiom {
         name: "stack",
         view: View::Business,
         tagline: "one order, seen on all five layers, each referring to what it rests on",

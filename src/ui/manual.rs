@@ -1433,6 +1433,24 @@ fn build_pages() -> Vec<Page> {
              applies. gf on a task makes a frame of it with its screens, each reference\n\
              drawn as a line.\n\
              \n\
+             # stakeholders and values *stakes*\n\
+             \n\
+             A |stakeholder| is a party with a stake in the work — a team, a function,\n\
+             a regulator. A |value| is what stakeholders weigh the work by — cost,\n\
+             delivery, risk. Both are on the business layer. Draw them so:\n\
+             \n\
+             >  the stakeholders  :add stakeholder, one a team or a body\n\
+             >  the values        :add value, each value once\n\
+             >  who values what   a values line from each stakeholder to each value\n\
+             >                    it holds\n\
+             >  how it is measured  c on a value, then type its measure — monthly\n\
+             >                    spend, lead time\n\
+             \n\
+             A value with values lines from several stakeholders is one they hold in\n\
+             common. A stakeholder and a value take no sequence or trigger and refer\n\
+             to nothing. :idiom shared-values draws three stakeholders that hold\n\
+             cost, delivery and risk in common.\n\
+             \n\
              # the grid\n\
              \n\
              Faint dots mark the canvas. :grid toggles them; :grid on / off sets them.\n\

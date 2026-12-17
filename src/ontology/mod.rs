@@ -167,7 +167,7 @@ impl Layer {
             Layer::Infrastructure => "what it runs on: nodes, databases, storage, and the networks and bandwidth between them",
             Layer::Ontology => "what it means: object types with their properties, link types, interfaces, action types",
             Layer::Application => "the software: services, micro UIs, APIs and topics, and the requests and events between them",
-            Layer::Business => "what the organisation does: processes, their tasks, and what triggers them",
+            Layer::Business => "what the organisation does: processes, their tasks, what triggers them, and who values what",
             Layer::Sketch => "plain shapes — a box, a circle, a note — for what the ontology has no word for",
         }
     }
@@ -180,7 +180,7 @@ impl Layer {
             Layer::Infrastructure => "on the infrastructure layer the lines are networking — a network link with its bandwidth, or a route for the traffic allowed across it",
             Layer::Ontology => "on the ontology layer the lines are link types, implements, extends, uses, and an action's verbs",
             Layer::Application => "on the application layer the lines are requests, publishing and subscribing to a topic, and streams",
-            Layer::Business => "on the business layer the lines are sequence, for the order of the work, and trigger, for what starts it",
+            Layer::Business => "on the business layer the lines are sequence, for the order of the work, trigger, for what starts it, and values, from a stakeholder to what it values",
             Layer::Sketch => "plain shapes are joined by a plain link — give the shape a kind if the line is meant to say something",
         }
     }
@@ -437,6 +437,14 @@ pub enum ShapeKind {
     Decision,
     /// Who does the work — a lane: the tasks drawn inside it are that role's.
     Role,
+    /// Who has a stake in what the organisation does — a team, a function, a body outside
+    /// it: security, infrastructure, a regulator. Not a role: a role does the work, and a
+    /// stakeholder weighs it.
+    Stakeholder,
+    /// What a stakeholder weighs the work by — cost, delivery, risk. A shape and not a fact
+    /// on each stakeholder, so that a value held by several is one thing they hold in
+    /// common, and the lines to it say who holds it.
+    Value,
     // ── plain shapes ────────────────────────────────────────────────────────────
     /// A box around plain shapes, on a freeform diagram.
     Grouping,
@@ -479,12 +487,12 @@ use ShapeKind::*;
 impl ShapeKind {
     /// Palette order: layer by layer, and within a layer the thing the layer is named for
     /// first and the box around things last.
-    pub const ALL: [ShapeKind; 77] = [
+    pub const ALL: [ShapeKind; 79] = [
         Entity, Schema,
         Node, Database, Storage, Dataset, Artifact, Repository, Gateway, DataConnection, External, Transform, Network, SecurityGroup, Datacenter, Location, Account, Organization, Workspace, Project,
         ObjectType, Interface, ActionType, Function, SharedProperty, ValueType, ObjectTypeGroup,
         Service, Microservice, Monolith, Serverless, MicroUi, Screen, Api, Topic, ExternalSystem, OntologyApplication, PlatformApplication, System,
-        Process, Task, Event, Decision, Role,
+        Process, Task, Event, Decision, Role, Stakeholder, Value,
         Grouping,
         Box, RoundedBox, Circle, Diamond, Cylinder, Cloud, Parallelogram, Hexagon, Text,
         Square, Ellipse, Triangle, PredefinedProcess, Document, InternalStorage, Cube, Step, Trapezoid, Tape, Note, Card, Callout, StickFigure, DataStorage, Delay, Display, ManualInput, OffPage, BlockArrow, DoubleArrow, And, Or,
@@ -536,6 +544,8 @@ impl ShapeKind {
             Event => "Event",
             Decision => "Decision",
             Role => "Role",
+            Stakeholder => "Stakeholder",
+            Value => "Value",
             Grouping => "Grouping",
             Box => "Box",
             RoundedBox => "Rounded Box",
@@ -620,6 +630,8 @@ impl ShapeKind {
             Event => "event",
             Decision => "decision",
             Role => "role",
+            Stakeholder => "stakeholder",
+            Value => "value",
             Grouping => "group",
             Box => "box",
             RoundedBox => "rounded",
@@ -703,6 +715,8 @@ impl ShapeKind {
             Event => "event",
             Decision => "decision",
             Role => "role",
+            Stakeholder => "stakeholder",
+            Value => "value",
             Grouping => "grouping",
             Box => "box",
             RoundedBox => "rounded-box",
@@ -767,7 +781,7 @@ impl ShapeKind {
             Node | Database | Storage | Dataset | Artifact | Repository | Gateway | DataConnection | External | Transform | Network | SecurityGroup | Datacenter | Location | Account | Organization | Workspace | Project => Layer::Infrastructure,
             ObjectType | Interface | ActionType | Function | SharedProperty | ValueType | ObjectTypeGroup => Layer::Ontology,
             Service | Microservice | Monolith | Serverless | MicroUi | Screen | Api | Topic | ExternalSystem | OntologyApplication | PlatformApplication | System => Layer::Application,
-            Process | Task | Event | Decision | Role => Layer::Business,
+            Process | Task | Event | Decision | Role | Stakeholder | Value => Layer::Business,
             Grouping => Layer::Sketch,
             Box | RoundedBox | Circle | Diamond | Cylinder | Cloud | Parallelogram | Hexagon | Text => Layer::Sketch,
             Square | Ellipse | Triangle | PredefinedProcess | Document | InternalStorage | Cube | Step | Trapezoid | Tape | Note | Card | Callout | StickFigure | DataStorage | Delay | Display | ManualInput | OffPage | BlockArrow | DoubleArrow | And | Or => Layer::Sketch,
@@ -776,9 +790,9 @@ impl ShapeKind {
 
     pub fn category(self) -> Category {
         match self {
-            Node | Gateway | DataConnection | External | Service | Microservice | Monolith | Serverless | MicroUi | Screen | ExternalSystem => Category::Active,
+            Node | Gateway | DataConnection | External | Service | Microservice | Monolith | Serverless | MicroUi | Screen | ExternalSystem | Stakeholder => Category::Active,
             ActionType | Function | Transform | Process | Task | Event | Decision => Category::Behaviour,
-            Entity | Database | Storage | Dataset | Artifact | Repository | ObjectType | Interface | SharedProperty | ValueType | Api | Topic => Category::Passive,
+            Entity | Database | Storage | Dataset | Artifact | Repository | ObjectType | Interface | SharedProperty | ValueType | Api | Topic | Value => Category::Passive,
             Schema | Network | SecurityGroup | Datacenter | Location | Account | Organization | Workspace | Project | ObjectTypeGroup | OntologyApplication | PlatformApplication | System | Role | Grouping => Category::Composite,
             Box | RoundedBox | Circle | Diamond | Cylinder | Cloud | Parallelogram | Hexagon | Text => Category::Shape,
             Square | Ellipse | Triangle | PredefinedProcess | Document | InternalStorage | Cube | Step | Trapezoid | Tape | Note | Card | Callout | StickFigure | DataStorage | Delay | Display | ManualInput | OffPage | BlockArrow | DoubleArrow | And | Or => Category::Shape,
@@ -844,6 +858,11 @@ impl ShapeKind {
             Task => Shape::RoundedRectangle,
             Event => Shape::Ellipse,
             Decision => Shape::Diamond,
+            // A stakeholder is somebody: the figure. A value is what is weighed, and is drawn
+            // as the one outline on the layer with a side for each way it is looked at — the
+            // hexagon. (ArchiMate's value is an ellipse; here the ellipse is the event.)
+            Stakeholder => Shape::StickFigure,
+            Value => Shape::Hexagon,
             // Every box around things is dashed and open, on every layer.
             Schema | Network | SecurityGroup | Datacenter | Location | Account | Organization | Workspace | Project | ObjectTypeGroup | OntologyApplication | PlatformApplication | System | Role | Grouping => Shape::Dashed,
             // The plain shapes are their own outline, and nothing else.
@@ -906,6 +925,8 @@ impl ShapeKind {
             External => (16.0, 7.0),
             Event => (12.0, 5.0),
             Decision => (14.0, 5.0),
+            // The figure is narrow; the width is for the name under it.
+            Stakeholder => (16.0, 6.0),
             Circle => (12.0, 6.0),
             Cloud => (16.0, 7.0),
             Text => (14.0, 3.0),
@@ -1014,6 +1035,8 @@ impl ShapeKind {
             Event => "something that happens, which starts work or is raised by it — an order arrives",
             Decision => "a point where the work goes one way or another — approved, or not",
             Role => "who does the work — a lane; the tasks drawn inside it are that role's",
+            Stakeholder => "who has a stake in the work — a team, a function, a regulator",
+            Value => "what stakeholders weigh the work by — cost, delivery, risk",
             Grouping => "a box around plain shapes — a region of a sketch, a theme on a whiteboard",
             Box => "a plain rectangle — a box that means whatever you write in it",
             RoundedBox => "a plain rounded rectangle",
@@ -1098,6 +1121,8 @@ impl ShapeKind {
             Event => "Something that happens and matters: an order arrives, a payment fails, a deadline passes. An event triggers a process or a task, and work triggers an event when it raises one. It is not a step and takes no time — if it does, it is a task.",
             Decision => "Where the work divides: approved or rejected, in stock or not. A diamond, with one sequence in and one out for each answer — label the outgoing lines with the answers. A decision that has only one way out is a task.",
             Role => "Who does the work, separate from whoever holds the job today: an approver, an account manager, a system acting on its own. A lane: a dashed box, wide, and the tasks drawn inside it are that role's. It takes no lines — the lines join the work, and the lane says whose it is.",
+            Stakeholder => "A party with a stake in what the organisation does: a team, a function, a body outside it — security, infrastructure, applications, a regulator. A values line goes from it to each value it weighs the work by. It does no work and is in no sequence: a role does the work, and the same team may be drawn as both. It refers to nothing.",
+            Value => "What stakeholders weigh the work by: cost, delivery, risk. Draw each value once and a values line to it from every stakeholder that holds it — a value with lines from several stakeholders is one they hold in common. Say how it is measured in its measure. It is not a step and starts nothing: it takes no sequence and no trigger. It refers to nothing.",
             Grouping => "A dashed box drawn around plain shapes on a freeform diagram. The shapes inside it move with it. On a layer of the architecture the box has a kind of its own: a schema, a network, an object type group, a system, a role.",
             Box => "A rectangle and nothing more. Use it for the parts of a picture the ontology has no word for — a legend, a system you have not classified yet, a thing from another notation. The rules leave plain shapes alone: a line between two of them is a plain link whose look is yours, and nothing is ever refused.",
             RoundedBox => "A rounded rectangle and nothing more. It means whatever its label says.",
@@ -1210,6 +1235,10 @@ pub enum RelationKind {
     Sequence,
     /// What starts the work: an event starts a process, a process raises an event.
     Trigger,
+    // ── the business layer: stakes ──────────────────────────────────────────────
+    /// A stakeholder weighs the work by a value. Many to many: a value with several lines
+    /// to it is one the stakeholders hold in common, read off the lines and never stored.
+    Values,
     // ── a frame: what crosses layers, drawn ─────────────────────────────────────
     /// A reference, drawn: what a thing on one layer says of a thing on another, in the
     /// pairs [`refers`] names. Only a frame has both ends on one diagram to draw it between;
@@ -1766,7 +1795,7 @@ impl RelationKind {
     /// each layer's lines in the order of the layers, and last the plain link, which says
     /// nothing at all. The link must stay last: the picker's default is the first allowed
     /// row, and that has to be the most specific one.
-    pub const ALL: [RelationKind; 27] = [
+    pub const ALL: [RelationKind; 28] = [
         Identifying,
         NonIdentifying,
         Subtype,
@@ -1791,6 +1820,7 @@ impl RelationKind {
         Stream,
         Sequence,
         Trigger,
+        Values,
         Refers,
         Derived,
         Link,
@@ -1805,6 +1835,7 @@ impl RelationKind {
             Creates | Modifies | Deletes | Links | Unlinks | Calls => Family::Rules,
             Request | Publishes | Subscribes | Stream => Family::Messaging,
             Sequence | Trigger => Family::Process,
+            Values => Family::Stakes,
             Refers | Derived => Family::Crossing,
             Link => Family::Other,
         }
@@ -1818,7 +1849,7 @@ impl RelationKind {
             Family::Networking => Some(Layer::Infrastructure),
             Family::Schema | Family::Rules => Some(Layer::Ontology),
             Family::Messaging => Some(Layer::Application),
-            Family::Process => Some(Layer::Business),
+            Family::Process | Family::Stakes => Some(Layer::Business),
             Family::Crossing | Family::Other => None,
         }
     }
@@ -1855,6 +1886,7 @@ impl RelationKind {
             Stream => "stream",
             Sequence => "sequence",
             Trigger => "trigger",
+            Values => "values",
             Refers => "reference",
             Derived => "derived",
             Link => "link",
@@ -1888,6 +1920,7 @@ impl RelationKind {
             Stream => "streams with",
             Sequence => "is followed by",
             Trigger => "triggers",
+            Values => "values",
             // What either says of its two ends is `says`; this is the line read with no ends.
             Refers => "refers to",
             Derived => "depends on",
@@ -1934,6 +1967,7 @@ impl RelationKind {
             Stream => "a connection held open, both ways — a websocket, a gRPC stream",
             Sequence => "the order of the work — this, then that",
             Trigger => "what starts the work — an event starts a process, work raises an event",
+            Values => "this stakeholder weighs the work by that value — cost, delivery, risk",
             Refers => "in a frame: what this refers to on another layer — labelled with the verb",
             Derived => "in a frame: what follows from references in a row — software uses a database",
             Link => "a plain line — its look is yours to set, and it means nothing to the rules",
@@ -1966,6 +2000,7 @@ impl RelationKind {
             Stream => "A connection that stays open with data moving in both directions: a websocket, a gRPC stream, a replication channel. Between two services, APIs or external systems, an arrowhead at both ends. Not a topic — nothing waits in the middle — and not a request, because nobody is waiting for one answer.",
             Sequence => "The order work happens in: this task, then that one; this decision, then one of those. Between processes, tasks and decisions. Label a sequence leaving a decision with the answer it stands for. An event is not in sequence with anything — it triggers.",
             Trigger => "What starts work, and what work sets off. An event triggers a process, a task or a decision; work that raises an event triggers it; and one process triggers the next when the end of the first is the start of the second. Dashed, to tell it from sequence: sequence is the path through a process, a trigger is how you get onto it.",
+            Values => "A stakeholder weighs the work by a value: security values risk, infrastructure values cost. From the stakeholder to the value, dotted, with an open head. Draw one from each stakeholder that holds the value — three stakeholders drawn to one value hold it in common. Between a stakeholder and a value, and nothing else.",
             Refers => "A reference, drawn. On a layer a reference is a name under its shape; in a frame both things are on one diagram and the reference is a line between them. It joins two things on different layers, in the pairs that may refer: a task realizes a service, a service applies an object type, an object type is embodied by a database, a database stores an entity, software runs on a node and sits behind a gateway. The line is labelled with the verb, read from its tail to its head — draw it either way round. Solid, with an arrow. Give it a label of its own to say something more particular.",
             Derived => "What follows from references in a row, drawn. A service applies an object type that a database embodies, so the service uses the database — and a frame can show the service and the database with the object type left out. It joins two things on different layers where a chain of references holds between their kinds: an object type is backed by an entity, software uses a database and reads and writes an entity, work concerns an object type and is supported by a node. Labelled with the verb, read from tail to head. Dashed, with an arrow, to tell it from a reference.",
             Link => "A line and nothing more. What a freeform diagram joins its shapes with, and what joins a note to the thing it is about on any layer. Its look is configured on the link itself — the line solid, dashed or dotted, and either end nothing, an arrow, a triangle, a diamond, a dot, or any of the entity-relationship ends. Always allowed, anywhere.",
@@ -1983,7 +2018,7 @@ impl RelationKind {
             // draw it.
             NonIdentifying | Routes | Deploys | Implements | Publishes | Trigger | Derived => Tie::Loose,
             // An action's effect on a type; a dependency.
-            Creates | Modifies | Deletes | Links | Unlinks | Calls | Uses | Subscribes => Tie::Leans,
+            Creates | Modifies | Deletes | Links | Unlinks | Calls | Uses | Subscribes | Values => Tie::Leans,
         }
     }
 
@@ -2026,6 +2061,8 @@ impl RelationKind {
             Publishes | Subscribes => n(End::None, End::Open),
             Stream => heavy(End::Arrow, End::Arrow),
             Sequence | Trigger => n(End::None, End::Arrow),
+            // Held in regard, not made or joined: the open head, as a subscription's.
+            Values => n(End::None, End::Open),
             Refers | Derived => n(End::None, End::Arrow),
             Link => n(End::None, End::Arrow),
         }
@@ -2158,7 +2195,7 @@ impl RelationKind {
             Sequence => &[CONDITION],
             LinkType => &[DESCRIPTION, FOREIGN_KEY, RID],
             Deploys => &[ENVIRONMENT],
-            Input | Output | Identifying | NonIdentifying | Subtype | Implements | Extends | Creates | Modifies | Deletes | Links | Unlinks | Calls | Uses | Trigger | Refers | Derived | Link => &[],
+            Input | Output | Identifying | NonIdentifying | Subtype | Implements | Extends | Creates | Modifies | Deletes | Links | Unlinks | Calls | Uses | Trigger | Values | Refers | Derived | Link => &[],
         }
     }
 
@@ -2408,6 +2445,9 @@ impl ShapeKind {
             Event => const { &[Fact::shown("type", "what sort of happening it is", "start, end, timer, message")] },
             Decision => const { &[Fact::typed("question", "what is asked at it", "is the order over the limit?")] },
             Role => const { &[Fact::shown("type", "what does the work", "person, team, system, outside party")] },
+            Stakeholder => const { &[Fact::shown("type", "where it stands", "team, function, customer, regulator")] },
+            // Typed, not shown: the tag says `value`, and a measure is read on the sheet.
+            Value => const { &[Fact::typed("measure", "how it is measured", "monthly spend, lead time, open findings")] },
             // ── plain shapes: pictures, with nothing to say ──
             _ => &[],
         }
@@ -2428,13 +2468,15 @@ pub enum Family {
     Rules,
     Messaging,
     Process,
+    /// The business layer's second family: who weighs the work, and by what.
+    Stakes,
     /// A frame's two lines: what crosses layers, drawn.
     Crossing,
     Other,
 }
 
 impl Family {
-    pub const ALL: [Family; 8] = [Family::Relationships, Family::Networking, Family::Schema, Family::Rules, Family::Messaging, Family::Process, Family::Crossing, Family::Other];
+    pub const ALL: [Family; 9] = [Family::Relationships, Family::Networking, Family::Schema, Family::Rules, Family::Messaging, Family::Process, Family::Stakes, Family::Crossing, Family::Other];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -2444,6 +2486,7 @@ impl Family {
             Family::Rules => "action rules",
             Family::Messaging => "calls and events",
             Family::Process => "process",
+            Family::Stakes => "stakes",
             Family::Crossing => "across layers",
             Family::Other => "other",
         }
@@ -2457,6 +2500,7 @@ impl Family {
             Family::Rules => "what an action type does to objects when it runs",
             Family::Messaging => "who calls whom, and who publishes and listens",
             Family::Process => "the order of the work, and what starts it",
+            Family::Stakes => "who has a stake in the work, and what they value",
             Family::Crossing => "in a frame: what a thing refers to on another layer, and what follows from that",
             Family::Other => "the plain link — allowed anywhere, with no meaning to the rules",
         }
@@ -2745,7 +2789,16 @@ fn allowed_business(rel: RelationKind, src: ShapeKind, dst: ShapeKind) -> Result
     if src == Role || dst == Role {
         return Err("a role is a lane — draw the task inside it; the lines join the work, and the lane says whose it is");
     }
+    let stakes = |k: ShapeKind| matches!(k, Stakeholder | Value);
     match rel {
+        Values => match (src, dst) {
+            (Stakeholder, Value) => Ok(()),
+            (Value, Stakeholder) => Err("a values line goes from the stakeholder to what it values — draw it the other way round"),
+            (Stakeholder, Stakeholder) => Err("a stakeholder values a value, not another stakeholder — draw a value they both hold, and a values line to it from each"),
+            (Value, Value) => Err("a value is held by stakeholders and does not hold another value — draw a values line to each from the stakeholders that hold it"),
+            _ => Err("a values line goes from a stakeholder to a value it weighs the work by — the work is joined by sequence and trigger"),
+        },
+        _ if stakes(src) || stakes(dst) => Err("a stakeholder or a value is not work — it takes no sequence or trigger; draw a values line from the stakeholder to the value"),
         Sequence => match (src, dst) {
             (Event, _) | (_, Event) => Err("an event is not a step — it triggers work, or work triggers it; sequence is the order of the tasks"),
             _ => Ok(()),
@@ -2822,6 +2875,7 @@ pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static s
         Topic => return Err("a topic refers to nothing — it is where messages wait; the services that publish and subscribe to it apply the ontology"),
         ExternalSystem => return Err("an external system refers to nothing — what it runs on is not part of the model; the task or process that uses it refers to it"),
         Event | Decision => return Err("an event or a decision refers to nothing — the task that handles it refers to the software that realizes it"),
+        Stakeholder | Value => return Err("a stakeholder or a value refers to nothing — draw a values line from the stakeholder to the value it holds; the work and the software are joined by the task that realizes it"),
         _ => {}
     }
     // Down, to any layer beneath — never up.

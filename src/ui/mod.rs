@@ -18418,7 +18418,7 @@ mod tests {
         a.run_excmd("view business".into());
         a.run_excmd("add".into());
         let rows = a.palette.as_ref().unwrap().rows();
-        assert_eq!(rows.len(), 7, "five kinds and two annotations: {rows:?}");
+        assert_eq!(rows.len(), 9, "seven kinds and two annotations: {rows:?}");
         assert!(rows.contains(&Task) && !rows.contains(&Service) && !rows.contains(&ShapeKind::Box));
         key(&mut a, KeyCode::Esc);
         // Asked for by name, a kind of another layer is still added — and listed.
