@@ -2639,9 +2639,12 @@ mod tests {
         std::fs::File::options().write(true).open(path).unwrap().set_modified(hour_ago).unwrap();
     }
 
+    /// An entry as `said` compares it: its key, the files it is seen in, and how many.
+    type Seen = (String, Vec<PathBuf>, usize);
+
     /// What a registry says, as a comparison of two: every entry, and the lines and boxes.
-    fn said(reg: &Registry) -> (Vec<(String, Vec<PathBuf>, usize)>, usize, usize) {
-        let mut entries: Vec<(String, Vec<PathBuf>, usize)> = reg.entries.values().map(|e| (e.key.token(), e.seen_paths.clone(), e.seen_in)).collect();
+    fn said(reg: &Registry) -> (Vec<Seen>, usize, usize) {
+        let mut entries: Vec<Seen> = reg.entries.values().map(|e| (e.key.token(), e.seen_paths.clone(), e.seen_in)).collect();
         entries.sort();
         (entries, reg.edges.len(), reg.nestings.len())
     }

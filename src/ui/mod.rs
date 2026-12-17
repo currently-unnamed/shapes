@@ -24941,7 +24941,9 @@ mod tests {
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 40, 20);
         mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 40, 20);
         a.run_excmd("q!".into());
-        assert!(a.should_quit && !a.quitting() && !a.should_quit && a.page_focus);
+        assert!(a.should_quit, ":q! asks to quit");
+        assert!(!a.quitting(), "the quit is held back over the page's unsaved text");
+        assert!(!a.should_quit && a.page_focus, "and the page is brought in front with the keys");
         assert!(right(&rows_on_screen(&mut a, 120, 30)[28]).contains("unsaved changes"));
         // :w writes the file, and then a quit is a quit.
         press(&mut a, ":w");
