@@ -38,7 +38,7 @@ pub enum Hit {
 
 pub struct State {
     /// The two paths as typed: home, then personal.
-    pub paths: [String; 2],
+    pub paths: [super::input::Input; 2],
     /// Which of the two the keys go to.
     pub sel: usize,
     /// Raised at startup because one of them is missing: it cannot be closed without both.
@@ -60,6 +60,7 @@ impl State {
     pub fn new(paths: [String; 2], required: bool) -> State {
         // On the first that still wants an answer.
         let sel = paths.iter().position(|p| p.trim().is_empty()).unwrap_or(0);
+        let paths = paths.map(super::input::Input::new);
         State { paths, sel, required, error: None, leaving: false, env: [None, None], drawn: Default::default(), area: Default::default() }
     }
 
@@ -116,6 +117,7 @@ impl Widget for Dialog<'_> {
         let dim = Style::new().fg(theme::t().dim);
         let mut lines: Vec<Line> = Vec::new();
         let mut drawn = Vec::new();
+        let mut fields: Vec<(usize, u16, u16)> = Vec::new();
         for (i, (name, what)) in FIELDS.iter().enumerate() {
             let on = i == s.sel;
             lines.push(Line::styled(format!(" {name}"), Style::new().fg(theme::t().bright).bold()));
@@ -124,13 +126,14 @@ impl Widget for Dialog<'_> {
             if y < body.bottom() {
                 drawn.push((Rect { x: body.x, y, width: body.width, height: 1 }, Hit::Field(i)));
             }
-            // The end of a long path is the part being typed: that is what stays in view.
-            let room = (body.width as usize).saturating_sub(4);
-            let text = &s.paths[i];
-            let shown: String = text.chars().skip(text.chars().count().saturating_sub(room)).collect();
-            let field = format!("{}{shown}{}", chrome::marker(on), if on { "█" } else { "" });
-            let style = if on { Style::new().fg(theme::t().inverse).bg(theme::t().aqua).bold() } else { Style::new().fg(theme::t().ink).bg(theme::t().grid) };
-            lines.push(Line::styled(format!("{field:<width$}", width = body.width as usize), style));
+            // The field's row: its marker, and room for the path, which is painted over
+            // it once the rest is — the words as they are read, the cursor in the one
+            // the keys are in.
+            let marker = chrome::marker(on);
+            if y < body.bottom() {
+                fields.push((i, body.x + marker.chars().count() as u16, y));
+            }
+            lines.push(Line::styled(format!("{marker:<width$}", width = body.width as usize), Style::new().fg(theme::t().ink).bg(theme::t().grid)));
             if let Some(env) = &s.env[i] {
                 let var = if i == 0 { crate::config::HOME_WORKBENCH } else { crate::config::PERSONAL_WORKBENCH };
                 lines.push(Line::styled(format!(" {var} is set and is used instead: {}", env.display()), Style::new().fg(theme::t().yellow)));
@@ -149,6 +152,13 @@ impl Widget for Dialog<'_> {
         }
         *s.drawn.borrow_mut() = drawn;
         Paragraph::new(lines).render(body, buf);
+        for (i, x, y) in fields {
+            let (room, style) = ((body.right().saturating_sub(x + 1)) as usize, super::input::typed().bg(theme::t().grid));
+            match i == s.sel {
+                true => s.paths[i].paint(buf, x, y, room, style),
+                false => s.paths[i].show(buf, x, y, room, style),
+            }
+        }
     }
 }
 
@@ -164,7 +174,7 @@ mod tests {
         s.retype(Some('/'));
         s.retype(Some('x'));
         s.retype(None);
-        assert_eq!(s.paths, ["/team".to_string(), "~/".to_string()]);
+        assert_eq!(s.paths.each_ref().map(|p| p.to_string()), ["/team".to_string(), "~/".to_string()]);
         s.move_by(1);
         assert_eq!(s.sel, 0, "round the two");
         // Typing takes away what was wrong, and a first esc that was only a slip.

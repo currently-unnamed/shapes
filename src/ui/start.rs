@@ -94,7 +94,7 @@ pub enum Outcome {
 pub struct State {
     pub side: Side,
     pub choice: Choice,
-    pub name: String,
+    pub name: super::input::Input,
     /// Index into [`KINDS`].
     pub kind: usize,
     pub new_focus: NewFocus,
@@ -111,7 +111,7 @@ pub struct State {
     /// How far the workbenches are scrolled: the wheel's to move, the selection's to bring back.
     pub wb_scroll: chrome::Scroll,
     /// The folder typed for a workbench: a name, a path, or one from `~`.
-    pub bench: String,
+    pub bench: super::input::Input,
     pub bench_focus: BenchFocus,
     pub error: Option<String>,
     /// Where each thing to pick was last drawn — the three choices, the kinds' pictures, the
@@ -143,14 +143,14 @@ impl State {
         State {
             side: Side::Left,
             choice: Choice::New,
-            name: String::new(),
+            name: Default::default(),
             kind: 0,
             new_focus: NewFocus::Name,
             folder: browse::Folder::here(|name| name.ends_with(".json")),
             workbenches: Vec::new(),
             wb_sel: 0,
             wb_scroll: Default::default(),
-            bench: String::new(),
+            bench: Default::default(),
             bench_focus: BenchFocus::Folder,
             error: None,
             drawn: Default::default(),
@@ -173,6 +173,16 @@ impl State {
     /// `:workbench <path>` reads a path with too).
     pub fn bench_path(&self) -> PathBuf {
         crate::workbench::typed_folder(&self.bench, &self.folder.dir, crate::workbench::home())
+    }
+
+    /// The field the keys are in, if they are in one: the new diagram's name, or the
+    /// workbench's folder. What a click puts its cursor in.
+    pub fn typed_field(&mut self) -> Option<&mut super::input::Input> {
+        match (self.side, self.choice) {
+            (Side::Right, Choice::New) if self.new_focus == NewFocus::Name => Some(&mut self.name),
+            (Side::Right, Choice::Workbench) if self.bench_focus == BenchFocus::Folder => Some(&mut self.bench),
+            _ => None,
+        }
     }
 
     /// Whether a letter pressed now goes into a field: the new diagram's name, or the
@@ -372,6 +382,8 @@ impl State {
             },
             Side::Right => match (self.choice, self.new_focus) {
                 (Choice::New, NewFocus::Name) => match k.code {
+                    // The arrows along the name, home, end and delete are its cursor's.
+                    _ if self.name.key(k) => {}
                     KeyCode::Char(c) if !ctrl => self.name.push(c),
                     KeyCode::Backspace => {
                         self.name.pop();
@@ -395,6 +407,8 @@ impl State {
                 }
                 // The folder is typed, so every letter is the folder's: only the arrows leave it.
                 (Choice::Workbench, _) if self.bench_focus == BenchFocus::Folder => match k.code {
+                    // The arrows along the folder, home, end and delete are its cursor's.
+                    _ if self.bench.key(k) => {}
                     KeyCode::Char(c) if !ctrl => self.bench.push(c),
                     KeyCode::Backspace => {
                         self.bench.pop();
@@ -485,16 +499,22 @@ impl Dialog<'_> {
         let on_name = s.side == Side::Right && s.new_focus == NewFocus::Name;
         let on_kind = s.side == Side::Right && s.new_focus == NewFocus::Kind;
         let name_style = if on_name { Style::new().fg(theme::t().green).bold() } else { Style::new().fg(theme::t().bright) };
+        // The name, and a cell after it for the cursor: painted over the row below
+        // while the keys are in it.
+        let label = format!("{}name  ", chrome::marker(on_name));
+        let before = label.chars().count();
         let name = Line::from(vec![
-            Span::styled(format!("{}name  ", chrome::marker(on_name)), Style::new().fg(theme::t().dim)),
-            Span::styled(s.name.clone(), name_style),
-            Span::styled(if on_name { "█" } else { "" }, Style::new().fg(theme::t().green)),
+            Span::styled(label, Style::new().fg(theme::t().dim)),
+            Span::styled(format!("{} ", s.name), name_style),
             Span::styled(
                 if s.name.trim().is_empty() { "".to_string() } else { format!("   → {}", s.new_path().file_name().unwrap_or_default().to_string_lossy()) },
                 Style::new().fg(theme::t().dim),
             ),
         ]);
         Paragraph::new(vec![Line::raw(""), name]).render(area, buf);
+        if on_name {
+            s.name.over(buf, (area.x, area.y + 1), before, (area.right(), area.bottom()));
+        }
 
         // The two kinds, as pictures, side by side.
         let pics_y = area.y + 3;
@@ -559,9 +579,10 @@ impl Dialog<'_> {
         let folder_style = if on_folder { Style::new().fg(theme::t().green).bold() } else { Style::new().fg(theme::t().bright) };
         let folder = Line::from(vec![
             Span::styled(label, Style::new().fg(theme::t().dim)),
-            Span::styled(browse::fit(&s.bench, room), folder_style),
-            Span::styled(if on_folder { "█" } else { "" }, Style::new().fg(theme::t().green)),
         ]);
+        // The folder is painted after its label once the row is written: the cursor
+        // in it while the keys are, and its end in sight.
+        let from = (area.x + (area.width as usize).saturating_sub(room + 1) as u16, area.y + 1);
         let says = Line::styled(format!("  {}", browse::fit(&comes_to, (area.width as usize).saturating_sub(2))), Style::new().fg(if typed && path.is_file() { theme::t().red } else { theme::t().dim }));
         s.drawn.borrow_mut().push((Rect { y: area.y + 1, height: 1, ..area }, Hit::BenchFolder));
         let heading = Line::from(vec![
@@ -569,6 +590,12 @@ impl Dialog<'_> {
             Span::styled(if s.workbenches.is_empty() { "none opened before" } else { "opened before, most recent first" }, Style::new().fg(theme::t().dim)),
         ]);
         Paragraph::new(vec![Line::raw(""), folder, says, Line::raw(""), heading]).render(area, buf);
+        if from.1 < area.bottom() {
+            match on_folder {
+                true => s.bench.paint(buf, from.0, from.1, room + 1, super::input::typed()),
+                false => s.bench.show(buf, from.0, from.1, room + 1, folder_style),
+            }
+        }
         // Under the folder and the heading, a row apart from each.
         let list = Rect { y: area.y + 6, height: area.height.saturating_sub(6), ..area };
         let view = list.height as usize;

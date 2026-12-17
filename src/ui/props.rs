@@ -63,7 +63,7 @@ pub struct State {
     /// The shape whose rows these are.
     pub target: ElementId,
     pub sel: usize,
-    pub editing: Option<(Typing, String)>,
+    pub editing: Option<(Typing, super::input::Input)>,
     /// Where each row was drawn, written by the draw and read by a click.
     pub drawn: std::cell::RefCell<Vec<(Rect, usize)>>,
     /// The whole dialog, as drawn: a click outside it closes it.
@@ -149,21 +149,32 @@ impl Widget for Browser<'_> {
             lines.push(Line::styled(" no rows yet — n adds one", Style::new().fg(theme::t().dim)));
         }
         let mut drawn = Vec::new();
+        // What is being typed: how far into its row it is, and which row that is.
+        let mut field: Option<(usize, usize)> = None;
         for (i, p) in e.properties.iter().enumerate() {
             let on = i == s.sel;
             let y = body.y + lines.len() as u16;
             if y < body.bottom() {
                 drawn.push((Rect { x: body.x, y, width: body.width, height: 1 }, i));
             }
-            let text = match &s.editing {
+            // What the row says before what is typed, and after it: the words typed are
+            // set between the two with a cell for the cursor, and painted over below.
+            let around = match &s.editing {
+                Some((_, _)) if !on => None,
                 // The mark, not the row's first two bytes: every symbol mark is three.
-                Some((Typing::Name, t)) if on => format!(" {}{t}█", p.mark(false)),
-                Some((Typing::Type, t)) if on => format!(" {}  → {t}█", p.row(body.width as usize - 4)),
-                Some((Typing::ValueType, t)) if on => format!(" {}  ‹{t}█›", p.row(body.width as usize - 4)),
-                Some((Typing::ApiName, t)) if on => format!(" {}  api {t}█", p.row(body.width as usize - 4)),
-                Some((Typing::ColumnType, t)) if on => format!(" {}  → {t}█", p.row(body.width as usize - 4)),
-                Some((Typing::Default, t)) if on => format!(" {}  = {t}█", p.row(body.width as usize - 4)),
-                _ => format!(" {}", p.row(body.width as usize - 2)),
+                Some((Typing::Name, t)) => Some((format!(" {}", p.mark(false)), t, "")),
+                Some((Typing::Type, t)) | Some((Typing::ColumnType, t)) => Some((format!(" {}  → ", p.row(body.width as usize - 4)), t, "")),
+                Some((Typing::ValueType, t)) => Some((format!(" {}  ‹", p.row(body.width as usize - 4)), t, "›")),
+                Some((Typing::ApiName, t)) => Some((format!(" {}  api ", p.row(body.width as usize - 4)), t, "")),
+                Some((Typing::Default, t)) => Some((format!(" {}  = ", p.row(body.width as usize - 4)), t, "")),
+                Some((Typing::New, _)) | None => None,
+            };
+            let text = match around {
+                Some((before, typed, after)) => {
+                    field = Some((before.chars().count(), lines.len()));
+                    format!("{before}{typed} {after}")
+                }
+                None => format!(" {}", p.row(body.width as usize - 2)),
             };
             let style = if on { Style::new().fg(theme::t().inverse).bg(theme::layer_color(e.kind.layer())).bold() } else { Style::new().fg(theme::t().ink) };
             let text = fit(&text, body.width as usize);
@@ -181,11 +192,18 @@ impl Widget for Browser<'_> {
         }
         *s.drawn.borrow_mut() = drawn;
         if let Some((Typing::New, t)) = &s.editing {
-            lines.push(Line::styled(format!(" new: {t}█"), Style::new().fg(theme::t().green).bold()));
+            field = Some((NEW.chars().count(), lines.len()));
+            lines.push(Line::styled(format!("{NEW}{t} "), Style::new().fg(theme::t().green).bold()));
         }
         Paragraph::new(lines).render(body, buf);
+        if let (Some((at, row)), Some((_, typed))) = (field, &s.editing) {
+            typed.over(buf, (body.x, body.y + row as u16), at, (body.right(), body.bottom()));
+        }
     }
 }
+
+/// What the row a new property is named on begins with.
+const NEW: &str = " new: ";
 
 fn fit(s: &str, room: usize) -> String {
     super::chrome::fit(s, room)

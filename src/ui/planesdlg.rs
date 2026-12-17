@@ -89,7 +89,7 @@ pub struct State {
     /// The folder the file is written in.
     pub folder: PathBuf,
     /// The file's name without its ending: the format gives that.
-    pub name: String,
+    pub name: super::input::Input,
     /// The name is being typed: letters go into it.
     pub typing: bool,
     /// The folder is being picked: the walk, in the dialog's place, until it is.
@@ -107,7 +107,7 @@ impl State {
     pub fn new(layers: &[(Layer, usize)], folder: PathBuf, name: String) -> State {
         let any = layers.iter().any(|(_, n)| *n > 0);
         let layers = layers.iter().rev().map(|(l, n)| (*l, *n, *n > 0 || !any)).collect();
-        State { layers, sel: 0, format: 0, folder, name, typing: false, picking: None, pressed: None, drawn: Default::default(), area: Default::default() }
+        State { layers, sel: 0, format: 0, folder, name: name.into(), typing: false, picking: None, pressed: None, drawn: Default::default(), area: Default::default() }
     }
 
     pub fn rows(&self) -> Vec<Row> {
@@ -158,7 +158,7 @@ impl State {
         let ending = file.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
         if let (Some(at), Some(stem), Some(dir)) = (ending.and_then(|e| FORMATS.iter().position(|f| *f == e)), file.file_stem(), file.parent()) {
             self.format = at;
-            self.name = stem.to_string_lossy().to_string();
+            self.name = stem.to_string_lossy().to_string().into();
             self.folder = dir.to_path_buf();
             self.picking = None;
         }
@@ -180,6 +180,8 @@ impl State {
         }
         if self.typing {
             match k.code {
+                // The arrows along the name, home, end and delete are its cursor's.
+                _ if self.name.key(k) => {}
                 KeyCode::Esc | KeyCode::Enter => self.typing = false,
                 KeyCode::Backspace => {
                     self.name.pop();
@@ -403,7 +405,10 @@ impl Widget for Dialog<'_> {
         let room = (body.width as usize).saturating_sub(15);
         lines.push(field(on_row(Row::Folder), "folder", format!("{} ▸", browse::fit(&s.folder.display().to_string(), room))));
         place(&mut drawn, lines.len(), Hit::Row(Row::Folder));
-        lines.push(field(on_row(Row::File), "file", if s.typing { format!("{}█.{}", s.name, FORMATS[s.format]) } else { s.file() }));
+        // While it is typed: the name, a cell for its cursor, and the ending — the name
+        // painted over the row below, the cursor in it.
+        let typed = s.typing.then(|| (format!(" {}{:<8} ", chrome::marker(true), "file").chars().count(), lines.len()));
+        lines.push(field(on_row(Row::File), "file", if s.typing { format!("{} .{}", s.name, FORMATS[s.format]) } else { s.file() }));
         place(&mut drawn, lines.len(), Hit::Row(Row::File));
         lines.push(Line::raw(""));
         // What choosing has come to.
@@ -419,6 +424,9 @@ impl Widget for Dialog<'_> {
         let y = body.y + lines.len() as u16;
         lines.push(self.buttons(y, body.x, &[(" p  Preview ", Hit::Preview), (" ⏎  Export ", Hit::Export)], &mut drawn, y < body.bottom()));
         Paragraph::new(lines).render(body, buf);
+        if let Some((at, row)) = typed {
+            s.name.over(buf, (body.x, body.y + row as u16), at, (body.right(), body.bottom()));
+        }
         *s.drawn.borrow_mut() = drawn;
     }
 }

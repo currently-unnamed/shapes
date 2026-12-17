@@ -15,7 +15,7 @@ pub struct State {
     pub sel: usize,
     /// The search query. `None` until `/` is pressed — until then the letters are commands,
     /// not text, which is what lets the menu be a menu and not just a list.
-    pub filter: Option<String>,
+    pub filter: Option<super::input::Input>,
 }
 
 impl State {
@@ -24,7 +24,7 @@ impl State {
     }
 
     pub fn query(&self) -> &str {
-        self.filter.as_deref().unwrap_or("")
+        self.filter.as_ref().map_or("", |f| f.as_str())
     }
 
     pub fn searching(&self) -> bool {
@@ -44,9 +44,22 @@ impl State {
         self.sel = (self.sel as isize + delta).rem_euclid(n as isize) as usize;
     }
 
-    pub fn retype(&mut self, f: impl FnOnce(&mut String)) {
-        f(self.filter.get_or_insert_with(String::new));
+    pub fn retype(&mut self, f: impl FnOnce(&mut super::input::Input)) {
+        f(self.filter.get_or_insert_with(Default::default));
         self.sel = 0;
+    }
+
+    /// A key of the search's cursor — the arrows along it, `home`, `end`, `delete` —
+    /// given to it. Whether it was one. What `delete` takes is a change to what is
+    /// searched for, and the list starts again from its top.
+    pub fn cursor_key(&mut self, k: crossterm::event::KeyEvent) -> bool {
+        let Some(filter) = &mut self.filter else { return false };
+        let before = filter.to_string();
+        let was = filter.key(k);
+        if filter.as_str() != before {
+            self.sel = 0;
+        }
+        was
     }
 }
 
@@ -118,11 +131,8 @@ impl Widget for Menu<'_> {
         let view = (inner.height - 2) as usize;
 
         let mut lines = vec![if self.state.searching() {
-            Line::from(vec![
-                Span::styled(" / ", Style::new().fg(theme::t().aqua).bold()),
-                Span::styled(filter.to_string(), Style::new().fg(theme::t().ink)),
-                Span::styled("█", Style::new().fg(theme::t().aqua)),
-            ])
+            // The words are painted over the row once it is written: see below.
+            Line::styled(SEARCH, Style::new().fg(theme::t().aqua).bold())
         } else {
             Line::styled(" dimmed = not available here, and why", Style::new().fg(theme::t().dim).italic())
         }];
@@ -201,5 +211,12 @@ impl Widget for Menu<'_> {
             Span::styled(more, Style::new().fg(theme::t().aqua).bold()),
         ]));
         Paragraph::new(lines).render(inner, buf);
+        if let Some(typed) = &self.state.filter {
+            let from = inner.x + SEARCH.chars().count() as u16;
+            typed.paint(buf, from, inner.y, inner.right().saturating_sub(from) as usize, super::input::typed());
+        }
     }
 }
+
+/// What the search's row begins with.
+const SEARCH: &str = " / ";

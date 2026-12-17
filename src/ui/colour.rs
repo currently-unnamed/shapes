@@ -40,7 +40,7 @@ pub struct State {
     pub row: usize,
     pub col: usize,
     /// A hex being typed, when it is.
-    pub editing: Option<String>,
+    pub editing: Option<super::input::Input>,
     /// Where each swatch was drawn, written by the draw and read by a click: the rows have
     /// titles between them, some of them and not others, so only the draw knows where one is.
     pub drawn: std::cell::RefCell<Vec<(Rect, (usize, usize))>>,
@@ -137,12 +137,14 @@ impl State {
     pub fn key(&mut self, k: KeyEvent) -> Outcome {
         if let Some(buf) = &mut self.editing {
             match k.code {
+                // The arrows along the hex, home, end and delete are its cursor's.
+                _ if buf.key(k) => {}
                 KeyCode::Esc => self.editing = None,
                 KeyCode::Backspace => {
                     buf.pop();
                 }
                 KeyCode::Enter => {
-                    let text = buf.clone();
+                    let text = buf.to_string();
                     self.editing = None;
                     if text.trim().is_empty() {
                         return Outcome::Pick(None);
@@ -151,7 +153,7 @@ impl State {
                         return Outcome::Pick(Some(c));
                     }
                     // Not a colour: stay, with what was typed, so it can be fixed.
-                    self.editing = Some(text);
+                    self.editing = Some(text.into());
                 }
                 KeyCode::Char(c) if buf.len() < 24 => buf.push(c),
                 _ => {}
@@ -178,7 +180,7 @@ impl State {
                 Outcome::Open
             }
             KeyCode::Char('i') | KeyCode::Char('#') => {
-                self.editing = Some(self.picked().map(|c| c.hex()).unwrap_or_else(|| "#".into()));
+                self.editing = Some(self.picked().map(|c| c.hex()).unwrap_or_else(|| "#".into()).into());
                 Outcome::Open
             }
             KeyCode::Char('x') | KeyCode::Char('n') => Outcome::Pick(None),
@@ -211,7 +213,8 @@ impl Widget for Picker<'_> {
         let mut drawn = Vec::new();
         // The value: what is under the cursor, by name and by hex, or the hex being typed.
         lines.push(match &s.editing {
-            Some(t) => Line::from(vec![Span::styled(format!(" {t}█"), Style::new().fg(theme::t().green).bold())]),
+            // Painted over the row once it is written, the cursor in it.
+            Some(_) => Line::raw(""),
             None => match s.picked() {
                 Some(c) => Line::from(vec![
                     Span::styled(" ██ ", Style::new().fg(theme::colour(c))),
@@ -247,6 +250,9 @@ impl Widget for Picker<'_> {
         }
         *s.drawn.borrow_mut() = drawn;
         Paragraph::new(lines).render(body, buf);
+        if let Some(typed) = s.editing.as_ref().filter(|_| body.height > 0) {
+            typed.paint(buf, body.x + 1, body.y, (body.width as usize).saturating_sub(2), super::input::typed());
+        }
     }
 }
 

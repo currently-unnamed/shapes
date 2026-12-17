@@ -21,7 +21,7 @@ pub fn height(avail: u16) -> u16 {
 }
 
 pub struct State {
-    pub query: String,
+    pub query: super::input::Input,
     pub sel: usize,
     /// How far the hits are scrolled: the wheel's to move, the selection's to bring back.
     pub scroll: chrome::Scroll,
@@ -32,7 +32,7 @@ pub struct State {
 
 impl State {
     pub fn new() -> State {
-        State { query: String::new(), sel: 0, scroll: Default::default(), drawn: Default::default() }
+        State { query: Default::default(), sel: 0, scroll: Default::default(), drawn: Default::default() }
     }
 
     /// The hit at a screen cell, and where it is.
@@ -40,9 +40,21 @@ impl State {
         chrome::hit(&self.drawn.borrow(), col, row)
     }
 
-    pub fn retype(&mut self, f: impl FnOnce(&mut String)) {
+    pub fn retype(&mut self, f: impl FnOnce(&mut super::input::Input)) {
         f(&mut self.query);
         self.sel = 0;
+    }
+
+    /// A key of the field's cursor — the arrows along it, `home`, `end`, `delete` — given
+    /// to it. Whether it was one. What `delete` takes is a change to what is searched
+    /// for, and the list starts again from its top.
+    pub fn cursor_key(&mut self, k: crossterm::event::KeyEvent) -> bool {
+        let before = self.query.to_string();
+        let was = self.query.key(k);
+        if self.query.as_str() != before {
+            self.sel = 0;
+        }
+        was
     }
 
     pub fn move_by(&mut self, delta: isize, n: usize) {
@@ -99,12 +111,10 @@ impl Widget for Browser<'_> {
         if body.height < 2 {
             return;
         }
-        let query = Line::from(vec![
-            Span::styled(" g/", Style::new().fg(theme::t().aqua).bold()),
-            Span::styled(self.state.query.clone(), Style::new().fg(theme::t().ink)),
-            Span::styled("█", Style::new().fg(theme::t().aqua)),
-        ]);
-        Paragraph::new(query).render(Rect { height: 1, ..body }, buf);
+        let prompt = " g/";
+        Paragraph::new(Line::styled(prompt, Style::new().fg(theme::t().aqua).bold())).render(Rect { height: 1, ..body }, buf);
+        let from = body.x + prompt.chars().count() as u16;
+        self.state.query.paint(buf, from, body.y, body.right().saturating_sub(from) as usize, super::input::typed());
         let body = Rect { y: body.y + 1, height: body.height.saturating_sub(1), ..body };
 
         let Some(reg) = self.registry else {

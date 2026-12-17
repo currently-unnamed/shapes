@@ -6,7 +6,7 @@
 pub const MAX_HISTORY: usize = 50;
 
 pub struct State {
-    pub buf: String,
+    pub buf: super::input::Input,
     /// `:` for a command, `/` for a search. Decides what Enter does with the line.
     pub prompt: char,
     /// What was on the line when recall began — Up/Down keep searching against *this*.
@@ -20,13 +20,26 @@ pub struct State {
 
 impl State {
     pub fn new(prompt: char) -> State {
-        State { buf: String::new(), prompt, search: None, recall: None, tab: None }
+        State { buf: Default::default(), prompt, search: None, recall: None, tab: None }
     }
 
     pub fn push(&mut self, c: char) {
         self.buf.push(c);
         self.reset_recall();
         self.tab = None;
+    }
+
+    /// A key of the line's cursor — the arrows along it, `home`, `end`, `delete` — given
+    /// to it. Whether it was one. What `delete` takes ends a completion and a recall,
+    /// as a character typed does.
+    pub fn cursor_key(&mut self, k: crossterm::event::KeyEvent) -> bool {
+        let before = self.buf.to_string();
+        let was = self.buf.key(k);
+        if self.buf.as_str() != before {
+            self.reset_recall();
+            self.tab = None;
+        }
+        was
     }
 
     /// Returns whether the line is now empty — backspacing past the last character is how
@@ -52,7 +65,7 @@ impl State {
         let i = self.tab.as_ref().map_or(if forward { list.len() - 1 } else { 0 }, |(_, i)| *i);
         let next = if forward { (i + 1) % list.len() } else { (i + list.len() - 1) % list.len() };
         self.tab = Some((prefix, next));
-        self.buf = list[next].clone();
+        self.buf = list[next].clone().into();
     }
 
     fn reset_recall(&mut self) {
@@ -61,11 +74,11 @@ impl State {
     }
 
     pub fn recall_prev(&mut self, history: &[String]) {
-        let search = self.search.get_or_insert_with(|| self.buf.clone()).clone();
+        let search = self.search.get_or_insert_with(|| self.buf.to_string()).clone();
         let before = self.recall.unwrap_or(history.len());
         if let Some(i) = history[..before].iter().rposition(|h| h.starts_with(&search)) {
             self.recall = Some(i);
-            self.buf = history[i].clone();
+            self.buf = history[i].clone().into();
         }
     }
 
@@ -75,17 +88,17 @@ impl State {
         match history[at + 1..].iter().position(|h| h.starts_with(&search)) {
             Some(i) => {
                 self.recall = Some(at + 1 + i);
-                self.buf = history[at + 1 + i].clone();
+                self.buf = history[at + 1 + i].clone().into();
             }
             None => {
                 self.recall = None;
-                self.buf = search;
+                self.buf = search.into();
             }
         }
     }
 
     pub fn submit(&mut self) -> String {
-        let line = std::mem::take(&mut self.buf);
+        let line = std::mem::take(&mut self.buf).to_string();
         self.reset_recall();
         line
     }

@@ -102,8 +102,7 @@ impl Input {
         Input { cur: text.chars().count(), text, mark: None, at: Cell::new(None) }
     }
 
-    #[cfg(test)]
-    fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         &self.text
     }
 
@@ -146,6 +145,12 @@ impl Input {
         let at = self.byte(self.cur);
         self.text.insert(at, c);
         self.cur += 1;
+    }
+
+    /// Several typed at once.
+    #[cfg(test)]
+    pub fn push_str(&mut self, text: &str) {
+        text.chars().for_each(|c| self.push(c));
     }
 
     /// Backspace: what is marked, or the character before the cursor.
@@ -257,12 +262,34 @@ impl Input {
     /// block on the character it is before — a block of its own after the last. Says
     /// where it was painted, for [`Input::hit`].
     pub fn paint(&self, buf: &mut Buffer, x: u16, y: u16, width: usize, style: Style) {
+        self.draw(buf, x, y, width, style, true);
+    }
+
+    /// The field painted over a row it was written into: the row is set as one string
+    /// with the field's words in it and a cell after them, and this paints the words
+    /// again where they are — `at` cells into the row that begins at (`x`, `y`) and ends
+    /// at `right` — as a field of their own on the app's ground, the cursor in them.
+    /// Nothing where the row is off its panel (`bottom`) or the field off the row.
+    pub fn over(&self, buf: &mut Buffer, (x, y): (u16, u16), at: usize, (right, bottom): (u16, u16)) {
+        let Some(from) = x.checked_add(at as u16).filter(|from| *from < right && y < bottom) else { return };
+        let width = (self.len() + 1).min((right - from) as usize);
+        self.paint(buf, from, y, width, typed().bg(theme::t().ground));
+    }
+
+    /// The same of a field the keys are not in: its words, with no cursor and nothing
+    /// marked, and where it was painted — so that a click on it is on a letter of it,
+    /// and the dialog that turns to the field puts the cursor there.
+    pub fn show(&self, buf: &mut Buffer, x: u16, y: u16, width: usize, style: Style) {
+        self.draw(buf, x, y, width, style, false);
+    }
+
+    fn draw(&self, buf: &mut Buffer, x: u16, y: u16, width: usize, style: Style, live: bool) {
         let chars: Vec<char> = self.text.chars().collect();
         // The cursor's own cell is counted: after the last character it is one more.
         let skip = (self.cur + 1).saturating_sub(width);
         self.at.set(Some((x, y, skip, width)));
-        let marked = self.marked();
-        let on = blink();
+        let marked = self.marked().filter(|_| live);
+        let on = blink() && live;
         for cell in 0..width {
             let at = skip + cell;
             let (Some(col), true) = (x.checked_add(cell as u16), y < buf.area.bottom()) else { break };
@@ -305,6 +332,30 @@ impl std::ops::Deref for Input {
 
     fn deref(&self) -> &str {
         &self.text
+    }
+}
+
+impl PartialEq<str> for Input {
+    fn eq(&self, other: &str) -> bool {
+        self.text == other
+    }
+}
+
+impl PartialEq<&str> for Input {
+    fn eq(&self, other: &&str) -> bool {
+        self.text == *other
+    }
+}
+
+impl From<&str> for Input {
+    fn from(text: &str) -> Input {
+        Input::new(text)
+    }
+}
+
+impl From<String> for Input {
+    fn from(text: String) -> Input {
+        Input::new(text)
     }
 }
 

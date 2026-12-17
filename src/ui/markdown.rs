@@ -125,7 +125,7 @@ pub struct State {
     /// The first key of `gg`, `dd` or `yy`, waiting for its second.
     pending: Option<char>,
     /// The command line, while `:` is being typed.
-    cmd: Option<String>,
+    cmd: Option<super::input::Input>,
     /// What the last command said, and whether it was a refusal.
     said: Option<(String, bool)>,
     /// The page set for the width it was last drawn at.
@@ -474,7 +474,7 @@ impl State {
             KeyCode::Char('q') => return self.close(false),
             // Read, and nothing in hand: esc is back to the diagram, the page left open.
             KeyCode::Esc => return Outcome::Leave,
-            KeyCode::Char(':') => self.cmd = Some(String::new()),
+            KeyCode::Char(':') => self.cmd = Some(Default::default()),
             KeyCode::Char('d') if ctrl => self.top = (self.top + half).min(last),
             KeyCode::Char('u') if ctrl => self.top = self.top.saturating_sub(half),
             KeyCode::Char('j') | KeyCode::Down => self.top = (self.top + 1).min(last),
@@ -512,7 +512,7 @@ impl State {
                 self.mode = Mode::Read;
                 self.show = Some(self.cur.0);
             }
-            KeyCode::Char(':') => self.cmd = Some(String::new()),
+            KeyCode::Char(':') => self.cmd = Some(Default::default()),
             _ if ctrl => {}
             KeyCode::Char('i') => self.begin_insert(self.cur.1),
             KeyCode::Char('a') => self.begin_insert((self.cur.1 + 1).min(self.len(self.cur.0))),
@@ -643,19 +643,30 @@ impl State {
         self.want = self.cur.1;
     }
 
+    /// The command line being typed, if one is: its field, for a click to put the
+    /// cursor in.
+    pub fn typed_field(&mut self) -> Option<&mut super::input::Input> {
+        self.cmd.as_mut()
+    }
+
+    /// Whether the command line is being typed.
+    pub fn typing_command(&self) -> bool {
+        self.cmd.is_some()
+    }
+
     /// The command line: `w`, `q`, `wq` (or `x`), `q!`.
     fn cmd_key(&mut self, k: KeyEvent) -> Outcome {
         let Some(typed) = &mut self.cmd else { return Outcome::Stay };
         match k.code {
+            // The arrows along the line, home, end and delete are its cursor's.
+            _ if typed.key(k) => {}
             KeyCode::Esc => self.cmd = None,
-            KeyCode::Backspace => {
-                if typed.pop().is_none() {
-                    self.cmd = None;
-                }
-            }
+            // With nothing left to take, backspace puts the line away.
+            KeyCode::Backspace if typed.is_empty() => self.cmd = None,
+            KeyCode::Backspace => typed.pop(),
             KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => typed.push(c),
             KeyCode::Enter => {
-                let line = self.cmd.take().unwrap_or_default();
+                let line = self.cmd.take().map(|typed| typed.to_string()).unwrap_or_default();
                 return match line.trim() {
                     "" => Outcome::Stay,
                     "w" => {
@@ -1311,7 +1322,8 @@ impl Widget for Page<'_> {
         // command said, or the keys of the mode.
         let foot = area.bottom() - 1;
         let (line, style) = match (&s.cmd, &s.said) {
-            (Some(typed), _) => (format!(" :{typed}█"), Style::new().fg(theme::t().ink)),
+            // The line itself is painted after the prompt, once the row is written.
+            (Some(_), _) => (CMD.to_string(), Style::new().fg(theme::t().ink)),
             (None, Some((said, true))) => (format!(" {said} "), Style::new().fg(theme::t().inverse).bg(theme::t().red).bold()),
             (None, Some((said, false))) => (format!(" {said} "), Style::new().fg(theme::t().bright)),
             (None, None) => (format!(" {}", s.mode.keys()), Style::new().fg(theme::t().dim)),
@@ -1320,6 +1332,10 @@ impl Widget for Page<'_> {
             (None, Some((_, true))) => theme::t().red,
             _ => theme::t().panel,
         }));
+        if let Some(typed) = &s.cmd {
+            let from = area.x + CMD.chars().count() as u16;
+            typed.paint(buf, from, foot, area.right().saturating_sub(from) as usize, super::input::typed().bg(theme::t().panel));
+        }
         let text = text_area(area);
         if s.mode == Mode::Read {
             for (n, row) in s.rows.iter().skip(s.top).take(text.height as usize).enumerate() {
@@ -1625,3 +1641,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+/// What the page's command line begins with.
+const CMD: &str = " :";

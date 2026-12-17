@@ -114,7 +114,7 @@ pub struct State {
     /// leaves these be: a layer or a kind is the same one whatever the registry now holds.
     groups: HashSet<GroupId>,
     pub sel: usize,
-    pub editing: Option<(Typing, String)>,
+    pub editing: Option<(Typing, super::input::Input)>,
     /// `m` on a row grabs it here; `p` on a folder row puts it there.
     pub grabbed: Option<wb::Entry>,
     /// The files and folders picked with shift held, to be dragged into a folder
@@ -125,7 +125,7 @@ pub struct State {
     /// What `/` narrows the tree to — empty is no filter. Kept after `filtering` goes back
     /// to `false` on `enter`, so browsing goes on in the narrowed list rather than snapping
     /// back to everything the moment the typing stops.
-    pub filter: String,
+    pub filter: super::input::Input,
     /// Only while a `/` search is being typed: letters go into `filter` instead of running
     /// a command. `esc` clears `filter` too; `enter` leaves this `false` and `filter` as it is.
     pub filtering: bool,
@@ -161,7 +161,7 @@ impl GroupId {
 
 impl State {
     pub fn recents(recents: Vec<PathBuf>) -> State {
-        State { root: None, which: None, nodes: Vec::new(), portfolio: Default::default(), show_all: false, as_files: true, recents, expanded: HashSet::new(), groups: HashSet::new(), sel: 0, editing: None, grabbed: None, picked: Vec::new(), filter: String::new(), filtering: false, pending_g: false, drawn: Default::default(), scroll: Default::default(), pinned: false, blurred: false, pin_at: Default::default() }
+        State { root: None, which: None, nodes: Vec::new(), portfolio: Default::default(), show_all: false, as_files: true, recents, expanded: HashSet::new(), groups: HashSet::new(), sel: 0, editing: None, grabbed: None, picked: Vec::new(), filter: Default::default(), filtering: false, pending_g: false, drawn: Default::default(), scroll: Default::default(), pinned: false, blurred: false, pin_at: Default::default() }
     }
 
     pub fn opened(root: PathBuf) -> State {
@@ -408,9 +408,21 @@ impl State {
 
     /// `/`'s typing. The cursor goes back to the top, so a narrower (or wider) list never
     /// leaves it past the end or on a row that has nothing to do with the one it was on.
-    pub fn retype(&mut self, f: impl FnOnce(&mut String)) {
+    pub fn retype(&mut self, f: impl FnOnce(&mut super::input::Input)) {
         f(&mut self.filter);
         self.sel = 0;
+    }
+
+    /// A key of the search's cursor — the arrows along it, `home`, `end`, `delete` —
+    /// given to it. Whether it was one. What `delete` takes is a change to what is
+    /// searched for, and the cursor goes back to the top as for a letter typed.
+    pub fn cursor_key(&mut self, k: crossterm::event::KeyEvent) -> bool {
+        let before = self.filter.to_string();
+        let was = self.filter.key(k);
+        if self.filter.as_str() != before {
+            self.sel = 0;
+        }
+        was
     }
 
     /// Whether the `/` line is showing, above the rows.
@@ -798,17 +810,22 @@ impl Widget for Browser<'_> {
         }
 
         if s.searching() {
-            let line = Line::from(vec![
-                Span::styled(" /", Style::new().fg(theme::t().aqua).bold()),
-                Span::styled(s.filter.clone(), Style::new().fg(theme::t().ink)),
-                Span::styled(if s.filtering { "█" } else { "" }, Style::new().fg(theme::t().aqua)),
-            ]);
-            Paragraph::new(line).render(Rect { y: list.y - 1, height: 1, ..list }, buf);
+            // The cursor is in it while it is typed; left, it is what is searched for.
+            let prompt = " /";
+            Paragraph::new(Line::styled(prompt, Style::new().fg(theme::t().aqua).bold())).render(Rect { y: list.y - 1, height: 1, ..list }, buf);
+            let from = list.x + prompt.chars().count() as u16;
+            let room = list.right().saturating_sub(from) as usize;
+            match s.filtering {
+                true => s.filter.paint(buf, from, list.y - 1, room, super::input::typed()),
+                false => s.filter.show(buf, from, list.y - 1, room, super::input::typed()),
+            }
         }
         let all = s.rows(self.registry);
         let mut lines: Vec<Line> = Vec::new();
+        // The name being typed: how far into its row it is, and which row that is.
+        let mut field: Option<(usize, usize)> = None;
         if all.is_empty() && s.editing.is_none() && !s.filter.is_empty() {
-            lines.push(Line::styled(format!(" nothing matches {:?}", s.filter), Style::new().fg(theme::t().red)));
+            lines.push(Line::styled(format!(" nothing matches {:?}", s.filter.as_str()), Style::new().fg(theme::t().red)));
         } else if all.is_empty() && s.editing.is_none() {
             lines.push(Line::styled(" empty — n adds a diagram, F a frame, N a folder", Style::new().fg(theme::t().dim)));
         }
@@ -847,7 +864,11 @@ impl Widget for Browser<'_> {
             // Marked as no longer the one to use: said, and struck through below.
             let deprecated = row.kind == RowKind::Diagram && self.registry.is_some_and(|r| r.deprecated.contains(&row.path));
             let text = match (&s.editing, on, &row.kind) {
-                (Some((Typing::Rename, t)), true, _) => format!(" {indent}{glyph} {t}█"),
+                // Its words and a cell for the cursor after them: painted over below.
+                (Some((Typing::Rename, t)), true, _) => {
+                    field = Some((format!(" {indent}{glyph} ").chars().count(), k));
+                    format!(" {indent}{glyph} {t} ")
+                }
                 _ if deprecated => format!(" {indent}{glyph} {} (deprecated)", row.name),
                 // How many diagrams draw it, when it is more than one: worth a look for drift.
                 (_, _, RowKind::Element { seen_in, .. }) if *seen_in > 1 => format!(" {indent}{glyph} {} ({seen_in})", row.name),
@@ -945,9 +966,13 @@ impl Widget for Browser<'_> {
             lines.push(Line::from(spans));
         }
         if let Some((Typing::NewFolder, t)) = &s.editing {
-            lines.push(Line::styled(fit_end(&format!(" new folder: {t}█"), list.width as usize), Style::new().fg(theme::t().green).bold()));
+            field = Some((NEW_FOLDER.chars().count(), lines.len()));
+            lines.push(Line::styled(format!("{NEW_FOLDER}{t} "), Style::new().fg(theme::t().green).bold()));
         }
         Paragraph::new(lines).render(list, buf);
+        if let (Some((at, row)), Some((_, typed))) = (field, &s.editing) {
+            typed.over(buf, (list.x, list.y + row as u16), at, (list.right(), list.bottom()));
+        }
     }
 }
 
@@ -975,6 +1000,9 @@ fn fit(s: &str, room: usize) -> String {
 
 /// The same, keeping the end: a path is told apart by its last folder, and what is being
 /// typed is typed at the end.
+/// What the row a new folder is named on begins with.
+const NEW_FOLDER: &str = " new folder: ";
+
 fn fit_end(s: &str, room: usize) -> String {
     super::chrome::fit_end(s, room)
 }

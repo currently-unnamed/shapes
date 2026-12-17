@@ -940,9 +940,18 @@ fn build_pages() -> Vec<Page> {
              >               cursor blinks where the next letter goes: ← → home end\n\
              >               move it, delete takes the letter under it, a click puts\n\
              >               it on a letter, a double click marks a word and a drag\n\
-             >               a stretch — what is typed then takes its place. The\n\
-             >               same in a field of the properties, the export and the\n\
-             >               review, and on a line's label (the keys, there).\n\
+             >               a stretch — what is typed then takes its place. A\n\
+             >               name opened by a double click is selected, with the\n\
+             >               cursor after it: type to replace it.\n\
+             >               Every line typed into has the same cursor: a field of\n\
+             >               a dialog (the properties, the export, the review, a\n\
+             >               new diagram's name, the two workbenches, the planes'\n\
+             >               file), the command line, a search, a name typed in\n\
+             >               the workbench, the drawing layers or the schema, and\n\
+             >               a colour's hex. ← → home end move it, delete takes\n\
+             >               the letter under it, and a click puts it on a letter.\n\
+             >               In the tree's search ← and → fold the tree: home, end,\n\
+             >               delete and the mouse move the cursor there.\n\
              >               On a NOTE or a TEXT the label is edited as text, over\n\
              >               several lines. It opens in INSERT: type, enter is a new\n\
              >               line, esc is NORMAL. In NORMAL: h j k l, w b, 0 $, gg G\n\

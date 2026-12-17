@@ -55,8 +55,8 @@ pub struct Scene<'a> {
     /// Whether a cursor is on just now: it blinks (`input::blink`).
     pub blink: bool,
     /// The whole of what is being typed is selected — a double click on a label — and
-    /// the next character typed takes its place: it is drawn as a selection is, with no
-    /// caret after it.
+    /// the next character typed takes its place: it is drawn as a selection is, with
+    /// the cursor after it.
     pub selected: bool,
     /// Relations the rules refuse.
     pub refused: &'a [RelationId],
@@ -898,6 +898,10 @@ impl Scene<'_> {
                         for (x, y, c) in edit_marked(e, &label, stretch) {
                             put(buf, x + dx, y + dy, &c.to_string(), super::input::marked());
                         }
+                    } else if let (true, true, true, Some((x, y, l))) = (typing, self.selected, self.blink, lines.last()) {
+                        // All of it selected: the cursor after the last of it. It was
+                        // drawn as a selection alone, and nothing said it was being typed.
+                        put(buf, x + l.chars().count() as f64 + dx, y + dy, "█", Style::new().fg(theme::t().green));
                     } else if let (Some((cx, cy)), Some((_, typing)), true) = (caret, editing, self.blink) {
                         let under = lines.iter().find(|(x, y, l)| *y == cy && cx >= *x && cx < *x + l.chars().count() as f64).and_then(|(x, _, l)| l.chars().nth((cx - x) as usize));
                         // Green while typing — the words are on the shape's own ground,
@@ -1031,6 +1035,10 @@ impl Scene<'_> {
                 // The cursor in a label being typed is the one green thing in it.
                 if let (true, false, Some(at)) = (typed, self.selected, badge.chars().position(|c| c == '█')) {
                     put(buf, x + at as f64, y, "█", Style::new().fg(theme::t().green));
+                }
+                // All of it selected: the cursor after it, as after a shape's name.
+                if typed && self.selected && self.blink {
+                    put(buf, x + badge.chars().count() as f64, y, "█", Style::new().fg(theme::t().green));
                 }
             }
         }

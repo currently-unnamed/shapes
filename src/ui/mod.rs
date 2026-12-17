@@ -3685,6 +3685,10 @@ impl App {
     /// can go to the search instead.
     fn tree_key(&mut self, k: KeyEvent) {
         let Some(st) = &mut self.tree else { return };
+        // Left and right fold the tree: of the cursor's keys the search has the rest.
+        if matches!(k.code, KeyCode::Home | KeyCode::End | KeyCode::Delete) && st.cursor_key(k) {
+            return;
+        }
         match k.code {
             KeyCode::Esc => self.tree = None,
             KeyCode::Char(':') => {
@@ -3733,6 +3737,9 @@ impl App {
     /// diagram's row in the workbench does: go and look at it.
     fn grep_key(&mut self, k: KeyEvent) {
         let Some(st) = &mut self.grep else { return };
+        if st.cursor_key(k) {
+            return;
+        }
         let hits = self.registry.as_ref().map(|r| grep::results(&st.query, r)).unwrap_or_default();
         match k.code {
             KeyCode::Esc => self.grep = None,
@@ -6632,6 +6639,8 @@ impl App {
     /// place it is decided, so that a click on it and the blink of its cursor are not
     /// each dialog's to remember.
     fn typed_field(&mut self) -> Option<&mut input::Input> {
+        // Asked before anything is borrowed to be handed back.
+        let page = self.page_has_keys() && self.pages.get(self.page_on).is_some_and(|page| page.typing_command());
         if let Some(field) = self.titleblock.as_mut().and_then(|d| d.editing.as_mut()) {
             return Some(field);
         }
@@ -6641,6 +6650,52 @@ impl App {
         if let Some(field) = self.sheet.as_mut().and_then(|d| d.editing.as_mut()) {
             return Some(field);
         }
+        if let Some(d) = self.tabpick.as_mut() {
+            return Some(&mut d.name);
+        }
+        if let Some(d) = self.cmdline.as_mut() {
+            return Some(&mut d.buf);
+        }
+        if let Some((_, field)) = self.props.as_mut().and_then(|d| d.editing.as_mut()) {
+            return Some(field);
+        }
+        if let Some(field) = self.colour.as_mut().and_then(|d| d.editing.as_mut()) {
+            return Some(field);
+        }
+        if let Some(d) = self.start.as_mut() {
+            return d.typed_field();
+        }
+        if let Some(d) = self.planesdlg.as_mut().filter(|d| d.typing) {
+            return Some(&mut d.name);
+        }
+        if page {
+            return self.pages[self.page_on].typed_field();
+        }
+        if let Some((_, field)) = self.layers.as_mut().and_then(|d| d.editing.as_mut()) {
+            return Some(field);
+        }
+        if self.workbench.as_ref().is_some_and(|d| !d.blurred && (d.editing.is_some() || d.filtering)) {
+            let d = self.workbench.as_mut()?;
+            return match &mut d.editing {
+                Some((_, field)) => Some(field),
+                None => Some(&mut d.filter),
+            };
+        }
+        if let Some(d) = self.help.as_mut().filter(|d| d.searching()) {
+            return d.filter.as_mut();
+        }
+        if let Some(d) = self.palette.as_mut() {
+            return Some(&mut d.filter);
+        }
+        if let Some(d) = self.grep.as_mut() {
+            return Some(&mut d.query);
+        }
+        if let Some(d) = self.tree.as_mut() {
+            return Some(&mut d.filter);
+        }
+        if let Some(d) = self.prefs.as_mut() {
+            return Some(&mut d.paths[d.sel]);
+        }
         self.insert.as_mut().and_then(|i| i.line.as_mut())
     }
 
@@ -6649,7 +6704,10 @@ impl App {
     /// `None` otherwise, so an app with nothing being typed is as idle as it was.
     pub fn caret_wait(&self) -> Option<Duration> {
         let field = self.titleblock.as_ref().is_some_and(|d| d.typing()) || self.export.as_ref().is_some_and(|d| d.editing.is_some()) || self.sheet.as_ref().is_some_and(|d| d.editing.is_some());
-        (self.insert.is_some() || field).then(input::blink_wait)
+        let rows = self.props.as_ref().is_some_and(|d| d.editing.is_some()) || self.layers.as_ref().is_some_and(|d| d.editing.is_some()) || self.workbench.as_ref().is_some_and(|d| !d.blurred && (d.editing.is_some() || d.filtering));
+        let rows = rows || self.colour.as_ref().is_some_and(|d| d.editing.is_some()) || self.planesdlg.as_ref().is_some_and(|d| d.typing) || (self.page_has_keys() && self.pages.get(self.page_on).is_some_and(|page| page.typing_command()));
+        let dialog = rows || self.start.is_some() || self.tabpick.is_some() || self.prefs.is_some() || self.cmdline.is_some() || self.help.as_ref().is_some_and(|d| d.searching()) || self.palette.is_some() || self.grep.is_some() || self.tree.is_some();
+        (self.insert.is_some() || field || dialog).then(input::blink_wait)
     }
 
     /// The button of that strip at a screen cell, where the last draw put it. Nothing
@@ -7236,6 +7294,8 @@ impl App {
 
         if let Some((what, buf)) = &mut st.editing {
             match k.code {
+                // The arrows along the name, home, end and delete are its cursor's.
+                _ if buf.key(k) => {}
                 KeyCode::Backspace => {
                     buf.pop();
                 }
@@ -7258,13 +7318,14 @@ impl App {
 
         if st.filtering {
             match k.code {
+                _ if st.cursor_key(k) => {}
                 KeyCode::Backspace => st.retype(|f| {
                     f.pop();
                 }),
                 KeyCode::Char(c) if !ctrl => st.retype(|f| f.push(c)),
                 KeyCode::Esc => {
                     st.filtering = false;
-                    st.retype(String::clear);
+                    st.retype(|f| f.clear());
                 }
                 KeyCode::Enter => st.filtering = false,
                 _ => {}
@@ -7297,7 +7358,7 @@ impl App {
             // narrowing the tree is cleared, and only then does it mean "leave".
             KeyCode::Esc if st.grabbed.is_some() => st.grabbed = None,
             KeyCode::Esc if !st.picked.is_empty() => st.picked.clear(),
-            KeyCode::Esc if !st.filter.is_empty() => st.retype(String::clear),
+            KeyCode::Esc if !st.filter.is_empty() => st.retype(|f| f.clear()),
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('W') => self.close_workbench(),
             KeyCode::Char('/') => st.filtering = true,
             KeyCode::Char('g') => st.pending_g = true,
@@ -7399,11 +7460,11 @@ impl App {
                 Some(dir) => self.tabpick = Some(tabpick::State::making(tabpick::Makes::FileIn(dir), if c == 'F' { View::Frame } else { View::default() })),
                 None => self.say("no folder to add it to", Tone::Bad),
             },
-            KeyCode::Char('N') => st.editing = Some((workbench::Typing::NewFolder, String::new())),
+            KeyCode::Char('N') => st.editing = Some((workbench::Typing::NewFolder, String::new().into())),
             KeyCode::Char('r') => match on_disk {
                 Some(entry) => {
                     let stem = entry.name.strip_suffix(".json").map(str::to_string).unwrap_or(entry.name);
-                    st.editing = Some((workbench::Typing::Rename, stem));
+                    st.editing = Some((workbench::Typing::Rename, stem.into()));
                 }
                 None => self.say("nothing here to rename — n adds a diagram, N a folder", Tone::Bad),
             },
@@ -8435,7 +8496,7 @@ impl App {
             (ctxmenu::Act::Ex { line, run: true, .. }, _) => self.run_excmd(line),
             (ctxmenu::Act::Ex { line, run: false, .. }, _) => {
                 let mut cl = cmdline::State::new(':');
-                cl.buf = line;
+                cl.buf = line.into();
                 self.cmdline = Some(cl);
             }
             (ctxmenu::Act::Menu(_), _) => {}
@@ -9054,7 +9115,8 @@ impl App {
         // gone to the mouse is not typing a command, and a line left open took the next
         // keys for itself. The press then does what it does where it landed. The wheel
         // and the pointer moving leave what is being typed alone.
-        if matches!(m.kind, MouseEventKind::Down(_)) {
+        // Not a press on the line itself, which puts its cursor there.
+        if matches!(m.kind, MouseEventKind::Down(_)) && self.cmdline.as_ref().is_none_or(|cl| cl.buf.hit(m.column, m.row).is_none()) {
             self.cmdline = None;
             // And a kind still in hand from the palette is put back: the button came up
             // somewhere the terminal did not see, and this press is not that one's end.
@@ -9403,7 +9465,11 @@ impl App {
         if let Some(p) = &mut self.prefs {
             if left {
                 match p.hovered(m.column, m.row) {
-                    Some((_, prefs::Hit::Field(i))) => p.sel = i,
+                    // The keys go to the field, and the cursor to the letter clicked.
+                    Some((_, prefs::Hit::Field(i))) => {
+                        p.sel = i;
+                        p.paths[i].click(m.column, m.row, double);
+                    }
                     Some((_, prefs::Hit::Save)) => self.submit_workbenches(),
                     None if !p.required && !p.contains(m.column, m.row) => self.prefs = None,
                     None => {}
@@ -10750,13 +10816,15 @@ impl App {
         let target = st.target;
         if let Some((what, buf)) = &mut st.editing {
             match k.code {
+                // The arrows along what is typed, home, end and delete are its cursor's.
+                _ if buf.key(k) => {}
                 KeyCode::Backspace => {
                     buf.pop();
                 }
                 KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => buf.push(c),
                 KeyCode::Esc => st.editing = None,
                 KeyCode::Enter => {
-                    let (what, text) = (*what, buf.clone());
+                    let (what, text) = (*what, buf.to_string());
                     st.editing = None;
                     let sel = st.sel;
                     self.checkpoint();
@@ -10787,12 +10855,12 @@ impl App {
             KeyCode::Char('?') => self.help = Some(help::State::new()),
             KeyCode::Char('j') | KeyCode::Down => st.move_by(1, n),
             KeyCode::Char('k') | KeyCode::Up => st.move_by(-1, n),
-            KeyCode::Char('n') => st.editing = Some((props::Typing::New, String::new())),
+            KeyCode::Char('n') => st.editing = Some((props::Typing::New, String::new().into())),
             KeyCode::Char('r') | KeyCode::Char('i') => {
                 let name = self.doc.element(target).and_then(|e| e.properties.get(st.sel)).map(|p| p.name.clone()).unwrap_or_default();
-                st.editing = Some((props::Typing::Name, name));
+                st.editing = Some((props::Typing::Name, name.into()));
             }
-            KeyCode::Char('T') => st.editing = Some((props::Typing::Type, String::new())),
+            KeyCode::Char('T') => st.editing = Some((props::Typing::Type, String::new().into())),
             // A foreign key that came in with a Foundry export backs a link: expand it — the
             // same connection `e` on the diagram offers for this object type — and go to the
             // object type at its far end.
@@ -10820,21 +10888,21 @@ impl App {
             }
             KeyCode::Char('v') => {
                 let vt = self.doc.element(target).and_then(|e| e.properties.get(st.sel)).and_then(|p| p.value_type.clone()).unwrap_or_default();
-                st.editing = Some((props::Typing::ValueType, vt));
+                st.editing = Some((props::Typing::ValueType, vt.into()));
             }
             KeyCode::Char('a') => {
                 let api = self.doc.element(target).and_then(|e| e.properties.get(st.sel)).and_then(|p| p.api_name.clone()).unwrap_or_default();
-                st.editing = Some((props::Typing::ApiName, api));
+                st.editing = Some((props::Typing::ApiName, api.into()));
             }
             // An entity's attribute, as its database has it: the column's own type, and
             // what it holds when none is given.
             KeyCode::Char('c') => {
                 let ty = self.doc.element(target).and_then(|e| e.properties.get(st.sel)).and_then(|p| p.column_type.clone()).unwrap_or_default();
-                st.editing = Some((props::Typing::ColumnType, ty));
+                st.editing = Some((props::Typing::ColumnType, ty.into()));
             }
             KeyCode::Char('=') => {
                 let d = self.doc.element(target).and_then(|e| e.properties.get(st.sel)).and_then(|p| p.default.clone()).unwrap_or_default();
-                st.editing = Some((props::Typing::Default, d));
+                st.editing = Some((props::Typing::Default, d.into()));
             }
             KeyCode::Char('J') | KeyCode::Char('K') => {
                 // J moves the row down, K up.
@@ -10884,6 +10952,8 @@ impl App {
         let Some(st) = &mut self.layers else { return };
         if let Some((naming, buf)) = &mut st.editing {
             match k.code {
+                // The arrows along the name, home, end and delete are its cursor's.
+                _ if buf.key(k) => {}
                 KeyCode::Backspace => {
                     buf.pop();
                 }
@@ -10988,10 +11058,10 @@ impl App {
                     (_, false) => Order::Backward,
                 });
             }
-            KeyCode::Char('n') => st.editing = Some((layers::Naming::New, String::new())),
+            KeyCode::Char('n') => st.editing = Some((layers::Naming::New, String::new().into())),
             KeyCode::Char('r') | KeyCode::Char('i') => {
                 let name = self.doc.layer(id).map(|l| l.name.clone()).unwrap_or_default();
-                st.editing = Some((layers::Naming::Rename, name));
+                st.editing = Some((layers::Naming::Rename, name.into()));
             }
             KeyCode::Char('J') => {
                 self.checkpoint();
@@ -11524,6 +11594,9 @@ impl App {
         let w = self.whereami();
         if self.help.as_ref().is_some_and(|h| h.searching()) {
             let h = self.help.as_mut().expect("open");
+            if h.cursor_key(k) {
+                return;
+            }
             match k.code {
                 KeyCode::Esc => h.filter = None,
                 KeyCode::Backspace => h.retype(|f| {
@@ -11541,7 +11614,7 @@ impl App {
             KeyCode::Esc | KeyCode::Char('?') => self.help = None,
             KeyCode::Char('/') => {
                 if let Some(h) = &mut self.help {
-                    h.filter = Some(String::new());
+                    h.filter = Some(Default::default());
                 }
             }
             KeyCode::Char('j') | KeyCode::Down => {
@@ -11606,6 +11679,9 @@ impl App {
                 p.compass = false;
                 return;
             }
+        }
+        if p.cursor_key(k) {
+            return;
         }
         match k.code {
             KeyCode::Esc => {
@@ -11687,6 +11763,8 @@ impl App {
             KeyCode::BackTab | KeyCode::Up => p.move_by(-1),
             KeyCode::Enter if p.sel == 0 && p.paths[1].trim().is_empty() => p.move_by(1),
             KeyCode::Enter => self.submit_workbenches(),
+            // The arrows along the path, home, end and delete are its cursor's.
+            _ if p.paths[p.sel].key(k) => {}
             KeyCode::Backspace => p.retype(None),
             KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => p.retype(Some(c)),
             _ => {}
@@ -11696,7 +11774,7 @@ impl App {
     /// The two paths on the dialog, set — or said, on the dialog, to be no good.
     fn submit_workbenches(&mut self) {
         let Some(p) = &self.prefs else { return };
-        let (paths, required) = (p.paths.clone(), p.required);
+        let (paths, required) = (p.paths.each_ref().map(|path| path.to_string()), p.required);
         match self.set_workbenches(&paths[0], &paths[1]) {
             Ok(()) => {
                 self.prefs = None;
@@ -11903,6 +11981,10 @@ impl App {
             return;
         }
         p.error = None;
+        // The arrows along the name, home, end and delete are the name's cursor's.
+        if p.name.key(k) {
+            return;
+        }
         match k.code {
             KeyCode::Esc => self.tabpick = None,
             // The letters are the name's, so the kind is the arrows' and tab's.
@@ -11954,6 +12036,9 @@ impl App {
 
     fn cmdline_key(&mut self, k: KeyEvent) {
         let Some(cl) = &mut self.cmdline else { return };
+        if cl.cursor_key(k) {
+            return;
+        }
         match k.code {
             KeyCode::Esc => self.cmdline = None,
             KeyCode::Backspace => {
@@ -14151,7 +14236,7 @@ impl App {
             && cl.prompt == ':'
         {
             let cands = excmd::candidates(cl.tab_prefix());
-            let show = !cands.is_empty() && !(cands.len() == 1 && cands[0] == cl.buf);
+            let show = !cands.is_empty() && !(cands.len() == 1 && cands[0] == cl.buf.as_str());
             if show {
                 let menu = wildmenu::WildMenu { candidates: &cands, current: &cl.buf };
                 // Over what is being typed, which is at the footer's left-hand end — not
@@ -14470,10 +14555,8 @@ impl App {
             // What is in hand, and what to do with it, in the colour of its layer.
             strip(format!(" PLACING {}   drag onto the diagram and let go: add it there   let go here: put it back ", kind.name()), theme::layer_color(kind.layer()))
         } else if let Some(cl) = &self.cmdline {
-            Line::from(vec![
-                Span::styled(format!("{}{}", cl.prompt, cl.buf), Style::new().fg(theme::t().ink)),
-                Span::styled("█", Style::new().fg(theme::t().aqua)),
-            ])
+            // The line itself is painted after the prompt, once the row is written.
+            Line::styled(cl.prompt.to_string(), Style::new().fg(theme::t().ink))
         } else if let Some(ins) = &self.insert {
             let what = match ins.target {
                 Target::Element(_) => "LABEL",
@@ -14546,6 +14629,9 @@ impl App {
             Line::styled(format!(" {hints} "), Style::new().fg(theme::t().dim))
         };
         f.render_widget(Paragraph::new(line), foot);
+        if let Some(cl) = self.cmdline.as_ref().filter(|_| !self.page_has_keys()) {
+            cl.buf.paint(f.buffer_mut(), foot.x + 1, foot.y, (foot.width as usize).saturating_sub(1), input::typed());
+        }
         // A job that is running, at the right-hand end and over whatever else the footer
         // says: the status line goes at the next key and the hints change with the mode,
         // and this is there until the last sheet is written. Never more than half the row.
@@ -21203,6 +21289,62 @@ mod tests {
     }
 
     #[test]
+    fn every_line_typed_into_has_a_cursor_the_arrows_move_and_a_click_puts_on_a_letter() {
+        let mut a = app();
+        // The command line: typed, the cursor is after it; a click on a letter puts it
+        // before that letter, and what is typed goes in there.
+        press(&mut a, ":abcd");
+        let rows = rows_on_screen(&mut a, 120, 30);
+        assert!(rows[29].starts_with(":abcd█"), "{:?}", rows[29]);
+        click(&mut a, 2, 29);
+        press(&mut a, "X");
+        assert_eq!(a.cmdline.as_ref().map(|c| c.buf.as_str()), Some("aXbcd"));
+        // The arrows, home and end move it, and delete takes the letter it is on.
+        key(&mut a, KeyCode::Home);
+        key(&mut a, KeyCode::Delete);
+        key(&mut a, KeyCode::End);
+        key(&mut a, KeyCode::Left);
+        press(&mut a, "Y");
+        assert_eq!(a.cmdline.as_ref().map(|c| c.buf.as_str()), Some("XbcYd"));
+        key(&mut a, KeyCode::Esc);
+
+        // The new diagram dialog's name.
+        a.tabpick = Some(tabpick::State::new());
+        press(&mut a, "Paymnts");
+        for _ in 0..3 {
+            key(&mut a, KeyCode::Left);
+        }
+        press(&mut a, "e");
+        assert_eq!(a.tabpick.as_ref().map(|p| p.name.as_str()), Some("Payments"));
+        // Clicked on its first letter, what is typed goes in front.
+        let rows = rows_on_screen(&mut a, 120, 30);
+        let (row, col) = rows.iter().enumerate().find_map(|(y, r)| r.find("Payments").map(|at| (y as u16, r[..at].chars().count() as u16))).expect("the name is written");
+        click(&mut a, col, row);
+        press(&mut a, "My ");
+        assert_eq!(a.tabpick.as_ref().map(|p| p.name.as_str()), Some("My Payments"));
+        assert!(a.tabpick.is_some(), "a click on the name is the name's, and closes nothing");
+        key(&mut a, KeyCode::Esc);
+
+        // The two workbenches: a click on the other field puts the keys there, and the
+        // cursor on the letter clicked.
+        a.prefs = Some(prefs::State::new(["/team/home".into(), "/me/own".into()], false));
+        let rows = rows_on_screen(&mut a, 120, 30);
+        let (row, col) = rows.iter().enumerate().find_map(|(y, r)| r.find("/me/own").map(|at| (y as u16, r[..at].chars().count() as u16))).expect("the path is written");
+        click(&mut a, col + 4, row);
+        press(&mut a, "my-");
+        assert_eq!(a.prefs.as_ref().map(|p| (p.sel, p.paths[1].as_str())), Some((1, "/me/my-own")));
+        a.prefs = None;
+
+        // The palette's search.
+        press(&mut a, "a");
+        press(&mut a, "srvice");
+        key(&mut a, KeyCode::Home);
+        key(&mut a, KeyCode::Right);
+        press(&mut a, "e");
+        assert_eq!(a.palette.as_ref().map(|p| p.filter.as_str()), Some("service"));
+    }
+
+    #[test]
     fn a_grouping_s_name_being_typed_has_a_cursor_selected_or_not_and_while_it_is_empty() {
         let mut a = app();
         let id = a.doc.add(ShapeKind::Network, "edge", 4.0, 2.0);
@@ -21242,10 +21384,10 @@ mod tests {
         assert!(a.insert.is_none() && a.cursor == Some(y), "one click stands on it");
         click(&mut a, 36, 5);
         assert!(matches!(a.insert.as_ref().map(|i| (i.target, i.buf.as_str())), Some((Target::Element(id), "Contacts API")) if id == y), "the second types its label, starting from what it says");
-        // And all of it selected: drawn as a selection, with no caret, and said so.
+        // And all of it selected: drawn as a selection, the cursor after it, and said so.
         assert!(a.insert.as_ref().is_some_and(|i| i.all));
         let shown = rows_on_screen(&mut a, 120, 30);
-        assert!(shown.iter().any(|r| r.contains("Contacts API")) && !shown.iter().any(|r| r.contains("Contacts API█")), "{shown:#?}");
+        assert!(shown.iter().any(|r| r.contains("Contacts API█")), "{shown:#?}");
         assert!(shown[29].contains("LABEL selected") && shown[29].contains("type to replace it"), "{:?}", shown[29]);
         // What is typed takes its place, from the first character; the rest adds to that.
         press(&mut a, "Orders");

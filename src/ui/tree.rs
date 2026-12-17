@@ -28,7 +28,7 @@ pub struct State {
     /// Index into `rows(nodes, &self.filter)` — the *shown* list, filter and folds applied,
     /// the same way the add palette's selection indexes its own filtered rows.
     pub sel: usize,
-    pub filter: String,
+    pub filter: super::input::Input,
     /// Where each row was drawn, written by the draw and read by a click and by the pointer
     /// resting: the list scrolls under a search line, so only the draw knows where a row is.
     pub drawn: std::cell::RefCell<Vec<(Rect, usize)>>,
@@ -38,7 +38,7 @@ pub struct State {
 
 impl State {
     pub fn new() -> State {
-        State { sel: 0, filter: String::new(), scroll: Default::default(), drawn: Default::default() }
+        State { sel: 0, filter: Default::default(), scroll: Default::default(), drawn: Default::default() }
     }
 
     /// The row at a screen cell, and where it is.
@@ -55,9 +55,21 @@ impl State {
         self.sel = (self.sel as isize + delta).rem_euclid(n as isize) as usize;
     }
 
-    pub fn retype(&mut self, f: impl FnOnce(&mut String)) {
+    pub fn retype(&mut self, f: impl FnOnce(&mut super::input::Input)) {
         f(&mut self.filter);
         self.sel = 0;
+    }
+
+    /// A key of the field's cursor — the arrows along it, `home`, `end`, `delete` — given
+    /// to it. Whether it was one. What `delete` takes is a change to what is searched
+    /// for, and the list starts again from its top.
+    pub fn cursor_key(&mut self, k: crossterm::event::KeyEvent) -> bool {
+        let before = self.filter.to_string();
+        let was = self.filter.key(k);
+        if self.filter.as_str() != before {
+            self.sel = 0;
+        }
+        was
     }
 }
 
@@ -210,12 +222,10 @@ impl Widget for Browser<'_> {
         if body.height < 2 {
             return;
         }
-        let query = Line::from(vec![
-            Span::styled(" > ", Style::new().fg(theme::t().aqua).bold()),
-            Span::styled(self.state.filter.clone(), Style::new().fg(theme::t().ink)),
-            Span::styled("█", Style::new().fg(theme::t().aqua)),
-        ]);
-        Paragraph::new(query).render(Rect { height: 1, ..body }, buf);
+        let prompt = " > ";
+        Paragraph::new(Line::styled(prompt, Style::new().fg(theme::t().aqua).bold())).render(Rect { height: 1, ..body }, buf);
+        let from = body.x + prompt.chars().count() as u16;
+        self.state.filter.paint(buf, from, body.y, body.right().saturating_sub(from) as usize, super::input::typed());
         let body = Rect { y: body.y + 1, height: body.height.saturating_sub(1), ..body };
 
         let all = rows(self.nodes, &self.state.filter);

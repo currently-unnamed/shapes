@@ -49,7 +49,7 @@ pub enum Button {
 pub struct State {
     pub sel: usize,
     /// The tab's name, as typed so far.
-    pub name: String,
+    pub name: super::input::Input,
     /// What was wrong with the last enter, said on the dialog until the next key.
     pub error: Option<String>,
     pub makes: Makes,
@@ -160,11 +160,9 @@ impl Widget for Picker<'_> {
         // What is over the buttons is the form's.
         let body = Rect { height: body.height - 2, ..body };
         buf.set_stringn(body.x, body.y, " name", body.width as usize, Style::new().fg(theme::t().bright).bold());
-        // The end of a long name is the part being typed: that is what stays in view.
-        let room = (body.width as usize).saturating_sub(2);
-        let shown: String = s.name.chars().skip(s.name.chars().count().saturating_sub(room)).collect();
-        let field = format!(" {shown}█");
-        buf.set_stringn(body.x, body.y + 1, format!("{field:<w$}", w = body.width as usize), body.width as usize, Style::new().fg(theme::t().inverse).bg(theme::t().aqua).bold());
+        // The field: its row on the grid's ground, the name as it is read, the cursor in it.
+        buf.set_style(Rect { y: body.y + 1, height: 1, ..body }, Style::new().bg(theme::t().grid));
+        s.name.paint(buf, body.x + 1, body.y + 1, (body.width as usize).saturating_sub(2), super::input::typed().bg(theme::t().grid));
         if let Some(why) = &s.error {
             buf.set_stringn(body.x, body.bottom() - 1, format!(" {why}"), body.width as usize, Style::new().fg(theme::t().red).bold());
         }

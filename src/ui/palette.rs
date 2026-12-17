@@ -62,7 +62,7 @@ pub struct State {
     /// `ShapeKind::ALL`: the list under the cursor is the filtered one, so that is the list
     /// the cursor indexes.
     pub sel: usize,
-    pub filter: String,
+    pub filter: super::input::Input,
     pub view: View,
     pub purpose: Purpose,
     /// Opened out of a handle: which of the eight directions the new shape goes, as a handle
@@ -108,7 +108,7 @@ pub enum Purpose {
 
 impl State {
     pub fn new(view: View) -> State {
-        State { sel: 0, filter: String::new(), view, purpose: Purpose::Add, dir: None, compass: false, scroll: Default::default(), drawn: Default::default() }
+        State { sel: 0, filter: Default::default(), view, purpose: Purpose::Add, dir: None, compass: false, scroll: Default::default(), drawn: Default::default() }
     }
 
     /// The pickable row at a screen cell, and where it is.
@@ -198,9 +198,21 @@ impl State {
         self.scroll = Default::default();
     }
 
-    pub fn retype(&mut self, f: impl FnOnce(&mut String)) {
+    pub fn retype(&mut self, f: impl FnOnce(&mut super::input::Input)) {
         f(&mut self.filter);
         self.sel = 0;
+    }
+
+    /// A key of the field's cursor — the arrows along it, `home`, `end`, `delete` — given
+    /// to it. Whether it was one. What `delete` takes is a change to what is searched
+    /// for, and the list starts again from its top.
+    pub fn cursor_key(&mut self, k: crossterm::event::KeyEvent) -> bool {
+        let before = self.filter.to_string();
+        let was = self.filter.key(k);
+        if self.filter.as_str() != before {
+            self.sel = 0;
+        }
+        was
     }
 }
 
@@ -281,12 +293,10 @@ impl Widget for Palette<'_> {
         };
         let body = chrome::hint(buf, inner, hint);
         // The search line on top.
-        let query = Line::from(vec![
-            Span::styled(" > ", Style::new().fg(accent).bold()),
-            Span::styled(self.state.filter.clone(), Style::new().fg(theme::t().ink)),
-            Span::styled("█", Style::new().fg(accent)),
-        ]);
-        Paragraph::new(query).render(Rect { height: 1, ..body }, buf);
+        let prompt = " > ";
+        Paragraph::new(Line::styled(prompt, Style::new().fg(accent).bold())).render(Rect { height: 1, ..body }, buf);
+        let from = body.x + prompt.chars().count() as u16;
+        self.state.filter.paint(buf, from, body.y, body.right().saturating_sub(from) as usize, super::input::typed());
         let body = Rect { y: body.y + 1, height: body.height.saturating_sub(1), ..body };
 
         // Two columns: the list, and what the picked kind is.

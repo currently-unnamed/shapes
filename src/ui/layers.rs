@@ -18,7 +18,7 @@ pub struct State {
     /// Index into the stack as shown — top first.
     pub sel: usize,
     /// A name being typed, for a new layer or a rename of the selected one.
-    pub editing: Option<(Naming, String)>,
+    pub editing: Option<(Naming, super::input::Input)>,
     /// `g` was pressed: the next `]` or `[` goes all the way.
     pub g: bool,
 }
@@ -96,6 +96,8 @@ impl Widget for Browser<'_> {
         let body = chrome::hint(buf, inner, hint);
         let mut lines: Vec<Line> = vec![Line::styled(" ● shown ○ hidden 🔒 locked ▸ current ← here", Style::new().fg(theme::t().dim)), Line::raw("")];
         let n = self.doc.layers.len();
+        // The name being typed: how far into its row it is, and which row that is.
+        let mut field: Option<(usize, usize)> = None;
         for (row, l) in self.doc.layers.iter().rev().enumerate() {
             let on = row == self.state.sel;
             let current = l.id == self.doc.metadata.layer;
@@ -103,7 +105,11 @@ impl Widget for Browser<'_> {
             let eye = if l.visible { "●" } else { "○" };
             let lock = if l.locked { "🔒" } else { "  " };
             let name = match &self.state.editing {
-                Some((Naming::Rename, t)) if on => format!("{t}█"),
+                // Its words and a cell for the cursor after them: painted over below.
+                Some((Naming::Rename, t)) if on => {
+                    field = Some((format!("{}{eye} {lock} ", chrome::marker(current)).chars().count(), lines.len()));
+                    format!("{t} ")
+                }
                 _ => l.name.clone(),
             };
             let here = if self.cursor_layer == Some(l.id) { " ←" } else { "" };
@@ -141,12 +147,19 @@ impl Widget for Browser<'_> {
             }
         }
         if let Some((Naming::New, t)) = &self.state.editing {
-            lines.push(Line::styled(format!(" new: {t}█"), Style::new().fg(theme::t().green).bold()));
+            field = Some((NEW.chars().count(), lines.len()));
+            lines.push(Line::styled(format!("{NEW}{t} "), Style::new().fg(theme::t().green).bold()));
         }
         let _ = n;
         Paragraph::new(lines).render(body, buf);
+        if let (Some((at, row)), Some((_, typed))) = (field, &self.state.editing) {
+            typed.over(buf, (body.x, body.y + row as u16), at, (body.right(), body.bottom()));
+        }
     }
 }
+
+/// What the row a new layer is named on begins with.
+const NEW: &str = " new: ";
 
 fn fit(s: &str, room: usize) -> String {
     super::chrome::fit(s, room)
