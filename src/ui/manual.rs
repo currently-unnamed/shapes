@@ -609,8 +609,10 @@ fn build_pages() -> Vec<Page> {
              >                 it, → keeps it to add to. On a line, the label of the\n\
              >                 node nearest the pointer — its tail, middle or head.\n\
              >                 Double click a label being typed to select it again.\n\
-             >                 t from the keyboard adds to the end of the label\n\
-             >  click a line   stand on it — inside a grouping too, where the line is\n\
+             >                 t from the keyboard adds to the end of the label.\n\
+             >                 On the empty canvas: add a text there and type its\n\
+             >                 words; esc twice to finish\n\
+             >  click a line  stand on it — inside a grouping too, where the line is\n\
              >                 over the grouping\n\
              >  drag a shape   by its inside: move it\n\
              >  drag a grouping  by its name or its top edge: move it, and whatever is\n\

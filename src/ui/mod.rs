@@ -10123,6 +10123,15 @@ impl App {
                                 self.run_cmd(cmd, (cmd.avail)(&w));
                             }
                         }
+                    } else if double && !ctrl {
+                        // A double click on the empty canvas: a text there, its words being
+                        // typed at once. It is `a` with the kind and the place chosen, as a
+                        // kind let go from the palette is — refused where `a` is.
+                        self.hover = None;
+                        match keymap::COMMANDS.iter().find(|c| c.keys == "a").map(|c| (c.avail)(&self.whereami())) {
+                            Some(Avail::No(why)) => self.say(why, Tone::Bad),
+                            _ => self.add_kind(ShapeKind::Text, Some(at)),
+                        }
                     } else {
                         // The empty canvas: held, to be dragged about — or, let go where
                         // it was pressed, clicked. With ctrl it is a box pulled out, to pick
@@ -21514,6 +21523,32 @@ mod tests {
     }
 
     #[test]
+    fn a_double_click_on_the_empty_canvas_makes_a_text_there_with_its_words_being_typed() {
+        let mut a = app();
+        two(&mut a);
+        let before = a.doc.elements.len();
+        click(&mut a, 20, 20);
+        assert_eq!(a.doc.elements.len(), before, "one click adds nothing");
+        click(&mut a, 20, 20);
+        assert_eq!(a.doc.elements.len(), before + 1, "the second adds a text");
+        let id = a.cursor.unwrap();
+        let e = a.doc.element(id).unwrap();
+        assert_eq!(e.kind, ShapeKind::Text);
+        // Centred on the place clicked.
+        let (px, py) = a.world_at(20, 20).unwrap();
+        assert!((e.x + e.w / 2.0 - px).abs() <= 1.0 && (e.y + e.h / 2.0 - py).abs() <= 1.0, "{:?} at {px},{py}", (e.x, e.y, e.w, e.h));
+        assert!(matches!(a.insert.as_ref().map(|i| i.target), Some(Target::Element(t)) if t == id), "its words are being typed");
+        press(&mut a, "hello");
+        key(&mut a, KeyCode::Esc);
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.doc.element(id).unwrap().label, "hello");
+        // Two undos take it off again: the words, then the shape.
+        press(&mut a, "u");
+        press(&mut a, "u");
+        assert_eq!(a.doc.elements.len(), before);
+    }
+
+    #[test]
     fn a_double_click_on_a_line_s_node_types_that_node_s_label() {
         let mut a = app();
         let (x, y) = two(&mut a);
@@ -24830,6 +24865,7 @@ mod tests {
         key(&mut a, KeyCode::Esc);
         // No way of quitting goes over what is typed and not saved: it is said on the
         // page, which is brought in front with the keys.
+        a.last_click = None;
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 40, 20);
         mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 40, 20);
         a.run_excmd("q!".into());
