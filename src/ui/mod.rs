@@ -6897,6 +6897,35 @@ impl App {
     ///
     /// The ✕ of a tab is the one that is red in hand: the colour of what cannot be put
     /// back by the next click, shown when letting go is what closes the tab.
+    /// The button of the diagram's first row under the pointer, tinted, as a tab under
+    /// it is and as whatever a click would take is in a dialog: the workbench's button,
+    /// back and forward, the `+` that shows the palette, the settings and the button that
+    /// switches workbench. Only where the press would be the button's — `App::button_at`
+    /// says, so under a dialog or a menu nothing is lit — and not back or forward with
+    /// nowhere to go, which a click does nothing on. Not while a button is held: that is
+    /// `draw_pressed`'s grey. The edge marks keep their colour; what was drawn solid is
+    /// set in ink on the tint, as a tab is.
+    fn draw_toolbar_hover(&self, buf: &mut Buffer) {
+        let Some((col, row)) = self.pointer.filter(|_| self.pressed.is_none()) else { return };
+        let Some(button) = self.button_at(col, row) else { return };
+        let nav = self.nav().map_or([None, None], |[b, f]| [Some(b).filter(|_| !self.back.is_empty()), Some(f).filter(|_| !self.forward.is_empty())]);
+        let row_of = [self.bench_at.get(), self.tools_open_at.get(), self.settings_at.get(), self.swap_at.get(), nav[0], nav[1]];
+        if !row_of.contains(&Some(button)) {
+            return;
+        }
+        let hover = theme::t().hover;
+        let area = button.intersection(buf.area);
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                let cell = &mut buf[(x, y)];
+                if cell.fg == theme::t().inverse {
+                    cell.set_fg(theme::t().ink);
+                }
+                cell.set_bg(hover);
+            }
+        }
+    }
+
     fn draw_pressed(&self, buf: &mut Buffer) {
         let Some((col, row)) = self.pointer else { return };
         let Some(button) = self.pressed.filter(|b| b.contains((col, row).into())) else { return };
@@ -14089,6 +14118,7 @@ impl App {
                 self.settings_at.set(Some(at));
             }
         }
+        self.draw_toolbar_hover(f.buffer_mut());
         // The shape under the pointer wears an arrow off each side: click one for a new
         // shape that way, already related, or pull it to another shape to join the two.
         if let Some(id) = self.hover.filter(|_| self.mode() == Mode::Normal && !self.modal() && !matches!(self.drag, Some(Drag::Arrow { moved: true, .. }))) {
@@ -20123,6 +20153,37 @@ mod tests {
         let words: Vec<usize> = excmd::COMMANDS.iter().map(|c| c.op.label().split_whitespace().count()).collect();
         assert!(words.iter().all(|n| (1..=4).contains(n)), "{words:?}");
         assert!(words.iter().filter(|n| **n == 1).count() * 2 > words.len(), "most are one word: {words:?}");
+    }
+
+    #[test]
+    fn the_buttons_under_the_tabs_are_tinted_under_the_pointer() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let _theme = theme::test_lock();
+        let mut a = app();
+        let ground = |a: &mut App, at: Rect| {
+            let mut term = Terminal::new(TestBackend::new(140, 30)).unwrap();
+            term.draw(|f| a.draw(f)).unwrap();
+            term.backend().buffer()[(at.x + 1, at.y)].bg
+        };
+        drawn(&mut a);
+        let (settings, bench, plus) = (a.settings_at.get().expect("settings"), a.bench_at.get().expect("the workbench's button"), a.tools_open_at.get().expect("the + that shows the palette"));
+        let [back, _] = a.nav().expect("back and forward");
+        let hover = theme::t().hover;
+        for at in [settings, bench, plus] {
+            mouse(&mut a, MouseEventKind::Moved, at.x + 1, at.y);
+            assert_eq!(ground(&mut a, at), hover, "under the pointer, tinted");
+        }
+        // Off it, as it was; back with nowhere to go is not lit, as a click there does nothing.
+        mouse(&mut a, MouseEventKind::Moved, settings.right() + 6, settings.y + 8);
+        assert_ne!(ground(&mut a, settings), hover);
+        mouse(&mut a, MouseEventKind::Moved, back.x + 1, back.y);
+        assert_eq!(ground(&mut a, back), hover, "back, with somewhere to go");
+        a.back.clear();
+        assert_ne!(ground(&mut a, back), hover, "and with nowhere");
+        // Under a dialog the press is not the button's, and nothing is lit.
+        a.run_excmd("about".into());
+        mouse(&mut a, MouseEventKind::Moved, settings.x + 1, settings.y);
+        assert_ne!(ground(&mut a, settings), hover);
     }
 
     #[test]

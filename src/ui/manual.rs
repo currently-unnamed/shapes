@@ -519,6 +519,9 @@ fn build_pages() -> Vec<Page> {
              >                 nothing happens. This is every button: a question's\n\
              >                 answers, a dialog's (OK, Cancel, Export, Close), the\n\
              >                 manual's, the ✕ of a tab, + and the workbench button\n\
+             >  the top row    its buttons — ≡ workbench, ◀ ▶, +, settings, → home\n\
+             >                 or → personal — are tinted under the pointer. ◀ or ▶\n\
+             >                 with nowhere to go is not\n\
              >  a tab's ✕      turns grey under the pointer, on a diagram's tab and a\n\
              >                 page's; red while pressed. Let go on it to close the tab\n\
              >  ≡ workbench    first on the diagram's top row: show or hide the\n\
