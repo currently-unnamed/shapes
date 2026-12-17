@@ -55,7 +55,7 @@ pub struct Found {
 }
 
 /// What a folder looks like from outside, without opening a file: every folder, every
-/// `.json` and every page under it, and the portfolio's own file and its review's, with a file's size and when it was
+/// `.json` and every page under it, and the portfolio's own file, its review's and the registry's record, with a file's size and when it was
 /// written. Two of these the same is nothing changed that a row or the registry could show.
 ///
 /// A folder that is not in the portfolio is seen and not gone into: it is a row when the
@@ -74,7 +74,7 @@ fn looks(root: &Path) -> Looks {
                 if portfolio.has(&path) {
                     walk(&path, portfolio, out);
                 }
-            } else if ty.is_file() && (path.extension().is_some_and(|e| e == "json") || crate::workbench::is_page(&path) || entry.file_name() == crate::workbench::PORTFOLIO || entry.file_name() == crate::workbench::REVIEW) {
+            } else if ty.is_file() && (path.extension().is_some_and(|e| e == "json") || crate::workbench::is_page(&path) || entry.file_name() == crate::workbench::PORTFOLIO || entry.file_name() == crate::workbench::REVIEW || entry.file_name() == crate::workbench::RECORD) {
                 let meta = entry.metadata().ok();
                 out.push((path, Some((meta.as_ref().map_or(0, |m| m.len()), meta.and_then(|m| m.modified().ok())))));
             }

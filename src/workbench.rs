@@ -263,6 +263,12 @@ pub fn export_path(root: &Path) -> PathBuf {
     root.join(EXPORT)
 }
 
+/// The file a workbench keeps its registry's record in (`registry::Record`): what is said
+/// of each thing its diagrams draw, a thing once. In the workbench and shared, as the
+/// export is, so that a team is held to one record. Not a `.json`: [`scan`] lists every
+/// `.json` as a diagram.
+pub const RECORD: &str = "workbench.registry";
+
 /// The file a folder keeps the review of its portfolio in (`model::PortfolioReview`): of
 /// every diagram under the folder, as one body of work. In the folder it is of, and not
 /// beside the app, so that it is the team's and goes where the folder goes — moved,

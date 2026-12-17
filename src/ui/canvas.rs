@@ -823,15 +823,34 @@ impl Scene<'_> {
                 // The kind on the top edge and the name under it, as one block: it stays at
                 // the view's edge while the box runs off the left or the top.
                 let (tag, name) = (format!(" {} ", e.kind.short()), format!(" {label} "));
-                let (wide, tall) = match label.is_empty() {
-                    true => (tag.chars().count(), 1.0),
-                    false => (tag.chars().count().max(name.chars().count()), 2.0),
+                // A name being typed has its row while it is empty too: the cursor is on it.
+                let named = typing || !label.is_empty();
+                let (wide, tall) = match named {
+                    false => (tag.chars().count(), 1.0),
+                    true => (tag.chars().count().max(name.chars().count()), 2.0),
                 };
                 let x = kept(e.x + 2.0, wide as f64, (e.x + 1.0, e.right()), view_x);
                 let y = kept(e.y, tall, (e.y, e.bottom()), view_y);
                 put(buf, x, y, &tag, tag_style);
-                if !label.is_empty() {
+                if named {
                     put(buf, x, y + 1.0, &name, label_style);
+                }
+                // The cursor, where the name is typed in the editor: a block on the
+                // character it is on, and after the name while all of it is selected.
+                // The box's name is set by this branch and not by the one below, which
+                // was the only one that drew a cursor: a grouping's name was typed with
+                // nothing to say it was being typed, and selected and empty showed
+                // nothing at all. Handed words with no editor, the block is in them.
+                if typing && self.blink && (self.selected || self.caret.is_some()) {
+                    let at = match self.caret.filter(|_| !self.selected) {
+                        Some(((_, at), _)) => at,
+                        None => label.chars().count(),
+                    };
+                    let cx = x + 1.0 + at as f64;
+                    match label.chars().nth(at).filter(|c| *c != ' ') {
+                        Some(c) => put(buf, cx, y + 1.0, &c.to_string(), Style::new().fg(theme::t().inverse).bg(theme::t().green).bold()),
+                        None => put(buf, cx, y + 1.0, "█", Style::new().fg(theme::t().green)),
+                    }
                 }
             } else {
                 // The kind, small, top centre of the first row inside — where every outline,

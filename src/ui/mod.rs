@@ -122,6 +122,13 @@ fn known(e: &crate::model::Element) -> String {
 use canvas::Target;
 use keymap::{Avail, Focus, Mode, Prefix, Resolved, Spot, Where};
 
+/// How wide the words beside a shape that has a problem are, at most: a reason is a
+/// sentence, and wrapped any narrower it is taller than the shapes it is beside.
+const PROBLEM_WIDE: u16 = 56;
+/// How many of the items a shape differs from the registry in are written beside it:
+/// what a fix would change is read at a glance or it is read in the list.
+const PROBLEM_ITEMS: usize = 6;
+
 /// How long after the last change a draft is written. Long enough that a run of keys — a
 /// shape nudged ten cells, a label typed — is one write and not ten; short enough that
 /// what a crash costs is the last thought, not the last minute.
@@ -156,10 +163,15 @@ enum Confirm {
     /// `d` on that question, of the drafts that were ticked. A draft is the only copy of
     /// the work in it, so it does not go on the one answer.
     DeleteDraft(Vec<PathBuf>),
-    /// The problems list's `p`: make every other diagram's shape say what this one says —
-    /// or with `merge`, its `m`: what this one and the others say between them. It writes
-    /// files that are not open. `back` is the list's row, to come back to.
+    /// The problems list's `p`: make the workbench's registry say what this shape says —
+    /// or with `merge`, its `m`: what this one and the registry say between them. It
+    /// writes the registry's record, which is every diagram's. `back` is the list's row,
+    /// to come back to.
     Spread { id: ElementId, back: usize, merge: bool },
+    /// The registry list's `u` and `U`: make the diagrams' shapes say what the registry
+    /// says — of one thing (`only`), or of every one listed. It writes files that are
+    /// not open. `back` is the list's row.
+    Update { only: Option<crate::registry::Key>, back: usize },
     /// `d` in the review dialog, on a finding (`finding`) or a recommendation: take the
     /// one at this place out of its list. Nothing puts it back — a review is the tab's,
     /// and is no undo step.
@@ -706,6 +718,14 @@ pub struct App {
     /// Where the button that raises the diagram settings was drawn: on the diagram's
     /// first row, after back and forward and the palette's `+`. Written by the draw.
     settings_at: std::cell::Cell<Option<Rect>>,
+    /// Where the draw put what says a shape of the layer in front has a problem — its
+    /// `⚠`, and the words beside the cursor's or the pointer's shape — each with the
+    /// shape: a click on either is `g!` on that shape's row.
+    problem_at: std::cell::RefCell<Vec<(Rect, ElementId)>>,
+    /// The tab's problems as they are for the frame being drawn: gathered once as the
+    /// draw begins and let go as it ends, so the header's count and what is written by
+    /// the shapes are one gathering and not two. `None` outside a draw.
+    frame_problems: std::cell::RefCell<Option<Vec<problems::Row>>>,
     /// Where the About dialog was drawn, for a click off it and for the room its licence
     /// has: written by the draw.
     about_at: Option<Rect>,
@@ -1119,6 +1139,8 @@ impl App {
             bench_files: true,
             swap_at: Default::default(),
             settings_at: Default::default(),
+            problem_at: Default::default(),
+            frame_problems: Default::default(),
             nav_at: Default::default(),
             about_at: None,
             tools_at: Default::default(),
@@ -1409,7 +1431,119 @@ impl App {
     /// then its refused references. The one place it is gathered — the header counts it, the
     /// problems panel lists it, and so the number and the rows cannot differ.
     fn problem_list(&self) -> Vec<problems::Row> {
+        if let Some(rows) = &*self.frame_problems.borrow() {
+            return rows.clone();
+        }
         self.problem_list_of(self.tab)
+    }
+
+    /// The shape whose problem is said at a screen cell: on its `⚠`, or on the words
+    /// beside it.
+    fn problem_said_at(&self, col: u16, row: u16) -> Option<ElementId> {
+        self.problem_at.borrow().iter().rev().find(|(r, _)| r.contains((col, row).into())).map(|(_, id)| *id)
+    }
+
+    /// What says, on the diagram, that a shape of the layer in front has a problem: a
+    /// red `⚠` at the top right-hand corner of every such shape, and beside the one the
+    /// pointer is on — or with the pointer on none, the cursor's — each of its problems
+    /// set out: what kind it is, what it names, what differs from the registry item by
+    /// item, the reason, and the keys that put it right. The rows are `problem_list`'s,
+    /// so what is written here is what the header counts and `g!` lists; nothing is
+    /// judged here. A refused line is not marked this way: it is drawn red already.
+    ///
+    /// It was the header's count, the footer for one key, and a list in a dialog: the
+    /// shape that was wrong looked like every other until it was gone to.
+    ///
+    /// Not while a label is typed, a shape is dragged or a dialog is up — the eye is on
+    /// that — and not in a presentation.
+    fn draw_problems_by_shapes(&self, buf: &mut Buffer, body: Rect) {
+        self.problem_at.borrow_mut().clear();
+        if self.present || self.mode() != Mode::Normal || self.modal() || self.insert.is_some() || self.drag.is_some() {
+            return;
+        }
+        let showing = self.tabs[self.tab].layer;
+        let rows: Vec<(ElementId, problems::Row)> = self
+            .problem_list()
+            .into_iter()
+            .filter(|r| r.at == showing)
+            .filter_map(|r| match r.what {
+                problems::What::Thing(id) | problems::What::Reference(id) => Some((id, r)),
+                problems::What::Line(_) | problems::What::Recorded => None,
+            })
+            .collect();
+        let t = theme::t();
+        let mut marked: Vec<ElementId> = Vec::new();
+        for (id, _) in &rows {
+            if marked.contains(id) {
+                continue;
+            }
+            marked.push(*id);
+            let Some(at) = self.on_screen(Some(Target::Element(*id)), body) else { continue };
+            // Off the corner, where the outline and the kind on the top edge are not;
+            // on it where the shape reaches the diagram's edge.
+            let x = if at.right() < body.right() { at.right() } else { at.right() - 1 };
+            buf.set_string(x, at.y, "⚠", Style::new().fg(t.red).bg(t.ground).bold());
+            self.problem_at.borrow_mut().push((Rect { x, y: at.y, width: 1, height: 1 }, *id));
+        }
+        let Some(on) = self.hover.filter(|id| marked.contains(id)).or(self.cursor.filter(|id| marked.contains(id))) else { return };
+        let Some(by) = self.on_screen(Some(Target::Element(on)), body) else { return };
+        let width = PROBLEM_WIDE.min(body.width);
+        if width < 12 {
+            return;
+        }
+        let room = width as usize - 2;
+        let (red, ink, dim) = (Style::new().fg(t.red).bg(t.panel).bold(), Style::new().fg(t.ink).bg(t.panel), Style::new().fg(t.dim).bg(t.panel));
+        let mut lines: Vec<(String, Style)> = Vec::new();
+        for (_, r) in rows.iter().filter(|(id, _)| *id == on) {
+            if !lines.is_empty() {
+                lines.push((String::new(), ink));
+            }
+            lines.push((format!("⚠ {}", r.kind), red));
+            for (caption, says) in r.facts.iter().filter(|(caption, _)| *caption != "shape") {
+                lines.extend(chrome::wrap(&format!("{caption}: {says}"), room).into_iter().map(|l| (l, ink)));
+            }
+            let said = |text: &str| if text.is_empty() { "nothing".to_string() } else { text.to_string() };
+            for d in r.differs.iter().take(PROBLEM_ITEMS) {
+                lines.extend(chrome::wrap(&format!("{}: {} — registry: {}", d.what, said(&d.here), said(&d.there)), room).into_iter().map(|l| (l, ink)));
+            }
+            if r.differs.len() > PROBLEM_ITEMS {
+                lines.push((format!("and {} more — g! lists them", r.differs.len() - PROBLEM_ITEMS), dim));
+            }
+            lines.extend(chrome::wrap(r.why, room).into_iter().map(|l| (l, dim)));
+            let keys = match r.fixes.is_empty() {
+                true => "g! or a click here: the list".to_string(),
+                false => format!("g! or a click here, then {}", r.fixes.iter().map(|f| format!("{}: {}", f.key(), f.label())).collect::<Vec<_>>().join("   ")),
+            };
+            lines.extend(chrome::wrap(&keys, room).into_iter().map(|l| (l, ink)));
+        }
+        let height = (lines.len() as u16).min(body.height);
+        // To the right of the shape and its mark; to its left where there is no room;
+        // under it where there is room on neither side.
+        let (x, y) = if by.right() + 2 + width <= body.right() {
+            (by.right() + 2, by.y)
+        } else if by.x > body.x + width {
+            (by.x - width - 1, by.y)
+        } else {
+            (by.x.min(body.right() - width), by.bottom())
+        };
+        let y = y.min(body.bottom() - height).max(body.y);
+        let area = Rect { x, y, width, height };
+        buf.set_style(area, Style::new().bg(t.panel));
+        for (k, (line, style)) in lines.iter().take(height as usize).enumerate() {
+            buf.set_string(x, y + k as u16, format!(" {line:<room$} "), *style);
+        }
+        self.problem_at.borrow_mut().push((area, on));
+    }
+
+    /// `g!`, on the row of a shape: what a click on the shape's `⚠`, or on the words
+    /// beside it, opens.
+    fn open_problems_on(&mut self, id: ElementId) {
+        self.open_problems();
+        let showing = self.tabs[self.tab].layer;
+        if let Some(p) = &mut self.issues {
+            let is = |r: &problems::Row| r.at == showing && matches!(r.what, problems::What::Thing(at) | problems::What::Reference(at) if at == id);
+            p.sel = p.rows.iter().position(is).unwrap_or(p.sel);
+        }
     }
 
     /// Ask of every tab that is not in front, and has not been asked since it may have
@@ -1443,37 +1577,39 @@ impl App {
             let called = |id| d.element(id).map(|e| e.display()).unwrap_or_else(|| "?".into());
             for p in d.lint() {
                 let Some(r) = d.relation(p.relation) else { continue };
-                out.push(problems::Row { at, layer, what: problems::What::Line(r.id), title: format!("{} → {}", called(r.from), called(r.to)), who: format!("{} → {}", called(r.from), called(r.to)), kind: r.kind.name().to_string(), facts: vec![("line", r.kind.name().to_string()), ("from", called(r.from)), ("to", called(r.to))], why: p.why, differs: Vec::new(), fixes: Vec::new() });
+                out.push(problems::Row { thing: None, at, layer, what: problems::What::Line(r.id), title: format!("{} → {}", called(r.from), called(r.to)), who: format!("{} → {}", called(r.from), called(r.to)), kind: r.kind.name().to_string(), facts: vec![("line", r.kind.name().to_string()), ("from", called(r.from)), ("to", called(r.to))], why: p.why, differs: Vec::new(), fixes: Vec::new() });
             }
             for r in d.referred(&docs) {
                 let Err(why) = r.says else { continue };
                 let to = format!("{} ({})", r.name.as_deref().unwrap_or("(gone)"), r.to.layer.name());
                 let who = format!("{} → {to}", called(r.from));
-                out.push(problems::Row { at, layer, what: problems::What::Reference(r.from), title: who.clone(), who, kind: "reference".into(), facts: vec![("shape", called(r.from)), ("refers to", to)], why, differs: Vec::new(), fixes: Vec::new() });
+                out.push(problems::Row { thing: None, at, layer, what: problems::What::Reference(r.from), title: who.clone(), who, kind: "reference".into(), facts: vec![("shape", called(r.from)), ("refers to", to)], why, differs: Vec::new(), fixes: Vec::new() });
             }
             for h in d.held() {
                 let Err(why) = h.says else { continue };
-                out.push(problems::Row { at, layer, what: problems::What::Thing(h.thing), title: format!("{} in {}", called(h.thing), called(h.boundary)), who: format!("{} in {}", called(h.thing), called(h.boundary)), kind: "position".into(), facts: vec![("shape", called(h.thing)), ("drawn in", called(h.boundary))], why, differs: Vec::new(), fixes: Vec::new() });
+                out.push(problems::Row { thing: None, at, layer, what: problems::What::Thing(h.thing), title: format!("{} in {}", called(h.thing), called(h.boundary)), who: format!("{} in {}", called(h.thing), called(h.boundary)), kind: "position".into(), facts: vec![("shape", called(h.thing)), ("drawn in", called(h.boundary))], why, differs: Vec::new(), fixes: Vec::new() });
             }
             for (id, why) in self.gone(d) {
-                out.push(problems::Row { at, layer, what: problems::What::Thing(id), title: called(id), who: called(id), kind: "not in the export".into(), facts: vec![("shape", called(id))], why, differs: Vec::new(), fixes: Vec::new() });
+                out.push(problems::Row { thing: None, at, layer, what: problems::What::Thing(id), title: called(id), who: called(id), kind: "not in the export".into(), facts: vec![("shape", called(id))], why, differs: Vec::new(), fixes: Vec::new() });
             }
             for (id, o) in self.drawn_otherwise_in(d, own) {
-                let files = match o.files.is_empty() {
-                    true => "the workbench's ontology export".to_string(),
-                    false => o.files.iter().map(|f| f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect::<Vec<_>>().join(", "),
+                // What only the export defines is the export's to say: the registry's
+                // record is of what the diagrams draw, and is not changed from here.
+                let (files, fixes) = match o.files.is_empty() {
+                    true => ("the workbench's ontology export".to_string(), vec![problems::Fix::Convert]),
+                    false => (o.files.iter().map(|f| f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect::<Vec<_>>().join(", "), vec![problems::Fix::Convert, problems::Fix::Merge, problems::Fix::Spread]),
                 };
-                let facts = vec![("shape", called(id)), ("differs in", o.differs_in.join(", ")), ("existing in", files.clone())];
-                out.push(problems::Row { at, layer, what: problems::What::Thing(id), title: called(id), who: format!("{} — drawn differently in {files}", called(id)), kind: "drawn differently".into(), facts, why: crate::registry::DRAWN_OTHERWISE, differs: o.differences.clone(), fixes: vec![problems::Fix::Convert, problems::Fix::Merge, problems::Fix::Spread] });
+                let facts = vec![("shape", called(id)), ("differs in", o.differs_in.join(", ")), ("drawn in", files)];
+                out.push(problems::Row { thing: None, at, layer, what: problems::What::Thing(id), title: called(id), who: format!("{} — drawn differently from the registry", called(id)), kind: "drawn differently".into(), facts, why: crate::registry::DRAWN_OTHERWISE, differs: o.differences.clone(), fixes });
             }
             for (id, api, why) in self.registry.as_ref().map(|reg| crate::registry::own_apis(reg, d)).unwrap_or_default() {
                 let files = api.seen_paths.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).collect::<Vec<_>>().join(", ");
                 let url = d.element(id).and_then(|e| e.facts.get("base url")).cloned().unwrap_or_default();
                 let facts = vec![("shape", called(id)), ("base url", url), ("is the API", api.name.clone()), ("drawn in", files)];
-                out.push(problems::Row { at, layer, what: problems::What::Thing(id), title: called(id), who: format!("{} — the workbench's API {}", called(id), api.name), kind: "your own API".into(), facts, why, differs: Vec::new(), fixes: vec![problems::Fix::Convert] });
+                out.push(problems::Row { thing: None, at, layer, what: problems::What::Thing(id), title: called(id), who: format!("{} — the workbench's API {}", called(id), api.name), kind: "your own API".into(), facts, why, differs: Vec::new(), fixes: vec![problems::Fix::Convert] });
             }
             for (id, who, facts) in self.contradicted(d, own) {
-                out.push(problems::Row { at, layer, what: problems::What::Thing(id), title: called(id), who, kind: "another diagram".into(), facts, why: crate::registry::CONTRADICTED, differs: Vec::new(), fixes: Vec::new() });
+                out.push(problems::Row { thing: None, at, layer, what: problems::What::Thing(id), title: called(id), who, kind: "another diagram".into(), facts, why: crate::registry::CONTRADICTED, differs: Vec::new(), fixes: Vec::new() });
             }
         }
         out
@@ -1521,11 +1657,10 @@ impl App {
         out
     }
 
-    /// The shapes of a diagram that the workbench already has, by kind and name, and that
-    /// another diagram draws differently — each with the existing one. `Registry::
-    /// drawn_otherwise` decides; this walks the diagram as it is now and leaves out the
-    /// file it was opened from. Nothing with no workbench, and nothing on a frame, whose
-    /// shapes are copies.
+    /// The shapes of a diagram that the workbench's registry says otherwise of — each
+    /// with what it says. `Registry::drawn_otherwise` decides; this walks the diagram as
+    /// it is now. Nothing with no workbench, and nothing on a frame, whose shapes are
+    /// copies.
     fn drawn_otherwise(&self, doc: &Document) -> Vec<(ElementId, crate::registry::Otherwise)> {
         self.drawn_otherwise_in(doc, self.tabs[self.tab].source.as_deref())
     }
@@ -1537,12 +1672,12 @@ impl App {
     }
 
     /// `:convert`, and the problems list's button: the cursor's shape made to say what the
-    /// workbench's existing shape of its kind and name says — its properties, facts, tags,
+    /// workbench's registry says of the shape of its kind and name — its properties, facts, tags,
     /// status, RID and API name. One step, which `u` takes back. Where it is drawn, how it
     /// looks, its lines and its references are this diagram's and are left.
     fn convert_to_existing(&mut self) {
         let Some(e) = self.cursor_element() else {
-            self.say("put the cursor on a shape — :convert makes it the workbench's existing shape of its kind and name", Tone::Bad);
+            self.say("put the cursor on a shape — :convert makes it say what the workbench's registry says of its kind and name", Tone::Bad);
             return;
         };
         let (id, name) = (e.id, e.display());
@@ -1557,17 +1692,17 @@ impl App {
             return self.say(format!("{name} is now the API {} — its requests are kept; u undoes", api.name), Tone::Good);
         }
         let Some((_, o)) = self.drawn_otherwise(&self.doc).into_iter().find(|(at, _)| *at == id) else {
-            self.say(format!("{name} is drawn as the workbench has it — nothing to convert"), Tone::Good);
+            self.say(format!("{name} is drawn as the registry has it — nothing to convert"), Tone::Good);
             return;
         };
         self.checkpoint();
         if let Some(e) = self.doc.element_mut(id) {
             o.said.put_on(e);
         }
-        self.say(format!("{name} converted to the existing shape — u undoes"), Tone::Good);
+        self.say(format!("{name} says what the registry says — u undoes"), Tone::Good);
     }
 
-    /// Say so when a shape has become the namesake of one the workbench draws differently:
+    /// Say so when a shape has become the namesake of one the registry says otherwise of:
     /// at the moment it is added or named, which is when it is cheapest to put right.
     /// Asked after every key. Nothing is said while a label is being typed — `Encor` is
     /// on its way to a name, and what is said then is gone at the enter that ends it — or
@@ -1588,7 +1723,7 @@ impl App {
             Some(f) => f.to_string_lossy().into_owned(),
             None => "the ontology export".to_string(),
         };
-        self.say(format!("the workbench has {name} already, drawn differently in {from} — :convert on it takes the existing shape, g! lists it"), Tone::Bad);
+        self.say(format!("the workbench's registry has {name} already, drawn in {from}, and says otherwise — :convert on it takes what the registry says, g! lists it"), Tone::Bad);
     }
 
     /// The element of `doc` known as `raw`, if it draws one.
@@ -1656,7 +1791,7 @@ impl App {
                     self.go_to_problem(r);
                     self.convert_to_existing();
                 }
-                self.say(format!("{} shapes converted to the existing ones — u undoes each on its layer", rows.len()), Tone::Good);
+                self.say(format!("{} shapes say what the registry says — u undoes each on its layer", rows.len()), Tone::Good);
             }
             problems::Fix::Merge | problems::Fix::Spread => {
                 self.go_to_problem(row);
@@ -1664,8 +1799,197 @@ impl App {
                     return self.ask(Confirm::Spread { id, back: at, merge: fix == problems::Fix::Merge });
                 }
             }
+            // The registry list's own: asked first, and the list comes back when it is
+            // answered.
+            problems::Fix::Update => return self.ask(Confirm::Update { only: row.thing.as_ref().map(|(key, _)| key.clone()), back: at }),
+            problems::Fix::UpdateAll => return self.ask(Confirm::Update { only: None, back: at }),
         }
         self.reopen_problems(at);
+    }
+
+    /// `:registry`: the workbench's registry, a row a thing — every thing its diagrams
+    /// draw, with what the record says of it and the files that draw it, and first in
+    /// each layer the ones some diagram draws otherwise, with the files that differ. The
+    /// workbench's list, where `g!` is a tab's. `Registry::drift` decides what differs,
+    /// of the files as they are saved; this sets each out.
+    fn registry_rows(&self) -> Vec<problems::Row> {
+        let (Some(reg), Some(root)) = (&self.registry, &self.workbench_root) else { return Vec::new() };
+        let shown = |p: &Path| p.strip_prefix(root).unwrap_or(p).display().to_string();
+        let at = |kind: ShapeKind| Layer::ALL.iter().position(|l| *l == kind.layer()).unwrap_or(Layer::ALL.len());
+        // What the record says of a thing, a line an item.
+        let says = |said: &crate::registry::Said| {
+            let mut facts: problems::Facts = Vec::new();
+            facts.extend(said.rid.iter().map(|rid| ("rid", rid.clone())));
+            facts.extend(said.api_name.iter().map(|name| ("api name", name.clone())));
+            facts.push(("status", said.status.name().to_string()));
+            facts.extend(said.facts.iter().map(|(k, v)| ("fact", format!("{k}: {v}"))));
+            facts.extend(said.tags.iter().map(|(k, v)| ("tag", format!("{k}: {v}"))));
+            facts.extend(said.properties.iter().map(|p| ("property", format!("{}: {}", p.name, p.base_type.name()))));
+            facts
+        };
+        let drift = reg.drift();
+        let mut rows: Vec<problems::Row> = drift
+            .iter()
+            .map(|d| {
+                let mut facts = vec![("shape", d.name.clone())];
+                facts.extend(d.places.iter().map(|(path, differs)| ("differs in", format!("{} — {}", shown(path), differs.join(", ")))));
+                facts.extend(says(&d.said));
+                let files = d.places.len();
+                let who = format!("{} — drawn differently in {files} diagram file{}", d.name, if files == 1 { "" } else { "s" });
+                problems::Row { thing: Some((d.key.clone(), d.places.iter().map(|(p, _)| p.clone()).collect())), at: at(d.key.kind), layer: Some(d.key.kind.layer()), what: problems::What::Recorded, title: d.name.clone(), who, kind: format!("{} — drawn differently", d.key.kind.name()), facts, why: crate::registry::DRIFTED, differs: Vec::new(), fixes: vec![problems::Fix::Update] }
+            })
+            .collect();
+        // Then every other thing the diagrams draw, by name: the record, to be read.
+        let mut rest: Vec<&crate::registry::Entry> = reg.entries.values().filter(|e| !e.drawn.is_empty() && !e.key.kind.is_sketch() && !e.name.trim().is_empty() && !drift.iter().any(|d| d.key == e.key)).collect();
+        rest.sort_by_cached_key(|e| (e.name.clone(), e.key.token()));
+        for e in rest {
+            let mut files: Vec<PathBuf> = Vec::new();
+            for (path, _) in &e.drawn {
+                if !files.contains(path) {
+                    files.push(path.clone());
+                }
+            }
+            let mut facts = vec![("shape", e.name.clone())];
+            facts.extend(says(&e.said()));
+            facts.push(("drawn in", files.iter().map(|f| shown(f)).collect::<Vec<_>>().join(", ")));
+            rows.push(problems::Row { thing: Some((e.key.clone(), files)), at: at(e.key.kind), layer: Some(e.key.kind.layer()), what: problems::What::Recorded, title: e.name.clone(), who: e.name.clone(), kind: e.key.kind.name().to_string(), facts, why: crate::registry::RECORDED, differs: Vec::new(), fixes: Vec::new() });
+        }
+        // A layer's things together, under its heading: those that differ first, as
+        // they came, then the rest.
+        rows.sort_by_key(|r| r.at);
+        rows
+    }
+
+    fn open_registry(&mut self) {
+        if self.workbench_root.is_none() {
+            return self.say("open a workbench — its registry is what its diagrams are held to (:workbench <folder>)", Tone::Bad);
+        }
+        if let Some(why) = self.registry.as_ref().and_then(|r| r.record_error.clone()) {
+            return self.say(format!("the registry's file does not read — {why}"), Tone::Bad);
+        }
+        // Asked for, it is kept: the file is there to be read from now.
+        self.keep_record();
+        self.reopen_registry(0);
+        if self.issues.is_none() {
+            self.say("the registry is empty — the workbench's diagrams draw no shape yet", Tone::Note);
+        }
+    }
+
+    /// The registry's list, on the row that was `at`. With no shape drawn it stays down.
+    fn reopen_registry(&mut self, at: usize) {
+        let rows = self.registry_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let mut state = problems::State::new(rows);
+        state.workbench = true;
+        state.sel = at.min(state.rows.len() - 1);
+        self.issues = Some(state);
+    }
+
+    /// The registry list's `u` and `U`: every shape the registry says otherwise of made
+    /// to say what it says — of one thing, or of all — wherever it is drawn. In what is
+    /// open it is an undo step on each layer changed; a file that is not open is read,
+    /// changed and written (`registry::rewrite_to_record`), as an import's take is. The
+    /// record is not touched: this is the diagrams brought to it.
+    fn update_diagrams(&mut self, only: Option<crate::registry::Key>) {
+        // Taken out while the diagrams are changed, and put back: it is read throughout.
+        let Some(reg) = self.registry.take() else { return };
+        let only = only.as_ref();
+        let mut here = 0;
+        let mut next = self.doc.clone();
+        let n = crate::registry::bring_to_record(&reg, only, self.tabs[self.tab].source.as_deref(), &mut next);
+        if n > 0 {
+            self.checkpoint();
+            self.doc = next;
+            here += n;
+        }
+        let (showing_tab, showing_layer) = (self.tab, self.tabs[self.tab].layer);
+        for (t, tab) in self.tabs.iter_mut().enumerate() {
+            let own = tab.source.clone();
+            for (l, parked) in tab.layers.iter_mut().enumerate() {
+                if t == showing_tab && l == showing_layer {
+                    continue;
+                }
+                let mut next = parked.doc.clone();
+                let n = crate::registry::bring_to_record(&reg, only, own.as_deref(), &mut next);
+                if n > 0 {
+                    // That layer's own undo step, as a checkpoint there would have been.
+                    parked.undo.push(std::mem::replace(&mut parked.doc, next));
+                    if parked.undo.len() > UNDO_DEPTH {
+                        parked.undo.remove(0);
+                    }
+                    parked.redo.clear();
+                    here += n;
+                }
+            }
+        }
+        // A file that is open is changed in its tab, above, and is `:w`'s to write.
+        let open: Vec<&Path> = self.tabs.iter().filter_map(|t| t.source.as_deref()).collect();
+        let mut files: Vec<PathBuf> = Vec::new();
+        for (path, _) in reg.drift().iter().filter(|d| only.is_none_or(|k| d.key == *k)).flat_map(|d| &d.places) {
+            if !open.contains(&path.as_path()) && !files.contains(path) {
+                files.push(path.clone());
+            }
+        }
+        let (mut on_disk, mut written, mut failed) = (0, 0, Vec::new());
+        for f in &files {
+            match crate::registry::rewrite_to_record(&reg, only, f) {
+                Ok(0) => {}
+                Ok(n) => {
+                    on_disk += n;
+                    written += 1;
+                }
+                Err(why) => failed.push(why),
+            }
+        }
+        self.registry = Some(reg);
+        self.after_document_change();
+        self.rescan_workbench();
+        let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
+        let mut done = Vec::new();
+        if on_disk > 0 {
+            done.push(format!("{} in {} rewritten", plural(on_disk, "shape"), plural(written, "file")));
+        }
+        if here > 0 {
+            done.push(format!("{} in what is open — u undoes it, :wall keeps it", plural(here, "shape")));
+        }
+        match (failed.first(), done.is_empty()) {
+            (Some(why), _) => self.say(format!("updated from the registry: {} — not written: {why}", if done.is_empty() { "nothing".to_string() } else { done.join(", ") }), Tone::Bad),
+            (None, true) => self.say("every diagram draws its shapes as the registry says — nothing to update", Tone::Good),
+            (None, false) => self.say(format!("updated from the registry: {}", done.join(", ")), Tone::Good),
+        }
+    }
+
+    /// The registry's record, kept: written where it is not what the registry holds —
+    /// there is no file yet, or a thing a diagram has just come to draw, or stopped
+    /// drawing. Asked after the app has changed the folder and read it for itself — a
+    /// save, a file made, moved or deleted — and by `:registry`; never of a reading the
+    /// watch brought, and not on opening a workbench: a session that is only looking
+    /// does not write to a folder others share. So the first change, or the first time
+    /// it is asked for, writes every thing the diagrams draw, as `portfolio.folders` is
+    /// first written. It was first written only by a decision, and a workbench nobody
+    /// had differed in had a registry nobody could find. One that does not read is left
+    /// as it is. A write that fails is not said: the registry in hand is still right,
+    /// and the next save asks again.
+    fn keep_record(&mut self) {
+        let (Some(root), Some(reg)) = (&self.workbench_root, &mut self.registry) else { return };
+        if reg.record_error.is_some() {
+            return;
+        }
+        let now = crate::registry::Record::of(reg);
+        if reg.record.as_ref() != Some(&now) && now.save(root).is_ok() {
+            reg.record = Some(now);
+        }
+    }
+
+    /// A file of the workbench has just been saved: the record follows it for every
+    /// thing it alone draws (`Registry::follow`).
+    fn record_follows(&mut self, saved: &Path) {
+        if self.registry.as_mut().is_some_and(|reg| reg.record.is_some() && reg.follow(saved)) {
+            self.forget_tab_marks();
+            self.keep_record();
+        }
     }
 
     /// The problems list again after a fix, on the row that was `at` — the next problem.
@@ -1686,89 +2010,75 @@ impl App {
         self.drawn_otherwise(&self.doc).into_iter().find(|(at, _)| *at == id).map(|(_, o)| o)
     }
 
-    /// The problems list's `p` and `m`: every other diagram's shape of this kind and name
-    /// made to say what this one says — `:convert` the other way round, for the shape that
-    /// is the one brought up to date. In what is open it is an undo step on each layer
-    /// changed; a file that is not open is read, changed and written
-    /// (`registry::rewrite_saying`), as an import's take is. A RID or an API name this
-    /// shape lacks and the existing one has is taken first: using this one everywhere must
-    /// not strip what identifies it.
+    /// The problems list's `p` and `m`: the workbench's registry made to say what this
+    /// shape says — `:convert` the other way round, for the shape that is the one brought
+    /// up to date. One write, to the registry's record; the diagrams that draw the thing
+    /// are not touched, and are from then the ones out of date (`:registry` lists them,
+    /// and `update_diagrams` brings them up). A RID or an API name this shape lacks and
+    /// the registry has is taken first: recording this one must not strip what
+    /// identifies the thing.
     ///
-    /// With `merge`, this shape first takes whatever any of the others says that it does
-    /// not (`Said::filled_from`), and that is what every diagram is made to say: the case
-    /// of a fact added here and another added there, where either one-way fix loses one.
-    fn spread_shape(&mut self, id: ElementId, merge: bool) {
-        let (Some(o), Some(e)) = (self.spread_of(id), self.doc.element(id).cloned()) else { return };
-        let (kind, key, name) = (e.kind, crate::registry::Key::of(&e), e.display());
+    /// With `merge`, this shape first takes whatever the registry says that it does not
+    /// (`Said::filled_from`) — one undo step here — and that is what is recorded: the
+    /// case of a fact added here and another added there, where either one-way fix
+    /// loses one.
+    ///
+    /// The key of the record changed, where one was.
+    fn record_shape(&mut self, id: ElementId, merge: bool) -> Option<crate::registry::Key> {
+        let (o, e) = (self.spread_of(id)?, self.doc.element(id).cloned()?);
+        let root = self.workbench_root.clone()?;
+        let name = e.display();
+        if let Some(why) = self.registry.as_ref().and_then(|r| r.record_error.clone()) {
+            self.say(format!("the registry's file does not read, and is not written over — {why}"), Tone::Bad);
+            return None;
+        }
         let mut said = crate::registry::Said::of(&e);
         said.rid = said.rid.or(o.said.rid.clone());
         said.api_name = said.api_name.or(o.said.api_name.clone());
         if merge {
-            said = o.drawn.iter().fold(said, |said, other| said.filled_from(other));
+            said = said.filled_from(&o.said);
         }
-        let mut here = 0;
-        let mut next = self.doc.clone();
-        let n = crate::registry::make_say(&said, kind, &key, &name, &mut next);
-        if n > 0 {
+        if crate::registry::Said::of(&e) != said {
             self.checkpoint();
-            self.doc = next;
-            // This shape taking a RID is not another diagram changed.
-            here += n.saturating_sub((crate::registry::Said::of(&e) != said) as usize);
-        }
-        let (showing_tab, showing_layer) = (self.tab, self.tabs[self.tab].layer);
-        for (t, tab) in self.tabs.iter_mut().enumerate() {
-            for (l, parked) in tab.layers.iter_mut().enumerate() {
-                if (t == showing_tab && l == showing_layer) || tab.frame {
-                    continue;
-                }
-                let mut next = parked.doc.clone();
-                let n = crate::registry::make_say(&said, kind, &key, &name, &mut next);
-                if n > 0 {
-                    // That layer's own undo step, as a checkpoint there would have been.
-                    parked.undo.push(std::mem::replace(&mut parked.doc, next));
-                    if parked.undo.len() > UNDO_DEPTH {
-                        parked.undo.remove(0);
-                    }
-                    parked.redo.clear();
-                    here += n;
-                }
+            if let Some(e) = self.doc.element_mut(id) {
+                said.put_on(e);
             }
+            self.after_document_change();
         }
-        // A file that is open is changed in its tab, above, and is `:w`'s to write.
-        let open: Vec<&Path> = self.tabs.iter().filter_map(|t| t.source.as_deref()).collect();
-        let (mut on_disk, mut written, mut failed) = (0, 0, Vec::new());
-        for f in o.files.iter().filter(|f| !open.contains(&f.as_path())) {
-            match crate::registry::rewrite_saying(&said, kind, &key, &name, f) {
-                Ok(0) => {}
-                Ok(n) => {
-                    on_disk += n;
-                    written += 1;
-                }
-                Err(why) => failed.push(why),
-            }
+        let reg = self.registry.as_mut()?;
+        reg.set(&o.key, &said);
+        if let Err(why) = crate::registry::Record::of(reg).save(&root) {
+            self.rescan_workbench();
+            self.say(format!("{name}: the registry is not written — {why}"), Tone::Bad);
+            return None;
         }
-        self.after_document_change();
+        // Read again, the record with it: what is in hand is what any session now reads.
         self.rescan_workbench();
-        let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
-        let mut done = Vec::new();
-        if on_disk > 0 {
-            done.push(format!("{} in {} rewritten", plural(on_disk, "shape"), plural(written, "file")));
+        let others = self.registry.as_ref().and_then(|r| r.drift().into_iter().find(|d| d.key == o.key)).map_or(0, |d| d.places.len());
+        let then = match others {
+            0 => String::new(),
+            1 => " — 1 diagram file draws it differently: :registry lists it".to_string(),
+            n => format!(" — {n} diagram files draw it differently: :registry lists them"),
+        };
+        match merge {
+            true => self.say(format!("{name} merged into the registry{then}"), Tone::Good),
+            false => self.say(format!("the registry says what {name} says here{then}"), Tone::Good),
         }
-        if here > 0 {
-            done.push(format!("{} in what is open — u undoes it, :wall keeps it", plural(here, "shape")));
-        }
-        match (failed.first(), done.is_empty()) {
-            (Some(why), _) => self.say(format!("{name}: {} — not written: {why}", done.join(", ")), Tone::Bad),
-            (None, true) => self.say(format!("{name} is drawn the same in every diagram — nothing to change"), Tone::Good),
-            (None, false) if merge => self.say(format!("{name} merged into every diagram: {}", done.join(", ")), Tone::Good),
-            (None, false) => self.say(format!("{name} everywhere says what this one says: {}", done.join(", ")), Tone::Good),
-        }
+        Some(o.key)
     }
 
     /// Go to a problem: its layer in front, the cursor on the thing that made it — on the
     /// line itself, if it is a line — and its reason on the footer. `gR` comes back, as from
     /// a reference followed, when it was on another layer.
     fn go_to_problem(&mut self, row: &problems::Row) {
+        // A row of the registry's list is a thing and no shape of this tab: the first
+        // file that draws it differently is opened, as its row in the workbench opens it.
+        if let Some((_, files)) = &row.thing {
+            if let Some(file) = files.first() {
+                self.workbench_open_diagram(file.clone());
+            }
+            return self.say(format!("{}: {}", row.who, row.why), if row.fixes.is_empty() { Tone::Note } else { Tone::Bad });
+        }
         let showing = self.tabs[self.tab].layer;
         if row.at != showing {
             self.trail.push((self.tab, showing, self.cursor));
@@ -1785,6 +2095,7 @@ impl App {
                 }
             }
             problems::What::Reference(id) | problems::What::Thing(id) => self.set_cursor(id),
+            problems::What::Recorded => {}
         }
         self.follow_camera();
         self.say(format!("{}: {}", row.who, row.why), Tone::Bad);
@@ -3666,6 +3977,15 @@ impl App {
                 }
                 Err(why) => failed.push(why),
             }
+        }
+        // The record follows the export for what was taken: left as it was, every shape
+        // just brought up to date would differ from it.
+        if let Some((mut record, root)) = self.registry.as_ref().and_then(|r| r.record.clone()).zip(self.workbench_root.clone()) {
+            let kept = match record.bring_up_to_date(&index, &rids) {
+                0 => Ok(()),
+                _ => record.save(&root),
+            };
+            failed.extend(kept.err().map(|why| format!("the registry: {why}")));
         }
         self.ontology = Some(index);
         self.after_document_change();
@@ -5724,6 +6044,7 @@ impl App {
             st.rescan();
         }
         self.compile_registry();
+        self.keep_record();
         if let Some(st) = &mut self.workbench {
             st.keep_in_range(self.registry.as_ref());
         }
@@ -6166,7 +6487,8 @@ impl App {
             return Some(button);
         }
         let [back, forward] = self.nav().map_or([None, None], |[b, f]| [Some(b), Some(f)]);
-        self.close_at(col, row).or_else(|| [self.new_at.get(), self.bench_button(), self.toolbox_at.get().map(toolbox::close), self.tools_open_at.get(), self.swap_at.get(), self.settings_at.get(), back, forward].into_iter().flatten().find(on))
+        let said = self.problem_at.borrow().iter().rev().map(|(r, _)| *r).find(on);
+        self.close_at(col, row).or_else(|| [self.new_at.get(), self.bench_button(), self.toolbox_at.get().map(toolbox::close), self.tools_open_at.get(), self.swap_at.get(), self.settings_at.get(), back, forward, said].into_iter().flatten().find(on))
     }
 
     /// The shapes of the model a name being typed on a frame could be: the workbench's
@@ -9448,6 +9770,12 @@ impl App {
                 false => self.say(why, Tone::Note),
             };
         }
+        // A click on a shape's `⚠`, or on the words beside the shape, is `g!` on its row.
+        if left && let Some(id) = self.problem_said_at(m.column, m.row) {
+            self.hover = None;
+            self.drag = None;
+            return self.open_problems_on(id);
+        }
         // A click on the settings button is `:settings`, by the command's own path. Not
         // where the strip over a note being edited is drawn over it: the press is the strip's.
         if left && self.text_tool_at(m.column, m.row).is_none() && self.settings_at.get().is_some_and(|r| r.contains((m.column, m.row).into())) {
@@ -11046,11 +11374,27 @@ impl App {
                 let name = self.doc.element(*id).map(|e| e.display()).unwrap_or_default();
                 let files = self.spread_of(*id).map_or(0, |o| o.files.len());
                 let s = if files == 1 { "" } else { "s" };
-                let written = "A file that is not open is rewritten on disk. u does not undo that.";
+                let then = format!("{files} other diagram file{s} draw{} {name:?} and {} not changed. Record and update rewrites each that then differs: a file that is not open is rewritten on disk, and u does not undo that.", if files == 1 { "s" } else { "" }, if files == 1 { "is" } else { "are" });
                 match merge {
-                    true => ("merge a shape", format!("Merge {name:?} here with {name:?} in {files} other diagram file{s}?"), Some(format!("Every one then says what any of them says. Where two differ, this one's is kept. {written}")), rows(&[('y', "Merge"), (ask::NO, "Cancel")]), 1),
-                    false => ("use this shape everywhere", format!("Make {name:?} in {files} other diagram file{s} say what this one says?"), Some(format!("What only the others say is removed from them. {written}")), rows(&[('y', "Rewrite"), (ask::NO, "Cancel")]), 1),
+                    true => ("merge into the registry", format!("Merge {name:?} here with what the registry says of it?"), Some(format!("The registry and this shape then say what either says. Where the two differ, this one's is kept. {then}")), rows(&[('y', "Merge"), ('a', "Merge and update"), (ask::NO, "Cancel")]), 2),
+                    false => ("record this shape", format!("Make the registry say of {name:?} what this one says?"), Some(format!("What only the registry says of it is removed from the registry. {then}")), rows(&[('y', "Record"), ('a', "Record and update"), (ask::NO, "Cancel")]), 2),
                 }
+            }
+            Confirm::Update { only, .. } => {
+                let drift = self.registry.as_ref().map(|r| r.drift()).unwrap_or_default();
+                let of: Vec<&crate::registry::Drift> = drift.iter().filter(|d| only.as_ref().is_none_or(|k| d.key == *k)).collect();
+                let mut files: Vec<&PathBuf> = Vec::new();
+                for (path, _) in of.iter().flat_map(|d| &d.places) {
+                    if !files.contains(&path) {
+                        files.push(path);
+                    }
+                }
+                let s = if files.len() == 1 { "" } else { "s" };
+                let asks = match (only, of.first()) {
+                    (Some(_), Some(d)) => format!("Make {:?} in {} diagram file{s} say what the registry says?", d.name, files.len()),
+                    _ => format!("Make {} shape{} in {} diagram file{s} say what the registry says?", of.len(), if of.len() == 1 { "" } else { "s" }, files.len()),
+                };
+                ("update diagrams from the registry", asks, Some("What only the diagrams say of it is removed from them. A file that is not open is rewritten on disk, and u does not undo that.".to_string()), rows(&[('y', "Update"), (ask::NO, "Cancel")]), 1)
             }
             Confirm::RemoveFromReview { finding, n } => {
                 let what = if *finding { "finding" } else { "recommendation" };
@@ -11117,8 +11461,18 @@ impl App {
             (Confirm::Discard(p), 'y') => self.discard_then(p),
             (Confirm::DeleteWorkbenchEntry(entry), 'y') => self.workbench_delete(entry),
             (Confirm::Spread { id, back, merge }, 'y') => {
-                self.spread_shape(id, merge);
+                self.record_shape(id, merge);
                 self.reopen_problems(back);
+            }
+            (Confirm::Spread { id, back, merge }, 'a') => {
+                if let Some(key) = self.record_shape(id, merge) {
+                    self.update_diagrams(Some(key));
+                }
+                self.reopen_problems(back);
+            }
+            (Confirm::Update { only, back }, 'y') => {
+                self.update_diagrams(only);
+                self.reopen_registry(back);
             }
             (Confirm::RemoveFromReview { finding, n }, 'y') => {
                 let Some(d) = &mut self.titleblock else { return };
@@ -12128,6 +12482,7 @@ impl App {
             excmd::Op::Trace => self.open_trace(),
             excmd::Op::Frame => self.frame_of_cursor(arg.trim()),
             excmd::Op::Problems => self.open_problems(),
+            excmd::Op::Registry => self.open_registry(),
             excmd::Op::Convert => self.convert_to_existing(),
             excmd::Op::Planes => self.planes_preview_of(&arg),
             excmd::Op::Legend => self.toggle_legend(),
@@ -12983,6 +13338,7 @@ impl App {
                 // as much as one the panel made: what it draws is the workbench's from now.
                 if self.workbench_root.as_ref().is_some_and(|root| path.canonicalize().is_ok_and(|p| p.starts_with(root))) {
                     self.rescan_workbench();
+                    self.record_follows(&path);
                 }
                 self.say(format!("saved {}", path.display()), Tone::Good);
                 true
@@ -13054,6 +13410,7 @@ impl App {
                 // element deleted from this file, or added to it, is in or out of the
                 // workbench's elements from now, not from the next time the panel is raised.
                 self.rescan_workbench();
+                self.record_follows(source);
                 self.say(format!("saved {}", source.display()), Tone::Good);
                 true
             }
@@ -13070,10 +13427,15 @@ impl App {
         // Not the draw's own writing: what the header's tabs are marked by, asked here
         // once for each tab that may have changed, and not every frame.
         self.mark_tabs();
+        // The tab's problems, gathered once for the frame: the header counts them and
+        // the diagram writes them by their shapes.
+        let now = self.problem_list_of(self.tab);
+        *self.frame_problems.borrow_mut() = Some(now);
         // What this frame cuts to fit is what the pointer may be resting on.
         chrome::cuts_forgotten();
         self.draw_app(f);
         self.tip_seen(f.buffer_mut());
+        *self.frame_problems.borrow_mut() = None;
     }
 
     /// The cut string under the pointer, written whole: everywhere a string ends in … for
@@ -13476,6 +13838,8 @@ impl App {
             // Not drawn, there is nothing there to click.
             None => self.offer_at.borrow_mut().clear(),
         }
+        // What the rules refuse of a shape, said by the shape.
+        self.draw_problems_by_shapes(f.buffer_mut(), body);
         // A note or a text whose words are being edited: the strip that says where they
         // sit, in the row over it.
         let strip = self.text_edited().and_then(|id| {
@@ -16684,7 +17048,7 @@ mod tests {
         assert!(rows[0].why.contains("a system of your own is drawn as what it is") && rows[0].fixes == [problems::Fix::Convert]);
         press(&mut a, "g!");
         let out = drawn(&mut a);
-        assert!(out.contains("your own API") && out.contains("orders.json") && out.contains("Take existing"), "{out}");
+        assert!(out.contains("your own API") && out.contains("orders.json") && out.contains("Take registry's"), "{out}");
         // c: it is the API — its name, its kind, what the workbench says of it — and the
         // request to it is kept, route and all. Nothing is left to fix.
         press(&mut a, "c");
@@ -20836,6 +21200,38 @@ mod tests {
         click(&mut a, 6, 5);
         assert_eq!(a.doc.element(id).map(|e| e.label.as_str()), Some("Orders"), "what was typed is kept");
         assert_eq!(a.cursor, Some(other));
+    }
+
+    #[test]
+    fn a_grouping_s_name_being_typed_has_a_cursor_selected_or_not_and_while_it_is_empty() {
+        let mut a = app();
+        let id = a.doc.add(ShapeKind::Network, "edge", 4.0, 2.0);
+        let e = a.doc.element_mut(id).unwrap();
+        (e.w, e.h) = (40.0, 12.0);
+        rows_on_screen(&mut a, 120, 30);
+        // A double click on its name: all of it selected, and the cursor after it.
+        let (col, row) = (a.view_origin.0 + (4.0 + 4.0 - a.camera.0) as u16, a.view_origin.1 + (2.0 + 1.0 - a.camera.1) as u16);
+        click(&mut a, col, row);
+        click(&mut a, col, row);
+        assert!(a.insert.as_ref().is_some_and(|i| i.all && i.buf == "edge" && i.target == Target::Element(id)), "the double click types its name, selected");
+        input::touch();
+        assert!(rows_on_screen(&mut a, 120, 30).iter().any(|r| r.contains(" edge█")), "selected: the cursor is after the name");
+        // Typed over: the cursor is after what is typed, and left moves it onto a letter.
+        press(&mut a, "core");
+        input::touch();
+        assert!(rows_on_screen(&mut a, 120, 30).iter().any(|r| r.contains(" core█")));
+        key(&mut a, KeyCode::Left);
+        input::touch();
+        let shown = rows_on_screen(&mut a, 120, 30);
+        assert!(shown.iter().any(|r| r.contains(" core ")) && !shown.iter().any(|r| r.contains('█')), "on the e, which is still read: {shown:#?}");
+        // Emptied, the row is still there and the cursor on it.
+        for _ in 0..4 {
+            key(&mut a, KeyCode::Delete);
+            key(&mut a, KeyCode::Backspace);
+        }
+        assert!(a.insert.as_ref().is_some_and(|i| i.buf.is_empty()));
+        input::touch();
+        assert!(rows_on_screen(&mut a, 120, 30).iter().any(|r| r.contains('█')), "an empty name has its cursor");
     }
 
     #[test]
@@ -26785,69 +27181,200 @@ mod tests {
         // The list sets out what differs, item by item, and what each key does about it.
         press(&mut a, "g!");
         let out = drawn(&mut a);
-        assert!(out.contains("here") && out.contains("existing") && out.contains("base url") && out.contains("https://encore.example.com") && out.contains("owner") && out.contains("platform"), "{out}");
-        for button in [" c  Take existing ", " m  Merge both ", " p  Use this one ", " C  Take existing for all ", " enter  Go to it ", " esc  Close "] {
+        assert!(out.contains("here") && out.contains("registry") && out.contains("base url") && out.contains("https://encore.example.com") && out.contains("owner") && out.contains("platform"), "{out}");
+        for button in [" c  Take registry's ", " m  Merge both ", " p  Record this one ", " C  Take registry's for all ", " enter  Go to it ", " esc  Close "] {
             assert!(out.contains(button), "{button:?} is not drawn: {out}");
         }
-        // p is asked first — it writes files — and opens on the answer that writes nothing.
+        // p is asked first — it writes the registry, which is every diagram's — and opens
+        // on the answer that writes nothing.
+        let record = wb.root.join(crate::workbench::RECORD);
         assert_eq!(a.issues.as_ref().unwrap().picked().map(|r| r.title.as_str()), Some("Encore"));
         press(&mut a, "p");
         assert!(matches!(a.confirm, Some(Confirm::Spread { .. })), "{:?}", a.confirm);
         let asked = drawn(&mut a);
-        assert!(asked.contains("Make \"Encore\" in 2 other diagram files say what this one says?") && asked.contains("Rewrite") && asked.contains("Cancel"), "{asked}");
+        assert!(asked.contains("Make the registry say of \"Encore\" what this one says?") && asked.contains("Record and update") && asked.contains("Cancel"), "{asked}");
         key(&mut a, KeyCode::Enter);
-        assert!(a.confirm.is_none() && !saved("estate.json", "Encore").contains_key("base url"), "cancelled: nothing is written");
-        // Asked again and answered: both files say what this one says, and nothing is lost.
+        assert!(a.confirm.is_none() && !record.exists(), "cancelled: nothing is written");
+        // Asked again and answered: the registry says what this one says — one write, to
+        // its record — and no diagram file is touched.
         press(&mut a, "g!p");
         press(&mut a, "y");
+        let kept = crate::registry::Record::load(&wb.root).unwrap().expect("the record is written");
+        assert_eq!(kept.things.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Encore", "Ledger"]);
+        assert_eq!(kept.things[0].facts.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(), [("base url", "https://encore.example.com")]);
+        for file in ["estate.json", "second.json"] {
+            assert!(!saved(file, "Encore").contains_key("base url"), "{file} is as it was");
+        }
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m == "the registry says what Encore says here — 2 diagram files draw it differently: :registry lists them"), "{:?}", a.status);
+        // This tab's list is back, on the problem that is left: Encore here is as the
+        // registry has it, and it is the two files that are out of date.
+        let left = a.issues.as_ref().expect("the list comes back for the next");
+        assert_eq!((left.rows.len(), left.picked().map(|r| r.title.as_str())), (1, Some("Ledger")));
+        assert!(!drawn(&mut a).contains("Take registry's for all"), "one is not all");
+        key(&mut a, KeyCode::Esc);
+
+        // :registry is the workbench's list: the thing once, with the files that differ.
+        a.run_excmd("registry".into());
+        let out = drawn(&mut a);
+        assert!(out.contains("registry: 2 shapes, 1 drawn differently") && out.contains("estate.json — facts") && out.contains("second.json — facts") && out.contains(" u  Update diagrams "), "{out}");
+        assert_eq!(a.issues.as_ref().unwrap().rows.iter().map(|r| (r.title.as_str(), r.fixes.len())).collect::<Vec<_>>(), [("Encore", 1), ("Ledger", 0)], "what differs first, then the rest of the record");
+        // u is asked first — it writes files — and brings both up to the registry.
+        press(&mut a, "u");
+        let asked = drawn(&mut a);
+        assert!(asked.contains("Make \"Encore\" in 2 diagram files say what the registry says?") && asked.contains("Update") && asked.contains("Cancel"), "{asked}");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.confirm.is_none() && !saved("estate.json", "Encore").contains_key("base url"), "cancelled: nothing is written");
+        key(&mut a, KeyCode::Esc);
+        a.run_excmd("registry".into());
+        press(&mut a, "uy");
         for file in ["estate.json", "second.json"] {
             let facts = saved(file, "Encore");
             assert_eq!((facts.get("base url").map(String::as_str), facts.get("owner").map(String::as_str)), (Some("https://encore.example.com"), None), "{file}");
             assert_eq!(saved(file, "Ledger").get("owner").map(String::as_str), Some("platform"), "{file}: no other shape is touched");
         }
         assert!(matches!(&a.status, Some((m, Tone::Good)) if m.contains("2 shapes in 2 files rewritten")), "{:?}", a.status);
-        // The list is back, on the problem that is left; c takes the existing shape, and
-        // with none left the list is down.
-        let left = a.issues.as_ref().expect("the list comes back for the next");
-        assert_eq!((left.rows.len(), left.picked().map(|r| r.title.as_str())), (1, Some("Ledger")));
-        assert!(!drawn(&mut a).contains("Take existing for all"), "one is not all");
-        press(&mut a, "c");
+        // The list is back, and is the record: nothing differs, and each thing says
+        // what is recorded of it and where it is drawn.
+        let out = drawn(&mut a);
+        assert!(out.contains("registry: 2 shapes, 0 drawn differently") && out.contains("base url: https://encore.example.com") && out.contains("estate.json, second.json") && !out.contains("Update diagrams"), "{out}");
+        key(&mut a, KeyCode::Esc);
+
+        // c takes what the registry says, and with no problem left the list is down.
+        press(&mut a, "g!c");
         assert!(a.issues.is_none());
         assert_eq!(a.problems(), 0);
         assert_eq!(a.doc.elements.iter().find(|e| e.display() == "Ledger").unwrap().facts.get("owner").map(String::as_str), Some("platform"));
 
-        // m keeps both: a fact said only here and a fact said only there are each said
-        // everywhere, this shape included.
-        press(&mut a, "u");
-        a.doc.element_mut(encore).unwrap().facts.insert("vendor".into(), "Encore Ltd".into());
+        // m keeps both: a fact said only here and a fact only the registry says are both
+        // the registry's, and this shape's — and, answered a, every diagram's.
         let ledger = a.doc.elements.iter().find(|e| e.display() == "Ledger").unwrap().id;
+        a.doc.element_mut(ledger).unwrap().facts.remove("owner");
         a.doc.element_mut(ledger).unwrap().facts.insert("vendor".into(), "Ledger Inc".into());
-        assert_eq!(a.problems(), 2);
-        press(&mut a, "g!j");
-        assert_eq!(a.issues.as_ref().unwrap().picked().map(|r| r.title.as_str()), Some("Ledger"));
-        press(&mut a, "m");
-        assert!(drawn(&mut a).contains("Merge \"Ledger\" here with \"Ledger\" in 2 other diagram files?"));
-        press(&mut a, "y");
+        assert_eq!(a.problems(), 1);
+        press(&mut a, "g!m");
+        let asked = drawn(&mut a);
+        assert!(asked.contains("Merge \"Ledger\" here with what the registry says of it?") && asked.contains("Merge and update"), "{asked}");
+        press(&mut a, "a");
         let both = |facts: &std::collections::BTreeMap<String, String>| (facts.get("owner").cloned(), facts.get("vendor").cloned());
         let want = (Some("platform".to_string()), Some("Ledger Inc".to_string()));
         assert_eq!(both(&a.doc.element(ledger).unwrap().facts), want, "here");
         assert_eq!((both(&saved("estate.json", "Ledger")), both(&saved("second.json", "Ledger"))), (want.clone(), want), "and in the files");
-        assert_eq!(a.issues.as_ref().map(|p| p.rows.len()), Some(1), "Encore is left, and the list is on it");
-        key(&mut a, KeyCode::Esc);
-        a.doc.element_mut(encore).unwrap().facts.remove("vendor");
-        press(&mut a, "g!m");
-        press(&mut a, "y");
+        assert!(a.issues.is_none());
         assert_eq!(a.problems(), 0);
 
-        // Both taken back, C takes the existing shape for every one of them at once.
+        // C takes what the registry says for every one of them at once.
         a.doc.element_mut(ledger).unwrap().facts.remove("owner");
-        press(&mut a, "u");
         a.doc.element_mut(encore).unwrap().facts.remove("base url");
         assert_eq!(a.problems(), 2);
         press(&mut a, "g!C");
         assert!(a.issues.is_none());
         assert_eq!(a.problems(), 0);
-        assert!(a.doc.elements.iter().all(|e| e.facts.get("base url").map(String::as_str) == Some("https://encore.example.com") || e.display() == "Ledger"));
+        assert_eq!(a.doc.element(encore).unwrap().facts.get("base url").map(String::as_str), Some("https://encore.example.com"));
+    }
+
+    #[test]
+    fn a_shape_with_a_problem_wears_a_mark_and_says_it_beside_itself_and_a_click_there_is_the_list_on_its_row() {
+        let wb = bench("said-by-the-shape");
+        let mut d = crate::model::Document::on(View::Application);
+        let encore = d.add(ShapeKind::System, "Encore", 0.0, 0.0);
+        d.element_mut(encore).unwrap().tags.insert("owner".into(), "platform".into());
+        persistence::save(&Workspace::single("estate".into(), d), &wb.root.join("estate.json")).unwrap();
+
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        key(&mut a, KeyCode::Esc);
+        on_layer(&mut a, View::Application);
+        let billing = a.doc.add(ShapeKind::System, "Billing", 4.0, 16.0);
+        // Nothing is wrong with it: no mark, and nothing said.
+        let out = drawn(&mut a);
+        assert!(a.problem_at.borrow().is_empty() && !out.contains("drawn differently"), "{out}");
+        a.run_excmd("add system".into());
+        press(&mut a, "Encore");
+        key(&mut a, KeyCode::Enter);
+        let here = a.cursor.unwrap();
+        // The cursor is on it: its mark at its corner, and beside it what kind of problem,
+        // what differs item by item, the reason, and the keys.
+        let out = drawn(&mut a);
+        for says in ["⚠ drawn differently", "differs in: tags", "drawn in: estate.json", "tag owner: nothing — registry: platform", "take what the registry says (c, :convert)", "g! or a click here, then c: Take registry's"] {
+            assert!(out.contains(says), "{says:?} is not written by the shape: {out}");
+        }
+        let said: Vec<(Rect, ElementId)> = a.problem_at.borrow().clone();
+        assert_eq!(said.iter().map(|(_, id)| *id).collect::<Vec<_>>(), [here, here], "the mark and the words, and both are that shape's");
+        let (mark, words) = (said[0].0, said[1].0);
+        assert_eq!((mark.width, mark.height), (1, 1));
+        assert!(words.x > mark.x && words.height > 3, "{words:?} is beside {mark:?}");
+        // On another shape the mark stays and the words go.
+        a.set_cursor(billing);
+        let out = drawn(&mut a);
+        assert!(a.problem_at.borrow().len() == 1 && !out.contains("differs in: tags"), "{out}");
+        // A click on the mark is g! on that shape's row; so is one on the words.
+        let mark = a.problem_at.borrow()[0].0;
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Left), mark.x, mark.y);
+        mouse(&mut a, MouseEventKind::Up(MouseButton::Left), mark.x, mark.y);
+        assert_eq!(a.issues.as_ref().and_then(|p| p.picked()).map(|r| r.title.as_str()), Some("Encore"));
+        // Put right, the mark is gone with the problem.
+        press(&mut a, "c");
+        drawn(&mut a);
+        assert!(a.issues.is_none() && a.problem_at.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_saved_diagram_adds_what_the_record_lacks_and_the_record_follows_a_thing_only_that_file_draws() {
+        let wb = bench("record-follows");
+        let estate = |owner: &str| {
+            let mut d = crate::model::Document::on(View::Application);
+            let id = d.add(ShapeKind::System, "Encore", 0.0, 0.0);
+            d.element_mut(id).unwrap().facts.insert("owner".into(), owner.into());
+            d
+        };
+        persistence::save(&Workspace::single("estate".into(), estate("platform")), &wb.root.join("estate.json")).unwrap();
+        persistence::save(&Workspace::single("second".into(), estate("payments")), &wb.root.join("second.json")).unwrap();
+        let thing = |name: &str| crate::registry::Record::load(&wb.root).unwrap().and_then(|r| r.things.into_iter().find(|t| t.name == name));
+
+        let mut a = app();
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        key(&mut a, KeyCode::Esc);
+        // With no record the registry is the two put together, the first read keeping
+        // what both say: second.json is the one that differs, and nothing is written.
+        a.workbench_open_diagram(wb.root.join("second.json"));
+        assert_eq!(a.problems(), 1);
+        a.workbench_open_diagram(wb.root.join("estate.json"));
+        assert_eq!(a.problems(), 0);
+        assert!(!wb.root.join(crate::workbench::RECORD).exists(), "opening a workbench writes nothing to it");
+        // The first save into the workbench writes the record, as the registry then has
+        // it — and decides nothing: Encore is as it was read.
+        a.run_excmd("w".into());
+        assert_eq!(thing("Encore").unwrap().facts.get("owner").map(String::as_str), Some("platform"));
+        // Decided from second.json: its owner is the registry's, and from then it is
+        // estate.json that differs — whichever was read first.
+        a.workbench_open_diagram(wb.root.join("second.json"));
+        press(&mut a, "g!p");
+        press(&mut a, "y");
+        key(&mut a, KeyCode::Esc);
+        assert_eq!((a.problems(), thing("Encore").unwrap().facts.get("owner").cloned()), (0, Some("payments".to_string())));
+        a.workbench_open_diagram(wb.root.join("estate.json"));
+        assert_eq!(a.problems(), 1, "one direction: the diagram is out of date, and the other is not");
+
+        // A thing a saved diagram comes to draw is added to the record as it is saved.
+        a.run_excmd("add system".into());
+        press(&mut a, "Ledger");
+        key(&mut a, KeyCode::Enter);
+        assert!(thing("Ledger").is_none());
+        a.run_excmd("w".into());
+        assert!(thing("Ledger").is_some_and(|t| t.facts.is_empty()));
+        // Only this file draws it, so what it says of it is so: changed and saved, the
+        // record follows, and nothing is listed in between.
+        let ledger = a.doc.elements.iter().find(|e| e.display() == "Ledger").unwrap().id;
+        a.doc.element_mut(ledger).unwrap().facts.insert("owner".into(), "finance".into());
+        assert_eq!(a.problems(), 1, "Encore, still — and not Ledger");
+        a.run_excmd("w".into());
+        assert_eq!(thing("Ledger").unwrap().facts.get("owner").map(String::as_str), Some("finance"));
+        // What two files draw is not changed by a save: Encore is as it was decided.
+        assert_eq!(thing("Encore").unwrap().facts.get("owner").map(String::as_str), Some("payments"));
+        // Deleted from the only diagram that drew it and saved, it is out of the record.
+        a.doc.remove_element(ledger);
+        a.run_excmd("w".into());
+        assert!(thing("Ledger").is_none());
     }
 
     #[test]
@@ -26882,9 +27409,9 @@ mod tests {
         press(&mut a, "Encore");
         key(&mut a, KeyCode::Enter);
         let said = a.status.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
-        assert_eq!(said, "the workbench has Encore already, drawn differently in estate.json — :convert on it takes the existing shape, g! lists it");
+        assert_eq!(said, "the workbench's registry has Encore already, drawn in estate.json, and says otherwise — :convert on it takes what the registry says, g! lists it");
         let rows = a.problem_list();
-        assert_eq!(rows.iter().map(|r| (r.kind.as_str(), r.who.as_str())).collect::<Vec<_>>(), [("drawn differently", "Encore — drawn differently in estate.json")]);
+        assert_eq!(rows.iter().map(|r| (r.kind.as_str(), r.who.as_str())).collect::<Vec<_>>(), [("drawn differently", "Encore — drawn differently from the registry")]);
         assert_eq!(rows[0].why, crate::registry::DRAWN_OTHERWISE);
         assert_eq!(a.problems(), 1, "counted in the header");
         // It is said once, when it becomes so: the next key says nothing of it again.
@@ -26895,9 +27422,9 @@ mod tests {
         // The list takes it apart and offers the fix as a button, which is c.
         press(&mut a, "g!");
         let out = drawn(&mut a);
-        assert!(out.contains("differs in   tags  ") && out.contains("existing in  estate.json  "), "{out}");
-        assert!(out.contains(" c  Take existing ") && out.contains(" m  Merge both ") && out.contains(" p  Use this one "), "{out}");
-        assert!(out.contains("here") && out.contains("existing") && out.contains("tag owner") && out.contains("platform"), "what differs, item by item: {out}");
+        assert!(out.contains("differs in  tags  ") && out.contains("drawn in    estate.json  "), "{out}");
+        assert!(out.contains(" c  Take registry's ") && out.contains(" m  Merge both ") && out.contains(" p  Record this one "), "{out}");
+        assert!(out.contains("here") && out.contains("registry") && out.contains("tag owner") && out.contains("platform"), "what differs, item by item: {out}");
         let fix = a.issues.as_ref().unwrap().drawn.borrow().iter().find(|(_, h)| *h == problems::Hit::Fix(problems::Fix::Convert)).map(|(r, _)| *r).expect("the button is drawn");
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), fix.x + 2, fix.y);
         mouse(&mut a, MouseEventKind::Up(MouseButton::Left), fix.x + 2, fix.y);
@@ -26911,7 +27438,7 @@ mod tests {
         a.run_excmd("convert".into());
         assert_eq!(a.problems(), 0);
         a.run_excmd("convert".into());
-        assert_eq!(a.status.as_ref().map(|(m, _)| m.as_str()), Some("Encore is drawn as the workbench has it — nothing to convert"));
+        assert_eq!(a.status.as_ref().map(|(m, _)| m.as_str()), Some("Encore is drawn as the registry has it — nothing to convert"));
         // A problem with no fix has no such button, and c does nothing to it.
         assert!(a.problem_list().iter().all(|r| r.fixes.is_empty()));
     }

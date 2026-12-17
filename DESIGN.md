@@ -27,7 +27,7 @@ src/
   legacy.rs          files from before the five layers: the picture kept, the old kinds dropped
   drawio_export.rs   :export — a draw.io file with the notation mapped
   foundry_import.rs  :import — a Foundry ontology export, kept with the workbench, known by RID, never drawn whole
-  registry.rs        every distinct element under a workbench's folder, once, and how they connect
+  registry.rs        every distinct element under a workbench's folder, once, and how they connect; the record of what each says
   check.rs           --check: a file's findings and the workbench's, kept apart, in lines or JSON
   tree.rs            what an import was organised into: the nodes :tree shows
   shapes.rs          outlines as braille primitives; where a relation leaves a box
@@ -179,6 +179,20 @@ In the app the diagram on screen lives in `App`'s own fields and every other one
 **Older files.** A version-3 tab held one diagram; a version-2 file was one bare diagram. Both still open. But a diagram from before the five layers was drawn in a vocabulary that no longer exists, whose lines crossed what are now layers, and there is no honest translation of that: a component realizing a service is not a request. So `legacy` rewrites the file's JSON before it is read, keeping the *picture* — each old kind becomes the plain shape it was drawn as, each old relation a plain link wearing its old notation — and the tab opens as a freeform sketch to model from, with the status line saying how many were converted. A tab that was only an ontology opens on the ontology layer, unchanged. The old names appear in that one file, as strings, and nowhere else.
 
 `^t` asks the name and the kind in one dialog — a field over three tiles — and makes the tab on enter, which is refused until a name is typed: the name used to be asked afterwards on a `:tabrename` line, and esc there left a "diagram N" nobody chose. Closing a tab asks when its diagram is not on disk; the last tab cannot be closed, because a workspace with no diagram is not a workspace.
+
+## The registry is a record
+
+A workbench's diagrams draw the same things over and over — `Encore` the system is on six of them — and each shape carries its own copy of what the thing says: properties, facts, tags, status, RID, API name. A file has to open alone, so the copies stay. The question is what a copy is compared with.
+
+It was once compared with the other copies. `registry::build` folded the sightings in the order the files were read — the one with the most properties stood for the thing — and a shape that differed from *another file's* was listed. That made every difference symmetric: each of two diagrams was told the other was the existing shape, taking the existing one in the first took the second's and in the second took the first's, one drift was a problem in every diagram that drew the thing, and the only way to settle it was to rewrite all of them at once. Which shape was "existing" changed when a file was renamed.
+
+So what a thing says is kept, once, in the workbench: `registry::Record`, the file `workbench.registry`. A shape is judged against the record and nothing else (`Registry::drawn_otherwise`), which gives a difference a direction — the diagram is out of date (`:convert`, or `:registry` and `u` for every diagram at once), or the record is to be changed (`p`, `m`: one write, and the other diagrams are then the ones out of date). No diagram is ever compared with another, so there is nothing to go round in.
+
+**Only what is said is stored.** Which files draw a thing, its lines and the boxes it is in are read off the diagrams on every scan, as before; a file that held them could disagree with the diagrams about what is drawn, and the diagrams are what is drawn. The same reasoning as a grouping with no member list — and the same exception as a review's digest: the record is stored because it is a decision, and a decision cannot be read back off the things it was made between.
+
+**It is written when the app first changes the folder, or is asked for it — not on opening.** With no file the registry is the old fold, and that is what is first written: every thing the diagrams draw. It was first written only by a decision, which left a workbench nobody had differed in with a registry nobody could find. After that a save adds what a diagram has come to draw, and a thing only one file draws simply follows that file — there is nobody for it to differ from. The watch never writes it, and opening a workbench does not: home is a shared folder, and a session that is only looking must not write there.
+
+**A nesting is not in it yet.** Two diagrams that draw a task in two roles' lanes are still judged against each other (`Registry::elsewhere`) and still have no fix; the box of each kind a thing is in is the next thing the record should hold.
 
 ## Links: the plain line, and the three nodes
 

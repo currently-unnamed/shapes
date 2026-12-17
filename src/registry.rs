@@ -28,20 +28,37 @@
 //! display name — always namespaced by `ShapeKind`, so a `Customer` object type and an
 //! unrelated `Customer` entity are never folded into one. A RID is never matched to a name:
 //! a hand-drawn `Customer` and the export's `Customer` are two entries until somebody gives
-//! the first the RID. Two diagrams that disagree about one entry's own properties are
-//! resolved silently here — the sighting with the most properties wins, first seen breaks a
-//! tie — since that drift is not the "resolve the conflict" this module means: only a fresh
-//! ontology `:import` that says a resource differently from how it is drawn gets the
-//! interactive resolution ([`Conflict`], `ui::conflictpick`). What an export defines and
-//! nothing draws is not a conflict at all — [`Registry::absorb`] adds it as a real `Entry`,
+//! the first the RID.
+//!
+//! What a thing *says* — its properties, facts, tags, status, RID and API name — is the
+//! registry's and not any one diagram's: [`Record`], kept in the workbench as a file
+//! (`workbench::RECORD`). A shape is judged against the record and against nothing else
+//! ([`Registry::drawn_otherwise`]), so there is one direction to a difference: the diagram
+//! is out of date, or the record is to be changed. It was once judged against the other
+//! diagrams, each in turn the "existing" one to the other — one drift was a problem in
+//! every diagram that drew the thing, taking the existing shape in one took the other's
+//! and in the other took the first's, and which was existing changed with the order the
+//! files were read in. With no file the record is what the diagrams say put together — the
+//! sighting with the most properties, first seen breaking a tie, and every fact and tag
+//! any of them has, the first to say a key keeping it — and that is what is first
+//! written ([`Record::of`], by `App`: when it first changes the folder, or is asked for
+//! the registry, and not by opening a workbench). What is *seen* — which
+//! files draw a thing, its lines, its boxes — is read off the diagrams every time and is
+//! never in the file.
+//!
+//! A fresh ontology `:import` that says a resource differently from how it is drawn is
+//! asked about ([`Conflict`], `ui::conflictpick`). What an export defines and nothing
+//! draws is not a conflict at all — [`Registry::absorb`] adds it as a real `Entry`,
 //! `seen_in: 0`, so it appears in the workbench's elements with nothing drawn yet.
 //!
 //! A frame is read differently from a layer: it re-presents the model and adds nothing to
 //! it. Its shapes make no entries and its lines no edges; a shape on it that the layers
 //! have is counted as one more diagram that draws that thing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 use crate::foundry_import::{Difference, Edge, Index, Via};
 use crate::model::{Document, Element, ElementId, Property, Status};
@@ -67,12 +84,29 @@ pub struct Key {
 
 impl Key {
     pub fn of(e: &Element) -> Key {
-        let ident = match (e.rid.as_deref(), e.api_name.as_deref()) {
+        Key::known(e.kind, e.rid.as_deref(), e.api_name.as_deref(), &e.display())
+    }
+
+    /// The same of a thing that is not a shape — one the record holds: the one place it
+    /// is decided what a thing is known by.
+    pub fn known(kind: ShapeKind, rid: Option<&str>, api_name: Option<&str>, name: &str) -> Key {
+        let ident = match (rid, api_name) {
             (Some(r), _) if !r.is_empty() => Ident::Rid(r.to_string()),
             (_, Some(a)) if !a.is_empty() => Ident::Api(a.to_string()),
-            _ => Ident::Name(e.display()),
+            _ => Ident::Name(name.to_string()),
         };
-        Key { kind: e.kind, ident }
+        Key { kind, ident }
+    }
+
+    /// How surely this names one thing, the surest lowest: a RID, an API name, a name.
+    /// Of two things of one kind and name the surer is the thing and the other a shape of
+    /// it that has not been given what identifies it.
+    fn strength(&self) -> u8 {
+        match self.ident {
+            Ident::Rid(_) => 0,
+            Ident::Api(_) => 1,
+            Ident::Name(_) => 2,
+        }
     }
 
     /// A stable string form — what a `foundry_import::Edge`'s `from`/`to` hold, and what
@@ -204,60 +238,201 @@ impl Said {
     }
 }
 
-/// Whether `e` draws the thing a shape of `kind` known as `key` and called `name` draws:
-/// the same kind, and the same identity or the same name — what
-/// [`Registry::drawn_otherwise`] takes for a namesake.
-fn namesake(e: &Element, kind: ShapeKind, key: &Key, name: &str) -> bool {
-    e.kind == kind && (Key::of(e) == *key || e.display() == name)
-}
-
-/// Make every namesake in `doc` say `said` — the other way round from `:convert`, which
-/// makes one shape say what the workbench says. How many were changed: one that says it
-/// already is left alone, so a diagram nothing differs in is not touched.
-pub fn make_say(said: &Said, kind: ShapeKind, key: &Key, name: &str, doc: &mut Document) -> usize {
-    let mut changed = 0;
-    for e in doc.elements.iter_mut().filter(|e| namesake(e, kind, key, name)) {
-        if Said::of(e) != *said {
+/// Make every shape of `doc` that the registry says otherwise of say what the record
+/// says — `:convert` on each. `only` is one thing, by the key of its record; `own` is the
+/// file the diagram is kept in. How many were changed: a diagram nothing differs in is not
+/// touched. A frame's shapes are copies and are left.
+pub fn bring_to_record(registry: &Registry, only: Option<&Key>, own: Option<&Path>, doc: &mut Document) -> usize {
+    if doc.metadata.view.is_frame() {
+        return 0;
+    }
+    let found: Vec<(ElementId, Said)> = doc.elements.iter().filter_map(|e| registry.drawn_otherwise(e, own).filter(|o| only.is_none_or(|k| o.key == *k)).map(|o| (e.id, o.said))).collect();
+    for (id, said) in &found {
+        if let Some(e) = doc.element_mut(*id) {
             said.put_on(e);
-            changed += 1;
         }
     }
-    changed
+    found.len()
 }
 
-/// The same, for a diagram file that is not open: read, every namesake on every layer of
-/// every tab made to say it, and written back — only if something in it changed.
-pub fn rewrite_saying(said: &Said, kind: ShapeKind, key: &Key, name: &str, path: &Path) -> Result<usize, String> {
+/// The same, for a diagram file that is not open: read, every such shape on every layer
+/// of every tab made to say it, and written back — only if something in it changed.
+pub fn rewrite_to_record(registry: &Registry, only: Option<&Key>, path: &Path) -> Result<usize, String> {
     let mut ws = persistence::load(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let changed: usize = ws.tabs.iter_mut().flat_map(|t| &mut t.layers).map(|doc| make_say(said, kind, key, name, doc)).sum();
+    let changed: usize = ws.tabs.iter_mut().flat_map(|t| &mut t.layers).map(|doc| bring_to_record(registry, only, Some(path), doc)).sum();
     if changed > 0 {
         persistence::save(&ws, path).map_err(|e| format!("{}: {e}", path.display()))?;
     }
     Ok(changed)
 }
 
-/// What is said of a shape that another diagram of the workbench draws differently — by
-/// `:lint`, the problems list and the footer, in the same words.
-pub const DRAWN_OTHERWISE: &str = "the workbench already has a shape of this kind and name, and it is drawn there with other properties, facts, tags, status or RID — a thing is drawn the same in every diagram: take the existing shape (c, :convert), merge the two into every diagram (m), make the other diagrams say what this one says (p), or rename this one if it is another thing";
+/// What is said of a shape the workbench's registry says otherwise of — by `:lint`, the
+/// problems list and the footer, in the same words.
+pub const DRAWN_OTHERWISE: &str = "the workbench's registry has a shape of this kind and name, and says other properties, facts, tags, status or RID of it — a thing is drawn the same in every diagram: take what the registry says (c, :convert), make the registry say what this one says (p), merge the two into the registry (m), or rename this one if it is another thing";
 
-/// A shape of the workbench that a shape on a diagram is the namesake of and does not
-/// agree with: what the existing one says, what the two differ in, and the files that draw
-/// it so — none where only the workbench's export defines it.
+/// What is said of a thing every diagram draws as the registry says — by `:registry`,
+/// under what the record says of it.
+pub const RECORDED: &str = "the registry's record of this shape, and every diagram that draws it says the same — to change it, open a diagram that draws it, change the shape there, and press g! then p";
+
+/// What is said of a thing some diagrams draw otherwise than the registry says — by
+/// `:registry` and by `--check` on a workbench, in the same words.
+pub const DRIFTED: &str = "these diagrams draw this shape with other properties, facts, tags, status or RID than the workbench's registry says, and a thing is drawn the same in every diagram — update the diagrams from the registry (:registry, then u), or open one and make the registry say what it says (g!, then p)";
+
+/// What the registry says of a shape on a diagram that does not say the same: the record
+/// it is judged against by its key, what that says, what the two differ in, and the files
+/// that draw the thing — none where only the workbench's export defines it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Otherwise {
+    pub key: Key,
     pub said: Said,
     pub differs_in: Vec<&'static str>,
-    /// The same, item by item: what this shape says and what the existing one says.
+    /// The same, item by item: what this shape says and what the registry says.
     pub differences: Vec<Differs>,
-    /// Every way another diagram draws it that is not this shape's, the existing one
-    /// first: what a merge fills this shape's gaps from.
-    pub drawn: Vec<Said>,
     pub files: Vec<PathBuf>,
 }
 
-/// One distinct element, as the registry currently understands it — the representative data
-/// is whichever sighting had the most properties (the most complete definition), first seen
-/// breaking a tie. `seen_in` is how many diagrams draw it at all — shown in the workbench row
+/// One thing some diagrams draw otherwise than the registry says: the thing, once, with
+/// each file that does and what that file's shape differs in. The workbench's finding
+/// and no one file's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Drift {
+    pub key: Key,
+    pub name: String,
+    pub said: Said,
+    pub places: Vec<(PathBuf, Vec<&'static str>)>,
+}
+
+impl Drift {
+    /// The drift in a line, as `--check` prints it, the files from the workbench's root.
+    pub fn line(&self, root: &Path) -> String {
+        let files: Vec<String> = self.places.iter().map(|(p, _)| p.strip_prefix(root).unwrap_or(p).display().to_string()).collect();
+        format!("registry: {} ({}) is drawn differently in {}", self.name, self.key.kind.name(), files.join(", "))
+    }
+}
+
+/// One thing as the record holds it: its kind, its name, and what is said of it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Thing {
+    pub kind: ShapeKind,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub properties: Vec<Property>,
+    #[serde(default)]
+    pub status: Status,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub facts: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: BTreeMap<String, String>,
+}
+
+impl Thing {
+    pub fn key(&self) -> Key {
+        Key::known(self.kind, self.rid.as_deref(), self.api_name.as_deref(), &self.name)
+    }
+
+    pub fn said(&self) -> Said {
+        let some = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
+        Said { rid: some(&self.rid), api_name: some(&self.api_name), properties: self.properties.clone(), status: self.status, facts: self.facts.clone(), tags: self.tags.clone() }
+    }
+
+    fn of(kind: ShapeKind, name: &str, said: Said) -> Thing {
+        Thing { kind, name: name.to_string(), rid: said.rid, api_name: said.api_name, properties: said.properties, status: said.status, facts: said.facts, tags: said.tags }
+    }
+}
+
+/// The record's format. 1: every thing the diagrams draw, with what is said of it.
+pub const RECORD_VERSION: u32 = 1;
+
+/// The workbench's registry as it is kept: what is said of each thing its diagrams draw,
+/// a thing once. The file is the workbench's and shared, as `portfolio.folders` is — in
+/// the folder, not beside the app — and is the same bytes for the same things: they are
+/// in the order of their kind and key, and every map in one is sorted.
+///
+/// Only what is *said* is here. Which diagrams draw a thing, its lines and its boxes are
+/// read off the diagrams, so the file cannot disagree with them about what is drawn.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct Record {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub things: Vec<Thing>,
+}
+
+impl Record {
+    /// The record a workbench keeps. `Ok(None)` where it keeps none yet; `Err` is a file
+    /// that is there and does not read, in words — it is then left as it is, and nothing
+    /// is written over it.
+    pub fn load(root: &Path) -> Result<Option<Record>, String> {
+        let path = root.join(crate::workbench::RECORD);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        serde_json::from_str(&text).map(Some).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    pub fn save(&self, root: &Path) -> std::io::Result<()> {
+        let mut json = serde_json::to_string_pretty(self).expect("a record always serializes");
+        json.push('\n');
+        persistence::write_atomic(&root.join(crate::workbench::RECORD), json.as_bytes())
+    }
+
+    /// The record of a registry as it now stands: every thing some diagram draws, with
+    /// what its entry says. A thing nothing draws any more is left out — unless a file
+    /// would not read, when what the record had is kept: the thing may be in that file.
+    /// What only the export defines is the export's and is not here.
+    pub fn of(registry: &Registry) -> Record {
+        let mut things: Vec<Thing> = Vec::new();
+        let mut held: HashSet<Key> = HashSet::new();
+        for e in registry.entries.values().filter(|e| !e.drawn.is_empty()) {
+            let thing = Thing::of(e.key.kind, &e.name, e.said());
+            if held.insert(thing.key()) {
+                things.push(thing);
+            }
+        }
+        if registry.unread {
+            for t in registry.record.iter().flat_map(|r| &r.things) {
+                if held.insert(t.key()) {
+                    things.push(t.clone());
+                }
+            }
+        }
+        things.sort_by_cached_key(|t| (t.kind.slug(), t.key().token()));
+        Record { version: RECORD_VERSION, things }
+    }
+
+    /// The things of `rids` brought up to date with what `index` says of them, as their
+    /// shapes are when an import's is taken: the record follows the export. How many
+    /// were changed.
+    pub fn bring_up_to_date(&mut self, index: &Index, rids: &HashSet<String>) -> usize {
+        let mut changed = 0;
+        for t in &mut self.things {
+            let Some(defined) = t.rid.as_ref().filter(|rid| rids.contains(*rid)).and_then(|rid| index.definition(rid)) else { continue };
+            // On a shape, since that is what a definition is applied to: what the export
+            // never says of it is kept.
+            let mut scratch = Document::on(View::Ontology);
+            let id = scratch.add(t.kind, t.name.clone(), 0.0, 0.0);
+            let Some(e) = scratch.element_mut(id) else { continue };
+            t.said().put_on(e);
+            defined.apply(e);
+            let now = Thing::of(t.kind, &e.display(), Said::of(e));
+            if now != *t {
+                *t = now;
+                changed += 1;
+            }
+        }
+        changed
+    }
+}
+
+/// One distinct element, as the registry currently understands it — what the record says
+/// of it, or with no record of it what its sightings say put together: whichever had the
+/// most properties (the most complete definition), first seen breaking a tie. `seen_in` is how many diagrams draw it at all — shown in the workbench row
 /// so more than one is a visible hint that it might be worth checking for drift by hand.
 /// `seen_paths` is the coarser, file-level twin of that count — every distinct *file* (not
 /// tab, and not layer) it turns up in, for `g/`'s "which diagrams have this" to open straight
@@ -277,12 +452,29 @@ pub struct Entry {
     pub seen_in: usize,
     pub seen_paths: Vec<PathBuf>,
     /// What each file says of it, a file once for each different thing it says, in the
-    /// order read. The fields above are these put together; this is for asking whether a
-    /// shape agrees with the diagrams that draw the same thing ([`Registry::drawn_otherwise`]).
+    /// order read. The fields above are the record's, or with none these put together;
+    /// this is for asking which diagrams do not say what the record says
+    /// ([`Registry::drift`]). Empty for a thing only the export defines.
     pub drawn: Vec<(PathBuf, Said)>,
 }
 
 impl Entry {
+    /// What the registry says of it.
+    pub fn said(&self) -> Said {
+        let some = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
+        Said { rid: some(&self.rid), api_name: some(&self.api_name), properties: self.properties.clone(), status: self.status, facts: self.facts.clone(), tags: self.tags.clone() }
+    }
+
+    /// Make the registry say this of it.
+    fn take(&mut self, said: &Said) {
+        self.rid = said.rid.clone();
+        self.api_name = said.api_name.clone();
+        self.properties = said.properties.clone();
+        self.status = said.status;
+        self.facts = said.facts.clone();
+        self.tags = said.tags.clone();
+    }
+
     /// Make a shape this entry: its name and everything the workbench says of it. The
     /// one place a shape is given an entry — one brought in ([`Registry::place`]) and one
     /// already drawn that is named for it (a frame's completion) say the same.
@@ -399,6 +591,15 @@ pub struct Registry {
     /// edges are these with the file left off; an edge is for drawing a nesting again, and
     /// this is for asking which diagram said it.
     pub nestings: Vec<Nesting>,
+    /// The record the workbench keeps, as its file had it when this was compiled — `None`
+    /// where it keeps none yet, and the entries are what the diagrams say put together.
+    pub record: Option<Record>,
+    /// Why the record's file would not read, where it is there and does not. The entries
+    /// are then the diagrams' own, and nothing is written over the file.
+    pub record_error: Option<String>,
+    /// Some diagram file would not read: what it draws is not known, so a thing the
+    /// record has and nothing read draws is not taken for gone.
+    pub unread: bool,
     /// How the entries are filed, worked out once and asked many times ([`Filing`]).
     pub(crate) filing: std::cell::OnceCell<Filing>,
 }
@@ -476,59 +677,120 @@ impl Registry {
             .collect()
     }
 
-    /// The existing shape of the workbench that `e` is the namesake of — same kind, same
-    /// name, or the same thing by its key — and says otherwise than, if there is one. `but`
-    /// is a file not to ask: the one the diagram being judged is saved as.
+    /// The entry a shape of `kind`, known as `key` and called `name`, is judged against:
+    /// its own, or a namesake's — the same kind and name — that names the thing more
+    /// surely. A hand-drawn `Customer` is the `Customer` that has a RID until it is
+    /// renamed, and taking what the registry says is how it is given the RID; two that
+    /// each have a RID are two things, and each is judged against its own. With no entry
+    /// of its own it is a namesake's, the surest. The one place a shape is matched to
+    /// what the registry holds.
+    fn record_for(&self, kind: ShapeKind, key: &Key, name: &str) -> Option<&Entry> {
+        let own = self.entries.get(key);
+        // The entries are in no order, and which is found first must not change by the run.
+        let surest = self.entries.values().filter(|n| n.key.kind == kind && n.key != *key && n.name == name).min_by_key(|n| (n.key.strength(), n.key.token()));
+        match surest {
+            Some(n) if own.is_none() || n.key.strength() < key.strength() => Some(n),
+            _ => own,
+        }
+    }
+
+    /// What the registry says of the thing `e` draws, where `e` does not say the same.
+    /// `own` is the file the diagram being judged is kept in.
     ///
-    /// The one place it is judged that a thing is drawn twice. A hand-drawn shape is known
-    /// by its kind and name ([`Key::of`]), so two diagrams that draw `Encore` the system
-    /// draw one thing — and where they said different things of it the registry kept the
-    /// fuller and said nothing, so the diagrams drifted with nobody told. A shape of the
-    /// export's name with no RID is asked too: it is that shape until it is renamed, and
-    /// converting it is how it is given the RID. A shape that has a RID is the export's to
-    /// judge ([`Conflict`]) wherever only the export defines it.
-    ///
-    /// Of several that differ, the existing one is the fullest — most properties, first
-    /// read — as the registry's own choice is.
-    pub fn drawn_otherwise(&self, e: &Element, but: Option<&Path>) -> Option<Otherwise> {
+    /// The one place it is judged that a shape is not drawn as the workbench has it, and
+    /// it is judged against the record and nothing else — never against another diagram,
+    /// so a difference has one direction. Two things are not judged. A thing only `own`
+    /// draws is that diagram's to say: there is nobody to differ from, and the record
+    /// follows the file when it is saved (`Registry::follow`). And a shape that has a RID
+    /// is the export's to judge ([`Conflict`]) wherever only the export defines the
+    /// thing; one of the export's name with no RID is asked, and converting it is how it
+    /// is given the RID.
+    pub fn drawn_otherwise(&self, e: &Element, own: Option<&Path>) -> Option<Otherwise> {
         let name = e.display();
         if e.kind.is_sketch() || name.trim().is_empty() {
             return None;
         }
         let (key, mine) = (Key::of(e), Said::of(e));
-        let mut namesakes: Vec<&Entry> = self.entries.values().filter(|n| n.key.kind == e.kind && (n.key == key || n.name == name)).collect();
-        // The entries are in no order, and which is found first must not change by the run.
-        namesakes.sort_by_key(|n| n.key.token());
-        let mut found: Vec<(Option<&Path>, Said)> = Vec::new();
-        for n in namesakes {
-            found.extend(n.drawn.iter().filter(|(path, said)| but != Some(path.as_path()) && *said != mine).map(|(path, said)| (Some(path.as_path()), said.clone())));
-            if n.drawn.is_empty() && mine.rid.is_none() {
-                let defined = Said { rid: n.rid.clone(), api_name: n.api_name.clone(), properties: n.properties.clone(), status: n.status, facts: n.facts.clone(), tags: n.tags.clone() };
-                if defined != mine {
-                    found.push((None, defined));
+        let record = self.record_for(e.kind, &key, &name)?;
+        if match record.drawn.is_empty() {
+            true => mine.rid.is_some(),
+            false => record.drawn.iter().all(|(path, _)| own == Some(path.as_path())),
+        } {
+            return None;
+        }
+        let said = record.said();
+        if said == mine {
+            return None;
+        }
+        let mut files: Vec<PathBuf> = Vec::new();
+        for (path, _) in record.drawn.iter().filter(|(path, _)| own != Some(path.as_path())) {
+            if !files.contains(path) {
+                files.push(path.clone());
+            }
+        }
+        Some(Otherwise { key: record.key.clone(), differs_in: mine.differs_in(&said), differences: mine.differences(&said), said, files })
+    }
+
+    /// Every thing some diagram draws otherwise than the registry says, as the files are
+    /// saved: each thing once, by name, with every file that differs. Judged as
+    /// [`Registry::drawn_otherwise`] judges a shape — the same record, the same two
+    /// things left alone — of each file's sighting.
+    pub fn drift(&self) -> Vec<Drift> {
+        let mut drawn: Vec<&Entry> = self.entries.values().filter(|e| !e.drawn.is_empty() && !e.key.kind.is_sketch() && !e.name.trim().is_empty()).collect();
+        drawn.sort_by_cached_key(|e| (e.name.clone(), e.key.token()));
+        let mut out: Vec<Drift> = Vec::new();
+        for e in drawn {
+            let Some(record) = self.record_for(e.key.kind, &e.key, &e.name) else { continue };
+            let said = record.said();
+            for (path, sighting) in &e.drawn {
+                let alone = match record.drawn.is_empty() {
+                    true => sighting.rid.is_some(),
+                    false => record.drawn.iter().all(|(p, _)| p == path),
+                };
+                if alone || *sighting == said {
+                    continue;
+                }
+                let at = match out.iter().position(|d| d.key == record.key) {
+                    Some(at) => at,
+                    None => {
+                        out.push(Drift { key: record.key.clone(), name: record.name.clone(), said: said.clone(), places: Vec::new() });
+                        out.len() - 1
+                    }
+                };
+                if !out[at].places.iter().any(|(p, _)| p == path) {
+                    out[at].places.push((path.clone(), sighting.differs_in(&said)));
                 }
             }
         }
-        let mut fullest: Option<&Said> = None;
-        for (_, said) in &found {
-            if fullest.is_none_or(|f| said.properties.len() > f.properties.len()) {
-                fullest = Some(said);
+        out
+    }
+
+    /// Make the registry say `said` of the thing whose record is known as `key`: the
+    /// one place a record is changed by a decision. In memory; `App` writes the file.
+    pub fn set(&mut self, key: &Key, said: &Said) -> bool {
+        match self.entries.get_mut(key) {
+            Some(e) => {
+                e.take(said);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The record follows a file just saved, for every thing that file alone draws:
+    /// nobody else says anything of it, so what the file says is what is so. Whether
+    /// anything changed.
+    pub fn follow(&mut self, saved: &Path) -> bool {
+        let mut changed = false;
+        for e in self.entries.values_mut() {
+            let Some((_, first)) = e.drawn.first() else { continue };
+            if e.drawn.iter().all(|(path, _)| path == saved) && e.said() != *first {
+                let first = first.clone();
+                e.take(&first);
+                changed = true;
             }
         }
-        let said = fullest?.clone();
-        let mut files: Vec<PathBuf> = Vec::new();
-        for path in found.iter().filter_map(|(path, _)| *path) {
-            if !files.iter().any(|f| f == path) {
-                files.push(path.to_path_buf());
-            }
-        }
-        let mut drawn = vec![said.clone()];
-        for (_, other) in &found {
-            if !drawn.contains(other) {
-                drawn.push(other.clone());
-            }
-        }
-        Some(Otherwise { differs_in: mine.differs_in(&said), differences: mine.differences(&said), drawn, said, files })
+        changed
     }
 
     /// Every disagreement between the workbench's files, as they are saved: each thing
@@ -929,8 +1191,12 @@ pub fn build(root: &Path) -> Registry {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     // Read and parsed across the cores; folded together here, on one, in the files' own
     // order — which sighting of an element stands for it depends on that order.
+    let mut unread = false;
     for (path, ws) in paths.iter().cloned().zip(load_all(&paths, threads)) {
-        let Some(ws) = ws else { continue };
+        let Some(ws) = ws else {
+            unread = true;
+            continue;
+        };
         if ws.deprecated {
             deprecated.insert(path.clone());
         }
@@ -1055,7 +1321,31 @@ pub fn build(root: &Path) -> Registry {
             (state != crate::model::ReviewState::NoReview).then_some((folder, state))
         })
         .collect();
-    Registry { entries, edges, deprecated, not_approved, reviews, folder_reviews, kinds, nestings, ..Registry::default() }
+    // What the record says of a thing stands over what its sightings say put together:
+    // by its key, or — a shape that has not yet been given what identifies it — by its
+    // kind and name, where the record names the thing more surely.
+    let (record, record_error) = match Record::load(root) {
+        Ok(record) => (record, None),
+        Err(why) => (None, Some(why)),
+    };
+    if let Some(record) = &record {
+        let by_key: HashMap<Key, &Thing> = record.things.iter().map(|t| (t.key(), t)).collect();
+        let mut by_name: HashMap<(ShapeKind, &str), Vec<(Key, &Thing)>> = HashMap::new();
+        for t in &record.things {
+            by_name.entry((t.kind, t.name.as_str())).or_default().push((t.key(), t));
+        }
+        for e in entries.values_mut() {
+            let thing = match by_key.get(&e.key) {
+                Some(t) => Some(*t),
+                None => by_name.get(&(e.key.kind, e.name.as_str())).and_then(|named| named.iter().filter(|(k, _)| k.strength() < e.key.strength()).min_by_key(|(k, _)| (k.strength(), k.token())).map(|(_, t)| *t)),
+            };
+            if let Some(t) = thing {
+                e.name = t.name.clone();
+                e.take(&t.said());
+            }
+        }
+    }
+    Registry { entries, edges, deprecated, not_approved, reviews, folder_reviews, kinds, nestings, record, record_error, unread, ..Registry::default() }
 }
 
 #[cfg(test)]
@@ -1383,6 +1673,20 @@ mod tests {
         assert_eq!(bring_up_to_date(&index, &rids, &mut doc), 0);
     }
 
+    #[test]
+    fn the_record_follows_the_export_for_what_is_taken_so_the_shapes_brought_up_to_date_agree_with_it() {
+        let index = export();
+        let mut doc = Document::on(View::Ontology);
+        let mine = stale_customer(&mut doc, Some(CUSTOMER));
+        let stale = doc.element(mine).unwrap().clone();
+        let mut record = Record { version: RECORD_VERSION, things: vec![Thing::of(stale.kind, &stale.display(), Said::of(&stale))] };
+        let rids: HashSet<String> = [CUSTOMER.to_string()].into();
+        assert_eq!(record.bring_up_to_date(&index, &rids), 1);
+        bring_up_to_date(&index, &rids, &mut doc);
+        assert_eq!(record.things[0].said(), Said::of(doc.element(mine).unwrap()), "the record and the shape took the same");
+        assert_eq!(record.bring_up_to_date(&index, &rids), 0);
+    }
+
     /// A folder of `n` diagrams, each drawing `shapes` object types of its own.
     fn many(tag: &str, n: usize, shapes: usize) -> PathBuf {
         let root = tmp(tag);
@@ -1477,5 +1781,102 @@ mod tests {
         assert_eq!(key(a), key(b), "renamed in one diagram, it is still the one resource");
         assert_ne!(key(a), key(by_hand), "and a name is never matched to a RID");
         assert!(key(by_hand).token().starts_with("registry:"), "so that it can never be mistaken for one");
+    }
+
+    /// A file of one application layer: a system of this name, saying these facts.
+    fn system(path: &Path, name: &str, facts: &[(&str, &str)]) {
+        let mut doc = Document::on(View::Application);
+        let id = doc.add(ShapeKind::System, name, 0.0, 0.0);
+        for (k, v) in facts {
+            doc.element_mut(id).unwrap().facts.insert(k.to_string(), v.to_string());
+        }
+        persistence::save(&Workspace::single("t".into(), doc), path).unwrap();
+    }
+
+    fn drifting(root: &Path) -> Vec<(String, Vec<String>)> {
+        build(root).drift().iter().map(|d| (d.name.clone(), d.places.iter().map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect())).collect()
+    }
+
+    #[test]
+    fn a_shape_is_judged_against_the_record_and_never_against_another_diagram() {
+        let root = tmp("record");
+        system(&root.join("a.json"), "Encore", &[("owner", "platform")]);
+        system(&root.join("b.json"), "Encore", &[("owner", "payments")]);
+        // With no record it is the first read that stands, and the other that differs:
+        // one thing, listed once, and one file out of date — not each to the other.
+        assert_eq!(drifting(&root), [("Encore".to_string(), vec!["b.json".to_string()])]);
+        let shape = |file: &str| persistence::load(&root.join(file)).unwrap().tabs[0].layers.iter().flat_map(|d| &d.elements).next().unwrap().clone();
+        let reg = build(&root);
+        assert!(reg.drawn_otherwise(&shape("a.json"), Some(&root.join("a.json"))).is_none());
+        assert_eq!(reg.drawn_otherwise(&shape("b.json"), Some(&root.join("b.json"))).map(|o| o.differs_in), Some(vec!["facts"]));
+
+        // Decided the other way and kept: from then it is a.json that differs, whatever
+        // order the files are read in, and b.json is as the registry has it.
+        let mut reg = reg;
+        let key = Key::of(&shape("b.json"));
+        assert!(reg.set(&key, &Said::of(&shape("b.json"))));
+        Record::of(&reg).save(&root).unwrap();
+        assert_eq!(drifting(&root), [("Encore".to_string(), vec!["a.json".to_string()])]);
+        let reg = build(&root);
+        assert!(reg.drawn_otherwise(&shape("b.json"), Some(&root.join("b.json"))).is_none());
+        assert!(reg.drawn_otherwise(&shape("a.json"), Some(&root.join("a.json"))).is_some());
+        // The diagram brought to the record, nothing is left — and the file is rewritten
+        // only where something in it changed.
+        assert_eq!((rewrite_to_record(&reg, None, &root.join("a.json")), rewrite_to_record(&reg, None, &root.join("b.json"))), (Ok(1), Ok(0)));
+        assert!(drifting(&root).is_empty());
+        assert_eq!(shape("a.json").facts.get("owner").map(String::as_str), Some("payments"));
+    }
+
+    #[test]
+    fn the_record_is_the_same_bytes_for_the_same_things_and_holds_what_the_diagrams_draw() {
+        let root = tmp("record-bytes");
+        system(&root.join("a.json"), "Encore", &[("owner", "platform"), ("vendor", "Encore Ltd")]);
+        system(&root.join("b.json"), "Ledger", &[]);
+        Record::of(&build(&root)).save(&root).unwrap();
+        let bytes = || std::fs::read(root.join(crate::workbench::RECORD)).unwrap();
+        let first = bytes();
+        // Compiled again with the record in hand, and written again: the same bytes.
+        let again = build(&root);
+        assert_eq!(again.record.as_ref(), Some(&Record::of(&again)));
+        Record::of(&again).save(&root).unwrap();
+        assert_eq!(first, bytes());
+        assert_eq!(again.record.unwrap().things.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Encore", "Ledger"]);
+        // No sighting is in it: which files draw a thing is read off the files.
+        assert!(!String::from_utf8(first).unwrap().contains(".json"));
+
+        // What no diagram draws any more is out of the record the next time it is made —
+        // but not while a file does not read: the thing may be in that file.
+        std::fs::write(root.join("b.json"), "{ not a diagram").unwrap();
+        let broken = build(&root);
+        assert!(broken.unread);
+        assert_eq!(Record::of(&broken).things.len(), 2);
+        std::fs::remove_file(root.join("b.json")).unwrap();
+        assert_eq!(Record::of(&build(&root)).things.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Encore"]);
+
+        // A record that does not read is said, and the entries are the diagrams' own.
+        std::fs::write(root.join(crate::workbench::RECORD), "<<<<<<< HEAD").unwrap();
+        let unread = build(&root);
+        assert!(unread.record.is_none() && unread.record_error.is_some_and(|why| why.contains(crate::workbench::RECORD)));
+        assert_eq!(unread.entries.len(), 1);
+    }
+
+    #[test]
+    fn a_shape_with_nothing_to_identify_it_is_judged_against_its_namesake_that_has() {
+        let root = tmp("record-surer");
+        write_doc(&root.join("by-hand.json"), |doc| {
+            doc.add(ShapeKind::ObjectType, "Customer", 0.0, 0.0);
+        });
+        write_doc(&root.join("known.json"), |doc| {
+            let id = doc.add(ShapeKind::ObjectType, "Customer", 0.0, 0.0);
+            doc.element_mut(id).unwrap().rid = Some("ri.ontology.main.object-type.customer".into());
+        });
+        // Two entries — a name is never matched to a RID — and one direction: the shape
+        // drawn by hand is the one to be given the RID.
+        let reg = build(&root);
+        assert_eq!(reg.entries.len(), 2);
+        assert_eq!(drifting(&root), [("Customer".to_string(), vec!["by-hand.json".to_string()])]);
+        assert_eq!(rewrite_to_record(&reg, None, &root.join("by-hand.json")), Ok(1));
+        let reg = build(&root);
+        assert_eq!((reg.entries.len(), reg.drift().len()), (1, 0), "given the RID, it is the one thing");
     }
 }

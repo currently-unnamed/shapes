@@ -34,6 +34,9 @@ pub enum What {
     Reference(ElementId),
     /// A shape itself: one the workbench's ontology export no longer defines.
     Thing(ElementId),
+    /// A thing of the workbench's registry, and no shape of this tab: a row of the
+    /// registry's list ([`Row::thing`]).
+    Recorded,
 }
 
 /// The things a problem names, each with what it is to the problem.
@@ -41,6 +44,9 @@ pub type Facts = Vec<(&'static str, String)>;
 
 #[derive(Clone, Debug)]
 pub struct Row {
+    /// For a row of the registry's list: the thing by the key of its record, and the
+    /// files that draw it differently. `None` for a problem of the tab.
+    pub thing: Option<(crate::registry::Key, Vec<std::path::PathBuf>)>,
     /// Which of the tab's diagrams it is on, and that diagram's layer — `None` on a sketch.
     pub at: usize,
     pub layer: Option<Layer>,
@@ -65,15 +71,20 @@ pub struct Row {
 /// What can be done about a problem from the list.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fix {
-    /// The shape is made to say what the workbench's existing one says: `:convert`.
+    /// The shape is made to say what the workbench's registry says: `:convert`.
     Convert,
-    /// Both: every diagram's shape, this one included, is made to say what this one says
-    /// and whatever the others say that this one does not.
+    /// Both: the registry, and this shape, are made to say what this one says and
+    /// whatever the registry says that this one does not.
     Merge,
-    /// The other way: every other diagram's shape is made to say what this one says.
+    /// The other way: the registry is made to say what this shape says.
     Spread,
     /// `Convert`, for every problem of the tab that offers it.
     ConvertAll,
+    /// In the registry's list: every diagram's shape of the thing is made to say what
+    /// the registry says.
+    Update,
+    /// `Update`, for every thing listed.
+    UpdateAll,
 }
 
 impl Fix {
@@ -84,16 +95,20 @@ impl Fix {
             Fix::Merge => 'm',
             Fix::Spread => 'p',
             Fix::ConvertAll => 'C',
+            Fix::Update => 'u',
+            Fix::UpdateAll => 'U',
         }
     }
 
     /// What its button says.
     pub fn label(self) -> &'static str {
         match self {
-            Fix::Convert => "Take existing",
+            Fix::Convert => "Take registry's",
             Fix::Merge => "Merge both",
-            Fix::Spread => "Use this one",
-            Fix::ConvertAll => "Take existing for all",
+            Fix::Spread => "Record this one",
+            Fix::ConvertAll => "Take registry's for all",
+            Fix::Update => "Update diagrams",
+            Fix::UpdateAll => "Update all",
         }
     }
 }
@@ -120,11 +135,14 @@ pub struct State {
     pub drawn: std::cell::RefCell<Vec<(Rect, Hit)>>,
     /// The whole panel, as drawn: a click outside it closes it.
     pub area: std::cell::Cell<Rect>,
+    /// The list is the registry's — every thing some diagram of the workbench draws
+    /// otherwise than the registry says — and not a tab's problems.
+    pub workbench: bool,
 }
 
 impl State {
     pub fn new(rows: Vec<Row>) -> State {
-        State { rows, sel: 0, scroll: Default::default(), drawn: Default::default(), area: Default::default() }
+        State { rows, sel: 0, scroll: Default::default(), drawn: Default::default(), area: Default::default(), workbench: false }
     }
 
     pub fn picked(&self) -> Option<&Row> {
@@ -148,8 +166,10 @@ impl State {
     pub fn offered(&self) -> Vec<Fix> {
         let Some(r) = self.picked() else { return Vec::new() };
         let mut fixes = r.fixes.clone();
-        if fixes.contains(&Fix::Convert) && self.rows.iter().filter(|r| r.fixes.contains(&Fix::Convert)).count() > 1 {
-            fixes.push(Fix::ConvertAll);
+        for (one, all) in [(Fix::Convert, Fix::ConvertAll), (Fix::Update, Fix::UpdateAll)] {
+            if fixes.contains(&one) && self.rows.iter().filter(|r| r.fixes.contains(&one)).count() > 1 {
+                fixes.push(all);
+            }
         }
         fixes
     }
@@ -207,7 +227,7 @@ fn detail(r: &Row, width: usize) -> Vec<Line<'static>> {
         let col = width.saturating_sub(what + 7) / 2;
         let cell = |text: &str| if text.is_empty() { format!("{:<col$}", "—") } else { format!("{:<col$}", clip(text, col.saturating_sub(1))) };
         out.push(Line::raw(""));
-        out.push(Line::styled(format!("   {:<what$}  {:<col$}{}", "", "here", "existing"), Style::new().fg(t.dim)));
+        out.push(Line::styled(format!("   {:<what$}  {:<col$}{}", "", "here", "registry"), Style::new().fg(t.dim)));
         for d in &r.differs {
             out.push(Line::from(vec![Span::styled(format!("   {:<what$}  ", clip(&d.what, what)), Style::new().fg(t.dim)), Span::styled(cell(&d.here), Style::new().fg(t.ink)), Span::styled(cell(&d.there), Style::new().fg(t.ink))]));
         }
@@ -239,8 +259,18 @@ impl Widget for Panel<'_> {
         let s = self.state;
         s.area.set(area);
         let n = s.rows.len();
-        let inner = chrome::panel(buf, area, &format!("{n} problem{} on this tab", if n == 1 { "" } else { "s" }), theme::t().red);
-        let body = chrome::hint(buf, inner, if s.fixable() { " j/k or a click: read one   enter: go to it   c m p C: the fix on the button   esc: close" } else { " j/k or a click: read one   enter or a double click: go to it   esc: close" });
+        let title = match s.workbench {
+            true => format!("registry: {n} shape{}, {} drawn differently", if n == 1 { "" } else { "s" }, s.rows.iter().filter(|r| !r.fixes.is_empty()).count()),
+            false => format!("{n} problem{} on this tab", if n == 1 { "" } else { "s" }),
+        };
+        let inner = chrome::panel(buf, area, &title, theme::t().red);
+        let hint = match (s.workbench, s.fixable()) {
+            (true, true) => " j/k or a click: read one   enter: open a diagram that draws it   u U: the fix on the button   esc: close",
+            (true, false) => " j/k or a click: read one   enter: open a diagram that draws it   esc: close",
+            (false, true) => " j/k or a click: read one   enter: go to it   c m p C: the fix on the button   esc: close",
+            (false, false) => " j/k or a click: read one   enter or a double click: go to it   esc: close",
+        };
+        let body = chrome::hint(buf, inner, hint);
         let dim = Style::new().fg(theme::t().dim);
         let width = across(area.width);
         // The list above, the picked row taken apart below it, the buttons under that. Cut
@@ -302,7 +332,7 @@ impl Widget for Panel<'_> {
             if !fixes.is_empty() {
                 row(fixes, body.bottom() - 4);
             }
-            row(vec![(" enter  Go to it ".to_string(), Hit::Go, theme::t().red), (" esc  Close ".to_string(), Hit::Close, theme::t().muted)], body.bottom() - 2);
+            row(vec![(if s.workbench { " enter  Open ".to_string() } else { " enter  Go to it ".to_string() }, Hit::Go, theme::t().red), (" esc  Close ".to_string(), Hit::Close, theme::t().muted)], body.bottom() - 2);
         }
         *s.drawn.borrow_mut() = drawn;
     }

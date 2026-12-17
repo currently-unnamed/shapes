@@ -2,7 +2,9 @@
 //!
 //! Nothing is judged here. A diagram's own findings are `ontology::emit::findings` and
 //! `reference_findings`; what two diagrams of a workbench say against each other is
-//! `Registry::disagreements`; what a tab's review does not hold to is
+//! `Registry::disagreements`, and
+//! `Registry::drift` where a diagram draws a thing otherwise than the workbench's registry
+//! says; what a tab's review does not hold to is
 //! `ontology::review::judge`, asked with the lines the tab's diagrams were just given, so
 //! a review is held to the check it is a review of; what a folder's review of its
 //! portfolio does not hold to is `ontology::review::judge_portfolio`. This module puts the two side by side and keeps them apart,
@@ -25,7 +27,7 @@ use serde_json::{json, Value};
 use crate::model::{Decision, Document};
 use crate::ontology::review;
 use crate::ontology::emit::{self, Finding};
-use crate::registry::{self, Disagreement, CONTRADICTED};
+use crate::registry::{self, Disagreement, Drift, CONTRADICTED, DRIFTED};
 use crate::persistence;
 
 /// One layer of a tab, checked: its lines as they are printed, and the same as findings.
@@ -110,6 +112,12 @@ pub struct Checked {
     /// The workbench the diagrams were compared in, and what was found — `None` for a
     /// file checked alone, which is compared with nothing.
     between: Option<(PathBuf, Vec<Disagreement>)>,
+    /// What the diagrams draw otherwise than the workbench's registry says, a thing
+    /// once: all of it for a workbench, what the file is party to for a file checked in
+    /// one. The workbench's finding, as what is between diagrams is.
+    drift: Vec<Drift>,
+    /// Why the registry's record would not read, where it is there and does not.
+    record_error: Option<String>,
     /// The reviews of the portfolios under a workbench that was asked: its own, and that
     /// of each folder in it that keeps one. None for a file checked alone.
     portfolios: Vec<Portfolio>,
@@ -199,7 +207,7 @@ pub fn run(path: &Path, workbench: Option<&Path>) -> Result<Checked, String> {
                 false => check_portfolio(folder, crate::blueprint::path_from(path, folder), None),
             })
             .collect();
-        return Ok(Checked { asked: path.to_path_buf(), folder: true, files, between: Some((path.to_path_buf(), found)), portfolios });
+        return Ok(Checked { asked: path.to_path_buf(), folder: true, files, between: Some((path.to_path_buf(), found)), drift: built.drift(), record_error: built.record_error.clone(), portfolios });
     }
     // In a workbench the file is read against what the workbench has; alone, against
     // nothing.
@@ -220,13 +228,20 @@ pub fn run(path: &Path, workbench: Option<&Path>) -> Result<Checked, String> {
             Some((root.to_path_buf(), found))
         }
     };
-    Ok(Checked { asked: path.to_path_buf(), folder: false, files: vec![file], between, portfolios: Vec::new() })
+    // Of what the registry says otherwise, only what this file draws.
+    let drift = match (&between, &built) {
+        (Some(_), Some(reg)) => reg.drift().into_iter().filter(|d| d.places.iter().any(|(p, _)| same_file(p, path))).collect(),
+        _ => Vec::new(),
+    };
+    let record_error = built.as_ref().and_then(|reg| reg.record_error.clone());
+    Ok(Checked { asked: path.to_path_buf(), folder: false, files: vec![file], between, drift, record_error, portfolios: Vec::new() })
 }
 
 impl Checked {
-    /// Nothing refused in any file, and nothing two diagrams say against each other.
+    /// Nothing refused in any file, nothing two diagrams say against each other, and
+    /// nothing drawn otherwise than the registry says.
     pub fn clean(&self) -> bool {
-        self.files.iter().all(File::clean) && self.between.as_ref().is_none_or(|(_, found)| found.is_empty()) && self.portfolios.iter().all(Portfolio::clean)
+        self.files.iter().all(File::clean) && self.between.as_ref().is_none_or(|(_, found)| found.is_empty()) && self.drift.is_empty() && self.record_error.is_none() && self.portfolios.iter().all(Portfolio::clean)
     }
 
     /// A place as it is written: the file from the workbench's root, the tab where the
@@ -304,6 +319,23 @@ impl Checked {
                 out.push_str(&format!("  {CONTRADICTED}\n"));
             }
         }
+        // What is drawn otherwise than the registry says: a block of its own, the thing
+        // once and under it each file with what its shape differs in.
+        if let Some((root, _)) = self.between.as_ref().filter(|_| !self.drift.is_empty() || self.record_error.is_some()) {
+            out.push_str(&format!("\nregistry of {}:\n", root.display()));
+            if let Some(e) = &self.record_error {
+                out.push_str(&format!("registry: {e}\n"));
+            }
+            for d in &self.drift {
+                out.push_str(&format!("{}\n", d.line(root)));
+                for (path, differs) in &d.places {
+                    out.push_str(&format!("  {} — {}\n", path.strip_prefix(root).unwrap_or(path).display(), differs.join(", ")));
+                }
+            }
+            if !self.drift.is_empty() {
+                out.push_str(&format!("  {DRIFTED}\n"));
+            }
+        }
         // A folder's review of its portfolio: a block of its own, as what is between
         // diagrams is — it is no one file's.
         for p in &self.portfolios {
@@ -336,7 +368,13 @@ impl Checked {
                     1 => ", 1 portfolio review".to_string(),
                     n => format!(", {n} portfolio reviews"),
                 };
-                out.push_str(&format!("refused: {refused} of {}, {between} shape{} between diagrams{reviews}\n", files(self.files.len()), if between == 1 { "" } else { "s" }));
+                // And what the registry says otherwise of, likewise only where there is some.
+                let drawn = match self.drift.len() {
+                    0 => String::new(),
+                    1 => ", 1 shape drawn differently from the registry".to_string(),
+                    n => format!(", {n} shapes drawn differently from the registry"),
+                };
+                out.push_str(&format!("refused: {refused} of {}, {between} shape{} between diagrams{drawn}{reviews}\n", files(self.files.len()), if between == 1 { "" } else { "s" }));
             }
         }
         out
@@ -344,7 +382,7 @@ impl Checked {
 
     /// The same as JSON, for a script: every finding with its scope — `file` for one that
     /// is put right in the file it is listed under, `review` for one that is put right in
-    /// a tab's review, `workbench` for one that no one file has, `portfolio` for one that
+    /// a tab's review, `workbench` for one that no one file has (under `between_diagrams`, and under `registry` a shape drawn otherwise than the registry says), `portfolio` for one that
     /// is put right in a folder's review of its portfolio. Every object is a sorted map, as `--ontology`'s are, so the same workbench is
     /// the same bytes.
     pub fn json(&self) -> Value {
@@ -383,6 +421,15 @@ impl Checked {
                 })
                 .collect::<Vec<Value>>()
         });
+        let registry: Option<Vec<Value>> = self.between.as_ref().map(|(root, _)| {
+            self.drift
+                .iter()
+                .map(|d| {
+                    let places: Vec<Value> = d.places.iter().map(|(path, differs)| json!({ "file": path.strip_prefix(root).unwrap_or(path).display().to_string(), "differs_in": differs })).collect();
+                    json!({ "scope": "workbench", "kind": "drawn differently", "shape": d.name, "shape_kind": d.key.kind.slug(), "says": d.line(root), "places": places, "why": DRIFTED })
+                })
+                .collect()
+        });
         let portfolios: Vec<Value> = self
             .portfolios
             .iter()
@@ -398,6 +445,8 @@ impl Checked {
             "clean": self.clean(),
             "files": files,
             "between_diagrams": between,
+            "registry": registry,
+            "registry_error": self.record_error,
         })
     }
 }
@@ -633,5 +682,42 @@ mod tests {
         let checked = run(&root.join("x.json"), None).unwrap();
         assert!(!checked.clean());
         assert!(checked.json()["files"][0]["error"].is_string());
+    }
+
+    /// A file of one application diagram: a system, saying who owns it.
+    fn system(path: &Path, name: &str, owner: &str) {
+        let mut doc = Document::on(View::Application);
+        let id = doc.add(ShapeKind::System, name, 0.0, 0.0);
+        doc.element_mut(id).unwrap().facts.insert("owner".into(), owner.into());
+        persistence::save(&Workspace::single("t".into(), doc), path).unwrap();
+    }
+
+    #[test]
+    fn a_shape_drawn_otherwise_than_the_registry_says_is_the_workbench_s_finding_and_listed_once() {
+        let root = tmp("registry");
+        system(&root.join("a.json"), "Encore", "platform");
+        system(&root.join("b.json"), "Encore", "payments");
+        system(&root.join("c.json"), "Encore", "payments");
+        let checked = run(&root, None).unwrap();
+        let text = checked.text();
+        assert!(!checked.clean(), "{text}");
+        let block = format!("\nregistry of {}:\nregistry: Encore (System) is drawn differently in b.json, c.json\n  b.json — facts\n  c.json — facts\n  {DRIFTED}\n", root.display());
+        assert!(text.contains(&block), "{text}");
+        assert!(text.ends_with("\nrefused: 0 of 3 files, 0 shapes between diagrams, 1 shape drawn differently from the registry\n"), "{text}");
+        let json = checked.json();
+        assert_eq!((json["registry"][0]["shape"].as_str(), json["registry"][0]["places"][1]["file"].as_str(), json["registry"][0]["scope"].as_str()), (Some("Encore"), Some("c.json"), Some("workbench")));
+
+        // A file checked in the workbench is told of what it draws, and of nothing else.
+        let one = |file: &str| run(&root.join(file), Some(&root)).unwrap();
+        assert!(one("a.json").clean(), "{}", one("a.json").text());
+        assert!(!one("b.json").clean() && one("b.json").text().contains("registry: Encore (System) is drawn differently in b.json, c.json"));
+
+        // The registry made to say what the two say, it is the one that is out of date.
+        let mut reg = registry::build(&root);
+        let payments = persistence::load(&root.join("b.json")).unwrap().tabs[0].layers.iter().flat_map(|d| &d.elements).next().unwrap().clone();
+        assert!(reg.set(&registry::Key::of(&payments), &registry::Said::of(&payments)));
+        registry::Record::of(&reg).save(&root).unwrap();
+        let text = run(&root, None).unwrap().text();
+        assert!(text.contains("registry: Encore (System) is drawn differently in a.json\n  a.json — facts\n"), "{text}");
     }
 }

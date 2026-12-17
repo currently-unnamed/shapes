@@ -394,6 +394,7 @@ fn build_pages() -> Vec<Page> {
              |portfolio-review-rules|  what a portfolio's review is held to\n\
              |files|        saving, opening, exporting\n\
              |workbench|    a folder of diagrams, docked on the left, kept as it is on disk\n\
+             |registry|     what the workbench says of each shape, and the diagrams held to it\n\
              |markdown|     a markdown file: read it, scroll it, edit it\n\
              |tree|         what a Foundry ontology export holds, to start a diagram from\n\
              |conflicts|    a newer export: what changed, and what is drawn differently\n\
@@ -1050,19 +1051,18 @@ fn build_pages() -> Vec<Page> {
              The diagram is read as it is on screen; the other files as they are saved.\n\
              \n\
              A thing is drawn the same in every diagram. A shape with the kind and\n\
-             name of one another diagram of the |workbench| draws is that shape. Where\n\
-             its properties, facts, tags, status, RID or API name differ from the\n\
-             other diagram's, the footer says so when the shape is named, :lint and g!\n\
+             name of one the workbench's |registry| has is that shape. Where its\n\
+             properties, facts, tags, status, RID or API name differ from what the\n\
+             registry says, the footer says so when the shape is named, :lint and g!\n\
              list it as drawn differently, and the header counts it. A shape with the\n\
              name of a type the workbench's export defines and no RID is listed the\n\
-             same way.\n\
+             same way. A shape only this file draws is not listed.\n\
              \n\
-             >  :convert   make the cursor's shape the existing one: take its properties,\n\
-             >             facts, tags, status, RID and API name from the other diagram\n\
+             >  :convert   make the cursor's shape say what the registry says: its\n\
+             >             properties, facts, tags, status, RID and API name\n\
              \n\
              The shape keeps its place, its look, its lines and its references. u\n\
-             undoes it. Where several diagrams differ, the one with the most properties\n\
-             is taken. Rename the shape if it is another thing.\n\
+             undoes it. Rename the shape if it is another thing.\n\
              \n\
              An EXTERNAL SYSTEM that is an API the workbench has is listed as your\n\
              own API. It is one where its BASE URL is the API's — or one of the two\n\
@@ -1081,21 +1081,31 @@ fn build_pages() -> Vec<Page> {
              A tab the rules refuse something on has a red ⚠ after its name in the\n\
              tab row, in front or not. Turn to the tab and press g! for the list.\n\
              \n\
+             On the diagram, a shape with a problem has a red ⚠ at its top right\n\
+             corner. Put the cursor or the pointer on the shape: the problem is\n\
+             written beside it — what kind it is, what it names, what differs from\n\
+             the |registry| item by item, the reason, and the keys that put it\n\
+             right. Click the ⚠ or the words to open the problems list on that\n\
+             shape's row. A refused line is drawn red and has no ⚠.\n\
+             \n\
              In the problems list (g!), a shape drawn differently shows what differs,\n\
-             a line each: the item, what this shape says under HERE, what the other\n\
-             diagram's says under EXISTING. A dash is nothing said. Its buttons:\n\
+             a line each: the item, what this shape says under HERE, what the\n\
+             registry says under REGISTRY. A dash is nothing said. Its buttons:\n\
              \n\
-             >  c   Take existing: :convert on this shape.\n\
-             >  m   Merge both: this shape and every other diagram's take what any\n\
-             >      of them says. Where two differ, this shape's is kept.\n\
-             >  p   Use this one: every other diagram's shape takes what this one\n\
-             >      says. What only the others say is removed from them.\n\
-             >  C   Take existing for all: c on every row that offers it.\n\
+             >  c   Take registry's: :convert on this shape.\n\
+             >  m   Merge both: this shape and the registry take what either says.\n\
+             >      Where the two differ, this shape's is kept.\n\
+             >  p   Record this one: the registry takes what this shape says. What\n\
+             >      only the registry says is removed from it.\n\
+             >  C   Take registry's for all: c on every row that offers it.\n\
              \n\
-             m and p ask first. A diagram file that is not open is rewritten on\n\
-             disk, and u does not undo that; an open one is changed in its tab,\n\
-             u undoes it there and :wall saves it. After a fix the list stays\n\
-             open on the next problem and closes when none is left.\n\
+             m and p ask first, and write the registry. Answer Record (y) to write\n\
+             the registry only, or Record and update (a) to rewrite every other\n\
+             diagram that then differs as well. After p or m the other diagrams\n\
+             that draw the shape are the ones listed; |registry| lists them all.\n\
+             A shape only the export defines has c and no other button. After a\n\
+             fix the list stays open on the next problem and closes when none is\n\
+             left.\n\
              \n\
              Each kind's page lists the boxes it may be in and what that says.\n\
              \n\
@@ -2054,14 +2064,16 @@ fn build_pages() -> Vec<Page> {
              it and :lint goes to it.\n\
              \n\
              >  shapes --check <file>    lint a file and exit\n\
-             >  shapes --check <folder>  lint every diagram of that workbench, and list\n\
+             >  shapes --check <folder>  lint every diagram of that workbench, list\n\
              >                           a shape two of them draw in different boxes\n\
-             >                           of a kind (|position|); exits 1 if anything\n\
-             >                           is listed, 0 if nothing is\n\
+             >                           of a kind (|position|) and a shape drawn\n\
+             >                           differently from the |registry|; exits 1 if\n\
+             >                           anything is listed, 0 if nothing is\n\
              >  shapes --check <file> --workbench <folder>\n\
              >                           lint the file, and list the shapes of it that\n\
              >                           another diagram of that workbench draws in a\n\
-             >                           different box\n\
+             >                           different box, or that the registry says\n\
+             >                           otherwise of\n\
              >  shapes --check ... --json   the same as JSON\n\
              \n\
              --check <folder> prints each file's findings under the file's name. A\n\
@@ -2072,6 +2084,12 @@ fn build_pages() -> Vec<Page> {
              of the files it names. A file that draws such a shape has a line between\n\
              diagrams under its own name, with the shape's name. The last line counts\n\
              the files with findings and the shapes between diagrams.\n\
+             \n\
+             After that, registry of <folder> lists each shape some diagram draws\n\
+             differently from the |registry|: the shape and its kind with the files,\n\
+             then a line for each file with what differs in it. A finding there is\n\
+             put right in the app: :registry, then u. The last line counts these\n\
+             shapes where there are any. With --json they are under registry.\n\
              \n\
              --check <file> compares the file with no other. Add --workbench <folder>\n\
              to list what the other diagrams of its workbench contradict in it.\n\
@@ -2551,6 +2569,70 @@ fn build_pages() -> Vec<Page> {
              The tree lists the export the\n\
              workbench keeps, whatever is opened, closed or started meanwhile, and\n\
              changes when a newer export is imported.\n"
+                .to_string(),
+        ),
+        page(
+            "registry",
+            "*registry*  what the workbench says of each shape\n\
+             \n\
+             The registry is the |workbench|'s record of every shape its diagrams\n\
+             draw, each once: its kind, its name, and what is said of it — its\n\
+             properties, facts, tags, status, RID and API name. A shape on a diagram\n\
+             is compared with the registry and with no other diagram. Where the two\n\
+             differ, either the diagram is brought to the registry or the registry\n\
+             is changed.\n\
+             \n\
+             >  :registry   list the registry: every shape, with what is recorded of\n\
+             >              it and the files that draw it. A shape some diagram\n\
+             >              draws differently is first in its layer, with the\n\
+             >              files that differ\n\
+             >  u           in that list: update the diagrams that draw the picked\n\
+             >              shape, so each says what the registry says\n\
+             >  U           the same for every shape listed\n\
+             >  enter       open a diagram that draws the picked shape — one that\n\
+             >              draws it differently, where one does\n\
+             \n\
+             u and U ask first. A diagram file that is not open is rewritten on\n\
+             disk, and u in the diagram does not undo that; an open one is changed\n\
+             in its tab, u undoes it there and :wall saves it. What only the\n\
+             diagram says of the shape is removed from the diagram.\n\
+             \n\
+             To change what the registry says, open a diagram that draws the shape\n\
+             as it is to be, press g! and on its row press p (Record this one) or\n\
+             m (Merge both). See |editing| for the list and its buttons.\n\
+             \n\
+             WHAT IS KEPT\n\
+             The registry is kept in the workbench's folder as workbench.registry.\n\
+             The file holds what is said of each shape and nothing else: which\n\
+             diagrams draw a shape, its lines and the boxes it is in are read from\n\
+             the diagrams. Share the file with the diagrams.\n\
+             \n\
+             The file is written the first time a diagram is saved into the\n\
+             workbench, a file in it is made, moved or deleted, or :registry is\n\
+             run, with every shape the diagrams then draw. Opening a workbench\n\
+             does not write it. What is first written is what the diagrams say\n\
+             put together: of two that differ, the one with the most properties,\n\
+             then the one read first; a fact or a tag is the first diagram's to\n\
+             say it.\n\
+             \n\
+             Once the file is there, saving a diagram (:w) adds each shape the\n\
+             registry does not have. A shape that only one file draws is that\n\
+             file's: the registry takes what the file says each time it is saved.\n\
+             A shape that two or more files draw changes only by p or m. A shape no\n\
+             diagram draws any more is taken out at the next save.\n\
+             \n\
+             A shape with a RID that the workbench's ontology export defines is the\n\
+             export's: |conflicts| asks about it, and taking the import's changes\n\
+             the registry as it changes the diagrams.\n\
+             \n\
+             A diagram a review did not approve adds nothing to the registry, and a\n\
+             |frame| adds nothing: its shapes are copies.\n\
+             \n\
+             A workbench.registry that does not read is left as it is and :registry\n\
+             says why. Put the file right, or delete it to start from the diagrams.\n\
+             \n\
+             shapes --check <folder> lists the same shapes, under registry of\n\
+             <folder> (|files|).\n"
                 .to_string(),
         ),
         page(
