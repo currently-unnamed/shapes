@@ -479,6 +479,7 @@ pub fn layout(width: u32, height: u32, s: &Stamp, scale: f64, dark: bool, mono: 
 fn moved(item: Item, by: (f64, f64)) -> Item {
     let m = |p: (f64, f64)| (p.0 + by.0, p.1 + by.1);
     match item {
+        Item::Image { at, size, bitmap, opacity } => Item::Image { at: m(at), size, bitmap, opacity },
         Item::Line { a, b, color, width } => Item::Line { a: m(a), b: m(b), color, width },
         Item::Dot { p, color } => Item::Dot { p: m(p), color },
         Item::Polyline { pts, color, width, dash } => Item::Polyline { pts: pts.into_iter().map(m).collect(), color, width, dash },
@@ -769,6 +770,7 @@ pub fn cyanotype(p: Picture) -> Picture {
         .into_iter()
         .map(|i| match i {
             Item::Line { a, b, color, width } => Item::Line { a, b, color: blue(color), width },
+            image @ Item::Image { .. } => image,
             Item::Dot { p, color } => Item::Dot { p, color: blue(color) },
             Item::Polyline { pts, color, width, dash } => Item::Polyline { pts, color: blue(color), width, dash },
             Item::Polygon { pts, fill, stroke } => Item::Polygon { pts, fill: blue(fill), stroke: stroke.map(|(c, w)| (blue(c), w)) },

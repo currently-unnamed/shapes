@@ -1,3 +1,4 @@
+mod bitmap;
 mod blueprint;
 mod check;
 mod clean;
@@ -9,6 +10,7 @@ mod export;
 mod fonts;
 mod foundry_import;
 mod gallery;
+mod graphics;
 mod lettering;
 mod layout;
 mod legacy;
@@ -340,6 +342,7 @@ fn main() -> io::Result<()> {
     let mut terminal = init_terminal()?;
 
     let mut app = App::new();
+    app.graphics.enabled = graphics::enabled(|key| std::env::var(key).ok());
     app.enhanced_keys = ENHANCED.load(Ordering::Relaxed);
     app.drafts = draft::folder();
     app.watch_every = Some(watch::EVERY);
@@ -445,6 +448,7 @@ fn stale(event: &Event, another_waiting: bool) -> bool {
 
 fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::Result<()> {
     let mut pointer = ui::Pointer::Plain;
+    let mut accepting_drop = false;
     loop {
         // Before the draw, so that a job found ended is said on this frame. While one
         // runs the loop wakes a tick at a time, to draw how far it has got.
@@ -456,8 +460,25 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
         app.record_tick();
         // And for a newer release: what the check found is said on this frame.
         app.update_tick();
-        terminal.draw(|frame| app.draw(frame))?;
+        terminal.try_draw(|frame| {
+            app.draw(frame);
+            app.graphics.send(&mut io::stdout().lock())
+        })?;
         // After the draw, which is what says where the workbench's edge is.
+        // Ask for a file path as one paste only while the diagram has the keys.
+        // Editors and command prompts retain their ordinary terminal paste behaviour.
+        if app.accepts_drop() != accepting_drop {
+            accepting_drop = app.accepts_drop();
+            if accepting_drop {
+                if let Err(e) = execute!(io::stdout(), event::EnableBracketedPaste)
+                    && e.kind() != io::ErrorKind::Unsupported
+                {
+                    return Err(e);
+                }
+            } else {
+                execute!(io::stdout(), event::DisableBracketedPaste)?;
+            }
+        }
         let wanted = app.pointer_shape();
         if wanted != pointer {
             pointer = wanted;
@@ -500,6 +521,7 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
             if !stale(&next, waiting) {
                 match next {
                     Event::Key(key) if key.kind == KeyEventKind::Press => app.on_key(key),
+                    Event::Paste(path) if app.accepts_drop() => app.drop_image(&path),
                     Event::Mouse(mouse) => app.on_mouse(mouse),
                     _ => {}
                 }
@@ -516,7 +538,8 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
         if app.quitting() {
             app.persist_workbench_session();
             app.end_draft();
-            return Ok(());
+            // An empty frame releases the last visible images.
+            return app.graphics.send(&mut io::stdout().lock());
         }
     }
 }
@@ -646,7 +669,7 @@ fn restore_terminal() -> io::Result<()> {
     }
     // Give the mouse back first, or the shell is left with a terminal that reports every
     // click as escape codes.
-    execute!(io::stdout(), DisableMouseCapture)?;
+    execute!(io::stdout(), event::DisableBracketedPaste, DisableMouseCapture)?;
     disable_raw_mode()?;
     execute!(io::stdout(), LeaveAlternateScreen)?;
     Ok(())

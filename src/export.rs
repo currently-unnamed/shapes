@@ -215,6 +215,7 @@ fn extent(doc: &Document, border: u32) -> (f64, f64) {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
+    Image { at: (f64, f64), size: (f64, f64), bitmap: crate::bitmap::Bitmap, opacity: u8 },
     Line { a: (f64, f64), b: (f64, f64), color: [u8; 3], width: f64 },
     Dot { p: (f64, f64), color: [u8; 3] },
     /// A run of joined segments, for the clean picture; dashed as a real dash pattern.
@@ -358,6 +359,9 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
                 }
             }
         }
+        if let Some(bitmap) = &e.image {
+            items.push(Item::Image { at: (px(e.x), py(e.y)), size: (px(e.right()) - px(e.x), py(e.bottom()) - py(e.y)), bitmap: bitmap.clone(), opacity: e.drawn_opacity() });
+        }
         let prims = if e.outline { shapes::patterned(shapes::drawn(page, e, 0.35), e.drawn_line()) } else { Vec::new() };
         for prim in prims {
             match prim {
@@ -441,6 +445,9 @@ pub fn svg(p: &Picture) -> String {
         match it {
             Item::Line { a, b, color, width } => {
                 let _ = writeln!(s, r#"  <line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{}" stroke-width="{:.1}" stroke-linecap="round"/>"#, a.0, a.1, b.0, b.1, hex(*color), width * 1.5);
+            }
+            Item::Image { at: (x, y), size: (w, h), bitmap, opacity } => {
+                let _ = writeln!(s, r#"  <image x="{x}" y="{y}" width="{w}" height="{h}" opacity="{}" preserveAspectRatio="none" href="data:{};base64,{}"/>"#, *opacity as f64 / 100.0, bitmap.mime(), bitmap.encoded());
             }
             Item::Dot { p: (x, y), color } => {
                 let _ = writeln!(s, r#"  <circle cx="{:.1}" cy="{:.1}" r="{:.1}" fill="{}"/>"#, x, y, (p.width as f64 / 400.0).clamp(0.9, 3.0), hex(*color));
@@ -564,6 +571,16 @@ fn pdf_page(p: &Picture) -> (String, Option<f64>, Option<String>) {
         match it {
             Item::Line { a, b, color, width } => {
                 let _ = writeln!(c, "{} RG {:.2} w 1 J {:.1} {:.1} m {:.1} {:.1} l S", col(*color), width * 1.5, a.0, flip(a.1), b.0, flip(b.1));
+            }
+            Item::Image { at: (x, y), size: (width, height), bitmap, opacity } => {
+                let pixels = bitmap.pixels();
+                let _ = writeln!(c, "q {width} 0 0 {height} {x} {} cm BI /W {} /H {} /CS /RGB /BPC 8 /F /AHx ID", flip(y + height), pixels.width(), pixels.height());
+                for pixel in pixels.pixels() {
+                    let [r, g, b, a] = pixel.0;
+                    let [r, g, b] = mix(p.ground.unwrap_or([255; 3]), [r, g, b], a as f64 / 255.0 * *opacity as f64 / 100.0);
+                    let _ = write!(c, "{r:02x}{g:02x}{b:02x}");
+                }
+                c.push_str(">\nEI Q\n");
             }
             Item::Dot { p: (x, y), color } => {
                 let r = (w / 400.0).clamp(0.9, 3.0);

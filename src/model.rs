@@ -708,6 +708,7 @@ impl Default for Workspace {
 ///    the five layers, and a relation may be `refers` or `derived`, a frame's two lines.
 ///    Every file written before opens as it did. No bump: a file with no frame in it is
 ///    what it was, and an older build refuses one that has, by the name it does not know.
+/// 3 (amended): a freeform box may embed a base64 PNG or JPEG in its optional image field.
 /// 3: the five-layer vocabulary. A diagram is one layer — data, infrastructure, ontology,
 ///    application or business — or a freeform sketch, and its kinds and relations are that
 ///    layer's. A format-2 file still opens: `legacy` rewrites it on the way in, keeping the
@@ -1539,6 +1540,8 @@ fn is_default_layers(v: &[LayerDef]) -> bool {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Element {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<crate::bitmap::Bitmap>,
     pub id: ElementId,
     pub kind: ShapeKind,
     #[serde(default)]
@@ -2566,6 +2569,7 @@ impl Document {
         let id = self.alloc_element_id();
         let layer = self.metadata.layer;
         self.elements.push(Element {
+            image: None,
             id,
             kind,
             label: label.into(),

@@ -622,6 +622,17 @@ fn build_pages() -> Vec<Page> {
              >                 drawn inside it. A drag anywhere else inside it moves\n\
              >                 the view, as on the empty canvas; a click there stands\n\
              >                 on the grouping — on the smallest, where they nest\n\
+             On a freeform diagram, drop a PNG or JPEG file from your file manager.\n\
+             To paste a copied image or screenshot, press ctrl+v or enter :image.\n\
+             If your terminal types the path, open :image first and enter the path there.\n\
+             A workspace file holds up to 64 MiB, 256 tabs, and 8192 shapes and lines\n\
+             in total. Its embedded images may total up to 32 megapixels (33,554,432 pixels).\n\
+             The diagram stores the image. Drag its body to move it or a corner to resize.\n\
+             Run shapes directly in Ghostty or kitty for full-resolution images.\n\
+             In tmux, screen or an unrecognized terminal you see colored blocks.\n\
+             If detection fails in a terminal with Kitty Unicode placeholders,\n\
+             run SHAPES_GRAPHICS=kitty shapes. For blocks, run SHAPES_GRAPHICS=blocks shapes.\n\
+             If the image exceeds 297 columns or rows, zoom out or resize it.\n\
              >  drag a corner  resize it: the corner follows the pointer, and the\n\
              >                 opposite corner stays where it is\n\
              >  ctrl+click     on a shape: pick it, or put it back — as v and space do\n\
@@ -2682,6 +2693,8 @@ fn build_pages() -> Vec<Page> {
              from the diagrams. Share the folder with the diagrams, and commit it\n\
              with them.\n\
              \n\
+             Keep .registry and its files inside the workbench. Replace symbolic links\n\
+             with the registry folder and its regular files.\n\
              A save writes only the files whose shapes changed. A workbench that\n\
              keeps the registry in one file, workbench.registry, is read as it is,\n\
              and the file is replaced by the folder the first time the registry is\n\

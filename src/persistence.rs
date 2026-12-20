@@ -27,8 +27,43 @@ impl fmt::Display for LoadError {
     }
 }
 
+// Room for several embedded images while bounding the JSON buffer before deserialization.
+pub(crate) const FILE_LIMIT: u64 = 64 * 1024 * 1024;
+const SIZE_ERROR: &str = "split the workspace into files of at most 64 MiB";
+
+pub(crate) fn read_bounded(file: std::fs::File) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > FILE_LIMIT {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, SIZE_ERROR));
+    }
+    // A file on a share can grow after the metadata call.
+    let mut bytes = Vec::new();
+    file.take(FILE_LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > FILE_LIMIT {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, SIZE_ERROR));
+    }
+    Ok(bytes)
+}
+
+// Bound the work left to layout and cross-diagram checks after linear validation.
+pub(crate) fn check_counts(tabs: usize, objects: usize) -> Result<(), &'static str> {
+    if tabs > 256 || objects > 8192 {
+        return Err("split the workspace into files of up to 256 tabs and 8192 shapes and lines combined");
+    }
+    Ok(())
+}
+
 pub fn save(ws: &Workspace, path: &Path) -> std::io::Result<()> {
+    check_counts(ws.tabs.len(), ws.tabs.iter().flat_map(|t| &t.layers)
+        .map(|doc| doc.elements.len() + doc.relations.len()).sum()).map_err(std::io::Error::other)?;
+    let pixels = ws.tabs.iter().flat_map(|t| &t.layers).flat_map(|d| &d.elements)
+        .filter_map(|e| e.image.as_ref()).map(|image| image.pixels().len() as u64 / 4).sum::<u64>();
+    crate::bitmap::check_workspace_pixels(pixels).map_err(std::io::Error::other)?;
     let json = serde_json::to_string_pretty(ws).expect("a workspace always serializes");
+    if json.len() as u64 > FILE_LIMIT {
+        return Err(std::io::Error::other(SIZE_ERROR));
+    }
     write_atomic(path, json.as_bytes())
 }
 
@@ -63,6 +98,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
+pub(crate) fn read_diagram_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::other("choose a regular diagram file"));
+    }
+    read_bounded(std::fs::File::open(path)?)
+}
+
 /// Open a file as a workspace. A version-2 file — one bare diagram, before there were tabs —
 /// opens as a workspace of one tab named after the file, so nothing saved earlier is lost.
 pub fn load(path: &Path) -> Result<Workspace, LoadError> {
@@ -73,8 +115,9 @@ pub fn load(path: &Path) -> Result<Workspace, LoadError> {
 /// layers and have been turned into plain ones (see [`crate::legacy`]) — so that whoever
 /// opened the file can be told its meaning did not come with it.
 pub fn load_noting(path: &Path) -> Result<(Workspace, usize), LoadError> {
-    let text = std::fs::read_to_string(path).map_err(LoadError::Io)?;
-    let value: serde_json::Value = serde_json::from_str(&text).map_err(LoadError::Parse)?;
+    let bytes = read_diagram_file(path).map_err(LoadError::Io)?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(LoadError::Parse)?;
+    drop(bytes);
     let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "diagram 1".into());
     from_value(value, name)
 }
@@ -83,13 +126,36 @@ pub fn load_noting(path: &Path) -> Result<(Workspace, usize), LoadError> {
 /// [`crate::draft`]). The one place the JSON is upgraded, read and checked, so that a draft
 /// is trusted no further than a file is. `name` is what a bare diagram's one tab is called.
 pub fn from_value(mut value: serde_json::Value, name: String) -> Result<(Workspace, usize), LoadError> {
-    let converted = crate::legacy::upgrade(&mut value);
-    let ws: Workspace = if value.get("tabs").is_some() {
-        serde_json::from_value(value).map_err(LoadError::Parse)?
-    } else {
-        let doc: Document = serde_json::from_value(value).map_err(LoadError::Parse)?;
-        Workspace::single(name, doc)
+    // Count both the old one-diagram tab and today's layers before upgrading either.
+    let count = |doc: &serde_json::Value| -> Result<usize, LoadError> {
+        if !doc.is_object() { return Err(LoadError::Invalid("expected a diagram object".into())); }
+        Ok(["elements", "relations"].iter().filter_map(|key| doc.get(key)?.as_array()).map(Vec::len).sum())
     };
+    let limit = |tabs, objects| check_counts(tabs, objects).map_err(|why| LoadError::Invalid(why.into()));
+    if let Some(tabs) = value.get("tabs").and_then(|v| v.as_array()) {
+        limit(tabs.len(), 0)?;
+        let mut objects = 0;
+        for tab in tabs {
+            if !tab.is_object() { return Err(LoadError::Invalid("expected a tab object".into())); }
+            if let Some(doc) = tab.get("diagram") {
+                objects += count(doc)?;
+            } else if let Some(layers) = tab.get("layers").and_then(|v| v.as_array()) {
+                if layers.len() > View::FIVE.len() {
+                    return Err(LoadError::Invalid("choose a tab with at most five layers".into()));
+                }
+                for doc in layers { objects += count(doc)?; }
+            }
+            limit(tabs.len(), objects)?;
+        }
+    } else {
+        limit(1, count(&value)?)?;
+    }
+    let converted = crate::legacy::upgrade(&mut value);
+    let ws: Workspace = crate::bitmap::within_workspace_budget(|| if value.get("tabs").is_some() {
+        serde_json::from_value(value)
+    } else {
+        serde_json::from_value(value).map(|doc| Workspace::single(name, doc))
+    }).map_err(LoadError::Parse)?;
     let mut ws = ws;
     // A tab from before tabs had layers arrives holding its one diagram; give it the rest.
     ws.tabs = ws.tabs.into_iter().map(crate::model::Tab::settled).collect();
@@ -117,7 +183,7 @@ pub fn validate_workspace(ws: &Workspace) -> Result<(), String> {
             ));
         }
         if t.layer >= t.layers.len() {
-            return Err(format!("tab {:?}: it is showing layer {}, and has {}", t.name, t.layer + 1, t.layers.len()));
+            return Err(format!("tab {:?}: it is showing layer {}, and has {}", t.name, t.layer.saturating_add(1), t.layers.len()));
         }
         for d in &t.layers {
             validate(d).map_err(|e| format!("tab {:?}, {}: {e}", t.name, d.metadata.view.name()))?;
@@ -131,8 +197,9 @@ pub fn validate(doc: &Document) -> Result<(), String> {
     if doc.version > CURRENT_VERSION {
         return Err(format!("format {} is newer than this build reads ({CURRENT_VERSION})", doc.version));
     }
-    for (i, e) in doc.elements.iter().enumerate() {
-        if doc.elements[..i].iter().any(|o| o.id == e.id) {
+    let mut ids = std::collections::HashSet::with_capacity(doc.elements.len());
+    for e in &doc.elements {
+        if !ids.insert(e.id) {
             return Err(format!("element id {} is used twice", e.id));
         }
         if !(e.w > 0.0 && e.h > 0.0) || !e.x.is_finite() || !e.y.is_finite() {
@@ -140,7 +207,7 @@ pub fn validate(doc: &Document) -> Result<(), String> {
         }
     }
     for r in &doc.relations {
-        if doc.element(r.from).is_none() || doc.element(r.to).is_none() {
+        if !ids.contains(&r.from) || !ids.contains(&r.to) {
             return Err(format!("relation {} names an element that is not there", r.id));
         }
         if r.from == r.to {
@@ -159,6 +226,23 @@ mod tests {
         let mut p = std::env::temp_dir();
         p.push(format!("shapes-{tag}-{}.json", std::process::id()));
         p
+    }
+
+    #[test]
+    fn oversized_files_are_refused_before_parsing() {
+        let path = tmp("oversized");
+        std::fs::File::create(&path).unwrap().set_len(FILE_LIMIT + 1).unwrap();
+        assert!(load(&path).unwrap_err().to_string().contains(SIZE_ERROR));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn old_and_current_files_share_the_object_limit_before_conversion() {
+        let doc = serde_json::json!({"elements": vec![serde_json::Value::Null; 8193]});
+        for value in [doc.clone(), serde_json::json!({"tabs":[{"diagram":doc}]}),
+                      serde_json::json!({"tabs":[{"layers":[doc]}]})] {
+            assert!(from_value(value, "large".into()).unwrap_err().to_string().contains("8192"));
+        }
     }
 
     #[test]

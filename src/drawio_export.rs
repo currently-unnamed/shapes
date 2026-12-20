@@ -138,6 +138,9 @@ fn element_cell(e: &Element, looks: &str, tag: &str) -> String {
     if e.text.padding > 0 {
         style.push_str(&format!("spacing={};", e.text.padding as f64 * CELL_W));
     }
+    if let Some(image) = &e.image {
+        style.push_str(&format!("shape=image;imageAspect=0;image=data:{},{};", image.mime(), image.encoded()));
+    }
     // A plain shape carries its label and nothing else: its kind is its outline.
     let value = match (e.label.trim().is_empty(), e.kind.is_sketch()) {
         // A line break in a note is draw.io's own: the cell is html.

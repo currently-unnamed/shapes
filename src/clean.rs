@@ -378,6 +378,9 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
             }
             items.push(Item::Polygon { pts: hull, fill: paper, stroke: None });
         }
+        if let Some(bitmap) = &e.image {
+            items.push(Item::Image { at: (px(e.x), py(e.y)), size: (px(e.right()) - px(e.x), py(e.bottom()) - py(e.y)), bitmap: bitmap.clone(), opacity: e.drawn_opacity() });
+        }
         if cloud {
             for b in &bumps {
                 items.push(Item::Polygon { pts: b.clone(), fill: paper, stroke: None });
@@ -1198,6 +1201,16 @@ pub fn raster(p: &Picture) -> RgbaImage {
     for it in &p.items {
         match it {
             Item::Line { a, b, color, width } => stroke(&mut img, *a, *b, width * 1.5, *color),
+            Item::Image { at: (x, y), size: (w, h), bitmap, opacity } => {
+                use image::Pixel;
+                for row in y.max(0.0) as u32..(y + h).ceil().min(img.height() as f64) as u32 {
+                    for col in x.max(0.0) as u32..(x + w).ceil().min(img.width() as f64) as u32 {
+                        let mut pixel = bitmap.sample((col as f64 + 0.5 - x) / w, (row as f64 + 0.5 - y) / h);
+                        pixel.0[3] = (pixel.0[3] as u16 * *opacity as u16 / 100) as u8;
+                        img.get_pixel_mut(col, row).blend(&pixel);
+                    }
+                }
+            }
             Item::Dot { p: c, color } => {
                 let r = (p.width as f64 / 400.0).clamp(0.9, 3.0);
                 stroke(&mut img, *c, *c, r * 2.0, *color);

@@ -177,6 +177,7 @@ pub struct Where {
     /// The tab is a frame: one diagram, of shapes of any layer. It has no layers either,
     /// and is told why in its own words.
     pub frame: bool,
+    pub freeform: bool,
     /// How many things on other layers the cursor's shape refers to — `gr` follows one.
     pub refs: usize,
     /// A reference has been followed, so there is somewhere for `gR` to go back to.
@@ -327,6 +328,11 @@ const ORDER: &str = "put the cursor on a shape — a line has no place in the dr
 const ZOOM: &str = "finish what is in hand first — esc — and then zoom";
 const ON_BODY: &str = "on a relation — esc back to the element";
 
+pub fn image_available(w: &Where) -> Avail {
+    if !w.freeform { return Avail::No("open a freeform diagram to place an image"); }
+    need(w.normal() && !w.holding, "finish the current edit before placing an image")
+}
+
 #[rustfmt::skip]
 pub static COMMANDS: &[Cmd] = &[
     // ── getting around ──────────────────────────────────────────────────────
@@ -456,6 +462,16 @@ pub static COMMANDS: &[Cmd] = &[
         prefix: None,
         avail: |w| need(w.normal() && !w.holding, "put the relation down first"),
         run: &[Stroke::k('a')],
+    },
+    Cmd {
+        keys: "^v",
+        short: "",
+        what: |_| "paste a clipboard image on the freeform diagram",
+        section: Section::Edit,
+        on: &[Stroke::ctrl('v')],
+        prefix: None,
+        avail: image_available,
+        run: &[Stroke::ctrl('v')],
     },
     Cmd {
         keys: "gg / G",
@@ -1466,6 +1482,7 @@ pub(crate) fn sample_wheres() -> Vec<Where> {
         tabs: 2,
         layers: 5,
         frame: false,
+        freeform: false,
         refs: 0,
         trail: false,
         problems: 0,
@@ -1479,7 +1496,7 @@ pub(crate) fn sample_wheres() -> Vec<Where> {
     };
     let body = Spot { focus: Focus::Body, composite: false, relations: 0, refused: false };
     let rel = Spot { focus: Focus::Relation, composite: false, relations: 2, refused: false };
-    let mut v = vec![base];
+    let mut v = vec![base, Where { freeform: true, layers: 1, ..base }];
     for mode in [Mode::Normal, Mode::Visual, Mode::Insert, Mode::Manual, Mode::Reshape, Mode::Present, Mode::Sheet, Mode::Text, Mode::View, Mode::Bend] {
         for on in [None, Some(body), Some(rel)] {
             for holding in [false, true] {

@@ -40,6 +40,74 @@ The app asks for the newest release at startup, once a day at most, and says whe
 is one. `:updates off` in the app, or `SHAPES_NO_UPDATE_CHECK` set in the environment,
 stops it asking.
 
+## For the best experience
+
+**We recommend Ghostty on macOS and Linux.** It is the terminal we have fully
+tested Shapes on. Start with its default settings and bundled font.
+
+1. Install Ghostty for your platform, then open a local Ghostty window.
+   [Download Ghostty](https://ghostty.org/download)
+2. Check the characters Shapes uses by pasting this command into the shell.
+   You should see diagonal strokes, a box corner, braille dots, and a solid
+   upper-half block. An empty square or a gap indicates a missing glyph.
+
+   ```sh
+   printf '%s\n' '🮠🮡🮢  ┌  ⠿  ▀'
+   ```
+
+3. Install Shapes using the [install instructions](#install), then run
+   `shapes`. If prompted, select two different folders for your home and
+   personal workbenches. Inside Shapes, type `:glyphs auto` and press Enter.
+   Type `:glyphs` and press Enter to check the result. In a local Ghostty
+   window, it should report rich mode.
+4. If you normally use tmux or SSH, repeat the checks in that session.
+   For tmux, also check that you can drag a shape with the mouse.
+
+For other terminals, use UTF-8, 24-bit color, mouse reporting, and a monospace
+font or built-in support for the characters above.
+
+- **Diagonal lines.** `:glyphs auto` selects rich diagonals by terminal name.
+  Rich mode uses 15 characters from Symbols for Legacy Computing (U+1FBA0–U+1FBAE).
+  If diagonals appear as squares or gaps, run `:glyphs` to see the active setting,
+  then `:glyphs basic` for readable lines.
+
+### Full-resolution images
+
+Run Shapes directly in a current version of Ghostty or kitty. Shapes automatically
+sends the original image at full resolution using the
+[Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/#unicode-placeholders).
+The terminal scales it to fit the shape. Drag a corner to see more detail.
+This works with images in saved diagrams and in either glyph mode.
+
+To check your setup, open a freeform diagram, type `:image /path/to/photo.png`
+and press Enter. If you see colored blocks, try the same diagram outside tmux
+or screen. Shapes uses block previews in those sessions and in unrecognized
+terminals.
+
+- In Ghostty, leave [`image-storage-limit`](https://ghostty.org/docs/config/reference#image-storage-limit)
+  at its default. If you set it to `0`, remove that setting and open a new
+  window to re-enable images.
+- If a compatible terminal goes undetected (for example over SSH), run
+  `SHAPES_GRAPHICS=kitty shapes` on the machine running Shapes. The terminal
+  must support Kitty Unicode placeholders.
+- If you see blank cells or missing characters, run `SHAPES_GRAPHICS=blocks shapes`
+  to use the block preview. Omit the variable to restore automatic detection.
+- If the image area exceeds 297 columns or 297 rows, Shapes uses blocks.
+  Resize the shape or zoom out to return to native graphics.
+
+### Images on a freeform diagram
+
+Copy an image or screenshot to your desktop clipboard, focus a freeform diagram,
+and press **Ctrl+V** (Control+V on macOS). If your terminal captures that key,
+type `:image` and press Enter. On Linux, install `wl-clipboard` for Wayland or
+`xclip` for X11. Clipboard paste reads from the desktop running Shapes.
+
+Drop a PNG or JPEG file onto the canvas in a terminal that sends dropped paths as
+bracketed paste. You can also type `:image /path/to/file.png` and press Enter.
+Over SSH, use a path on the machine running Shapes. Drag the image to move it,
+or drag a corner to resize it. Saving the diagram embeds the image, so you can
+move or share the file with its pictures.
+
 ## Gallery
 
 One diagram, a notional multi-account cloud landing zone, on the infrastructure layer:

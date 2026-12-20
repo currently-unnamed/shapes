@@ -60,8 +60,9 @@ pub struct Imported {
 }
 
 pub fn import(path: &Path) -> Result<Imported, ImportError> {
-    let xml = std::fs::read_to_string(path).map_err(ImportError::Io)?;
-    from_xml(&xml)
+    let bytes = crate::persistence::read_diagram_file(path).map_err(ImportError::Io)?;
+    let xml = std::str::from_utf8(&bytes).map_err(|why| ImportError::Invalid(why.to_string()))?;
+    from_xml(xml)
 }
 
 /// An `<mxCell>` as read, before it is known whether it becomes an element, a relation, or
@@ -108,15 +109,24 @@ pub fn from_xml(xml: &str) -> Result<Imported, ImportError> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut cells: Vec<Cell> = Vec::new();
+    // draw.io also writes a cell for every property row. Only page shapes and edges
+    // become model objects, so discard the other cells as they are parsed.
+    let mut keep = |cell: Cell| -> Result<(), ImportError> {
+        if cell.edge || (cell.vertex && cell.parent.as_deref() == Some("1")) {
+            crate::persistence::check_counts(1, cells.len() + 1).map_err(|why| ImportError::Invalid(why.into()))?;
+            cells.push(cell);
+        }
+        Ok(())
+    };
     let mut current: Option<Cell> = None;
     loop {
         match reader.read_event().map_err(ImportError::Parse)? {
             Event::Eof => break,
             Event::Start(e) if e.name().as_ref() == "mxCell" => current = Some(read_cell(&e)?),
-            Event::Empty(e) if e.name().as_ref() == "mxCell" => cells.push(read_cell(&e)?),
+            Event::Empty(e) if e.name().as_ref() == "mxCell" => keep(read_cell(&e)?)?,
             Event::End(e) if e.name().as_ref() == "mxCell" => {
                 if let Some(c) = current.take() {
-                    cells.push(c);
+                    keep(c)?;
                 }
             }
             Event::Start(e) if e.name().as_ref() == "mxGeometry" => read_geometry(&e, &mut current)?,
@@ -124,7 +134,7 @@ pub fn from_xml(xml: &str) -> Result<Imported, ImportError> {
             _ => {}
         }
     }
-    build(cells)
+    crate::bitmap::within_workspace_budget(|| build(cells))
 }
 
 fn read_cell(e: &BytesStart) -> Result<Cell, ImportError> {
@@ -176,8 +186,13 @@ fn build(cells: Vec<Cell>) -> Result<Imported, ImportError> {
             let kind = hinted::<ShapeKind>(&c.vs_kind).unwrap_or_else(|| guess_shape(&c.style));
             let label = c.vs_label.clone().unwrap_or_else(|| strip_tags(c.value.as_deref().unwrap_or("")));
             let id = doc.add(kind, label, c.x / CELL_W, c.y / CELL_H);
+            let el = doc.element_mut(id).expect("just added");
+            if let Some(encoded) = c.style.split(';').find_map(|field| {
+                field.strip_prefix("image=data:image/png,").or_else(|| field.strip_prefix("image=data:image/jpeg,"))
+            }) {
+                el.image = Some(crate::bitmap::Bitmap::try_from(encoded.to_owned()).map_err(ImportError::Invalid)?);
+            }
             if c.w > 0.0 && c.h > 0.0 {
-                let el = doc.element_mut(id).expect("just added");
                 el.w = c.w / CELL_W;
                 el.h = c.h / CELL_H;
             }

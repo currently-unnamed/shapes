@@ -59,6 +59,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
+use std::io;
+use cap_std::fs::{Dir, OpenOptions};
+use cap_fs_ext::{DirExt, OpenOptionsFollowExt, FollowSymlinks};
 
 use serde::{Deserialize, Serialize};
 
@@ -401,6 +404,7 @@ impl OnDisk {
     /// Why what is said of `key` cannot be written, if it cannot: its bucket does not read,
     /// or a version-1 file is there and does not.
     pub fn refuses(&self, key: &Key) -> Option<&str> {
+        if let Some(why) = self.unreadable.get(crate::workbench::RECORD) { return Some(why); }
         match self.legacy {
             Legacy::Unreadable => self.unreadable.get(crate::workbench::LEGACY_RECORD).map(String::as_str),
             _ => self.unreadable.get(&bucket(key)).map(String::as_str),
@@ -426,9 +430,9 @@ impl OnDisk {
 /// or why it does not read.
 type Read = Result<(String, Vec<Thing>), String>;
 
-fn read_record_file(path: &Path) -> Read {
+fn read_record_file(path: &Path, file: std::fs::File) -> Read {
     use sha2::{Digest, Sha256};
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = persistence::read_bounded(file).map_err(|e| format!("{}: {e}", path.display()))?;
     let digest = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
     let record: Record = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok((digest, record.things))
@@ -479,6 +483,20 @@ impl Record {
     /// planned is the record, whether or not its files have landed yet.
     pub fn read(root: &Path) -> (Option<Record>, OnDisk) {
         let mut disk = OnDisk::default();
+        let blocked = |why: io::Error| {
+            let mut disk = OnDisk::default();
+            disk.unreadable.insert(crate::workbench::RECORD.to_string(), format!("cannot open registry folder: {why}"));
+            (None, disk)
+        };
+        let bench = match Dir::open_ambient_dir(root, cap_std::ambient_authority()) {
+            Ok(dir) => dir,
+            Err(why) => return blocked(why),
+        };
+        let buckets = match bench.open_dir_nofollow(crate::workbench::RECORD) {
+            Ok(dir) => Some(dir),
+            Err(why) if why.kind() == io::ErrorKind::NotFound => None,
+            Err(why) => return blocked(why),
+        };
         let mut things: BTreeMap<(&'static str, String), Thing> = BTreeMap::new();
         let mut kept = false;
         let take = |found: &[Thing], things: &mut BTreeMap<(&'static str, String), Thing>| {
@@ -490,15 +508,29 @@ impl Record {
         let pending = pending_under(root);
         // A file as it is, or as a write not yet finished will leave it: `None` where it
         // is not there, or will not be.
-        let file = |path: &Path| -> Option<Arc<Read>> {
+        let file = |path: &Path, dir: Option<&Dir>| -> Option<Arc<Read>> {
             match pending.get(path) {
                 Some(planned) => planned.put.as_ref().map(|put| Arc::new(Ok((put.digest.clone(), put.things.clone())))),
-                None => RECORD_FILES.read(path, at, read_record_file),
+                None => {
+                    let dir = dir?;
+                    let name = path.file_name()?;
+                    let result: io::Result<_> = (|| {
+                        regular_record(dir, name.as_ref())?;
+                        let file = dir.open_with(name, OpenOptions::new().read(true).follow(FollowSymlinks::No))?.into_std();
+                        let stamp = Stamp::from_meta(&file.metadata()?).ok_or_else(|| io::Error::other("choose a regular registry file"))?;
+                        Ok(RECORD_FILES.cached(path, stamp, at, || read_record_file(path, file)))
+                    })();
+                    match result {
+                        Ok(read) => Some(read),
+                        Err(why) if why.kind() == io::ErrorKind::NotFound => None,
+                        Err(why) => Some(Arc::new(Err(format!("{}: {why}", path.display())))),
+                    }
+                }
             }
         };
         let legacy = root.join(crate::workbench::LEGACY_RECORD);
         let mut seen: HashSet<PathBuf> = HashSet::new();
-        if let Some(read) = file(&legacy) {
+        if let Some(read) = file(&legacy, Some(&bench)) {
             kept = true;
             seen.insert(legacy.clone());
             match &*read {
@@ -513,11 +545,18 @@ impl Record {
             }
         }
         let folder = root.join(crate::workbench::RECORD);
-        let mut names: BTreeSet<String> = std::fs::read_dir(&folder).into_iter().flatten().flatten().filter_map(|e| bucket_name(&e.file_name().to_string_lossy())).collect();
+        let mut names = BTreeSet::new();
+        if let Some(dir) = &buckets {
+            let entries = match dir.entries() { Ok(entries) => entries, Err(why) => return blocked(why) };
+            for entry in entries {
+                let entry = match entry { Ok(entry) => entry, Err(why) => return blocked(why) };
+                names.extend(bucket_name(&entry.file_name().to_string_lossy()));
+            }
+        }
         names.extend(pending.keys().filter(|p| p.parent() == Some(folder.as_path())).filter_map(|p| bucket_name(&p.file_name()?.to_string_lossy())));
         for name in names {
             let path = folder.join(format!("{name}.{BUCKET_ENDING}"));
-            let Some(read) = file(&path) else { continue };
+            let Some(read) = file(&path, buckets.as_ref()) else { continue };
             kept = true;
             seen.insert(path);
             match &*read {
@@ -552,9 +591,10 @@ impl Record {
     /// nothing is planned, and why is the error.
     pub fn plan(&self, root: &Path, disk: &OnDisk) -> std::io::Result<(Vec<Arc<Planned>>, OnDisk)> {
         use sha2::{Digest, Sha256};
-        if disk.legacy == Legacy::Unreadable {
+        if disk.legacy == Legacy::Unreadable || disk.unreadable.contains_key(crate::workbench::RECORD) {
             return Err(std::io::Error::other(disk.error().unwrap_or_default()));
         }
+        let bench = Arc::new(Dir::open_ambient_dir(root, cap_std::ambient_authority())?);
         let mut shared: BTreeMap<String, Vec<Thing>> = BTreeMap::new();
         for t in &self.things {
             shared.entry(bucket(&t.key())).or_default().push(t.clone());
@@ -569,19 +609,22 @@ impl Record {
             things.sort_by_cached_key(|t| (t.kind.slug(), t.key().token()));
             let mut json = serde_json::to_string_pretty(&Record { version: RECORD_VERSION, things: things.clone() }).expect("a record always serializes");
             json.push('\n');
+            if json.len() as u64 > persistence::FILE_LIMIT {
+                return Err(io::Error::other("registry bucket exceeds 64 MiB"));
+            }
             let digest: String = Sha256::digest(json.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
             if disk.buckets.get(&name) != Some(&digest) {
-                plan.push(Arc::new(Planned { path: folder.join(format!("{name}.{BUCKET_ENDING}")), put: Some(Put { bytes: json.into_bytes(), digest: digest.clone(), things }) }));
+                plan.push(Arc::new(Planned { bench: bench.clone(), path: folder.join(format!("{name}.{BUCKET_ENDING}")), put: Some(Put { bytes: json.into_bytes(), digest: digest.clone(), things }) }));
             }
             now.buckets.insert(name, digest);
         }
         for name in disk.buckets.keys().filter(|name| !now.buckets.contains_key(*name)) {
-            plan.push(Arc::new(Planned { path: folder.join(format!("{name}.{BUCKET_ENDING}")), put: None }));
+            plan.push(Arc::new(Planned { bench: bench.clone(), path: folder.join(format!("{name}.{BUCKET_ENDING}")), put: None }));
         }
         // Not while a bucket does not read: what that bucket was to hold of the old file
         // is still only in the old file.
         match disk.legacy {
-            Legacy::Read if disk.unreadable.is_empty() => plan.push(Arc::new(Planned { path: root.join(crate::workbench::LEGACY_RECORD), put: None })),
+            Legacy::Read if disk.unreadable.is_empty() => plan.push(Arc::new(Planned { bench: bench.clone(), path: root.join(crate::workbench::LEGACY_RECORD), put: None })),
             legacy => now.legacy = legacy,
         }
         Ok((plan, now))
@@ -638,6 +681,7 @@ impl Record {
 /// One file a save of the record comes to: its bytes, with the digest and the things
 /// they are, or nothing — the file removed.
 pub struct Planned {
+    bench: Arc<Dir>,
     path: PathBuf,
     put: Option<Put>,
 }
@@ -648,24 +692,73 @@ struct Put {
     things: Vec<Thing>,
 }
 
+/// All registry I/O uses a single component relative to an open directory. A path
+/// checked before the writer thread runs can point somewhere else when it wakes.
+fn regular_record(dir: &Dir, name: &Path) -> io::Result<cap_std::fs::Metadata> {
+    let meta = dir.symlink_metadata(name)?;
+    if !meta.is_file() { return Err(io::Error::other("replace the registry entry with a regular file")); }
+    Ok(meta)
+}
+
+fn write_bucket(dir: &Dir, name: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let permissions = match regular_record(dir, name) {
+        Ok(meta) => Some(meta.permissions()),
+        Err(why) if why.kind() == io::ErrorKind::NotFound => None,
+        Err(why) => return Err(why),
+    };
+    let (temp, mut file) = loop {
+        let temp = format!(".{}-{}.writing", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        match dir.open_with(&temp, OpenOptions::new().create_new(true).write(true)) {
+            Ok(file) => break (temp, file),
+            Err(why) if why.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(why) => return Err(why),
+        }
+    };
+    let written = (|| {
+        if let Some(permissions) = permissions { file.set_permissions(permissions)?; }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        dir.rename(&temp, dir, name)
+    })();
+    if written.is_err() { let _ = dir.remove_file(temp); }
+    written
+}
+
 /// Carry out a plan: the buckets written at once, across threads — each is a file of its
 /// own, and writing one waits on the disk — then the files that go, the version-1 file
 /// last, once everything it held is in its bucket.
 fn carry_out(plan: &[Arc<Planned>]) -> std::io::Result<()> {
-    let puts: Vec<&Arc<Planned>> = plan.iter().filter(|p| p.put.is_some()).collect();
-    if let Some(folder) = puts.first().and_then(|p| p.path.parent()) {
-        std::fs::create_dir_all(folder)?;
+    let Some(first) = plan.first() else { return Ok(()) };
+    let bench = &first.bench;
+    let puts: Vec<_> = plan.iter().filter(|p| p.put.is_some()).collect();
+    if !puts.is_empty() {
+        match bench.create_dir(crate::workbench::RECORD) {
+            Err(why) if why.kind() != io::ErrorKind::AlreadyExists => return Err(why),
+            _ => {}
+        }
     }
-    let paths: Vec<PathBuf> = puts.iter().map(|p| p.path.clone()).collect();
-    let bytes: HashMap<&Path, &[u8]> = puts.iter().filter_map(|p| Some((p.path.as_path(), p.put.as_ref()?.bytes.as_slice()))).collect();
-    // More than the cores: a write is mostly waiting, and on a share it is a round trip.
-    const AT_ONCE: usize = 16;
-    for written in read_all(&paths, AT_ONCE, |path| persistence::write_atomic(path, bytes[path])) {
-        written?;
+    let buckets = match bench.open_dir_nofollow(crate::workbench::RECORD) {
+        Ok(dir) => Some(dir),
+        Err(why) if why.kind() == io::ErrorKind::NotFound && puts.is_empty() => None,
+        Err(why) => return Err(why),
+    };
+    if let Some(dir) = &buckets {
+        let paths: Vec<_> = puts.iter().map(|p| p.path.clone()).collect();
+        let bytes: HashMap<_, _> = puts.iter().filter_map(|p| Some((p.path.as_path(), p.put.as_ref()?.bytes.as_slice()))).collect();
+        // A write on a share is mostly waiting on the disk.
+        for written in read_all(&paths, 16, |path| write_bucket(dir, path.file_name().unwrap().as_ref(), bytes[path])) {
+            written?;
+        }
     }
     for gone in plan.iter().filter(|p| p.put.is_none()) {
-        match std::fs::remove_file(&gone.path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        let name: &Path = gone.path.file_name().unwrap().as_ref();
+        let dir = if name == Path::new(crate::workbench::LEGACY_RECORD) { bench } else if let Some(dir) = &buckets { dir } else { continue };
+        match regular_record(dir, name).and_then(|_| dir.remove_file(name)) {
+            Err(why) if why.kind() != io::ErrorKind::NotFound => return Err(why),
             _ => {}
         }
     }
@@ -825,7 +918,11 @@ impl Stamp {
     /// The stamp of the file at `path`, or `None` where it is not there or the system
     /// does not say when it was written — such a file is read every time.
     fn of(path: &Path) -> Option<Stamp> {
-        let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+        Self::from_meta(&std::fs::metadata(path).ok()?)
+    }
+
+    fn from_meta(meta: &std::fs::Metadata) -> Option<Stamp> {
+        if !meta.is_file() { return None; }
         #[cfg(unix)]
         let node = {
             use std::os::unix::fs::MetadataExt;
@@ -907,14 +1004,13 @@ impl<T> Readings<T> {
     }
 
     /// One file, read only if it has changed: `None` where it is not there.
-    fn read(&self, path: &Path, at: SystemTime, read: impl FnOnce(&Path) -> T) -> Option<Arc<T>> {
-        let stamp = Stamp::of(path)?;
+    fn cached(&self, path: &Path, stamp: Stamp, at: SystemTime, read: impl FnOnce() -> T) -> Arc<T> {
         if let Some(value) = self.fresh(path, stamp) {
-            return Some(value);
+            return value;
         }
-        let value = Arc::new(read(path));
+        let value = Arc::new(read());
         self.keep(path.to_path_buf(), stamp, at, value.clone());
-        Some(value)
+        value
     }
 
     /// Forget every file under `folder` that is not one of `there`.
@@ -2390,6 +2486,38 @@ mod tests {
             doc.element_mut(id).unwrap().facts.insert(k.to_string(), v.to_string());
         }
         persistence::save(&Workspace::single("t".into(), doc), path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_redirected_registry_or_bucket_is_refused_even_after_planning() {
+        use std::os::unix::fs::symlink;
+        let root = tmp("redirect-root");
+        let outside = tmp("redirect-other");
+        system(&root.join("a.json"), "Encore", &[]);
+        let reg = build(&root);
+        let (put, disk) = Record::of(&reg).plan(&root, &reg.record_disk).unwrap();
+        let (delete, _) = Record::default().plan(&root, &disk).unwrap();
+        let folder = root.join(crate::workbench::RECORD);
+        symlink(&outside, &folder).unwrap();
+        assert!(carry_out(&put).is_err());
+        assert!(carry_out(&delete).is_err());
+        assert!(Record::load(&root).is_err());
+        assert_eq!(outside.read_dir().unwrap().count(), 0);
+        std::fs::remove_file(&folder).unwrap();
+        carry_out(&put).unwrap();
+        let bucket = &put[0].path;
+        let marker = outside.join("marker");
+        std::fs::write(&marker, b"untouched").unwrap();
+        std::fs::remove_file(bucket).unwrap();
+        symlink(&marker, bucket).unwrap();
+        assert!(Record::load(&root).is_err());
+        assert!(carry_out(&put).is_err());
+        assert!(carry_out(&delete).is_err());
+        assert!(bucket.is_symlink());
+        assert_eq!(std::fs::read(marker).unwrap(), b"untouched");
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(outside).unwrap();
     }
 
     fn drifting(root: &Path) -> Vec<(String, Vec<String>)> {

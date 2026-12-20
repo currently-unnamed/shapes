@@ -619,6 +619,7 @@ type Front = (usize, usize, usize, Option<PathBuf>);
 pub type Reveal = fn(&Path) -> Result<(), String>;
 
 pub struct App {
+    pub graphics: crate::graphics::Graphics,
     /// The tabs, the current one's slot holding only its name.
     tabs: Vec<TabSlot>,
     pub tab: usize,
@@ -1079,6 +1080,7 @@ impl App {
         let mut first = TabSlot::of(Tab::new("diagram 1", View::default()));
         let doc = std::mem::take(&mut first.layers[0].doc);
         let mut app = App {
+            graphics: Default::default(),
             tabs: vec![first],
             tab: 0,
             doc,
@@ -4476,6 +4478,7 @@ impl App {
             tabs: if self.vacant() { 0 } else { self.tabs_of_the_workbench().len() },
             layers: self.tabs[self.tab].layers.len(),
             frame: self.tabs[self.tab].frame,
+            freeform: self.doc.metadata.view == View::Freeform,
             refs: self.cursor_element().map_or(0, |e| e.refs.len()),
             trail: !self.trail.is_empty(),
             problems: self.problems(),
@@ -4891,6 +4894,51 @@ impl App {
         } else {
             self.say(format!("added {} — type its label, esc when done", kind.name()), Tone::Note);
         }
+    }
+
+    pub fn accepts_drop(&self) -> bool {
+        self.mode() == Mode::Normal && !self.modal() && !self.page_has_keys()
+            && self.confirm.is_none() && self.drag.is_none() && self.sheet.is_none()
+    }
+
+    pub fn drop_image(&mut self, path: &str) {
+        let at = self.pointer.and_then(|(col, row)| self.world_at(col, row));
+        if !path.trim().is_empty() { self.add_image(path, at); }
+    }
+
+    fn add_image(&mut self, path: &str, at: Option<(f64, f64)>) {
+        if let Avail::No(reason) = keymap::image_available(&self.whereami()) {
+            return self.say(reason, Tone::Bad);
+        }
+        let raw = path.trim();
+        let result = if raw.is_empty() {
+            crate::bitmap::Bitmap::clipboard()
+        } else {
+            // File managers may quote a path or escape its spaces. Prefer the literal
+            // name when it exists, since quotes and backslashes can be filename characters.
+            let unquoted = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+                .or_else(|| raw.strip_prefix('"').and_then(|s| s.strip_suffix('"'))).unwrap_or(raw);
+            let path = if Path::new(raw).is_file() { raw.to_owned() } else { unquoted.replace("\\ ", " ") };
+            crate::bitmap::Bitmap::open(Path::new(&path))
+        };
+        let bitmap = match result {
+            Ok(bitmap) => bitmap,
+            Err(error) => return self.say(format!("could not place image — {error}"), Tone::Bad),
+        };
+        let (pw, ph) = bitmap.pixels().dimensions();
+        // One terminal cell is twice as tall as it is wide. Leave a cell for each edge.
+        let scale = (36.0 / pw as f64).min(24.0 / ph as f64);
+        let w = ((pw as f64 * scale).round() + 1.0).max(MIN_W);
+        let h = ((ph as f64 * scale / 2.0).round() + 1.0).max(MIN_H);
+        let (x, y) = at.map_or_else(|| self.free_spot(w, h), |(x, y)| ((x - w / 2.0).round(), (y - h / 2.0).round()));
+        self.checkpoint();
+        let id = self.doc.add(ShapeKind::Box, "", x, y);
+        let e = self.doc.element_mut(id).unwrap();
+        (e.w, e.h) = (w, h);
+        e.image = Some(bitmap);
+        self.set_cursor(id);
+        self.follow_camera();
+        self.say("placed image — drag a corner to resize", Tone::Good);
     }
 
     fn start_insert(&mut self, target: Target) {
@@ -10851,6 +10899,7 @@ impl App {
                     self.set_cursor(to);
                 }
             }
+            (_, KeyCode::Char('v')) if ctrl => self.add_image("", None),
             (_, KeyCode::Char('a')) => self.palette = Some(palette::State::new(self.doc.metadata.view)),
             (Some(Prefix::G), KeyCode::Char('p')) => {
                 if let Some(g) = self.cursor.and_then(|id| self.parent_group(id)) {
@@ -12783,6 +12832,7 @@ impl App {
                 let base = self.workbench_root.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
                 self.open_page(crate::workbench::typed_folder(&arg, &base, self.user_home.clone()));
             }
+            excmd::Op::Image => self.add_image(&arg, None),
             excmd::Op::Import => {
                 // No path yet: a folder to find one in.
                 if arg.is_empty() {
@@ -13980,36 +14030,33 @@ impl App {
             let refused: Vec<RelationId> = self.doc.lint().into_iter().map(|p| p.relation).collect();
             let chips = self.chips();
             let only = self.detailed();
-            f.render_widget(
-                canvas::Scene {
-                    doc: &self.doc,
-                    cursor: None,
-                    focus_rel: None,
-                    focus_node: Node::Centre,
-                    holding: None,
-                    pulled: None,
-                    picked: &[],
-                    camera: self.camera,
-                    zoom: self.z(),
-                    letters: None,
-                    insert: None,
-                    caret: None,
-                    marked: None,
-                    blink: true,
-                    selected: false,
-                    refused: &refused,
-                    reshape: None,
-                    labels: true,
-                    grid: false,
-                    ink: wire::ink(),
-                    glyphs: wire::glyphs(),
-                    refs: &chips,
-                    open_schema: None,
-                    details: only.as_deref(),
-                    fills: true,
-                },
-                f.area(),
-            );
+            canvas::Scene {
+                doc: &self.doc,
+                cursor: None,
+                focus_rel: None,
+                focus_node: Node::Centre,
+                holding: None,
+                pulled: None,
+                picked: &[],
+                camera: self.camera,
+                zoom: self.z(),
+                letters: None,
+                insert: None,
+                caret: None,
+                marked: None,
+                blink: true,
+                selected: false,
+                refused: &refused,
+                reshape: None,
+                labels: true,
+                grid: false,
+                ink: wire::ink(),
+                glyphs: wire::glyphs(),
+                refs: &chips,
+                open_schema: None,
+                details: only.as_deref(),
+                fills: true,
+            }.render_with_images(f.area(), f.buffer_mut(), &mut self.graphics);
             return;
         }
         // The header is a row, and a row more each time its tabs wrap; the diagram has what
@@ -14150,7 +14197,7 @@ impl App {
             };
         // Where the words being edited are drawn, for a click in them to be read by.
         self.edit_moved.set(scene.edit_moved(body));
-        f.render_widget(scene, body);
+        scene.render_with_images(body, f.buffer_mut(), &mut self.graphics);
         // The buttons of the diagram's first row start a little in from its left edge
         // (`toolbox::EDGE`) and the one at its right end stops as far short of that edge.
         // Past a workbench that is not pinned, and past the palette where it is drawn at
@@ -18701,6 +18748,38 @@ mod tests {
         press(&mut a, "hk");
         let e = a.doc.element(x).unwrap().clone();
         assert_eq!((e.w, e.h), (MIN_W + 1.0, MIN_H + 1.0), "a corner grows both ways");
+    }
+
+    #[test]
+    fn a_dropped_image_resizes_and_reopens_without_its_source_file() {
+        let mut a = app();
+        let path = std::env::temp_dir().join(format!("shapes image {}.png", std::process::id()));
+        let red = image::Rgba([230, 10, 12, 255]);
+        image::RgbaImage::from_pixel(8, 4, red).save(&path).unwrap();
+        let quoted = format!("'{}'", path.display());
+        a.drop_image(&quoted);
+        assert!(a.doc.elements.is_empty());
+        a.run_excmd("tabnew freeform sketch".into());
+        a.drop_image(&quoted);
+        let was = a.cursor_element().unwrap().clone();
+        drag(&mut a, (was.right(), was.bottom()), (was.right() + 4.0, was.bottom() + 2.0));
+        assert_eq!(a.cursor_element().unwrap().w, was.w + 4.0);
+        let saved = serde_json::to_string(&a.doc).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let doc: crate::model::Document = serde_json::from_str(&saved).unwrap();
+        assert_eq!(doc, a.doc);
+        let cells = crate::render::cells(&doc, false, true, 2.0);
+        assert!(cells.content.iter().any(|c| c.symbol() == "▀" && c.fg == Color::Rgb(230, 10, 12)));
+        let picture = crate::clean::picture(&doc, &Default::default());
+        assert!(crate::export::svg(&picture).contains("data:image/png;base64,"));
+        assert!(crate::clean::raster(&picture).pixels().any(|p| *p == red));
+        let xml = crate::drawio_export::to_xml(&doc);
+        let roundtrip = crate::drawio_import::from_xml(&xml).unwrap().doc;
+        assert_eq!(roundtrip.elements[0].image, was.image);
+        press(&mut a, "uu");
+        assert!(a.doc.elements.is_empty());
+        a.run_excmd(format!("image {}", path.display()));
+        assert!(a.doc.elements.is_empty());
     }
 
     #[test]

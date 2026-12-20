@@ -212,11 +212,17 @@ const HATCH: (i64, i64) = (4, 2);
 
 impl Widget for Scene<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        self.render_with_images(area, buf, &mut Default::default());
+    }
+}
+
+impl Scene<'_> {
+    pub fn render_with_images(self, area: Rect, buf: &mut Buffer, graphics: &mut crate::graphics::Graphics) {
         if area.width == 0 || area.height == 0 {
             return;
         }
         if self.zoom > 1.0 {
-            return self.overview(area, buf);
+            return self.overview(area, buf, graphics);
         }
         let (cx, cy) = self.camera;
         let (w, h) = (area.width as f64, area.height as f64);
@@ -232,7 +238,7 @@ impl Widget for Scene<'_> {
                 }
             }
         }
-        self.lay(area, buf);
+        self.lay(area, buf, graphics);
         if self.grid {
             let dot = Style::new().fg(page.grid_color.map(theme::colour).unwrap_or(theme::t().grid));
             let (grid_x, grid_y) = page.grid_step();
@@ -309,7 +315,7 @@ impl Scene<'_> {
     /// Of the words only a shape's name is written, cut to what its shape is wide enough
     /// for at this size; its kind, its references and the labels on lines are left out, as
     /// too small to set. The cursor's shape and the picked ones are marked as at full size.
-    fn overview(&self, area: Rect, buf: &mut Buffer) {
+    fn overview(&self, area: Rect, buf: &mut Buffer, graphics: &mut crate::graphics::Graphics) {
         let z = self.zoom;
         let (cx, cy) = self.camera;
         let (w, h) = (area.width as f64 * z, area.height as f64 * z);
@@ -322,7 +328,7 @@ impl Scene<'_> {
                 }
             }
         }
-        self.lay(area, buf);
+        self.lay(area, buf, graphics);
         self.hatch(area, buf);
         let mut scratch = Buffer::empty(area);
         Canvas::default().marker(Marker::Braille).x_bounds([cx, cx + w]).y_bounds([cy, cy + h]).paint(|ctx| self.paint(ctx, flip)).render(area, &mut scratch);
@@ -350,7 +356,7 @@ impl Scene<'_> {
             let composite = e.kind.is_composite();
             let on = self.cursor == Some(e.id) && self.focus_rel.is_none();
             let picked = self.picked.contains(&e.id);
-            if (on || picked) && !composite {
+            if (on || picked) && !composite && e.image.is_none() {
                 let tint = if on { theme::t().hilite } else { picked_tint };
                 for y in (y0 + 1)..y1 {
                     for x in (x0 + 1)..x1 {
@@ -484,7 +490,7 @@ impl Scene<'_> {
     /// A wash reaches the cell its outline is drawn in. The outline runs through the middle
     /// of that cell, so the colour stands half a cell past it: a cell has one background,
     /// and stopping a cell short would leave a rim of the ground inside every box.
-    fn lay(&self, area: Rect, buf: &mut Buffer) {
+    fn lay(&self, area: Rect, buf: &mut Buffer, graphics: &mut crate::graphics::Graphics) {
         let z = self.zoom.max(1.0);
         let (cx, cy) = self.camera;
         // The screen cell a place of the diagram is in, as the words and the overview have
@@ -531,6 +537,33 @@ impl Scene<'_> {
             if !seen(e) || e.kind.is_composite() || matches!(e.kind.shape(), crate::ontology::Shape::Text | crate::ontology::Shape::Dashed | crate::ontology::Shape::StickFigure) {
                 continue;
             }
+            if let Some(image) = &e.image {
+                let (left, top) = (cell(e.x, cx) + 1, cell(e.y, cy) + 1);
+                let (right, bottom) = (cell(e.right(), cx), cell(e.bottom(), cy));
+                if left.max(0) >= right.min(area.width as i64) || top.max(0) >= bottom.min(area.height as i64) {
+                    continue;
+                }
+                let id = graphics.place(e.id, image, e.drawn_opacity(), (right - left, bottom - top));
+                for y in top.max(0)..bottom.min(area.height as i64) {
+                    for x in left.max(0)..right.min(area.width as i64) {
+                        let c = &mut buf[at(x, y)];
+                        if let Some(id) = id {
+                            crate::graphics::paint(c, id, x - left, y - top);
+                            continue;
+                        }
+                        let below = if c.bg == Color::Reset { ground } else { rgb(c.bg) };
+                        let sample = |offset| {
+                            let u = ((x - left) as f64 + 0.5) / (right - left) as f64;
+                            let v = ((y - top) as f64 + offset) / (bottom - top) as f64;
+                            let [r, g, b, a] = image.sample(u, v).0;
+                            let [r, g, b] = crate::ontology::mix(below, [r, g, b], a as f64 / 255.0 * solid(e));
+                            Color::Rgb(r, g, b)
+                        };
+                        c.set_symbol("▀").set_fg(sample(0.25)).set_bg(sample(0.75));
+                    }
+                }
+                continue;
+            }
             let (colour, much, own) = match e.fill {
                 crate::model::Fill::None => continue,
                 crate::model::Fill::Auto if !self.fills => continue,
@@ -555,6 +588,7 @@ impl Scene<'_> {
                     };
                     // A colour that was given is mixed as given; the layer's by the step.
                     let t = if own { crate::ontology::mix(below, colour, much * solid(e)) } else { toward(below, colour, much * solid(e)) };
+                    if c.symbol() == "▀" || c.symbol().starts_with(crate::graphics::PLACEHOLDER) { c.set_symbol(" "); }
                     c.set_bg(Color::Rgb(t[0], t[1], t[2]));
                 }
             }
@@ -811,7 +845,7 @@ impl Scene<'_> {
             };
             // The cursor's shape is INVERSE: its inside tinted, its label black on yellow. An
             // outline in a different colour was too subtle to find on a busy diagram.
-            if on && !composite && self.focus_rel.is_none() {
+            if on && !composite && self.focus_rel.is_none() && e.image.is_none() {
                 for wy in (e.y as i64 + 1)..(e.bottom() as i64) {
                     for wx in (e.x as i64 + 1)..(e.right() as i64) {
                         if let (Some(x), Some(y)) = (col(wx as f64), row(wy as f64)) {
@@ -827,7 +861,7 @@ impl Scene<'_> {
             // cursor's own marks go over these, on the shape that is both.
             let picked = self.picked.contains(&e.id);
             let picked_tint = theme::fade(theme::t().green, 28, self.ground());
-            if picked && !composite && !(on && self.focus_rel.is_none()) {
+            if picked && !composite && !(on && self.focus_rel.is_none()) && e.image.is_none() {
                 for wy in (e.y as i64 + 1)..(e.bottom() as i64) {
                     for wx in (e.x as i64 + 1)..(e.right() as i64) {
                         if let (Some(x), Some(y)) = (col(wx as f64), row(wy as f64)) {
@@ -1813,6 +1847,27 @@ mod tests {
         let e = doc.element_mut(id).unwrap();
         (e.w, e.h) = size;
         id
+    }
+
+    #[test]
+    fn panning_clips_a_native_image_without_restarting_its_rows_or_columns() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut doc = Document::on(crate::ontology::View::Freeform);
+        let id = sized(&mut doc, ShapeKind::Box, (2.0, 2.0), (30.0, 12.0));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(4, 2).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        doc.element_mut(id).unwrap().image = Some(crate::bitmap::Bitmap::try_from(STANDARD.encode(bytes.into_inner())).unwrap());
+        sized(&mut doc, ShapeKind::Box, (10.0, 5.0), (12.0, 6.0));
+        let area = Rect::new(1, 2, 22, 10);
+        let mut buf = Buffer::empty(area);
+        let mut graphics = crate::graphics::Graphics::default();
+        graphics.enabled = true;
+        let scene = Scene { fills: true, camera: (5.0, 4.0), ..plain(&doc, crate::ui::wire::Ink::Lines) };
+        scene.render_with_images(area, &mut buf, &mut graphics);
+        let first = &buf[(1, 2)];
+        assert_eq!(first.symbol(), "\u{10eeee}\u{30d}\u{30e}", "row one, column two");
+        assert_eq!(first.fg, Color::Rgb(0, 0, 1));
+        assert!(!buf[(8, 5)].symbol().starts_with(crate::graphics::PLACEHOLDER), "the nearer box covers it");
     }
 
     #[test]

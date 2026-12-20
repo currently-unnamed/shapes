@@ -239,6 +239,7 @@ pub fn picture(stack: &Stack, layers: &[&Document], derived: bool, o: &crate::ex
         let on = |q: (f64, f64)| place(k, (q.0 + dx, q.1 + dy));
         for it in &pic.items {
             items.push(match it.clone() {
+                Item::Image { at, size, bitmap, opacity } => Item::Image { at: on(at), size, bitmap, opacity },
                 Item::Line { a, b, color, width } => Item::Line { a: on(a), b: on(b), color, width },
                 Item::Dot { p, color } => Item::Dot { p: on(p), color },
                 Item::Polyline { pts, color, width, dash } => Item::Polyline { pts: pts.into_iter().map(on).collect(), color, width, dash },
