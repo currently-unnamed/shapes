@@ -333,13 +333,24 @@ impl Input {
         (row == y && col >= x && (col - x) as usize <= width).then(|| (skip + (col - x) as usize).min(self.len()))
     }
 
-    /// A click on the field: the cursor on the letter under it, or with `double` the
-    /// word there marked. Whether the click was on the field at all.
-    pub fn click(&mut self, col: u16, row: u16, double: bool) -> bool {
+    /// All of it marked, the cursor at its end — a triple click: a field is one line, so
+    /// its paragraph is the whole of it.
+    pub fn mark_all(&mut self) {
+        if self.text.is_empty() {
+            return self.put(0);
+        }
+        (self.mark, self.cur) = (Some(0), self.len());
+    }
+
+    /// A click on the field, the `clicks`-th of a run: the cursor on the letter under it,
+    /// the word there marked on a second, all of it on a third. Whether the click was on
+    /// the field at all.
+    pub fn click(&mut self, col: u16, row: u16, clicks: u8) -> bool {
         let Some(at) = self.hit(col, row) else { return false };
-        match double {
-            true => self.mark_word(at),
-            false => self.put(at),
+        match clicks {
+            2 => self.mark_word(at),
+            3 => self.mark_all(),
+            _ => self.put(at),
         }
         true
     }
@@ -480,14 +491,19 @@ mod tests {
         i.key(key(KeyCode::Right));
         assert_eq!(row(&i, 10).1, [3]);
         // A click on a letter puts the cursor there; past the end, at the end; off it, nothing.
-        assert!(i.click(5, 1, false) && i.cursor() == 3);
-        assert!(i.click(11, 1, false) && i.cursor() == 5);
-        assert!(!i.click(5, 0, false) && !i.click(0, 1, false));
+        assert!(i.click(5, 1, 1) && i.cursor() == 3);
+        assert!(i.click(11, 1, 1) && i.cursor() == 5);
+        assert!(!i.click(5, 0, 1) && !i.click(0, 1, 1));
         // A double click marks the word, on the selection's ground, with no block.
         let mut i = typed("no owner");
         row(&i, 20);
-        assert!(i.click(6, 1, true));
+        assert!(i.click(6, 1, 2));
         assert_eq!(i.marked(), Some((3, 8)));
+        // A triple click marks all of it: a field's paragraph is the whole field.
+        let mut j = typed("no owner");
+        row(&j, 20);
+        assert!(j.click(6, 1, 3));
+        assert_eq!((j.marked(), j.cursor()), (Some((0, 8)), 8));
         let mut buf = Buffer::empty(area);
         i.paint(&mut buf, 2, 1, 20, Style::new());
         assert!((5..10).all(|x| buf[(x, 1)].bg == theme::t().green) && buf[(4, 1)].bg != theme::t().green);

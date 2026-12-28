@@ -262,6 +262,7 @@ pub enum Shape {
     OffPage,
     BlockArrow,
     DoubleArrow,
+    UpDownArrow,
     And,
     Or,
 }
@@ -298,6 +299,7 @@ impl Shape {
             Shape::OffPage => "off-page connector",
             Shape::BlockArrow => "block arrow",
             Shape::DoubleArrow => "double arrow",
+            Shape::UpDownArrow => "up-down arrow",
             Shape::And => "and",
             Shape::Or => "or",
         }
@@ -478,6 +480,7 @@ pub enum ShapeKind {
     OffPage,
     BlockArrow,
     DoubleArrow,
+    UpDownArrow,
     And,
     Or,
 }
@@ -487,15 +490,14 @@ use ShapeKind::*;
 impl ShapeKind {
     /// Palette order: layer by layer, and within a layer the thing the layer is named for
     /// first and the box around things last.
-    pub const ALL: [ShapeKind; 79] = [
+    pub const ALL: [ShapeKind; 80] = [
         Entity, Schema,
         Node, Database, Storage, Dataset, Artifact, Repository, Gateway, DataConnection, External, Transform, Network, SecurityGroup, Datacenter, Location, Account, Organization, Workspace, Project,
         ObjectType, Interface, ActionType, Function, SharedProperty, ValueType, ObjectTypeGroup,
         Service, Microservice, Monolith, Serverless, MicroUi, Screen, Api, Topic, ExternalSystem, OntologyApplication, PlatformApplication, System,
         Process, Task, Event, Decision, Role, Stakeholder, Value,
-        Grouping,
-        Box, RoundedBox, Circle, Diamond, Cylinder, Cloud, Parallelogram, Hexagon, Text,
-        Square, Ellipse, Triangle, PredefinedProcess, Document, InternalStorage, Cube, Step, Trapezoid, Tape, Note, Card, Callout, StickFigure, DataStorage, Delay, Display, ManualInput, OffPage, BlockArrow, DoubleArrow, And, Or,
+        Box, Text, Grouping, RoundedBox, Circle, Diamond, Cylinder, Cloud, Parallelogram, Hexagon,
+        Square, Ellipse, Triangle, PredefinedProcess, Document, InternalStorage, Cube, Step, Trapezoid, Tape, Note, Card, Callout, StickFigure, DataStorage, Delay, Display, ManualInput, OffPage, BlockArrow, DoubleArrow, UpDownArrow, And, Or,
     ];
     /// The full name, as the palette and the manual print it.
     pub fn name(self) -> &'static str {
@@ -577,6 +579,7 @@ impl ShapeKind {
             OffPage => "Off-page Connector",
             BlockArrow => "Block Arrow",
             DoubleArrow => "Double Arrow",
+            UpDownArrow => "Up-Down Arrow",
             And => "And",
             Or => "Or",
         }
@@ -663,6 +666,7 @@ impl ShapeKind {
             OffPage => "off-page",
             BlockArrow => "arrow",
             DoubleArrow => "dbl arrow",
+            UpDownArrow => "up-down",
             And => "and",
             Or => "or",
         }
@@ -748,6 +752,7 @@ impl ShapeKind {
             OffPage => "off-page",
             BlockArrow => "block-arrow",
             DoubleArrow => "double-arrow",
+            UpDownArrow => "up-down-arrow",
             And => "and",
             Or => "or",
         }
@@ -784,7 +789,7 @@ impl ShapeKind {
             Process | Task | Event | Decision | Role | Stakeholder | Value => Layer::Business,
             Grouping => Layer::Sketch,
             Box | RoundedBox | Circle | Diamond | Cylinder | Cloud | Parallelogram | Hexagon | Text => Layer::Sketch,
-            Square | Ellipse | Triangle | PredefinedProcess | Document | InternalStorage | Cube | Step | Trapezoid | Tape | Note | Card | Callout | StickFigure | DataStorage | Delay | Display | ManualInput | OffPage | BlockArrow | DoubleArrow | And | Or => Layer::Sketch,
+            Square | Ellipse | Triangle | PredefinedProcess | Document | InternalStorage | Cube | Step | Trapezoid | Tape | Note | Card | Callout | StickFigure | DataStorage | Delay | Display | ManualInput | OffPage | BlockArrow | DoubleArrow | UpDownArrow | And | Or => Layer::Sketch,
         }
     }
 
@@ -795,7 +800,7 @@ impl ShapeKind {
             Entity | Database | Storage | Dataset | Artifact | Repository | ObjectType | Interface | SharedProperty | ValueType | Api | Topic | Value => Category::Passive,
             Schema | Network | SecurityGroup | Datacenter | Location | Account | Organization | Workspace | Project | ObjectTypeGroup | OntologyApplication | PlatformApplication | System | Role | Grouping => Category::Composite,
             Box | RoundedBox | Circle | Diamond | Cylinder | Cloud | Parallelogram | Hexagon | Text => Category::Shape,
-            Square | Ellipse | Triangle | PredefinedProcess | Document | InternalStorage | Cube | Step | Trapezoid | Tape | Note | Card | Callout | StickFigure | DataStorage | Delay | Display | ManualInput | OffPage | BlockArrow | DoubleArrow | And | Or => Category::Shape,
+            Square | Ellipse | Triangle | PredefinedProcess | Document | InternalStorage | Cube | Step | Trapezoid | Tape | Note | Card | Callout | StickFigure | DataStorage | Delay | Display | ManualInput | OffPage | BlockArrow | DoubleArrow | UpDownArrow | And | Or => Category::Shape,
         }
     }
 
@@ -896,6 +901,7 @@ impl ShapeKind {
             OffPage => Shape::OffPage,
             BlockArrow => Shape::BlockArrow,
             DoubleArrow => Shape::DoubleArrow,
+            UpDownArrow => Shape::UpDownArrow,
             And => Shape::And,
             Or => Shape::Or,
         }
@@ -943,6 +949,8 @@ impl ShapeKind {
             StickFigure => (10.0, 6.0),
             OffPage => (12.0, 5.0),
             DoubleArrow => (18.0, 5.0),
+            // Taller than it is wide: a cell is about twice as tall as it is wide.
+            UpDownArrow => (10.0, 9.0),
             And => (12.0, 5.0),
             Or => (12.0, 5.0),
             _ => (16.0, 5.0),
@@ -1068,6 +1076,7 @@ impl ShapeKind {
             OffPage => "flowchart: a pentagon pointing down — continues elsewhere",
             BlockArrow => "a block arrow, pointing right",
             DoubleArrow => "a block arrow pointing both ways",
+            UpDownArrow => "a block arrow pointing up and down",
             And => "a half-ellipse, flat on the left — a logic AND",
             Or => "a leaf shape, flat on the left — a logic OR",
         }
@@ -1154,6 +1163,7 @@ impl ShapeKind {
             OffPage => "The flowchart's off-page connector: a pentagon pointing down. The diagram continues on another page — or, here, another tab.",
             BlockArrow => "A block arrow pointing right: a direction drawn as a shape rather than a line. Rotate it by making it a link instead.",
             DoubleArrow => "A block arrow pointing both ways: exchange, both directions, back and forth.",
+            UpDownArrow => "A block arrow pointing up and down: exchange between what is above it and what is below it.",
             And => "The logic AND: flat on the left, rounded on the right.",
             Or => "The logic OR: flat on the left, curving to a point on the right.",
         }
@@ -2002,7 +2012,7 @@ impl RelationKind {
             Trigger => "What starts work, and what work sets off. An event triggers a process, a task or a decision; work that raises an event triggers it; and one process triggers the next when the end of the first is the start of the second. Dashed, to tell it from sequence: sequence is the path through a process, a trigger is how you get onto it.",
             Values => "A stakeholder weighs the work by a value: security values risk, infrastructure values cost. From the stakeholder to the value, dotted, with an open head. Draw one from each stakeholder that holds the value — three stakeholders drawn to one value hold it in common. Between a stakeholder and a value, and nothing else.",
             Refers => "A reference, drawn. On a layer a reference is a name under its shape; in a frame both things are on one diagram and the reference is a line between them. It joins two things on different layers, in the pairs that may refer: a task realizes a service, a service applies an object type, an object type is embodied by a database, a database stores an entity, software runs on a node and sits behind a gateway. The line is labelled with the verb, read from its tail to its head — draw it either way round. Solid, with an arrow. Give it a label of its own to say something more particular.",
-            Derived => "What follows from references in a row, drawn. A service applies an object type that a database embodies, so the service uses the database — and a frame can show the service and the database with the object type left out. It joins two things on different layers where a chain of references holds between their kinds: an object type is backed by an entity, software uses a database and reads and writes an entity, work concerns an object type and is supported by a node. Labelled with the verb, read from tail to head. Dashed, with an arrow, to tell it from a reference.",
+            Derived => "What follows from references in a row, drawn. A service applies an object type that a database embodies, so the service uses the database — and a frame can show the service and the database with the object type left out. It joins two things on different layers where a chain of references holds between their kinds: an object type is backed by an entity, software uses a database and reads and writes an entity, work concerns an object type and the entity behind it, and is supported by the node and the database its software runs on and uses. Labelled with the verb, read from tail to head. Dashed, with an arrow, to tell it from a reference.",
             Link => "A line and nothing more. What a freeform diagram joins its shapes with, and what joins a note to the thing it is about on any layer. Its look is configured on the link itself — the line solid, dashed or dotted, and either end nothing, an arrow, a triangle, a diamond, a dot, or any of the entity-relationship ends. Always allowed, anywhere.",
         }
     }
@@ -3113,8 +3123,11 @@ pub fn read_back(verb: &str) -> Option<&'static str> {
 /// - software applies an object type that a database embodies: the software **uses** the
 ///   database;
 /// - work realizes software that applies an object type: the work **concerns** the object type;
-/// - work realizes software that runs on a node or sits behind a gateway: the work **is
-///   supported by** that infrastructure — a business is supported by its infrastructure.
+/// - work realizes software that runs on a node or sits behind a gateway, or that uses a
+///   database, a storage or a dataset: the work **is supported by** that infrastructure — a
+///   business is supported by its infrastructure;
+/// - work concerns an object type that is backed by an entity: the work **concerns** the
+///   entity.
 ///
 /// And once more, of what is derived and the reference after it: software that uses a
 /// database which stores an entity **reads and writes** the entity. It is never kept, and
@@ -3132,6 +3145,17 @@ pub fn derived(first: &str, second: &str) -> Option<&'static str> {
         // The business, seen from the infrastructure: the work is done by software, and the
         // software is deployed there.
         ("realizes", "runs on" | "sits behind") => Some("is supported by"),
+        // And by what that software uses: a database, a storage, a dataset is infrastructure
+        // as a node is, so the work is supported by it — one verb for the infrastructure
+        // under the business, whatever kind it is. A high-level frame draws a process to the
+        // database it depends on with the services between left off.
+        ("realizes", "uses") => Some("is supported by"),
+        // What the work concerns, down to the data: the object type is backed by the
+        // entity, so the work concerns the entity too. Through the object type and nothing
+        // else — the other chains to an entity (by the software's `reads and writes`, by the
+        // database's `stores`) would be a second road to the same pair, and a test holds
+        // that every road between two kinds comes to one verb; leaving them out keeps one.
+        ("concerns", "is backed by") => Some("concerns"),
         ("uses", "stores") => Some("reads and writes"),
         _ => None,
     }

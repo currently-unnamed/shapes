@@ -866,6 +866,22 @@ impl State {
         self.want = to;
     }
 
+    /// The paragraph at a place marked: the whole of its line, from one line break to the
+    /// next — a triple click. On an empty line there is nothing to mark, and the cursor
+    /// goes there.
+    pub fn mark_paragraph(&mut self, at: (usize, usize)) {
+        self.put_cursor(at);
+        let line = self.cur.0;
+        let len = self.len(line);
+        if len == 0 {
+            return;
+        }
+        self.mode = Mode::Visual;
+        self.anchor = (line, 0);
+        self.cur = (line, len - 1);
+        self.want = len - 1;
+    }
+
     /// The stretch marked, both ends counted, first end first — an end past a line's last
     /// character brought back onto it. `None` with nothing marked, or nothing in it.
     pub fn stretch(&self) -> Option<((usize, usize), (usize, usize))> {

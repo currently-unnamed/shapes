@@ -855,6 +855,30 @@ impl Grid {
         self.hline(tail, back, b - t, w, c);
     }
 
+    /// A block arrow standing up: a head at the top and one at the foot, each a roof as wide
+    /// as the box, and a shaft half as wide between them. The heads are as deep as a slash a
+    /// row and two columns a row allow, so their sides lean as a diagonal does in a cell
+    /// twice as tall as it is wide. Too small for both heads and a row of shaft, it is a box.
+    pub fn up_down_arrow(&mut self, x: i64, y: i64, r: i64, b: i64, w: Weight, c: Color) {
+        let rows = b - y + 1;
+        let (al, _) = centre_pair(x, r);
+        let widest = al - x;
+        let q = (r - x) / 4;
+        let n = (widest / 2).max(1).min((rows - 3) / 2);
+        if n < 1 || q < 2 {
+            return self.rect(x, y, r, b, w, false, c);
+        }
+        let (sl, sr) = (x + q, r - q);
+        self.roof(x, r, y, 1, n, n + 1, w, c);
+        self.roof(x, r, b, -1, n, n + 1, w, c);
+        for row in [y + n, b - n] {
+            self.hline(x + 1, sl, row, w, c);
+            self.hline(sr, r - 1, row, w, c);
+        }
+        self.vline(sl, y + n, b - n, w, c);
+        self.vline(sr, y + n, b - n, w, c);
+    }
+
     /// A card: a box with its top-left corner cut.
     pub fn card(&mut self, x: i64, y: i64, r: i64, b: i64, w: Weight, c: Color) {
         let f = notch(x, r).min((b - y) / 2).max(1);
@@ -1369,6 +1393,7 @@ fn stencil(g: &mut Grid, shape: Shape, at: (f64, f64, f64, f64), w: Weight, colo
         Shape::Display => g.display(x, y, r, b, w, colour),
         Shape::BlockArrow => g.block_arrow(x, y, r, b, false, w, colour),
         Shape::DoubleArrow => g.block_arrow(x, y, r, b, true, w, colour),
+        Shape::UpDownArrow => g.up_down_arrow(x, y, r, b, w, colour),
         Shape::Card => g.card(x, y, r, b, w, colour),
         Shape::Note => g.note(x, y, r, b, w, colour),
         Shape::Callout => g.callout(x, y, r, b, w, colour),
@@ -1419,12 +1444,12 @@ mod tests {
     /// Every shape with an outline: what the stencil tests walk. (`Shape` has no `ALL` of its
     /// own — nothing outside a test wants one — and the count in the type is what says a new
     /// shape was not added here.)
-    const SHAPES: [Shape; 30] = [
+    const SHAPES: [Shape; 31] = [
         Shape::Rectangle, Shape::RoundedRectangle, Shape::Ellipse, Shape::Diamond, Shape::Cylinder, Shape::Cloud,
         Shape::Parallelogram, Shape::Hexagon, Shape::Dashed, Shape::Triangle, Shape::PredefinedProcess, Shape::Document,
         Shape::InternalStorage, Shape::Cube, Shape::Step, Shape::Trapezoid, Shape::Tape, Shape::Note, Shape::Card,
         Shape::Callout, Shape::StickFigure, Shape::DataStorage, Shape::Delay, Shape::Display, Shape::ManualInput,
-        Shape::OffPage, Shape::BlockArrow, Shape::DoubleArrow, Shape::And, Shape::Or,
+        Shape::OffPage, Shape::BlockArrow, Shape::DoubleArrow, Shape::UpDownArrow, Shape::And, Shape::Or,
     ];
 
     fn dump(g: &Grid) -> Vec<String> {
@@ -1575,7 +1600,7 @@ mod tests {
         let symmetric = [
             Shape::Rectangle, Shape::RoundedRectangle, Shape::Ellipse, Shape::Diamond, Shape::Cylinder, Shape::Cloud,
             Shape::Hexagon, Shape::Dashed, Shape::Triangle, Shape::PredefinedProcess, Shape::Trapezoid, Shape::OffPage,
-            Shape::DoubleArrow,
+            Shape::DoubleArrow, Shape::UpDownArrow,
         ];
         for rich in [false, true] {
             for shape in symmetric {

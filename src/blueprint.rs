@@ -490,8 +490,18 @@ fn moved(item: Item, by: (f64, f64)) -> Item {
 }
 
 /// A picture, set on its sheet: the same picture, moved in, with the border, the title and
-/// the block round it and — on a draft — the mark across it.
+/// the block round it and — on a draft — the mark across it. With the block `off` it is the
+/// picture as it was: this and [`around`] are the one place that is decided, so every
+/// writer of a drawing — export, render, planes, portfolio, the preview — follows it.
 pub fn sheet(p: Picture, s: &Stamp, scale: f64, dark: bool) -> Picture {
+    if s.place == Place::Off {
+        return p;
+    }
+    frame(p, s, scale, dark)
+}
+
+/// [`sheet`] whatever the block's place: a review sheet is framed even with the block off.
+fn frame(p: Picture, s: &Stamp, scale: f64, dark: bool) -> Picture {
     let laid = layout(p.width, p.height, s, scale, dark, p.mono);
     let mut items: Vec<Item> = p.items.into_iter().map(|i| moved(i, laid.at)).collect();
     items.extend(laid.items);
@@ -747,7 +757,7 @@ pub fn review(r: &Reviewed, s: &Stamp, scale: f64, dark: bool, ground: Option<[u
     pen.cell(&mut items, w * 0.6, y, w * 0.4, REVIEW_SIGNED * u, "date signed", "", VALUE, false);
     y += REVIEW_SIGNED * u;
 
-    sheet(Picture { width: w.ceil() as u32, height: y.ceil() as u32, ground, items, mono: false }, s, scale, dark)
+    frame(Picture { width: w.ceil() as u32, height: y.ceil() as u32, ground, items, mono: false }, s, scale, dark)
 }
 
 /// The blue of a blueprint's ground, and the white of its line.
@@ -787,6 +797,9 @@ pub fn cyanotype(p: Picture) -> Picture {
 /// draft's mark is drawn over them. `ground` is what the pixels were drawn on; `None` is
 /// transparent.
 pub fn around(img: &RgbaImage, s: &Stamp, scale: f64, dark: bool, ground: Option<[u8; 3]>) -> RgbaImage {
+    if s.place == Place::Off {
+        return img.clone();
+    }
     let laid = layout(img.width(), img.height(), s, scale, dark, false);
     let mut out = crate::clean::raster(&Picture { width: laid.width, height: laid.height, ground, items: laid.items, mono: false });
     image::imageops::replace(&mut out, img, laid.at.0.round() as i64, laid.at.1.round() as i64);
@@ -861,6 +874,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn with_the_block_off_a_drawing_is_on_no_sheet_and_a_review_still_is() {
+        let p = picture();
+        let off = sheet(p.clone(), &stamp(true, Place::Off), 1.0, false);
+        assert_eq!((off.width, off.height, off.items.len()), (p.width, p.height, p.items.len()), "no border, no block, no mark");
+        let img = RgbaImage::new(40, 20);
+        assert_eq!(around(&img, &stamp(false, Place::Off), 1.0, false, None).dimensions(), (40, 20));
+        let review = Review::default();
+        let said = texts(&super::review(&Reviewed::tab(&review, vec![], String::new()), &stamp(false, Place::Off), 1.0, false, None).items);
+        assert!(said.iter().any(|t| t == "PROJECT"), "a review sheet keeps its block: {said:?}");
     }
 
     #[test]

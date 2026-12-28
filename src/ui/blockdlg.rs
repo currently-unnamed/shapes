@@ -117,7 +117,7 @@ impl Field {
             Field::Project => "text",
             Field::Revision => "A, B, 1.2",
             Field::DrawnBy => "a name",
-            Field::Place => "bottom / side",
+            Field::Place => "bottom / side / off",
             Field::Sheet => "off / on: exported",
             Field::Reviewer => "a name",
             Field::Role => "text",
@@ -172,6 +172,7 @@ pub struct State {
 pub enum AreaMouse {
     Click,
     Word,
+    Paragraph,
     Drag,
 }
 
@@ -243,10 +244,9 @@ impl State {
     pub fn cycle(&mut self, by: isize) {
         match self.field() {
             Field::Place => {
-                self.block.place = match self.block.place {
-                    Place::Bottom => Place::Side,
-                    Place::Side => Place::Bottom,
-                }
+                let all = Place::ALL;
+                let at = all.iter().position(|p| *p == self.block.place).unwrap_or(0) as isize;
+                self.block.place = all[(at + by).rem_euclid(all.len() as isize) as usize];
             }
             Field::Sheet => self.review.enabled = !self.review.enabled,
             Field::Decision => {
@@ -364,7 +364,7 @@ impl State {
     }
 
     /// The mouse in the summary's text, at a screen cell: a click puts the cursor on
-    /// the letter there, a double click marks the word, a drag marks from where the
+    /// the letter there, a double click marks the word, a triple its paragraph, a drag marks from where the
     /// button went down — by the layout the text was drawn with. Whether the cell was
     /// in the text at all; a drag is taken wherever it has got to.
     pub fn area_mouse(&mut self, col: u16, row: u16, what: AreaMouse) -> bool {
@@ -378,9 +378,10 @@ impl State {
         match what {
             AreaMouse::Click => ed.put_cursor(place),
             AreaMouse::Word => ed.mark_word(place),
+            AreaMouse::Paragraph => ed.mark_paragraph(place),
             AreaMouse::Drag => ed.mark_to(place),
         }
-        self.area_marking = what != AreaMouse::Word;
+        self.area_marking = matches!(what, AreaMouse::Click | AreaMouse::Drag);
         true
     }
 
@@ -704,7 +705,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_row_keeps_what_is_typed_into_it_and_the_block_s_place_has_two() {
+    fn a_row_keeps_what_is_typed_into_it_and_the_block_s_place_has_three() {
         let mut s = State::new(Part::Block, TitleBlock::default(), Review::default());
         assert_eq!(s.rows().len(), 6, "the title block's rows and no others");
         s.step_in();
@@ -720,7 +721,11 @@ mod tests {
         s.cycle(1);
         assert_eq!((s.block.place, s.value(Field::Place)), (Place::Side, "side"));
         s.cycle(1);
+        assert_eq!((s.block.place, s.value(Field::Place)), (Place::Off, "off"));
+        s.cycle(1);
         assert_eq!(s.block.place, Place::Bottom);
+        s.cycle(-1);
+        assert_eq!(s.block.place, Place::Off, "and h steps back");
     }
 
     fn on(s: &mut State, f: Field) {

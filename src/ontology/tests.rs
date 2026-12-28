@@ -57,7 +57,7 @@ fn slugs_are_unique_and_resolve_back_to_their_kind() {
 
 #[test]
 fn every_kind_lists_itself_exactly_once() {
-    assert_eq!(ShapeKind::ALL.len(), 79);
+    assert_eq!(ShapeKind::ALL.len(), 80);
     for (i, k) in ShapeKind::ALL.iter().enumerate() {
         assert!(!ShapeKind::ALL[i + 1..].contains(k), "{} appears twice", k.name());
     }
@@ -1046,6 +1046,11 @@ fn what_skips_a_layer_is_derived_from_the_steps_between_and_from_nothing_else() 
     assert_eq!((derived(realizes, step(Api, Node)), derived(realizes, step(Api, Gateway))), (Some("is supported by"), Some("is supported by")));
     assert_eq!(read_back("is supported by"), Some("supports"));
     assert!(refers(Task, Node).is_err() && refers(Process, Gateway).is_err(), "derived, and so not said as well");
+    // And by what its software uses, to the data under that: a high-level picture draws a
+    // process to the database and the entity it depends on, the software left out.
+    assert_eq!(derived(realizes, "uses"), Some("is supported by"), "work, and the database its software uses");
+    assert_eq!(derived("concerns", "is backed by"), Some("concerns"), "work, and the entity behind the object type it concerns");
+    assert!(refers(Task, Database).is_err() && refers(Process, Entity).is_err(), "derived, and so not said as well");
     // Everything derived reads back from its far end, as a reference does.
     for verb in ["is backed by", "uses", "concerns", "reads and writes", "is supported by"] {
         assert!(read_back(verb).is_some(), "{verb}, and from the other end?");
@@ -1101,16 +1106,22 @@ fn a_frame_draws_what_crosses_layers_as_a_line_and_the_line_says_what_the_layers
     assert_eq!(says(Service, Entity), Ok(Said { verb: "reads and writes", derived: true }), "two layers left out");
     assert_eq!(says(Task, ObjectType), Ok(Said { verb: "concerns", derived: true }));
     assert_eq!(says(Process, Node), Ok(Said { verb: "is supported by", derived: true }));
+    // Business to data, three layers apart: the services and the object types left out.
+    assert_eq!(says(Process, Database), Ok(Said { verb: "is supported by", derived: true }));
+    assert_eq!(says(Task, Dataset), Ok(Said { verb: "is supported by", derived: true }));
+    assert_eq!(says(Task, Entity), Ok(Said { verb: "concerns", derived: true }), "four layers: business to data");
+    assert_eq!(says(Entity, Process), Ok(Said { verb: "is the concern of", derived: true }));
+    ok(Derived, Process, Entity);
     ok(Derived, Service, Database);
     ok(Derived, Entity, Service);
     // Each of the two lines is for its own case, and the refusal names the other.
     assert!(allowed(Refers, Service, Database).unwrap_err().contains("derived line"));
     assert!(allowed(Derived, Service, ObjectType).unwrap_err().contains("reference"));
     // What the layers cannot say, a frame cannot: the reason is the reference's own.
-    assert_eq!(says(Task, Entity).err(), refers(Task, Entity).err());
+    assert_eq!(says(Event, Entity).err(), refers(Event, Entity).err());
     assert!(says(Topic, Node).unwrap_err().contains("topic"));
-    no(Refers, Task, Entity);
-    no(Derived, Task, Entity);
+    no(Refers, Event, Entity);
+    no(Derived, Event, Entity);
     // Never within a layer — that is the layer's own lines — and never to a note or a box.
     for l in Layer::FIVE {
         for a in ShapeKind::ALL.into_iter().filter(|k| k.layer() == l) {
@@ -1462,4 +1473,9 @@ fn an_arrow_offers_at_most_three_kinds_the_suggested_first_and_never_a_box_or_a_
     }
     // A plain shape goes on as it began: another of the same.
     assert_eq!(neighbours(ShapeKind::Box, View::Freeform)[0], ShapeKind::Box);
+}
+
+#[test]
+fn a_freeform_palette_starts_with_the_box_and_the_text() {
+    assert_eq!(&crate::ui::toolbox::kinds(View::Freeform)[..2], &[Box, Text]);
 }

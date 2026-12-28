@@ -307,7 +307,19 @@ fn type_over_marked(ed: &mut markdown::State, k: KeyEvent, lines: bool) -> bool 
 enum TextMouse {
     Click,
     Word,
+    Paragraph,
     Drag,
+}
+
+impl TextMouse {
+    /// The press of a run of clicks: the second marks a word and the third a paragraph.
+    fn of(clicks: u8) -> TextMouse {
+        match clicks {
+            2 => TextMouse::Word,
+            3 => TextMouse::Paragraph,
+            _ => TextMouse::Click,
+        }
+    }
 }
 
 /// A stop on the walk: a shape, or a relation.
@@ -1026,7 +1038,8 @@ pub struct App {
     /// that scrolls under a still pointer tints the row that is under it now.
     pointer: Option<(u16, u16)>,
     /// When and where the left button last went down, to notice a double click.
-    last_click: Option<(std::time::Instant, u16, u16)>,
+    /// The last press of the left button, where, and how many of a run it was (1 to 3).
+    last_click: Option<(std::time::Instant, u16, u16, u8)>,
     /// Where the legend was last drawn, so a click can be measured against it; `None` when
     /// it was not — a freeform tab, a presentation.
     legend_area: Option<Rect>,
@@ -9020,7 +9033,8 @@ impl App {
     }
 
     /// The mouse in the words of the note being edited, at a screen cell: a click puts
-    /// the cursor on the letter there, a double click marks the word, and a drag marks
+    /// the cursor on the letter there, a double click marks the word, a triple click the
+    /// paragraph (`mark_paragraph`: its line, break to break), and a drag marks
     /// from where the button went down. The editor is the page's own and does each
     /// (`markdown::State::put_cursor`, `mark_word`, `mark_to`); this only says which
     /// letter the cell is, by the layout the words are drawn with (`canvas::edit_place`).
@@ -9036,10 +9050,11 @@ impl App {
         match what {
             TextMouse::Click => ed.put_cursor(place),
             TextMouse::Word => ed.mark_word(place),
+            TextMouse::Paragraph => ed.mark_paragraph(place),
             TextMouse::Drag => ed.mark_to(place),
         }
         ins.all = false;
-        ins.marking = what != TextMouse::Word;
+        ins.marking = matches!(what, TextMouse::Click | TextMouse::Drag);
     }
 
     /// Select all of the label being typed, if there is any of it.
@@ -9413,15 +9428,18 @@ impl App {
         }
     }
 
-    /// Whether this press of the left button is the second of a double click: the same
-    /// cell, or the one beside it, within [`DOUBLE_CLICK`] of the last. The terminal reports
-    /// presses and nothing more, so a double click is something the app has to notice.
-    fn double_click(&mut self, m: &MouseEvent) -> bool {
+    /// Which press of a run this one of the left button is: 1, 2 for a double click, 3 for
+    /// a triple — each on the same cell, or the one beside it, within [`DOUBLE_CLICK`] of
+    /// the press before. The terminal reports presses and nothing more, so a double click
+    /// is something the app has to notice. Only text being typed reads a third (it marks a
+    /// paragraph); everything else takes it for a single click, as it always did, and a
+    /// fourth begins a new run.
+    fn clicks(&mut self, m: &MouseEvent) -> u8 {
         let now = std::time::Instant::now();
-        let double = self.last_click.is_some_and(|(at, col, row)| now.duration_since(at) <= DOUBLE_CLICK && row == m.row && col.abs_diff(m.column) <= 1);
-        // A third press is the first of a new pair, not a second double.
-        self.last_click = if double { None } else { Some((now, m.column, m.row)) };
-        double
+        let run = self.last_click.filter(|(at, col, row, _)| now.duration_since(*at) <= DOUBLE_CLICK && *row == m.row && col.abs_diff(m.column) <= 1);
+        let n = run.map_or(1, |(.., n)| n % 3 + 1);
+        self.last_click = Some((now, m.column, m.row, n));
+        n
     }
 
     /// A click or a turn of the wheel. The app is a keyboard's, and the mouse is a courtesy:
@@ -9497,11 +9515,12 @@ impl App {
             _ => {}
         }
         let left = m.kind == MouseEventKind::Down(MouseButton::Left);
-        let double = left && self.double_click(&m);
+        let clicks = if left { self.clicks(&m) } else { 0 };
+        let double = clicks == 2;
         // A click on the field being typed into, in whichever dialog it is: the cursor
         // goes on the letter clicked, and a double click marks the word there. Before the
         // dialog is asked, which would take a click on its row for the end of the typing.
-        if left && self.confirm.is_none() && self.typed_field().is_some_and(|field| field.click(m.column, m.row, double)) {
+        if left && self.confirm.is_none() && self.typed_field().is_some_and(|field| field.click(m.column, m.row, clicks)) {
             return;
         }
         // And in the summary's textarea of the review: a click puts the cursor on a
@@ -9510,7 +9529,7 @@ impl App {
             && let Some(d) = self.titleblock.as_mut().filter(|d| d.area.is_some())
         {
             match m.kind {
-                MouseEventKind::Down(MouseButton::Left) if d.area_mouse(m.column, m.row, if double { blockdlg::AreaMouse::Word } else { blockdlg::AreaMouse::Click }) => return,
+                MouseEventKind::Down(MouseButton::Left) if d.area_mouse(m.column, m.row, match clicks { 2 => blockdlg::AreaMouse::Word, 3 => blockdlg::AreaMouse::Paragraph, _ => blockdlg::AreaMouse::Click }) => return,
                 MouseEventKind::Drag(MouseButton::Left) if d.area_marking => {
                     d.area_mouse(m.column, m.row, blockdlg::AreaMouse::Drag);
                     return;
@@ -9814,7 +9833,7 @@ impl App {
                     // The keys go to the field, and the cursor to the letter clicked.
                     Some((_, prefs::Hit::Field(i))) => {
                         p.sel = i;
-                        p.paths[i].click(m.column, m.row, double);
+                        p.paths[i].click(m.column, m.row, clicks);
                     }
                     Some((_, prefs::Hit::Save)) => self.submit_workbenches(),
                     None if !p.required && !p.contains(m.column, m.row) => self.prefs = None,
@@ -10106,7 +10125,7 @@ impl App {
             // On it: the typing goes on — and a double click there selects what is typed.
             // A note's words are text, and the mouse works them as an editor's does.
             if on_it && ins.editor.is_some() {
-                return self.text_mouse(m.column, m.row, if double { TextMouse::Word } else { TextMouse::Click });
+                return self.text_mouse(m.column, m.row, TextMouse::of(clicks));
             }
             if on_it {
                 if double {
@@ -18346,6 +18365,16 @@ mod tests {
         press(&mut a, "d");
         assert_eq!(typed(&a), "alpha d beta\ngamma");
         assert_eq!(ed(&a), ((0, 7), markdown::Mode::Insert, None), "and the typing goes on after it");
+        // A triple click marks the paragraph — its line, break to break — and no other;
+        // a fourth press begins again with the cursor.
+        a.last_click = None;
+        let beta = cell(&mut a, (0, 9));
+        for _ in 0..3 {
+            click(&mut a, beta);
+        }
+        assert_eq!(ed(&a).2, Some(((0, 0), (0, 11))), "alpha d beta, and not gamma");
+        click(&mut a, beta);
+        assert_eq!(ed(&a), ((0, 9), markdown::Mode::Insert, None));
         // Pressed on a letter and dragged to another, over a line's end: marked from one to
         // the other, and still marked when the button comes up. backspace takes it out.
         a.last_click = None;
@@ -21467,8 +21496,8 @@ mod tests {
         let derived = a.doc.relations[0].id;
         a.doc.relation_mut(derived).unwrap().label = Some("reads".into());
         assert_eq!(a.doc.caption(a.doc.relation(derived).unwrap(), crate::model::Node::Centre).as_deref(), Some("reads"));
-        let task = a.doc.add(Task, "Ship", 80.0, 2.0);
-        let bad = a.doc.connect(RelationKind::Refers, task, database).unwrap();
+        let event = a.doc.add(Event, "Shipped", 80.0, 2.0);
+        let bad = a.doc.connect(RelationKind::Refers, event, database).unwrap();
         assert_eq!(a.doc.caption(a.doc.relation(bad).unwrap(), crate::model::Node::Centre), None);
         assert_eq!(a.doc.lint().iter().map(|p| p.relation).collect::<Vec<_>>(), [bad], "still drawn, and marked");
         // A box around things of one layer is that layer's; around two layers, a plain one.
@@ -28955,7 +28984,7 @@ mod eyeball {
             ShapeKind::Triangle, ShapeKind::PredefinedProcess, ShapeKind::Document, ShapeKind::InternalStorage, ShapeKind::Cube, ShapeKind::Step,
             ShapeKind::Trapezoid, ShapeKind::Tape, ShapeKind::Note, ShapeKind::Card, ShapeKind::Callout, ShapeKind::StickFigure,
             ShapeKind::DataStorage, ShapeKind::Delay, ShapeKind::Display, ShapeKind::ManualInput, ShapeKind::OffPage, ShapeKind::BlockArrow,
-            ShapeKind::DoubleArrow, ShapeKind::And, ShapeKind::Or, ShapeKind::Square, ShapeKind::Ellipse,
+            ShapeKind::DoubleArrow, ShapeKind::UpDownArrow, ShapeKind::And, ShapeKind::Or, ShapeKind::Square, ShapeKind::Ellipse,
         ];
         let (mut x, mut y) = (1.0, 1.0);
         for (i, k) in kinds.iter().enumerate() {
