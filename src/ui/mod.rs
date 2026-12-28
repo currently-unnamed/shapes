@@ -4581,7 +4581,7 @@ impl App {
             .relations
             .iter()
             .filter(|r| Some(r.id) != on_rel && self.doc.relation_visible(r.id))
-            .filter_map(|r| self.rel_point(r).and_then(&score).map(|s| (Stop::Relation(r.id), s)));
+            .filter_map(|r| self.rel_point(r).and_then(score).map(|s| (Stop::Relation(r.id), s)));
         shapes.chain(rels).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).map(|(stop, _)| stop)
     }
 
