@@ -107,6 +107,7 @@ fn element_cell(e: &Element, looks: &str, tag: &str) -> String {
         Shape::OffPage => "shape=offPageConnector;whiteSpace=wrap;html=1;".to_string(),
         Shape::BlockArrow => "shape=singleArrow;whiteSpace=wrap;html=1;".to_string(),
         Shape::DoubleArrow => "shape=doubleArrow;whiteSpace=wrap;html=1;".to_string(),
+        Shape::UpDownArrow => "shape=doubleArrow;direction=north;whiteSpace=wrap;html=1;".to_string(),
         Shape::And => "shape=and;whiteSpace=wrap;html=1;".to_string(),
         Shape::Or => "shape=or;whiteSpace=wrap;html=1;".to_string(),
     };

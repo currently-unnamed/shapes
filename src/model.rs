@@ -540,20 +540,28 @@ impl PortfolioReview {
 }
 
 /// Where a picture's title block is put: along the bottom, or down the right-hand side.
-/// A wide diagram wants it under; a tall one beside.
+/// A wide diagram wants it under; a tall one beside. `Off` sets the drawing on no sheet at
+/// all — no border, no title, no block — for a picture that is to go inside something else.
+/// A review sheet is still framed: it has nothing else to say whose it is, and is laid out
+/// with the block along the bottom.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Place {
     #[default]
     Bottom,
     Side,
+    Off,
 }
 
 impl Place {
+    /// In the order `h`/`l` steps through them in the settings.
+    pub const ALL: [Place; 3] = [Place::Bottom, Place::Side, Place::Off];
+
     pub fn name(self) -> &'static str {
         match self {
             Place::Bottom => "bottom",
             Place::Side => "side",
+            Place::Off => "off",
         }
     }
 
@@ -708,6 +716,8 @@ impl Default for Workspace {
 ///    the five layers, and a relation may be `refers` or `derived`, a frame's two lines.
 ///    Every file written before opens as it did. No bump: a file with no frame in it is
 ///    what it was, and an older build refuses one that has, by the name it does not know.
+/// 3 (amended): a title block's `place` may be `off`, a picture with no sheet. No bump: a file
+///    that does not say `off` is what it was, and an older build refuses one that does.
 /// 3 (amended): a freeform box may embed a base64 PNG or JPEG in its optional image field.
 /// 3: the five-layer vocabulary. A diagram is one layer — data, infrastructure, ontology,
 ///    application or business — or a freeform sketch, and its kinds and relations are that

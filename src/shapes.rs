@@ -468,7 +468,7 @@ mod tests {
         assert_eq!(cols.len() as i64, cols.last().unwrap() - cols.first().unwrap() + 1, "a column is skipped");
     }
 
-    const ALL: [Shape; 30] = [
+    const ALL: [Shape; 31] = [
         Shape::Rectangle,
         Shape::RoundedRectangle,
         Shape::Ellipse,
@@ -497,6 +497,7 @@ mod tests {
         Shape::OffPage,
         Shape::BlockArrow,
         Shape::DoubleArrow,
+        Shape::UpDownArrow,
         Shape::And,
         Shape::Or,
     ];
@@ -696,6 +697,24 @@ pub(crate) fn general(shape: Shape, x: f64, y: f64, w: f64, h: f64) -> Vec<Curve
                 (r - k, bt),
                 (x + k, bt),
                 (x + k, b),
+            ]))]
+        }
+        Shape::UpDownArrow => {
+            // The heads as deep as a quarter of the width, in a cell that is half as wide as
+            // it is tall; the shaft half the width.
+            let d = (w * 0.5).min(h * 0.3);
+            let (l, rr, m) = (x + w * 0.25, r - w * 0.25, x + w / 2.0);
+            vec![CurvePrimitive::Lines(poly(&[
+                (m, y),
+                (r, y + d),
+                (rr, y + d),
+                (rr, b - d),
+                (r, b - d),
+                (m, b),
+                (x, b - d),
+                (l, b - d),
+                (l, y + d),
+                (x, y + d),
             ]))]
         }
         Shape::Or => {

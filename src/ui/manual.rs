@@ -956,8 +956,9 @@ fn build_pages() -> Vec<Page> {
              >               cursor blinks where the next letter goes: ← → home end\n\
              >               move it, option+← → (or ctrl) a word at a time, delete\n\
              >               takes the letter under it, a click puts\n\
-             >               it on a letter, a double click marks a word and a drag\n\
-             >               a stretch — what is typed then takes its place. A\n\
+             >               it on a letter, a double click marks a word, a triple\n\
+             >               click all of the line, and a drag a stretch — what is\n\
+             >               typed then takes its place. A\n\
              >               name opened by a double click is selected, with the\n\
              >               cursor after it: type to replace it.\n\
              >               Every line typed into has the same cursor: a field of\n\
@@ -967,7 +968,8 @@ fn build_pages() -> Vec<Page> {
              >               the workbench, the drawing layers or the schema, and\n\
              >               a colour's hex. ← → home end move it, option+← →\n\
              >               (or ctrl) a word at a time, delete takes the letter\n\
-             >               under it, and a click puts it on a letter.\n\
+             >               under it, a click puts it on a letter, a double click\n\
+             >               marks a word and a triple click all of it.\n\
              >               In the tree's search ← and → fold the tree: home, end,\n\
              >               delete and the mouse move the cursor there.\n\
              >               On a NOTE or a TEXT the label is edited as text, over\n\
@@ -981,7 +983,9 @@ fn build_pages() -> Vec<Page> {
              >               With the mouse: a double click opens it with the cursor\n\
              >               on the letter clicked. A click puts the cursor on a\n\
              >               letter. A drag marks from the letter pressed to the\n\
-             >               letter let go on. A double click marks a word. Type to\n\
+             >               letter let go on. A double click marks a word, a\n\
+             >               triple click its paragraph — the line, from one line\n\
+             >               break to the next. Type to\n\
              >               replace what is marked; backspace deletes it; esc lets\n\
              >               it go. A click off the shape keeps the text.\n\
              >               While it is edited a strip over the shape sets where\n\
@@ -1536,7 +1540,8 @@ fn build_pages() -> Vec<Page> {
              >  derived      what follows from references in a row, by way of a kind\n\
              >               that is not drawn: a service uses a database, an object\n\
              >               type is backed by an entity, a task concerns an object\n\
-             >               type. Dashed.\n\
+             >               type and its entity, a task is supported by the node and\n\
+             >               the database its software uses. Dashed.\n\
              \n\
              Either is labelled with its verb, read from the tail of the line to its\n\
              head; draw it from either shape. The verb is not kept on the line: type a\n\
@@ -1657,7 +1662,9 @@ fn build_pages() -> Vec<Page> {
              \n\
              >  :settings (:tb)   the diagram settings: the title block's title,\n\
              >                    description, project, revision and drawn by, and\n\
-             >                    BLOCK puts it along the BOTTOM or down the SIDE.\n\
+             >                    BLOCK puts it along the BOTTOM or down the SIDE,\n\
+             >                    or OFF: the picture is written with no border,\n\
+             >                    title or block. A review sheet keeps its own.\n\
              >                    j/k to a row, i to type, h/l on the last row, esc\n\
              >                    closes. With the mouse: click a row to type into\n\
              >                    it or to turn it, and click Done.\n\
@@ -1688,8 +1695,9 @@ fn build_pages() -> Vec<Page> {
              >                    not approved.\n\
              >  SUMMARY           a text of several lines, typed in the pane under\n\
              >                    the rows: enter is a new line, the arrows and a\n\
-             >                    click move the cursor, a double click marks a word\n\
-             >                    and a drag a stretch, esc keeps it. The review\n\
+             >                    click move the cursor, a double click marks a word,\n\
+             >                    a triple click its paragraph and a drag a stretch,\n\
+             >                    esc keeps it. The review\n\
              >                    sheet keeps its line breaks.\n\
              >  FINDINGS          a row each, numbered. i changes one. ADD: i, enter\n\
              >                    or a click begins the next row, numbered, with ADD\n\
