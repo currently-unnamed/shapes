@@ -1,0 +1,126 @@
+{
+ "version": 4,
+ "current": 0,
+ "tabs": [
+  {
+   "name": "rds with read replica",
+   "layers": [
+    {
+     "version": 3,
+     "metadata": {
+      "view": "data"
+     },
+     "elements": [],
+     "relations": [],
+     "next_element_id": 0,
+     "next_relation_id": 0
+    },
+    {
+     "version": 3,
+     "metadata": {
+      "view": "infrastructure"
+     },
+     "elements": [
+      {
+       "id": 0,
+       "kind": "database",
+       "label": "Master Database",
+       "x": 50.0,
+       "y": 14.0,
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "MainDB",
+       "facts": {
+        "engine": "mysql",
+        "instance type": "db.t3.medium",
+        "storage": "5 GB",
+        "encryption": "at rest",
+        "backup": "7 days",
+        "availability": "single az",
+        "access": "private",
+        "provider": "aws",
+        "resource": "AWS::RDS::DBInstance"
+       }
+      },
+      {
+       "id": 1,
+       "kind": "security_group",
+       "label": "DBEC2SecurityGroup",
+       "x": 46.0,
+       "y": 9.0,
+       "w": 38.0,
+       "h": 14.0,
+       "rid": "DBEC2SecurityGroup",
+       "facts": {
+        "admits": "tcp 3306 from the group default",
+        "provider": "aws",
+        "resource": "AWS::EC2::SecurityGroup"
+       }
+      },
+      {
+       "id": 2,
+       "kind": "database",
+       "label": "Read Replica Database",
+       "x": 100.0,
+       "y": 14.0,
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "ReplicaDB",
+       "facts": {
+        "engine": "mysql",
+        "instance type": "db.t3.medium",
+        "access": "private",
+        "provider": "aws",
+        "resource": "AWS::RDS::DBInstance"
+       }
+      }
+     ],
+     "relations": [
+      {
+       "id": 0,
+       "kind": "replicates",
+       "from": 0,
+       "to": 2,
+       "facts": {
+        "role": "read replica"
+       }
+      }
+     ],
+     "next_element_id": 3,
+     "next_relation_id": 1
+    },
+    {
+     "version": 3,
+     "metadata": {
+      "view": "ontology"
+     },
+     "elements": [],
+     "relations": [],
+     "next_element_id": 0,
+     "next_relation_id": 0
+    },
+    {
+     "version": 3,
+     "metadata": {
+      "view": "application"
+     },
+     "elements": [],
+     "relations": [],
+     "next_element_id": 0,
+     "next_relation_id": 0
+    },
+    {
+     "version": 3,
+     "metadata": {
+      "view": "business"
+     },
+     "elements": [],
+     "relations": [],
+     "next_element_id": 0,
+     "next_relation_id": 0
+    }
+   ],
+   "layer": 1
+  }
+ ]
+}

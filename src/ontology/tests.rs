@@ -1271,6 +1271,62 @@ fn a_data_connection_is_networked_to_the_source_and_feeds_the_sync_and_a_transfo
 }
 
 #[test]
+fn a_database_or_a_storage_is_replicated_to_another_of_the_same_and_to_nothing_else() {
+    // From the source to the copy, and the most specific line there is between the two.
+    ok(Replicates, Database, Database);
+    ok(Replicates, Storage, Storage);
+    // And it is the line offered first between two of a kind, before the network link.
+    assert_eq!(allowed_kinds(Database, Database)[..2], [Replicates, NetworkLink]);
+    assert_eq!(allowed_kinds(Storage, Storage).first(), Some(&Replicates));
+    assert_eq!(allowed_kinds(Database, Storage).first(), Some(&NetworkLink));
+    // A route still cannot start at a database: a copy is not traffic it starts.
+    assert!(allowed(Routes, Database, Database).is_err());
+    // A copy into storage is a backup, and says where to say that.
+    assert!(allowed(Replicates, Database, Storage).unwrap_err().contains("backup fact"));
+    assert!(allowed(Replicates, Storage, Database).unwrap_err().contains("transform"));
+    assert!(allowed(Replicates, Dataset, Dataset).unwrap_err().contains("output line"));
+    // Nothing that computes or carries is replicated, and a box takes no such line.
+    for k in [Node, Gateway, Network, External, Transform, Artifact, Repository, DataConnection] {
+        assert!(allowed(Replicates, k, Database).is_err() && allowed(Replicates, Database, k).is_err(), "{k:?}");
+    }
+    for b in [SecurityGroup, Account, Location, Project] {
+        assert!(allowed(Replicates, Database, b).unwrap_err().contains("a box around what is in it"), "{b:?}");
+    }
+    // It says what the copy is for, along the line.
+    let keys: Vec<&str> = Replicates.facts().iter().map(|f| f.key).collect();
+    assert_eq!(keys, ["mode", "role"]);
+    assert!(Replicates.facts().iter().all(|f| f.on_line));
+}
+
+#[test]
+fn the_replica_idiom_is_a_copy_joined_to_its_source_with_the_nodes_routed_to_each() {
+    let i = idiom::find("replica").expect("the idiom is there");
+    assert_eq!(i.view, View::Infrastructure);
+    let tab = idiom::build(i);
+    let doc = tab.layers.iter().find(|d| d.metadata.view == View::Infrastructure).unwrap();
+    assert!(doc.lint().is_empty());
+    let name = |id| doc.element(id).unwrap().label.as_str();
+    let copies: Vec<(&str, &str)> = doc.relations.iter().filter(|r| r.kind == Replicates).map(|r| (name(r.from), name(r.to))).collect();
+    assert_eq!(copies, [("Orders DB", "Orders DB replica")], "from the source to the copy");
+    // Each database is routed to and neither starts a route.
+    for r in doc.relations.iter().filter(|r| r.kind == Routes) {
+        assert_eq!((doc.element(r.from).unwrap().kind, doc.element(r.to).unwrap().kind), (Node, Database));
+    }
+    assert!(doc.relations.iter().any(|r| r.kind == Routes && name(r.to) == "Orders DB replica"), "something reads the copy");
+}
+
+#[test]
+fn a_security_group_says_the_rules_whose_callers_are_not_drawn_and_still_takes_no_line() {
+    let admits = SecurityGroup.facts().iter().find(|f| f.key == "admits").expect("the fact is declared");
+    assert!(!admits.on_line, "a rule is words under the box, never its tag");
+    assert!(admits.what.contains("a rule whose caller is drawn is a route"));
+    for line in [Routes, NetworkLink, Replicates] {
+        assert!(allowed(line, SecurityGroup, Database).is_err() && allowed(line, Node, SecurityGroup).is_err(), "{line:?}");
+    }
+    assert!(RULES.iter().any(|r| r.starts_with("A COPY IS REPLICATED; A RULE WITH NO CALLER IS A FACT")));
+}
+
+#[test]
 fn an_artifact_is_deployed_to_a_node_or_installed_into_a_project_and_delivery_is_the_business_s() {
     // Where a built thing lands: the node it runs on, or the project it is installed into
     // — the one line that ends on a box.

@@ -452,6 +452,24 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
                 let band = washes.iter().find(|w| w.rect == own).map_or_else(|| ground_at(&washes, (x, y), ground), |w| w.color);
                 titles.push(Item::Text { x, y, text: e.label.clone(), color: ink, font: e.text.font.clone(), size, bold: true, italic: false, underline: false, band: Some(band) });
             }
+            // What the box says under its name (`Element::under_name`): small, on the row
+            // below it, cut to the box's width — it is inside the box, and a rule run out
+            // over the next shape would read as that shape's. Only where the box has a
+            // row for it clear of its foot.
+            if let Some(said) = e.under_name().filter(|_| e.h >= 5.0) {
+                let (x, y) = (px(e.x + 2.0), py(e.y + 2.0) + 3.0 * s);
+                let own = (px(e.x), py(e.y), px(e.right()), py(e.bottom()));
+                let band = washes.iter().find(|w| w.rect == own).map_or_else(|| ground_at(&washes, (x, y), ground), |w| w.color);
+                let room = px(e.right() - 2.0) - x;
+                let mut text = said;
+                if measure_small(&text, CORNER * s) > room {
+                    while !text.is_empty() && measure_small(&format!("{text}…"), CORNER * s) > room {
+                        text.pop();
+                    }
+                    text.push('…');
+                }
+                titles.push(Item::Text { x, y, text, color: ink, font: small(), size: CORNER * s, bold: false, italic: false, underline: false, band: Some(band) });
+            }
             // A box that is a thing as well — an ontology application — says what it refers
             // to as a whole: along its foot, where what is drawn inside it is not, each name
             // in the ink of the layer it points at. On one line: a box is wide, and a second
@@ -2016,5 +2034,32 @@ mod tests {
         polygon(&mut img, &[(5.0, 5.0), (15.0, 5.0), (15.0, 15.0), (5.0, 15.0)], [0, 0, 0]);
         assert_eq!(img.get_pixel(10, 10).0, [0, 0, 0, 255]);
         assert_eq!(img.get_pixel(2, 2).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_security_group_s_rule_with_no_caller_is_written_under_its_name_and_cut_to_the_box() {
+        use crate::ontology::ShapeKind::{Account, Database, SecurityGroup};
+        let mut d = Document::on(crate::ontology::View::Infrastructure);
+        let said = |d: &Document| -> Vec<String> { picture(d, &Options::default()).items.iter().filter_map(|i| match i { Item::Text { text, .. } if text.starts_with("admits") => Some(text.clone()), _ => None }).collect() };
+        let db = d.add(Database, "orders", 6.0, 6.0);
+        let group = d.add(SecurityGroup, "db access", 2.0, 1.0);
+        (d.element_mut(group).unwrap().w, d.element_mut(group).unwrap().h) = (60.0, 14.0);
+        assert!(said(&d).is_empty(), "a group with no such rule writes nothing");
+        d.element_mut(group).unwrap().set_fact("admits", "tcp 3306 from the group default");
+        assert_eq!(said(&d), ["admits tcp 3306 from the group default"]);
+        // Under the name, inside the box, in the small lettering the kind's tag is in.
+        let p = picture(&d, &Options::default());
+        let at = |t: &str| p.items.iter().find_map(|i| match i { Item::Text { text, x, y, size, .. } if text == t => Some((*x, *y, *size)), _ => None }).unwrap_or_else(|| panic!("no {t}"));
+        let (name, rule) = (at("db access"), at("admits tcp 3306 from the group default"));
+        assert!(rule.1 > name.1 && (rule.0 - name.0).abs() < 1.0 && rule.2 < name.2, "{name:?} / {rule:?}");
+        // A box too narrow for it has as much as fits, and says it was cut.
+        d.element_mut(group).unwrap().w = 26.0;
+        let cut = said(&d);
+        assert!(cut.len() == 1 && cut[0].ends_with('…') && cut[0].chars().count() < "admits tcp 3306 from the group default".chars().count(), "{cut:?}");
+        // The fact is a security group's: the same words on another box, or on a thing, are not written.
+        let account = d.add(Account, "prod", 80.0, 1.0);
+        d.element_mut(account).unwrap().facts.insert("admits".into(), "anything".into());
+        d.element_mut(db).unwrap().facts.insert("admits".into(), "anything".into());
+        assert_eq!(said(&d).len(), 1);
     }
 }

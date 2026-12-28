@@ -1,0 +1,236 @@
+{
+ "version": 4,
+ "current": 0,
+ "tabs": [
+  {
+   "name": "stage",
+   "layers": [
+    {
+     "version": 3,
+     "metadata": {
+      "view": "data"
+     },
+     "elements": [],
+     "relations": [],
+     "next_element_id": 0,
+     "next_relation_id": 0
+    },
+    {
+     "version": 3,
+     "metadata": {
+      "view": "infrastructure"
+     },
+     "elements": [
+      {
+       "id": 0,
+       "kind": "gateway",
+       "label": "terraform-asg-example",
+       "x": 50.0,
+       "y": 14.0,
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "aws_lb.example",
+       "facts": {
+        "type": "application load balancer",
+        "scheme": "http",
+        "listeners": "80",
+        "provider": "aws",
+        "resource": "aws_lb"
+       }
+      },
+      {
+       "id": 1,
+       "kind": "node",
+       "label": "terraform-asg-example",
+       "x": 50.0,
+       "y": 34.0,
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "aws_autoscaling_group.example",
+       "facts": {
+        "type": "auto scaling group",
+        "instance type": "t2.micro",
+        "count": "2 to 10",
+        "provider": "aws",
+        "resource": "aws_autoscaling_group"
+       }
+      },
+      {
+       "id": 2,
+       "kind": "security_group",
+       "label": "terraform-example-alb",
+       "x": 46.0,
+       "y": 9.0,
+       "w": 38.0,
+       "h": 14.0,
+       "rid": "aws_security_group.alb",
+       "facts": {
+        "provider": "aws",
+        "resource": "aws_security_group"
+       }
+      },
+      {
+       "id": 3,
+       "kind": "security_group",
+       "label": "terraform-example-instance",
+       "x": 46.0,
+       "y": 29.0,
+       "w": 38.0,
+       "h": 14.0,
+       "rid": "aws_security_group.instance",
+       "facts": {
+        "provider": "aws",
+        "resource": "aws_security_group"
+       }
+      },
+      {
+       "id": 4,
+       "kind": "network",
+       "label": "default VPC",
+       "x": 42.0,
+       "y": 4.0,
+       "w": 46.0,
+       "h": 43.0,
+       "rid": "data.aws_vpc.default",
+       "facts": {
+        "type": "vpc",
+        "provider": "aws",
+        "resource": "aws_vpc"
+       }
+      },
+      {
+       "id": 5,
+       "kind": "database",
+       "label": "terraform-up-and-running",
+       "x": 108.0,
+       "y": 34.0,
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "aws_db_instance.example",
+       "facts": {
+        "engine": "mysql",
+        "instance type": "db.t2.micro",
+        "storage": "10 GB",
+        "provider": "aws",
+        "resource": "aws_db_instance"
+       }
+      },
+      {
+       "id": 6,
+       "kind": "location",
+       "label": "us-east-2",
+       "x": 38.0,
+       "y": -1.0,
+       "w": 104.0,
+       "h": 52.0,
+       "facts": {
+        "type": "region",
+        "code": "us-east-2",
+        "provider": "aws"
+       }
+      },
+      {
+       "id": 7,
+       "kind": "external",
+       "label": "internet",
+       "x": 4.0,
+       "y": 14.0,
+       "w": 18.0,
+       "h": 5.0
+      }
+     ],
+     "relations": [
+      {
+       "id": 0,
+       "kind": "routes",
+       "from": 7,
+       "to": 0,
+       "facts": {
+        "protocol": "http",
+        "port": "80",
+        "source": "0.0.0.0/0"
+       }
+      },
+      {
+       "id": 1,
+       "kind": "routes",
+       "from": 0,
+       "to": 1,
+       "facts": {
+        "protocol": "http",
+        "port": "8080"
+       }
+      },
+      {
+       "id": 2,
+       "kind": "routes",
+       "from": 7,
+       "to": 1,
+       "facts": {
+        "protocol": "tcp",
+        "port": "8080",
+        "source": "0.0.0.0/0"
+       }
+      }
+     ],
+     "next_element_id": 8,
+     "next_relation_id": 3
+    },
+    {
+     "version": 3,
+     "metadata": {
+      "view": "ontology"
+     },
+     "elements": [],
+     "relations": [],
+     "next_element_id": 0,
+     "next_relation_id": 0
+    },
+    {
+     "version": 3,
+     "metadata": {
+      "view": "application"
+     },
+     "elements": [
+      {
+       "id": 0,
+       "kind": "service",
+       "label": "hello world web server",
+       "x": 10.0,
+       "y": 6.0,
+       "w": 26.0,
+       "h": 5.0,
+       "facts": {
+        "runtime": "busybox httpd"
+       },
+       "refs": [
+        {
+         "layer": "infrastructure",
+         "id": 1
+        },
+        {
+         "layer": "infrastructure",
+         "id": 0
+        }
+       ]
+      }
+     ],
+     "relations": [],
+     "next_element_id": 1,
+     "next_relation_id": 0
+    },
+    {
+     "version": 3,
+     "metadata": {
+      "view": "business"
+     },
+     "elements": [],
+     "relations": [],
+     "next_element_id": 0,
+     "next_relation_id": 0
+    }
+   ],
+   "layer": 1
+  }
+ ]
+}

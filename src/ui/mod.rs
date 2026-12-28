@@ -15951,6 +15951,49 @@ mod tests {
     }
 
     #[test]
+    fn a_line_from_a_database_to_a_database_is_offered_as_replication_first_and_carries_its_role() {
+        let mut a = app();
+        on_layer(&mut a, View::Infrastructure);
+        let primary = a.doc.add(Database, "Orders DB", 2.0, 2.0);
+        let replica = a.doc.add(Database, "Orders DB replica", 40.0, 2.0);
+        a.set_cursor(primary);
+        // Take hold of a line, carry it to the other database, and let go: the picker
+        // opens on replication, so enter alone draws the copy.
+        key(&mut a, KeyCode::Enter);
+        press(&mut a, "l");
+        key(&mut a, KeyCode::Enter);
+        let (kind, verdict) = a.relpick.as_ref().expect("the picker").picked().unwrap();
+        assert_eq!((kind, verdict.is_ok()), (RelationKind::Replicates, true));
+        key(&mut a, KeyCode::Enter);
+        let line = a.doc.relations.last().cloned().expect("the line is drawn");
+        assert_eq!((line.kind, line.from, line.to), (RelationKind::Replicates, primary, replica));
+        assert!(a.doc.lint().is_empty());
+        // What the copy is for is the line's own fact, set by the one writer of properties
+        // and written along the line.
+        form::apply(&mut a.doc, Target::Relation(line.id, crate::model::Node::Centre), "role", "read replica").unwrap();
+        assert_eq!(a.doc.relation(line.id).unwrap().facts.get("role").map(String::as_str), Some("read replica"));
+        assert!(drawn(&mut a).contains("read replica"));
+        // A route between the same two is still refused: a database starts no traffic.
+        assert!(a.doc.check(&Relation { kind: RelationKind::Routes, ..line }).is_err());
+    }
+
+    #[test]
+    fn a_security_group_s_admits_is_a_fact_set_on_the_group_and_the_idiom_of_a_replica_is_stamped_by_name() {
+        let mut a = app();
+        on_layer(&mut a, View::Infrastructure);
+        let group = a.doc.add(SecurityGroup, "db access", 2.0, 2.0);
+        form::apply(&mut a.doc, Target::Element(group), "admits", "tcp 3306 from the group default").unwrap();
+        let e = a.doc.element(group).unwrap().clone();
+        assert_eq!(e.facts.get("admits").map(String::as_str), Some("tcp 3306 from the group default"));
+        assert_eq!(e.under_name().as_deref(), Some("admits tcp 3306 from the group default"));
+        assert!(a.doc.lint().is_empty() && a.doc.relations.is_empty(), "a fact, and no line");
+        // :idiom replica stamps the copy and its source, joined.
+        a.run_excmd("idiom replica".into());
+        assert!(a.doc.relations.iter().any(|r| r.kind == RelationKind::Replicates), "{:?}", a.status);
+        assert!(a.doc.lint().is_empty());
+    }
+
+    #[test]
     fn escape_lets_go_of_a_relation_and_nothing_is_drawn() {
         let mut a = app();
         two(&mut a);

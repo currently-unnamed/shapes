@@ -115,6 +115,28 @@ pub static IDIOMS: &[Idiom] = &[
         ],
     },
     Idiom {
+        name: "replica",
+        view: View::Infrastructure,
+        tagline: "a primary database, its read replica, and the nodes that use each",
+        story: "A database and its copy. The primary is replicated to the replica — a line \
+                from the source to the copy, with its mode and its role. The app's nodes are \
+                routed to the primary; the reporting nodes are routed to the replica, which is \
+                what the copy is for. Neither database starts traffic, and replication is not \
+                a route: it says what one keeps is kept by the other.",
+        elements: &[
+            ("app", Node, "App cluster"),
+            ("reports", Node, "Reporting"),
+            ("primary", Database, "Orders DB"),
+            ("replica", Database, "Orders DB replica"),
+        ],
+        refs: &[],
+        relations: &[
+            (Routes, "app", "primary"),
+            (Replicates, "primary", "replica"),
+            (Routes, "reports", "replica"),
+        ],
+    },
+    Idiom {
         name: "object-link",
         view: View::Ontology,
         tagline: "two object types joined one-to-many",

@@ -1,6 +1,126 @@
 # shapes
 
-Shapes is a modeling language for Enterprise Architecture.
+Architecture diagrams as a model, in the terminal. shapes is a diagramming tool driven
+like vim, with an ontology under it: every box is a kind of thing, every line is a kind
+of relationship, and the rules say which may join which. A diagram is a JSON file that
+can be drawn by hand, generated from code, linted in CI and exported as PNG, SVG, PDF,
+HTML or draw.io.
+
+- **Five layers:** data, infrastructure, ontology, application and business. Each has
+  its own kinds and its own lines; what crosses layers is a named reference — a service
+  *runs on* a node, an object type *is embodied by* a database.
+- **Rules that explain themselves:** a line the rules refuse is still drawn, marked, and
+  listed with what is wrong and what to draw instead.
+- **Position means something:** a node drawn inside a network *is on* it; a network
+  inside an account *is provisioned in* it. No line is needed to say so.
+- **Summaries:** a high-level diagram whose boxes stand for what the model draws in
+  them, and whose lines are read from the model.
+- **Review and export:** each diagram can carry a review with findings and a decision,
+  sealed to the drawings it was of, and is exported on a titled sheet.
+
+## Diagrams from code
+
+The ontology is published by the tool itself. `shapes --ontology` prints the whole
+grammar as JSON: every kind and the facts it carries, every line and what it may join,
+every reference and its verb, what being drawn inside a box means, the file format, and
+the rules in words. Given that and a codebase, a language model can write a diagram
+file — from Terraform, CloudFormation, Bicep or program code — and `shapes --check`
+says whether the result holds to the grammar.
+
+```
+shapes --ontology > ontology.json     # the grammar, for the model's prompt
+# the model reads ontology.json and the code, and writes stage.json
+shapes --check stage.json             # exit 0 clean, 1 with each refusal and its reason
+shapes --render stage.json stage.png --layer infrastructure --clean
+```
+
+Because the output is byte-stable, `ontology.json` can be cached as a prompt prefix.
+
+### What the check catches
+
+`--check` reads every line, reference and nesting against the grammar and gives a
+reason a model can act on. Four mistakes put into the example below on purpose — a
+request between two machines, a route that starts at a database, a route that ends on a
+security group, and a service that refers to a database — and what it said of each:
+
+```
+relation 3: terraform-asg-example requests terraform-up-and-running — on the
+  infrastructure layer the lines are networking — a network link with its bandwidth,
+  or a route for the traffic allowed across it
+relation 4: terraform-up-and-running routes to terraform-asg-example — a database or a
+  storage service answers traffic, it does not start it — draw the route from the node
+  or gateway that calls it
+relation 5: terraform-asg-example routes to terraform-example-alb — a security group, a
+  datacenter, a location, an account, an organization, a workspace or a project is a
+  box around what is in it, not a thing on the network — draw the line to the network,
+  the gateway or the dataset inside it
+reference: hello world web server → terraform-up-and-running (infrastructure) —
+  software runs on a node and sits behind a gateway — refer to those; the database or
+  storage it uses is derived from the object types it applies
+```
+
+The check is of the diagram against the grammar. It does not read the code: a resource
+left out, or one read wrongly, is a valid diagram of something else. Each shape can
+carry where it was defined (`rid`: a Terraform address, an ARN, a resource ID), so a
+reader can go from a shape to its source and back.
+
+### A worked example
+
+[`examples/terraform-two-tier/stage.json`](examples/terraform-two-tier/stage.json) was
+drawn from the staging web cluster and MySQL database in
+[terraform-up-and-running-code](https://github.com/brikis98/terraform-up-and-running-code/tree/3rd-edition/code/terraform/03-terraform-state/file-layout-example/stage)
+— about 150 lines of Terraform in two states — and passes `--check` as written.
+[`draw.py`](examples/terraform-two-tier/draw.py) beside it is the script that wrote the
+file, each shape commented with the resource it was read from.
+
+![The Terraform example on the infrastructure layer](assets/terraform-two-tier-infrastructure.png)
+
+| Terraform | Drawn as |
+|---|---|
+| `provider "aws" { region = "us-east-2" }` | a location, `us-east-2` |
+| `data.aws_vpc.default` | a network inside the location |
+| `aws_security_group.alb`, `.instance` | security groups inside the network |
+| `aws_lb.example` with its listener and target group | a gateway inside its security group |
+| `aws_autoscaling_group.example` and its launch configuration | a node (`t2.micro`, 2 to 10) inside its security group |
+| `aws_db_instance.example` | a database (`mysql`, `db.t2.micro`) inside the location |
+| security group ingress, the listener rule | routes, each with its protocol, port and source |
+| `user-data.sh` | a service on the application layer that *runs on* the node and *sits behind* the gateway |
+
+Set out this way the picture shows two things the Terraform says and a reader may miss:
+the instances accept port 8080 from anywhere, not only from the load balancer, and no
+route is defined from the instances to the database.
+
+### Other sources tried
+
+The same was done by hand with three more public samples. Each diagram passed `--check`
+as first written; each folder has the diagram and the script that wrote it.
+
+| Source | Example | What was drawn |
+|---|---|---|
+| Bicep | [`bicep-linux-vm`](examples/bicep-linux-vm) — `vm-simple-linux` from azure-quickstart-templates | a resource group, a virtual network, its subnet, the security group and the VM in it, and the one inbound rule as a route: tcp 22 from anywhere |
+| Bicep | [`bicep-web-sql`](examples/bicep-web-sql) — `web-app-sql-database` from azure-quickstart-templates | an app service plan and a SQL database in a resource group, the site as a service that runs on the plan, and two routes to the database: the site's, and the firewall rule that admits any Azure service |
+| CloudFormation | [`cloudformation-rds-replica`](examples/cloudformation-rds-replica) — `RDS_MySQL_With_Read_Replica` from aws-cloudformation-templates | the database in its security group, the replica in none and joined to it by a `replicates` line, and the rule that admits another group said in the security group's `admits` fact |
+
+![The Bicep VM example on the infrastructure layer](assets/bicep-linux-vm-infrastructure.png)
+
+![The CloudFormation example on the infrastructure layer](assets/cloudformation-rds-replica-infrastructure.png)
+
+### What does not map
+
+Found in those four, and worth knowing before relying on a generated diagram:
+
+- **Things with no kind.** A secret, an IAM role and a monitoring component (Application
+  Insights) have no kind on the infrastructure layer and were left out.
+- **A rule with no caller.** A security group rule is drawn as a route between two
+  things. Where the template admits a group defined elsewhere, there is nothing in the
+  diagram for the route to start from: the rule is kept in the security group's
+  `admits` fact and written under the group's name on the sheet, in words, not as a line.
+- **Conditions and parameters.** A diagram is one case: parameters at their defaults,
+  each condition taken one way. The CloudFormation example creates its security group
+  in two regions only; the diagram shows that case.
+- **Resources folded into others.** A network interface, a public address, a listener
+  and a target group are how a thing is attached or reached, and are drawn as the route
+  or kept as a fact or a tag, not as shapes.
 
 ## Install
 

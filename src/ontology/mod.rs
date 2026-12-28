@@ -1209,6 +1209,11 @@ pub enum RelationKind {
     /// installed in — a Marketplace product into a project. The one line that may end on
     /// a box, since what an install is into is the project, not anything in it.
     Deploys,
+    /// What this keeps is copied to that, and kept up to date there: a read replica, a
+    /// standby, a bucket's copy in another region. From the source to the copy. Not a
+    /// route — a database starts no traffic — and not a network link, which has no
+    /// direction and says how much can pass, not that anything is copied.
+    Replicates,
     // ── the ontology layer's relations ──────────────────────────────────────────
     /// "The schema definition of a relationship between two object types"; its ends carry
     /// the cardinality — a bar for one, a crow's foot for many.
@@ -1805,10 +1810,15 @@ impl RelationKind {
     /// each layer's lines in the order of the layers, and last the plain link, which says
     /// nothing at all. The link must stay last: the picker's default is the first allowed
     /// row, and that has to be the most specific one.
-    pub const ALL: [RelationKind; 28] = [
+    pub const ALL: [RelationKind; 29] = [
         Identifying,
         NonIdentifying,
         Subtype,
+        // First of the infrastructure's: a network link is allowed between any two things
+        // on the network and would otherwise be the picker's default for two databases,
+        // where the line meant is nearly always the copy. It is refused everywhere but
+        // database to database and storage to storage, so it leads nowhere else.
+        Replicates,
         NetworkLink,
         Routes,
         Input,
@@ -1840,7 +1850,7 @@ impl RelationKind {
     pub fn family(self) -> Family {
         match self {
             Identifying | NonIdentifying | Subtype => Family::Relationships,
-            NetworkLink | Routes | Input | Output | Deploys => Family::Networking,
+            NetworkLink | Routes | Input | Output | Deploys | Replicates => Family::Networking,
             LinkType | Implements | Extends | Uses => Family::Schema,
             Creates | Modifies | Deletes | Links | Unlinks | Calls => Family::Rules,
             Request | Publishes | Subscribes | Stream => Family::Messaging,
@@ -1880,6 +1890,7 @@ impl RelationKind {
             Input => "input",
             Output => "output",
             Deploys => "deploys",
+            Replicates => "replicates",
             LinkType => "link-type",
             Implements => "implements",
             Extends => "extends",
@@ -1914,6 +1925,7 @@ impl RelationKind {
             Input => "is an input to",
             Output => "writes",
             Deploys => "is deployed to",
+            Replicates => "replicates to",
             LinkType => "is linked to",
             Implements => "implements",
             Extends => "extends",
@@ -1961,6 +1973,7 @@ impl RelationKind {
             Input => "data comes into this transform from that — where it is kept, or the transform before",
             Output => "this transform writes that — the dataset it builds",
             Deploys => "this artifact is deployed there — a node it runs on, or a project it is installed in",
+            Replicates => "what this keeps is copied to that and kept up to date — source to copy",
             LinkType => "a link type between two object types — the ends say one or many",
             Implements => "this object type conforms to that interface",
             Extends => "a child interface inheriting its parent's properties",
@@ -1994,6 +2007,7 @@ impl RelationKind {
             Input => "Lineage: what a transform is built from. From the database or the storage that keeps the data to the transform that reads it, and from one transform to the next — the first one's output is the second one's input. Solid, with an arrow the way the data goes. Both its ends are on the infrastructure layer; the dataset a transform writes is on the data layer, and the transform refers to it as its output.",
             Output => "Lineage: what a transform writes. From the transform to the dataset it builds — or to the storage or the database that keeps it — and from a data connection to the dataset its sync lands. Solid, with an arrow the way the data goes. With input lines it reads as a pipeline: dataset, transform, dataset. The final dataset is the one the object type on the ontology layer is embodied by.",
             Deploys => "Delivery: where a built thing lands. From an artifact to the node it runs on, or to the project it is installed into — a version of a Marketplace product into the project that takes it. Dashed, with an arrow from the artifact: it is there once it has been deployed, and not before. It is the one line that may end on a box — a project — because an install is into the project and not into anything in it. The work of building and releasing is on the business layer, as a process that delivers the artifact.",
+            Replicates => "Replication: what one database or storage keeps is copied to another and kept up to date there — a read replica, a standby, a bucket's copy in another region. Solid, with an arrow from the source to the copy. Between two databases or two storages. It carries a mode — synchronous or asynchronous — and a role, which says what the copy is for. A copy that is not drawn is counted in the source's replicas fact; one that is drawn is joined by this line. A backup is not a replica: say it in the database's backup fact.",
             LinkType => "The schema definition of a relationship between two object types; a link is one instance. The ends are the cardinality, the way an entity-relationship diagram says it: a bar is one, a crow's foot is many — one-to-many by default, crow to crow for many-to-many (one-to-one is not offered). The centre label is the link type's name; the tail and head labels are the API name on each side. Between object types, or an interface as a link constraint.",
             Implements => "An object type conforms to an interface, mapping its properties to the interface's. Drawn from the object type to the interface, dashed, with a hollow head.",
             Extends => "A child interface inherits its parent's properties and constraints. Interface to interface, solid, hollow head.",
@@ -2022,7 +2036,7 @@ impl RelationKind {
         match self {
             // Structure, and what waits on the other end.
             // A reference is what a thing rests on.
-            Identifying | Subtype | NetworkLink | Input | Output | LinkType | Extends | Request | Stream | Sequence | Refers | Link => Tie::Holds,
+            Identifying | Subtype | NetworkLink | Input | Output | Replicates | LinkType | Extends | Request | Stream | Sequence | Refers | Link => Tie::Holds,
             // Apart in time, by permission, by conforming, on a condition.
             // What is derived holds only by way of what is between: dashed, as the planes
             // draw it.
@@ -2057,7 +2071,7 @@ impl RelationKind {
         match self {
             Identifying | NonIdentifying => n(End::ExactlyOne, End::ZeroOrMany),
             NetworkLink => heavy(End::None, End::None),
-            Routes | Input | Output | Deploys => n(End::None, End::Arrow),
+            Routes | Input | Output | Deploys | Replicates => n(End::None, End::Arrow),
             LinkType => n(End::Bar, End::Crow),
             Subtype | Implements | Extends => n(End::None, End::Triangle),
             Creates => n(End::None, End::Arrow),
@@ -2196,7 +2210,10 @@ impl RelationKind {
         const SOURCE: Fact = Fact::typed("source", "the addresses it is allowed from, where that is a range", "10.0.0.0/16");
         const ENVIRONMENT: Fact = Fact::shown("environment", "which environment it is deployed to", "production");
         const RID: Fact = Fact::typed("rid", "what it is in Foundry", "ri.ontology.main.relation.0a1b");
+        const MODE: Fact = Fact::shown("mode", "whether a write waits for the copy", "asynchronous, synchronous");
+        const ROLE: Fact = Fact::shown("role", "what the copy is for", "read replica, standby, cross-region copy");
         match self {
+            Replicates => &[MODE, ROLE],
             NetworkLink => &[BANDWIDTH, MEDIUM],
             Routes => &[PROTOCOL, PORT, SOURCE],
             Request => &[PROTOCOL, METHOD, PATH],
@@ -2241,6 +2258,11 @@ impl ShapeKind {
     pub fn facts(self) -> &'static [Fact] {
         const PROVIDER: Fact = Fact::typed("provider", "whose service it is", "AWS, Azure, on-premises");
         const RESOURCE: Fact = Fact::typed("resource", "what it is declared as, in the code that builds it", "aws_db_instance");
+        // A rule is a route between two things drawn (`allowed_infrastructure`), and a
+        // security group takes no line. Code that admits a group, or a range, none of
+        // whose members it defines leaves the route nothing to start from: the rule is
+        // then what the group is like, and is said here in words.
+        const ADMITS: Fact = Fact::typed("admits", "the traffic it lets in from callers that are not drawn — a rule whose caller is drawn is a route", "tcp 3306 from the group default");
         const ENVIRONMENT: Fact = Fact::typed("environment", "what it is used for", "production, staging");
         const OWNER: Fact = Fact::typed("owner", "who answers for it", "the payments team");
         const VERSION: Fact = Fact::typed("version", "which release of it", "16.3");
@@ -2371,7 +2393,7 @@ impl ShapeKind {
                     RESOURCE,
                 ]
             },
-            SecurityGroup => const { &[PROVIDER, RESOURCE] },
+            SecurityGroup => const { &[ADMITS, PROVIDER, RESOURCE] },
             Datacenter => const {
                 &[
                     Fact::typed("operator", "who runs the building", "a colocation provider"),
@@ -2678,6 +2700,15 @@ fn allowed_infrastructure(rel: RelationKind, src: ShapeKind, dst: ShapeKind) -> 
         NetworkLink | Routes if src == Transform || dst == Transform => Err(NOT_NETWORKED),
         NetworkLink | Routes | Input | Output if src == Artifact || dst == Artifact => Err("an artifact is a built thing, kept until it is deployed — it is not on the network and is no part of a pipeline's data; draw a deploys line from it to the node or the project it lands in"),
         Input | Output if src == Repository || dst == Repository => Err("a repository keeps source, not a pipeline's data — a transform reads a dataset, a database or a storage; join the repository to what reaches it with a network link or a route"),
+        // Asked before the network's own refusals: none of them is about a copy.
+        Replicates => match (src, dst) {
+            (Database, Database) | (Storage, Storage) => Ok(()),
+            (Database, Storage) => Err("a database copied into storage is a backup, not a replica — say it in the database's backup fact; a replica is another database"),
+            (Storage, Database) => Err("a storage is replicated to another storage — what loads a database from files is a transform: draw an input to it and an output from it"),
+            (Dataset, _) | (_, Dataset) => Err("a dataset is built by a transform, not replicated — draw an output line to it from the transform that writes it"),
+            (Database | Storage, _) => Err("a replica is another of the same — a database is replicated to a database, a storage to a storage"),
+            _ => Err("only what keeps data is replicated — draw the line from a database to its replica, or from a storage to its copy; between two things on the network the line is a network link or a route"),
+        },
         NetworkLink | Routes if src == Dataset || dst == Dataset => Err("a dataset is not on the network — it is data a transform writes and reads; draw an output line to it from the transform that builds it, and an input line from it to the one that reads it"),
         NetworkLink => Ok(()),
         Routes => match src {
@@ -3600,6 +3631,13 @@ pub static RULES: &[&str] = &[
      are joined and how much can pass — give it a bandwidth. A route says which traffic is \
      allowed, in which direction, on which port. A diagram with links and no routes shows a \
      network with no rules; one with routes and no links shows rules with no network.",
+    "A COPY IS REPLICATED; A RULE WITH NO CALLER IS A FACT. A read replica or a standby is \
+     a database of its own, joined to its source by a replicates line from the source to \
+     the copy, with its mode and its role; a copy that is not drawn is counted in the \
+     source's replicas fact, and a backup is the backup fact. A security group's rule is a \
+     route from the caller to the thing guarded, with its protocol, port and source. Where \
+     the code admits a group or a range none of whose members it defines, there is no \
+     caller to draw: say the rule in the guarding security group's admits fact.",
     "IF THE CALLER WAITS, IT IS A REQUEST. On the application layer a request goes to \
      something that answers. If the caller does not wait, the message goes through a topic: \
      the sender publishes, the receivers subscribe, and neither knows the other. Where an \

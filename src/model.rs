@@ -741,6 +741,10 @@ impl Default for Workspace {
 ///    what it was, and an older build refuses one that has, by the name it does not know.
 /// 3 (amended): a title block's `place` may be `off`, a picture with no sheet. No bump: a file
 ///    that does not say `off` is what it was, and an older build refuses one that does.
+/// 3 (amended): an infrastructure diagram may have a `replicates` line — a database or a
+///    storage to its copy — and a security group an `admits` fact. No bump: every earlier
+///    file opens as it did, and an older build refuses a file with the line in it, by the
+///    name it does not know.
 /// 3 (amended): a freeform box may embed a base64 PNG or JPEG in its optional image field.
 /// 3: the five-layer vocabulary. A diagram is one layer — data, infrastructure, ontology,
 ///    application or business — or a freeform sketch, and its kinds and relations are that
@@ -1336,6 +1340,16 @@ impl Element {
     /// left over from a kind it used to be says nothing.
     pub fn fact_said(&self) -> Option<&str> {
         self.kind.facts().iter().filter(|f| f.on_line).find_map(|f| self.facts.get(f.key)).map(String::as_str)
+    }
+
+    /// What a box writes under its name on a sheet: a security group, the rules whose
+    /// callers are not drawn (`admits`). Every other rule of a group is a route and is
+    /// seen as one; this is the only one with no line to be seen by, so a sheet that
+    /// left it off would show a guarded thing nothing is let in to. The one place it is
+    /// decided what is written there.
+    pub fn under_name(&self) -> Option<String> {
+        let rule = self.facts.get("admits").filter(|_| self.kind == ShapeKind::SecurityGroup)?;
+        Some(format!("admits {rule}"))
     }
 
     /// Set what the shape carries under `key`; an empty value takes it away.
