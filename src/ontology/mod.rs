@@ -3072,6 +3072,30 @@ pub fn holds(boundary: ShapeKind, inside: ShapeKind) -> Result<&'static str, &'s
     }
 }
 
+/// Whether a box of this kind, on a summary, stands for what the model draws in it — or
+/// why it does not.
+///
+/// A summary is the high-level diagram of a model: a system drawn there is every service,
+/// API and topic the layers draw in it, and a line from any of them is drawn from the
+/// system (`summary::Model::lines`). That is true of a box that is a name for its
+/// contents or the owner of them, and this is the one place it is decided which those
+/// are. It says nothing new of any two kinds: the lines drawn from the box are the
+/// model's own, with the verbs [`allowed`], [`refers`] and [`derived`] give of the two
+/// things they join, so this is no fourth thing two kinds can have to do with each other
+/// — it is which shape a thing is drawn as, where the thing itself is left off.
+///
+/// A new box is a new row here: stands for its contents, or the reason it does not.
+pub fn sums_up(kind: ShapeKind) -> Result<(), &'static str> {
+    match kind {
+        Schema | ObjectTypeGroup | System | OntologyApplication | PlatformApplication | Datacenter | Location | Account | Organization | Workspace | Project => Ok(()),
+        Network => Err("a network is what its nodes are joined by, not a name for them — place the account, the location or the datacenter the network is in, or the nodes themselves"),
+        SecurityGroup => Err("a security group guards what is in it and a thing is in several — place the account or the location it is defined in, or the things it guards"),
+        Role => Err("a role is who does the work, not the work — place the process or its tasks, and the summary draws what they realize"),
+        Grouping => Err("a plain grouping has no kind and the model draws nothing in it — place a system, a schema, an account or another box of a layer"),
+        _ => Err("only a box stands for what is drawn in it — this is a thing, and on a summary it stands for itself"),
+    }
+}
+
 /// What a box of kind `over` says of a box of kind `under` it is drawn partly over: that it
 /// *spans* it — a network that reaches two regions, an account used in two. Only a pair
 /// named here says anything; two boxes that merely overlap say nothing and are not marked,
@@ -3240,7 +3264,7 @@ pub fn allowed_kinds(src: ShapeKind, dst: ShapeKind) -> Vec<RelationKind> {
 
 /// What a diagram is looking at — which decides what the palette offers.
 ///
-/// There are three kinds of diagram. A *freeform* one is a whiteboard: plain shapes, plain
+/// There are four kinds of diagram. A *freeform* one is a whiteboard: plain shapes, plain
 /// links, nothing refused. An *architecture* one is a layer of the five-layer model, and its
 /// view says which: the palette then offers that layer's handful of kinds and the picker that
 /// layer's lines — a menu of possibilities rather than of choices. A *frame* is a picture
@@ -3249,6 +3273,10 @@ pub fn allowed_kinds(src: ShapeKind, dst: ShapeKind) -> Vec<RelationKind> {
 /// layers is a reference, drawn as a line ([`RelationKind::Refers`], and
 /// [`RelationKind::Derived`] for what follows from references in a row). It is the planes
 /// with a hand on them: chosen and arranged, where the planes are everything, composed.
+/// A *summary* is the high-level diagram of a model: things of any layer chosen and
+/// arranged as on a frame, with a box standing for everything the model draws in it
+/// ([`sums_up`]) and no line of its own — every line the model has among what is placed
+/// is worked out each time it is drawn (`summary::lines`), and none is kept.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum View {
@@ -3267,10 +3295,13 @@ pub enum View {
     /// Some of a model on one diagram, whatever layers its things are on. Last, so that the
     /// five keep their order and every file written before there were frames reads as it did.
     Frame,
+    /// The high-level diagram of a model: its boxes and things, and the model's own lines
+    /// among them. After the frame, for the reason the frame is after the five.
+    Summary,
 }
 
 impl View {
-    pub const ALL: [View; 7] = [
+    pub const ALL: [View; 8] = [
         View::Freeform,
         View::Data,
         View::Infrastructure,
@@ -3278,23 +3309,25 @@ impl View {
         View::Application,
         View::Business,
         View::Frame,
+        View::Summary,
     ];
 
     /// The five views of an architecture diagram, in layer order.
     pub const FIVE: [View; 5] = [View::Data, View::Infrastructure, View::Ontology, View::Application, View::Business];
 
-    /// The three kinds of tab, as a new one is offered them: architecture first, because it
-    /// is what the tool is for and so what enter-enter makes; then the frame, which is drawn
-    /// from one; freeform last, for the whiteboard beside them. Each is named by the view a
-    /// fresh tab of that kind opens on.
-    pub const KINDS: [View; 3] = [View::Data, View::Frame, View::Freeform];
+    /// The four kinds of tab, as a new one is offered them: architecture first, because it
+    /// is what the tool is for and so what enter-enter makes; then the frame and the
+    /// summary, which are drawn from one; freeform last, for the whiteboard beside them.
+    /// Each is named by the view a fresh tab of that kind opens on.
+    pub const KINDS: [View; 4] = [View::Data, View::Frame, View::Summary, View::Freeform];
 
-    /// Which of the three kinds of tab a diagram with this view belongs to — and what the
+    /// Which of the four kinds of tab a diagram with this view belongs to — and what the
     /// workbench marks a diagram's row with.
     pub fn kind(self) -> &'static str {
         match self {
             View::Freeform => "freeform",
             View::Frame => "frame",
+            View::Summary => "summary",
             _ => "architecture",
         }
     }
@@ -3304,6 +3337,7 @@ impl View {
         match self {
             View::Freeform => "simple freeform diagramming",
             View::Frame => "re-present the architecture facts",
+            View::Summary => "the model at a high level",
             _ => "an architecture model in five dimensions",
         }
     }
@@ -3312,6 +3346,7 @@ impl View {
         match (self, self.layer()) {
             (_, Some(l)) => l.name(),
             (View::Frame, None) => "frame",
+            (View::Summary, None) => "summary",
             (_, None) => "freeform",
         }
     }
@@ -3332,15 +3367,16 @@ impl View {
         match (self, self.layer()) {
             (_, Some(l)) => l.tagline(),
             (View::Frame, None) => "shapes of any layer on one diagram — a reference is a line here, and so is what is derived",
+            (View::Summary, None) => "shapes of any layer — a box stands for what the model draws in it; the lines are the model's",
             (_, None) => "plain shapes, like a whiteboard — no ontology, nothing refused",
         }
     }
 
-    /// The layer this view looks at; none for a freeform diagram, and none for a frame,
-    /// which looks at all five.
+    /// The layer this view looks at; none for a freeform diagram, and none for a frame or
+    /// a summary, which look at all five.
     pub fn layer(self) -> Option<Layer> {
         match self {
-            View::Freeform | View::Frame => None,
+            View::Freeform | View::Frame | View::Summary => None,
             View::Data => Some(Layer::Data),
             View::Infrastructure => Some(Layer::Infrastructure),
             View::Ontology => Some(Layer::Ontology),
@@ -3373,6 +3409,22 @@ impl View {
         self == View::Frame
     }
 
+    /// Whether this is a summary.
+    pub fn is_summary(self) -> bool {
+        self == View::Summary
+    }
+
+    /// Whether this draws things of any of the five layers on one diagram: a frame and a
+    /// summary. What the two have in common follows from it — the shapes are copies of
+    /// the model's and carry no references, the tab has one diagram and no layers, and
+    /// nothing drawn here is the model's to read. What they differ in is their lines: a
+    /// frame's are drawn and kept ([`View::is_frame`]), a summary's worked out
+    /// ([`View::is_summary`]). Ask this where the question is the first, and one of
+    /// those two where it is the second.
+    pub fn crosses_layers(self) -> bool {
+        matches!(self, View::Frame | View::Summary)
+    }
+
     /// The layers this view is about: its own. (A note is offered on every layer, but that
     /// is a fact about notes — see [`View::shows`] — not about the view.)
     pub fn layers(self) -> &'static [Layer] {
@@ -3383,7 +3435,7 @@ impl View {
             View::Ontology => &[Layer::Ontology],
             View::Application => &[Layer::Application],
             View::Business => &[Layer::Business],
-            View::Frame => &Layer::FIVE,
+            View::Frame | View::Summary => &Layer::FIVE,
         }
     }
 
@@ -3393,11 +3445,14 @@ impl View {
     /// that what is drawn is a model.
     ///
     /// A frame is offered every kind of the five layers, and the plain box to draw around
-    /// things of more than one of them — no layer's boundary is the name for that.
+    /// things of more than one of them — no layer's boundary is the name for that. A
+    /// summary is offered the kinds and the annotations and no plain box: nothing is in
+    /// anything there.
     pub fn shows(self, k: ShapeKind) -> bool {
         match (self, self.layer()) {
             (_, Some(l)) => k.layer() == l || k.is_annotation(),
             (View::Frame, None) => !k.is_sketch() || k.is_annotation() || k == Grouping,
+            (View::Summary, None) => !k.is_sketch() || k.is_annotation(),
             (_, None) => k.is_sketch(),
         }
     }
@@ -3408,9 +3463,11 @@ impl View {
     /// between a relationship and a firewall rule.
     ///
     /// A frame's two lines are offered in a frame and nowhere else: on a layer there are
-    /// never two layers' things to draw one between.
+    /// never two layers' things to draw one between. A summary is offered none, the
+    /// plain link included: its lines are the model's, and none is drawn there.
     pub fn offers(self, r: RelationKind) -> bool {
         match (self, r.family()) {
+            (View::Summary, _) => false,
             (View::Frame, _) | (_, Family::Other) => true,
             (_, Family::Crossing) => false,
             _ => r.layer() == self.layer(),
@@ -3437,7 +3494,7 @@ impl View {
     /// boundary has a name of its own, because there a boundary says what kind it is.
     pub fn grouping(self) -> ShapeKind {
         match self {
-            View::Freeform | View::Frame => Grouping,
+            View::Freeform | View::Frame | View::Summary => Grouping,
             View::Data => Schema,
             View::Infrastructure => Network,
             View::Ontology => ObjectTypeGroup,
@@ -3609,6 +3666,15 @@ pub static RULES: &[&str] = &[
      where references in a row lead from one to the other through a kind left off the \
      frame — the service uses the database. The line is labelled with the verb. Between \
      two shapes of one layer, use that layer's own lines.",
+    "A SUMMARY HOLDS SHAPES AND NO LINES. A summary is a tab of one diagram, of the view \
+     summary, with shapes of any layer and an empty list of relations: its lines are read \
+     from the layers each time it is drawn, and the app keeps how each is laid out under \
+     laid. Put on it the boxes and things to be shown at \
+     a high level, each by the name and kind the layers have; a box stands for what the \
+     layers draw inside it. To show a line on a summary, draw the line or the reference \
+     on the layers. For a proposal with no design yet, draw the coarse model on the \
+     layers — a system with one service in it, the database it uses — in a file whose \
+     experimental is true, and the summary over that.",
 ];
 
 #[cfg(test)]

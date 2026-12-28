@@ -246,9 +246,9 @@ impl Said {
 /// Make every shape of `doc` that the registry says otherwise of say what the record
 /// says — `:convert` on each. `only` is one thing, by the key of its record; `own` is the
 /// file the diagram is kept in. How many were changed: a diagram nothing differs in is not
-/// touched. A frame's shapes are copies and are left.
+/// touched. A frame's shapes and a summary's are copies and are left.
 pub fn bring_to_record(registry: &Registry, only: Option<&Key>, own: Option<&Path>, doc: &mut Document) -> usize {
-    if doc.metadata.view.is_frame() {
+    if doc.metadata.view.crosses_layers() {
         return 0;
     }
     let found: Vec<(ElementId, Said)> = doc.elements.iter().filter_map(|e| registry.drawn_otherwise(e, own).filter(|o| only.is_none_or(|k| o.key == *k)).map(|o| (e.id, o.said))).collect();
@@ -1157,6 +1157,11 @@ pub struct Registry {
     /// The diagram files marked deprecated, by path — read off each file as it is compiled,
     /// so the panel can say so on a row without opening the file a second time.
     pub deprecated: HashSet<PathBuf>,
+    /// The diagram files marked experimental, by path, read off each file the same way: a
+    /// proposal. What they draw is in `entries`, `edges` and `nestings` like any
+    /// diagram's — a proposal is part of the model — and a thing only such files draw is
+    /// not settled ([`Registry::proposed`]).
+    pub experimental: HashSet<PathBuf>,
     /// The diagram files a review did not approve (`Workspace::not_approved`), by path.
     /// Nothing they draw is in `entries`, `edges` or `nestings`: a diagram that was
     /// turned down says nothing of the model until it is reviewed again. The panel lists
@@ -1216,6 +1221,14 @@ pub(crate) struct Filing {
 }
 
 impl Registry {
+    /// Whether a thing is not settled: it says so itself (`Status::Experimental`), or
+    /// every diagram that draws it on a layer is marked experimental — a proposal. A
+    /// thing a settled diagram draws as well is settled, and one only the export defines
+    /// is the export's. The one place it is decided, for what a summary marks.
+    pub fn proposed(&self, entry: &Entry) -> bool {
+        entry.status == Status::Experimental || (!entry.drawn.is_empty() && entry.drawn.iter().all(|(path, _)| self.experimental.contains(path)))
+    }
+
     /// Linear, not a second index keyed by token — the registry is at most a few hundred
     /// distinct elements, and a token round-trips through a plain string anywhere this app
     /// already threads a raw Foundry id, so there is no format to keep in sync by parsing it
@@ -1780,6 +1793,7 @@ struct Sighting {
 /// its new path ([`Readings::moved`]).
 struct Reading {
     deprecated: bool,
+    experimental: bool,
     kinds: Vec<&'static str>,
     review: crate::model::ReviewState,
     /// Turned down by a review: nothing below is read of it.
@@ -1801,7 +1815,7 @@ impl Reading {
                 kinds.push(kind);
             }
         }
-        let mut out = Reading { deprecated: ws.deprecated, kinds, review: ws.review_state(), not_approved: ws.not_approved(), shapes: Vec::new(), edges: Vec::new(), nestings: Vec::new(), framed: Vec::new() };
+        let mut out = Reading { deprecated: ws.deprecated, experimental: ws.experimental, kinds, review: ws.review_state(), not_approved: ws.not_approved(), shapes: Vec::new(), edges: Vec::new(), nestings: Vec::new(), framed: Vec::new() };
         // A diagram a review did not approve is no part of the model: not a shape of
         // it, not a line, not a sighting. It is still a file of the workbench — its row
         // says what kinds of tab it holds — and is listed apart.
@@ -1813,8 +1827,9 @@ impl Reading {
             // Read as one, a frame that says a service uses a database would make that an
             // edge of the workbench with nothing on any layer to bear it out, and a shape
             // sketched on a frame an element of it. What a frame draws of the model is
-            // counted by `build`, as a sighting of something the layers have.
-            if tab.layers.first().is_some_and(|d| d.metadata.view.is_frame()) {
+            // counted by `build`, as a sighting of something the layers have. A summary
+            // is the same: it draws what the model has, and says nothing of its own.
+            if tab.layers.first().is_some_and(|d| d.metadata.view.crosses_layers()) {
                 out.framed.extend(tab.layers[0].elements.iter().map(Key::of));
                 continue;
             }
@@ -1912,6 +1927,7 @@ pub fn build(root: &Path) -> Registry {
     let mut edges = Vec::new();
     let mut nestings = Vec::new();
     let mut deprecated = HashSet::new();
+    let mut experimental = HashSet::new();
     let mut not_approved = HashSet::new();
     let mut reviews = HashMap::new();
     let mut kinds: HashMap<PathBuf, Vec<&'static str>> = HashMap::new();
@@ -1926,6 +1942,9 @@ pub fn build(root: &Path) -> Registry {
         };
         if reading.deprecated {
             deprecated.insert(path.clone());
+        }
+        if reading.experimental {
+            experimental.insert(path.clone());
         }
         kinds.insert(path.clone(), reading.kinds.clone());
         reviews.insert(path.clone(), reading.review);
@@ -2022,7 +2041,7 @@ pub fn build(root: &Path) -> Registry {
             }
         }
     }
-    Registry { entries, edges, deprecated, not_approved, reviews, folder_reviews, kinds, nestings, record, record_error, record_disk, files_read, unread, ..Registry::default() }
+    Registry { entries, edges, deprecated, experimental, not_approved, reviews, folder_reviews, kinds, nestings, record, record_error, record_disk, files_read, unread, ..Registry::default() }
 }
 
 #[cfg(test)]

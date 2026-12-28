@@ -46,6 +46,17 @@ pub type RelationId = u32;
 /// 4 (amended): a finding may carry `files` — the diagrams it is about, by path from the
 ///    folder. Only a portfolio's review writes it (`PortfolioReview`), so a tab's review
 ///    is the bytes it was. No bump.
+/// 4 (amended): a tab's one diagram may be a `summary` — its view says so — holding shapes
+///    of any of the five layers and no relation: its lines are the model's, worked out as
+///    it is drawn (`summary::Model::lines`). A file may carry `experimental` — the diagram
+///    is a proposal, part of the model and marked as not yet settled. And a review may
+///    carry `lines`, the digest of the lines a summary drew when its decision was
+///    recorded. A summary's diagram may carry `laid`: how each of its lines is laid out
+///    — bends, ports, route, a label's place — by the two shapes the line joins, and
+///    nothing of what the line says. Each absent means not, so every earlier file opens
+///    as it did. No bump: an
+///    older build refuses a file with a summary in it, by the name it does not know, and
+///    reads the other two and drops them.
 pub const WORKSPACE_VERSION: u32 = 4;
 
 /// What a file holds: the tabs, plus the two things that belong to the whole workspace
@@ -64,6 +75,11 @@ pub struct Workspace {
     /// listed struck through. A property of the file, not of anything drawn in it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deprecated: bool,
+    /// Marked in the workbench as a proposal: what it draws is part of the model — its
+    /// shapes, its lines, where they are — and is not settled yet. A property of the
+    /// file, as `deprecated` is; a summary marks what only such files draw.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub experimental: bool,
 }
 
 fn yes() -> bool {
@@ -228,6 +244,13 @@ pub struct Review {
     /// The digest of the drawings reviewed. Empty while no decision is recorded.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub of: String,
+    /// Of a summary's review: the digest of the lines the model gave its shapes when the
+    /// decision was entered (`summary::Summed::digest`). A summary keeps no line, so
+    /// `of` — its shapes — is the same while the model under it changes what it says;
+    /// this is what tells a reader that it has. Empty for any other tab, and for a
+    /// summary sealed with no workbench in hand.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lines: String,
     /// The reviews before this one, the earliest first: each as it stood when the next
     /// was begun (`Review::renew`), and not changed after. The sheet lists them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -646,7 +669,7 @@ impl Workspace {
     }
 
     pub fn single(name: String, diagram: Document) -> Workspace {
-        Workspace { version: WORKSPACE_VERSION, grid: true, current: 0, tabs: vec![Tab::holding(name, diagram)], deprecated: false }
+        Workspace { version: WORKSPACE_VERSION, grid: true, current: 0, tabs: vec![Tab::holding(name, diagram)], deprecated: false, experimental: false }
     }
 }
 
@@ -768,6 +791,10 @@ pub struct Document {
     pub next_element_id: ElementId,
     #[serde(default)]
     pub next_relation_id: RelationId,
+    /// Of a summary: how its lines are laid out — see [`Laid`]. The lines themselves are
+    /// the model's and are in no file; where each bends and attaches is the summary's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub laid: Vec<Laid>,
 }
 
 impl Document {
@@ -789,6 +816,7 @@ impl Default for Document {
             layers: default_layers(),
             next_element_id: 0,
             next_relation_id: 0,
+            laid: Vec::new(),
         }
     }
 }
@@ -2136,6 +2164,50 @@ pub struct Relation {
     pub bends: Vec<(f64, f64)>,
 }
 
+/// How the line from one shape of a summary to another is laid out: where it attaches,
+/// bends and turns, where its labels sit and how it is routed and lettered. A summary's
+/// lines are worked out from the model and never stored (`summary::Model::lines`); this
+/// is the part of a line that is the picture's and not the model's, kept by the two
+/// shapes it runs between so that it is still the line's when the model next says it.
+/// It says nothing: no kind, no verb, no fact.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Laid {
+    pub from: ElementId,
+    pub to: ElementId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<Notation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_port: Option<Port>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_port: Option<Port>,
+    #[serde(default, skip_serializing_if = "all_still")]
+    pub offsets: [(f64, f64); 3],
+    #[serde(default, skip_serializing_if = "TextStyle::is_default")]
+    pub text: TextStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_at: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elbow: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bends: Vec<(f64, f64)>,
+}
+
+impl Laid {
+    /// How `r` is laid out, where it is laid out in any way of its own; `None` of a
+    /// line that goes as its kind and its two shapes send it.
+    pub fn of(r: &Relation) -> Option<Laid> {
+        let laid = Laid { from: r.from, to: r.to, style: r.style, from_port: r.from_port, to_port: r.to_port, offsets: r.offsets, text: r.text.clone(), label_at: r.label_at, elbow: r.elbow, bends: r.bends.clone() };
+        let plain = Laid { from: r.from, to: r.to, style: None, from_port: None, to_port: None, offsets: [(0.0, 0.0); 3], text: TextStyle::default(), label_at: None, elbow: None, bends: Vec::new() };
+        (laid != plain).then_some(laid)
+    }
+
+    /// Lay `r` out so.
+    pub fn onto(&self, r: &mut Relation) {
+        (r.style, r.from_port, r.to_port, r.offsets, r.label_at, r.elbow) = (self.style, self.from_port, self.to_port, self.offsets, self.label_at, self.elbow);
+        (r.text, r.bends) = (self.text.clone(), self.bends.clone());
+    }
+}
+
 impl Relation {
     pub fn offset_at(&self, node: Node) -> (f64, f64) {
         self.offsets[node.index()]
@@ -2822,11 +2894,12 @@ impl Document {
         })
     }
 
-    /// The layer a shape is marked with: its own, on a frame — where things of several
-    /// layers stand together and each says which it is of — and none on a layer, where
-    /// every shape is of the one. The one place it is decided, for every picture.
+    /// The layer a shape is marked with: its own, on a frame or a summary — where things
+    /// of several layers stand together and each says which it is of — and none on a
+    /// layer, where every shape is of the one. The one place it is decided, for every
+    /// picture.
     pub fn layer_mark(&self, e: &Element) -> Option<Layer> {
-        (self.metadata.view.is_frame() && Layer::FIVE.contains(&e.kind.layer())).then(|| e.kind.layer())
+        (self.metadata.view.crosses_layers() && Layer::FIVE.contains(&e.kind.layer())).then(|| e.kind.layer())
     }
 
     /// A shape's kind as it is written on its top edge, where the shape is too small to
@@ -2863,8 +2936,13 @@ impl Document {
         ontology::allowed(r.kind, a.kind, b.kind)
     }
 
-    /// Every relation the rules refuse, in file order.
+    /// Every relation the rules refuse, in file order. None of a summary's: its lines
+    /// are the model's, lifted to the shapes that stand for their ends, and each was
+    /// judged where it was drawn, on its layer.
     pub fn lint(&self) -> Vec<Problem> {
+        if self.metadata.view.is_summary() {
+            return Vec::new();
+        }
         self.relations
             .iter()
             .filter_map(|r| self.check(r).err().map(|why| Problem { relation: r.id, why }))

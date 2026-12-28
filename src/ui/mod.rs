@@ -524,9 +524,10 @@ struct TabSlot {
     /// fresh session starts with included, and matching on that once landed a real file on
     /// an unrelated blank tab, looking exactly as if the file had nothing in it.
     source: Option<PathBuf>,
-    /// Its one diagram is a frame. Kept here, as the number of layers is, because the
-    /// diagram on screen is not in its slot to be asked.
-    frame: bool,
+    /// Its one diagram is a frame or a summary, and which (`View::crosses_layers`). Kept
+    /// here, as the number of layers is, because the diagram on screen is not in its slot
+    /// to be asked.
+    crossing: Option<View>,
     /// What its title block says. `App::set_block` is the one writer.
     block: crate::model::TitleBlock,
     /// An architect's review of it. `App::set_review` is the one writer.
@@ -548,8 +549,8 @@ struct TabSlot {
 impl TabSlot {
     fn of(tab: Tab) -> TabSlot {
         let layer = tab.layer.min(tab.layers.len().saturating_sub(1));
-        let frame = tab.layers.len() == 1 && tab.layers[0].metadata.view.is_frame();
-        TabSlot { name: tab.name, layers: tab.layers.into_iter().map(|doc| Parked { doc, ..Default::default() }).collect(), layer, source: None, frame, block: tab.block, review: tab.review, refused: Default::default(), preview: false }
+        let crossing = tab.layers.first().map(|d| d.metadata.view).filter(|v| tab.layers.len() == 1 && v.crosses_layers());
+        TabSlot { name: tab.name, layers: tab.layers.into_iter().map(|doc| Parked { doc, ..Default::default() }).collect(), layer, source: None, crossing, block: tab.block, review: tab.review, refused: Default::default(), preview: false }
     }
 
     /// A file being opened shows, on each tab, the layer with the most shapes on it — not
@@ -584,10 +585,11 @@ impl TabSlot {
     /// The views of its diagrams, in order. Read off how many there are rather than off the
     /// diagrams, because the one on screen is not in its slot.
     fn views(&self) -> &'static [View] {
-        match (self.layers.len() == View::FIVE.len(), self.frame) {
+        match (self.layers.len() == View::FIVE.len(), self.crossing) {
             (true, _) => &View::FIVE,
-            (false, true) => &[View::Frame],
-            (false, false) => &[View::Freeform],
+            (false, Some(View::Summary)) => &[View::Summary],
+            (false, Some(_)) => &[View::Frame],
+            (false, None) => &[View::Freeform],
         }
     }
 }
@@ -1287,14 +1289,14 @@ impl App {
                     .layers
                     .iter()
                     .enumerate()
-                    .map(|(j, p)| if i == self.tab && j == t.layer { self.doc.clone() } else { p.doc.clone() })
+                    .map(|(j, p)| crate::summary::for_disk(if i == self.tab && j == t.layer { self.doc.clone() } else { p.doc.clone() }))
                     .collect(),
                 layer: t.layer,
                 block: t.block.clone(),
                 review: t.review.clone(),
             })
             .collect();
-        Workspace { version: crate::model::WORKSPACE_VERSION, grid: true, current: self.tab, tabs, deprecated: false }
+        Workspace { version: crate::model::WORKSPACE_VERSION, grid: true, current: self.tab, tabs, deprecated: false, experimental: false }
     }
 
     /// The files open here, in the order their first tabs stand, each with its tabs as
@@ -1710,7 +1712,7 @@ impl App {
     /// the same taken apart for the problems panel: the shape, its box here, and each
     /// other box with its file.
     fn contradicted(&self, doc: &Document, own: Option<&Path>) -> Vec<(ElementId, String, problems::Facts)> {
-        let Some(reg) = self.registry.as_ref().filter(|r| !r.nestings.is_empty() && !doc.metadata.view.is_frame()) else { return Vec::new() };
+        let Some(reg) = self.registry.as_ref().filter(|r| !r.nestings.is_empty() && !doc.metadata.view.crosses_layers()) else { return Vec::new() };
         let mut out = Vec::new();
         for (thing, boundary) in doc.nested() {
             let (Some(t), Some(b)) = (doc.element(thing), doc.element(boundary)) else { continue };
@@ -1745,7 +1747,7 @@ impl App {
 
     /// The same of a diagram of any tab: `own` is the file that tab was opened from.
     fn drawn_otherwise_in(&self, doc: &Document, own: Option<&Path>) -> Vec<(ElementId, crate::registry::Otherwise)> {
-        let Some(reg) = self.registry.as_ref().filter(|_| !doc.metadata.view.is_frame()) else { return Vec::new() };
+        let Some(reg) = self.registry.as_ref().filter(|_| !doc.metadata.view.crosses_layers()) else { return Vec::new() };
         doc.elements.iter().filter_map(|e| reg.drawn_otherwise(e, own).map(|o| (e.id, o))).collect()
     }
 
@@ -2222,6 +2224,10 @@ impl App {
             self.say("a frame draws a reference as a line — v on this shape, carry the line to the other, and pick reference", Tone::Bad);
             return;
         }
+        if self.doc.metadata.view.is_summary() {
+            self.say(keymap::SUMMARY_LINES, Tone::Bad);
+            return;
+        }
         if self.layers().0.len() == 1 {
             self.say("a freeform tab has no other layers to refer to — :tabnew architecture starts a model", Tone::Bad);
             return;
@@ -2305,9 +2311,10 @@ impl App {
     fn open_trace(&mut self) {
         let Some(layer) = self.doc.metadata.view.layer() else {
             self.say(
-                match self.doc.metadata.view.is_frame() {
-                    true => "a frame has no layers to trace through — the lines on it say what a shape rests on",
-                    false => "a freeform tab has no other layers to trace through — :tabnew architecture starts a model",
+                match self.doc.metadata.view {
+                    View::Frame => "a frame has no layers to trace through — the lines on it say what a shape rests on",
+                    View::Summary => "a summary has no layers to trace through — the lines on it say what a shape rests on",
+                    _ => "a freeform tab has no other layers to trace through — :tabnew architecture starts a model",
                 },
                 Tone::Bad,
             );
@@ -2584,7 +2591,7 @@ impl App {
     /// the legend shows. Empty for a freeform tab, which has none. A frame has all five on
     /// its one diagram, and the count is of its shapes of each.
     fn legend_layers(&self) -> Vec<(crate::ontology::Layer, usize)> {
-        if self.doc.metadata.view.is_frame() {
+        if self.doc.metadata.view.crosses_layers() {
             return crate::ontology::Layer::FIVE.into_iter().map(|l| (l, self.doc.elements.iter().filter(|e| e.kind.layer() == l).count())).collect();
         }
         self.layer_docs().iter().filter_map(|d| d.metadata.view.layer().map(|l| (l, d.elements.len()))).collect()
@@ -2594,7 +2601,7 @@ impl App {
     fn legend_hit(&self, col: u16, row: u16) -> Option<legend::Hit> {
         let stack = self.legend_layers();
         let added = self.legend_added();
-        let legend = legend::Legend { layers: &stack, showing: self.tabs[self.tab].layer, open: self.legend_open, frame: self.doc.metadata.view.is_frame(), added: &added };
+        let legend = legend::Legend { layers: &stack, showing: self.tabs[self.tab].layer, open: self.legend_open, one: Some(self.doc.metadata.view).filter(|v| v.crosses_layers()), added: &added };
         self.legend_area.and_then(|area| legend.hit(area, col, row))
     }
 
@@ -2627,7 +2634,7 @@ impl App {
 
     /// `gk`: fold the legend to its chip, or open it again.
     fn toggle_legend(&mut self) {
-        if self.layers().0.len() == 1 && !self.doc.metadata.view.is_frame() {
+        if self.layers().0.len() == 1 && !self.doc.metadata.view.crosses_layers() {
             self.say("a freeform tab has no layers to list in a legend", Tone::Bad);
             return;
         }
@@ -2649,8 +2656,10 @@ impl App {
                 self.say(format!("{} — {}{drawn}", view.name(), view.tagline()), view.layer().map_or(Tone::Good, Tone::Layer));
             }
             None if views == [View::Frame] => self.say("a frame has no layers — its shapes are on one diagram; :tabnew architecture starts a model beside it", Tone::Bad),
+            None if views == [View::Summary] => self.say("a summary has no layers — its shapes are on one diagram; :tabnew architecture starts a model beside it", Tone::Bad),
             None if views.len() == 1 => self.say("a freeform tab has no layers — :tabnew architecture starts a model beside it", Tone::Bad),
             None if view.is_frame() => self.say("an architecture tab has no frame layer — :tabnew frame opens a frame beside it", Tone::Bad),
+            None if view.is_summary() => self.say("an architecture tab has no summary layer — :tabnew summary opens a summary beside it", Tone::Bad),
             None => self.say("an architecture tab has no freeform layer — :tabnew freeform opens a whiteboard beside it", Tone::Bad),
         }
     }
@@ -2974,12 +2983,12 @@ impl App {
         if let Some(at) = self.layer_of_kind(key.kind) {
             self.switch_layer(at);
         }
-        let (w, h) = key.kind.default_size();
+        let (w, h) = self.size_here(key.kind);
         let (x, y) = self.free_spot(w, h);
         self.checkpoint();
         let new_id = crate::registry::Registry::place(&mut self.doc, &entry);
         if let Some(e) = self.doc.element_mut(new_id) {
-            (e.x, e.y) = (x, y);
+            (e.x, e.y, e.w, e.h) = (x, y, w, h);
         }
         // In the box the model has it in, if that box is here.
         self.set_in_its_box(new_id, &key.token());
@@ -2989,9 +2998,47 @@ impl App {
         // same step, so one undo takes the shape and its lines back together.
         let linked = self.link_to_what_is_here(new_id);
         match linked {
+            _ if self.doc.metadata.view.is_summary() => self.say(format!("{} placed — its lines here are the model's", entry.name), Tone::Good),
             0 => self.say(format!("{} — e to expand what it connects to", entry.name), Tone::Good),
             n => self.say(format!("{} — joined to {n} shape{} already here; e for the rest it connects to", entry.name, if n == 1 { "" } else { "s" }), Tone::Good),
         }
+    }
+
+    /// How large a shape of this kind is when it is put on the diagram on screen: its
+    /// kind's own size — but a box on a summary is a tile (`summary::TILE`), since
+    /// nothing is drawn in it there. The one place it is decided: the palette and the
+    /// workbench both ask it.
+    fn size_here(&self, kind: ShapeKind) -> (f64, f64) {
+        match self.doc.metadata.view.is_summary() && kind.is_composite() {
+            true => crate::summary::TILE,
+            false => kind.default_size(),
+        }
+    }
+
+    /// The diagram as it is drawn: itself — or, a summary, with the model's lines among
+    /// its shapes worked out and added (`summary::Summed::drawn`). The one place a
+    /// summary is drawn from: the screen and every picture ask this, so none of them
+    /// draws a summary without its lines as the model now has them, or its boxes without
+    /// what they stand for. With no workbench there is no model, and a summary is its
+    /// shapes.
+    fn as_drawn<'a>(&self, doc: &'a Document) -> std::borrow::Cow<'a, Document> {
+        crate::summary::drawn(doc, self.registry.as_ref(), self.ontology.as_ref())
+    }
+
+    /// Before a key or a press is acted on: a summary on screen is given the lines the
+    /// model has for it now (`summary::Summed::settle`), each laid out as it was, so
+    /// that what the hand bends is the line the screen shows. Not an undo step and no
+    /// change to the file: the lines are not in it (`summary::for_disk`).
+    fn settle_summary(&mut self) {
+        if let Some(summed) = self.summed(&self.doc) {
+            summed.settle(&mut self.doc);
+        }
+    }
+
+    /// A summary's lines and what its boxes stand for, by the workbench's model; `None`
+    /// of any other diagram, and with no workbench.
+    fn summed(&self, doc: &Document) -> Option<crate::summary::Summed> {
+        crate::summary::summed(doc, self.registry.as_ref(), self.ontology.as_ref())
     }
 
     /// Draw every line the export, or the workbench's other diagrams, have between `id`
@@ -2999,6 +3046,11 @@ impl App {
     /// its cardinality and labels — and say how many. Only what is not drawn yet, and only
     /// lines: what crosses to another layer is a reference, and `e` offers those.
     fn link_to_what_is_here(&mut self, id: ElementId) -> usize {
+        // A summary keeps no line: what the model says of this shape is drawn each time
+        // from the model (`App::as_drawn`), and one drawn here would be kept beside it.
+        if self.doc.metadata.view.is_summary() {
+            return 0;
+        }
         let Some(raw) = self.doc.element(id).map(known) else { return 0 };
         let here: std::collections::HashMap<String, ElementId> = self.doc.elements.iter().filter(|o| o.id != id).map(|o| (known(o), o.id)).collect();
         // The export's own first — it knows the labels — and then what a diagram draws that
@@ -3106,14 +3158,15 @@ impl App {
     /// of lines whose two ends the workbench knows; a shape it does not have is counted
     /// apart, since a frame may be drawn ahead of the model. Nothing, with no workbench.
     fn not_borne_out(&self) -> (Vec<RelationId>, usize) {
-        if !self.doc.metadata.view.is_frame() || (self.registry.is_none() && self.ontology.is_none()) {
+        if !self.doc.metadata.view.crosses_layers() || (self.registry.is_none() && self.ontology.is_none()) {
             return (Vec::new(), 0);
         }
         let has = |raw: &str| self.registry.as_ref().is_some_and(|r| r.by_token(raw).is_some()) || self.ontology.as_ref().is_some_and(|i| i.defines(raw));
         let strangers = self.doc.elements.iter().filter(|e| !e.kind.is_sketch() && !e.kind.is_composite() && !has(&known(e))).count();
         let said = self.workbench_references(true);
         let mut lines = Vec::new();
-        for r in self.doc.relations.iter().filter(|r| r.kind.family() == crate::ontology::Family::Crossing) {
+        // A summary's lines are read from the layers; only a frame's are drawn by hand.
+        for r in self.doc.relations.iter().filter(|r| self.doc.metadata.view.is_frame() && r.kind.family() == crate::ontology::Family::Crossing) {
             let (Some(a), Some(b)) = (self.doc.element(r.from), self.doc.element(r.to)) else { continue };
             // A reference goes down, whichever way the line was drawn.
             let (upper, lower) = if b.kind.layer().is_above(a.kind.layer()) { (known(b), known(a)) } else { (known(a), known(b)) };
@@ -3593,6 +3646,11 @@ impl App {
     /// was such a box. The one place a shape is set in its box by the model: `e`, a
     /// frame's completion and `i` in the workbench all end here.
     fn set_in_its_box(&mut self, thing: ElementId, raw: &str) -> bool {
+        // Position says nothing on a summary: a box there stands for what the model draws
+        // in it, and a thing placed beside its box is that thing, shown apart.
+        if self.doc.metadata.view.is_summary() {
+            return false;
+        }
         let said = self.registry.as_ref().map(|r| r.boxes_of(raw)).unwrap_or_default();
         let Some(boundary) = said.iter().find_map(|b| self.placed_as(b)).filter(|b| *b != thing) else { return false };
         let Some(was) = self.doc.element(boundary).map(|b| (b.right(), b.bottom())) else { return false };
@@ -3677,7 +3735,7 @@ impl App {
     /// grouping. A frame draws part of a model; a shape named there by hand is a second
     /// copy of nothing. With no workbench there is no model to hold it to.
     fn frame_keeps_to_the_model(&self, kind: ShapeKind) -> bool {
-        self.doc.metadata.view.is_frame() && self.registry.is_some() && !kind.is_sketch()
+        self.doc.metadata.view.crosses_layers() && self.registry.is_some() && !kind.is_sketch()
     }
 
     /// Where a shape a line has just brought in belongs, by what the workbench's diagrams
@@ -4490,7 +4548,8 @@ impl App {
             dirty: self.dirty(),
             tabs: if self.vacant() { 0 } else { self.tabs_of_the_workbench().len() },
             layers: self.tabs[self.tab].layers.len(),
-            frame: self.tabs[self.tab].frame,
+            frame: self.tabs[self.tab].crossing == Some(View::Frame),
+            summary: self.tabs[self.tab].crossing == Some(View::Summary),
             freeform: self.doc.metadata.view == View::Freeform,
             refs: self.cursor_element().map_or(0, |e| e.refs.len()),
             trail: !self.trail.is_empty(),
@@ -4887,7 +4946,7 @@ impl App {
     /// Add a shape of `kind` — `at` a place on the diagram, if a right-click chose one, and
     /// otherwise wherever there is room by the cursor.
     fn add_kind(&mut self, kind: ShapeKind, at: Option<(f64, f64)>) {
-        let (w, h) = kind.default_size();
+        let (w, h) = self.size_here(kind);
         // Centred on the place clicked: the pointer is where the shape's middle goes.
         let (x, y) = match at {
             Some((px, py)) => ((px - w / 2.0).round(), (py - h / 2.0).round()),
@@ -4895,6 +4954,9 @@ impl App {
         };
         self.checkpoint();
         let id = self.doc.add(kind, "", x, y);
+        if let Some(e) = self.doc.element_mut(id) {
+            (e.w, e.h) = (w, h);
+        }
         self.set_cursor(id);
         self.follow_camera();
         let outside = !self.doc.metadata.view.shows(kind);
@@ -5031,7 +5093,7 @@ impl App {
             return self.become_model_shape(id, &entry);
         }
         let why = match text.is_empty() {
-            true => format!("a {} on a frame is one the workbench's model has — type its name and pick it from the list", kind.name()),
+            true => format!("a {} on a {} is one the workbench's model has — type its name and pick it from the list", kind.name(), self.doc.metadata.view.name()),
             false => format!("the workbench's model has no {} named {text:?} — pick one from the list, or draw it on its layer and save that diagram first", kind.name()),
         };
         if was.is_empty() {
@@ -5459,12 +5521,14 @@ impl App {
             let id = self.doc.alloc_element_id();
             // A reference names a thing on another layer of the tab it was made in. A frame
             // has no other layers, and says the same with a line: it is not carried there.
-            let refs = if self.doc.metadata.view.is_frame() { Vec::new() } else { e.refs.clone() };
+            let refs = if self.doc.metadata.view.crosses_layers() { Vec::new() } else { e.refs.clone() };
             self.doc.elements.push(Element { id, x: e.x - bx + x, y: e.y - by + y, refs, ..e.clone() });
             map.push((e.id, id));
         }
         let new = |old| map.iter().find(|(o, _)| *o == old).map(|(_, n)| *n);
-        for r in &relations {
+        // The lines copied with them are not pasted onto a summary, which keeps none.
+        let keeps_lines = !self.doc.metadata.view.is_summary();
+        for r in relations.iter().filter(|_| keeps_lines) {
             if let (Some(f), Some(t)) = (new(r.from), new(r.to)) {
                 let id = self.doc.alloc_relation_id();
                 // Its bends are places on the page, so they come along by as much as the
@@ -5547,7 +5611,7 @@ impl App {
             // An ontology has more to get right than its lines: the schema's own checks.
             // They are a layer's: a frame is some of a model, drawn to be read, and an
             // object type on it with its properties left off is not an unfinished schema.
-            let schema = if self.doc.metadata.view.is_frame() { Vec::new() } else { crate::ontology::doc::check(&self.doc) };
+            let schema = if self.doc.metadata.view.crosses_layers() { Vec::new() } else { crate::ontology::doc::check(&self.doc) };
             if let Some(first) = schema.first() {
                 self.say(format!("{first}{}", if schema.len() > 1 { format!(" — and {} more (--check lists them)", schema.len() - 1) } else { String::new() }), Tone::Bad);
                 return;
@@ -5564,6 +5628,15 @@ impl App {
                 let called = |id| self.doc.element(id).map(|e| e.display()).unwrap_or_default();
                 let more = if unsaid.len() > 1 { format!(" — and {} more", unsaid.len() - 1) } else { String::new() };
                 self.say(format!("nothing the rules refuse; no layer in the workbench says {} → {}{more} — draw it on the layers, or keep it as a sketch", called(r.from), called(r.to)), Tone::Note);
+                return;
+            }
+            // A summary keeps no line, and a box on it stands for what the model draws in
+            // it: a line a file came with, and a box that stands for nothing, are said.
+            if let Some((id, why)) = self.summed(&self.doc).and_then(|s| s.idle(&self.doc).into_iter().next()) {
+                self.push_jump();
+                self.set_cursor(id);
+                self.follow_camera();
+                self.say(format!("nothing the rules refuse; {} — {why}", self.doc.element(id).map(|e| e.display()).unwrap_or_default()), Tone::Note);
                 return;
             }
             if strangers > 0 {
@@ -6622,6 +6695,20 @@ impl App {
         }
     }
 
+    /// `enter` on a shape of a summary: the diagram that draws it on its layer — a box
+    /// open, with what it stands for in it — with the cursor on it there. The first of
+    /// the files that draw it, as the workbench lists them. A summary takes hold of no
+    /// line, so the key that would is the way down from it.
+    fn open_where_drawn(&mut self) {
+        let Some(e) = self.cursor_element() else { return };
+        let (key, name) = (crate::registry::Key::of(e), e.display());
+        let drawn = self.registry.as_ref().and_then(|r| r.entries.get(&key)).and_then(|entry| entry.drawn.first().map(|(path, _)| path.clone()));
+        match drawn {
+            Some(path) => self.workbench_open_at(path, &key, true),
+            None => self.say(format!("no diagram of the workbench draws {name} on a layer — it is here only"), Tone::Bad),
+        }
+    }
+
     /// `d`, answered yes: a real `rm`, and the panel reads the folder again.
     fn workbench_delete(&mut self, entry: crate::workbench::Entry) {
         let name = entry.name.clone();
@@ -6799,7 +6886,7 @@ impl App {
         let Target::Element(id) = ins.target else { return Vec::new() };
         let typed = ins.buf.trim().to_lowercase();
         let (Some(e), Some(registry)) = (self.doc.element(id), self.registry.as_ref()) else { return Vec::new() };
-        if !self.doc.metadata.view.is_frame() || e.kind.is_annotation() {
+        if !self.doc.metadata.view.crosses_layers() || e.kind.is_annotation() {
             return Vec::new();
         }
         let near = ins.near.get_or_init(|| self.near(id));
@@ -6863,6 +6950,7 @@ impl App {
         }
         self.set_in_its_box(id, &entry.key.token());
         match self.link_to_what_is_here(id) {
+            _ if self.doc.metadata.view.is_summary() => self.say(format!("{} — taken from the model; its lines here are the model's", entry.name), Tone::Good),
             0 => self.say(format!("{} — taken from the model; e to expand what it connects to", entry.name), Tone::Good),
             n => self.say(format!("{} — taken from the model, joined to {n} shape{} already here; e for the rest it connects to", entry.name, if n == 1 { "" } else { "s" }), Tone::Good),
         }
@@ -7492,6 +7580,20 @@ impl App {
         }
     }
 
+    /// `X` on a diagram's row: mark it experimental — a proposal — or take the mark off.
+    /// What it draws is part of the model either way; a summary marks what only such
+    /// files draw (`Registry::proposed`).
+    fn workbench_propose(&mut self, entry: crate::workbench::Entry) {
+        let now = !self.registry.as_ref().is_some_and(|r| r.experimental.contains(&entry.path));
+        match crate::workbench::set_experimental(&entry.path, now) {
+            Ok(()) => {
+                self.rescan_workbench();
+                self.say(if now { format!("{} marked experimental — X takes the mark off", entry.name) } else { format!("{} is no longer marked experimental", entry.name) }, Tone::Note);
+            }
+            Err(e) => self.say(format!("{}: {e}", entry.name), Tone::Bad),
+        }
+    }
+
     /// The menu a right click raises over the workbench's panel, for the row under the
     /// cursor: everything that can happen to a diagram or a folder, from being made to
     /// being deleted. Each entry is one of the panel's own keys, replayed.
@@ -7503,18 +7605,19 @@ impl App {
         }
         let row = st.selected(self.registry.as_ref());
         let deprecated = row.as_ref().is_some_and(|r| self.registry.as_ref().is_some_and(|reg| reg.deprecated.contains(&r.path)));
+        let experimental = row.as_ref().is_some_and(|r| self.registry.as_ref().is_some_and(|reg| reg.experimental.contains(&r.path)));
         let (enter, ch) = (KeyCode::Enter, KeyCode::Char);
         // A folder's place in the portfolio, whichever way it can go; and the folders
         // that are not in it, shown or put away.
         let listed: (&str, &'static str, KeyCode) = if row.as_ref().is_some_and(|r| st.portfolio.has(&r.path)) { ("Take out of portfolio", "-", ch('-')) } else { ("Add to portfolio", "+", ch('+')) };
         let rest: (&str, &'static str, KeyCode) = if st.show_all { ("Hide other folders", ".", ch('.')) } else { ("Show other folders", ".", ch('.')) };
-        let new: [(&str, &'static str, KeyCode); 3] = [("New diagram here…", "n", ch('n')), ("New frame here…", "F", ch('F')), ("New folder here…", "N", ch('N'))];
+        let new: [(&str, &'static str, KeyCode); 4] = [("New diagram here…", "n", ch('n')), ("New frame here…", "F", ch('F')), ("New summary here…", "S", ch('S')), ("New folder here…", "N", ch('N'))];
         // Only where it can be done: on a row of the personal workbench.
         let promote: Option<(&str, &'static str, KeyCode)> = (st.which == Some("personal")).then_some(("Promote to home", "U", ch('U')));
         let (title, wanted): (String, Vec<(&str, &'static str, KeyCode)>) = match row.as_ref().map(|r| (&r.kind, r.name.clone())) {
             Some((K::Diagram, name)) => (
                 name,
-                [("Open", "enter", enter), ("Open in a new tab", "O", ch('O')), ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), (if deprecated { "Unmark deprecated" } else { "Mark deprecated" }, "D", ch('D')), ("Delete…", "d", ch('d'))].into_iter().chain(promote).chain(new).collect(),
+                [("Open", "enter", enter), ("Open in a new tab", "O", ch('O')), ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), (if deprecated { "Unmark deprecated" } else { "Mark deprecated" }, "D", ch('D')), (if experimental { "Unmark experimental" } else { "Mark experimental" }, "X", ch('X')), ("Delete…", "d", ch('d'))].into_iter().chain(promote).chain(new).collect(),
             ),
             Some((K::Page, name)) => (name, [("Open", "enter", enter), ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), ("Delete…", "d", ch('d'))].into_iter().chain(promote).chain(new).collect()),
             Some((K::Folder { .. }, name)) => (name, new.into_iter().chain([("Export portfolio…", "E", ch('E')), ("Review portfolio…", "R", ch('R')), listed, ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), ("Delete…", "d", ch('d'))]).chain(promote).chain([rest]).collect()),
@@ -7738,7 +7841,7 @@ impl App {
                 Some((workbench::RowKind::Element { key, actions: Some(true), .. }, _)) => st.toggle_group(workbench::GroupId::Actions(key.token())),
                 _ => {}
             },
-            KeyCode::Char('n' | 'N' | 'F' | 'r' | 'm' | 'd' | 'U' | '+' | '-') if among_elements => self.say(NOT_A_FILE, Tone::Bad),
+            KeyCode::Char('n' | 'N' | 'F' | 'S' | 'r' | 'm' | 'd' | 'U' | '+' | '-') if among_elements => self.say(NOT_A_FILE, Tone::Bad),
             // The diagrams as files in their folders, or filed by where each is in being
             // reviewed: the other of the two, and kept.
             KeyCode::Char('v') => {
@@ -7780,9 +7883,13 @@ impl App {
             },
             // A new diagram is asked for on the new tab's own dialog — its name and its
             // kind — with the folder the cursor is in to put the file in. `F` is the same
-            // with the frame selected.
-            KeyCode::Char(c @ ('n' | 'F')) => match dir {
-                Some(dir) => self.tabpick = Some(tabpick::State::making(tabpick::Makes::FileIn(dir), if c == 'F' { View::Frame } else { View::default() })),
+            // with the frame selected, and `S` with the summary.
+            KeyCode::Char(c @ ('n' | 'F' | 'S')) => match dir {
+                Some(dir) => self.tabpick = Some(tabpick::State::making(tabpick::Makes::FileIn(dir), match c {
+                    'F' => View::Frame,
+                    'S' => View::Summary,
+                    _ => View::default(),
+                })),
                 None => self.say("no folder to add it to", Tone::Bad),
             },
             KeyCode::Char('N') => st.editing = Some((workbench::Typing::NewFolder, String::new().into())),
@@ -7801,6 +7908,10 @@ impl App {
             KeyCode::Char('D') => match on_disk {
                 Some(entry) if entry.kind == crate::workbench::NodeKind::Diagram => self.workbench_deprecate(entry),
                 _ => self.say("only a diagram is marked deprecated — stand on one", Tone::Bad),
+            },
+            KeyCode::Char('X') => match on_disk {
+                Some(entry) if entry.kind == crate::workbench::NodeKind::Diagram => self.workbench_propose(entry),
+                _ => self.say("only a diagram is marked experimental — stand on one", Tone::Bad),
             },
             KeyCode::Char('P') => {
                 st.pinned = !st.pinned;
@@ -8156,7 +8267,9 @@ impl App {
     /// each stands for, the cell it is drawn in, and its glyph. Clear of the outline by a
     /// cell, and of the row under the shape where its references are written.
     fn hover_arrows(&self, id: ElementId) -> Vec<(usize, (f64, f64), &'static str)> {
-        let Some(e) = self.doc.element(id) else { return Vec::new() };
+        // None on a summary: an arrow opens a shape off this one with a line to it, and a
+        // summary's lines are the model's.
+        let Some(e) = self.doc.element(id).filter(|_| !self.doc.metadata.view.is_summary()) else { return Vec::new() };
         let (cx, cy) = (e.x + (e.w / 2.0).floor(), e.y + (e.h / 2.0).floor());
         // Under the rows its references are written on, however many those are.
         let chips = self.chips();
@@ -8313,7 +8426,8 @@ impl App {
     /// corners, which are what a drag resizes by. The one place that is decided — the
     /// press asks it, and so does the mark under the pointer that says a press would.
     fn pull_at(&self, at: (f64, f64)) -> Option<(ElementId, Port)> {
-        self.edge_at(at).filter(|(id, _)| self.corner_at(*id, at).is_none())
+        // Nowhere on a summary, where no line is drawn by hand.
+        self.edge_at(at).filter(|(id, _)| self.corner_at(*id, at).is_none() && !self.doc.metadata.view.is_summary())
     }
 
     /// The end of the focused line at a place on the diagram — within a cell or so of where
@@ -9466,6 +9580,7 @@ impl App {
         // pointer only moving, which would hold every cursor on while it did.
         if !matches!(m.kind, MouseEventKind::Moved) {
             input::touch();
+            self.settle_summary();
         }
         self.mouse_event(m);
         self.settle_zoom();
@@ -10539,6 +10654,7 @@ impl App {
     pub fn on_key(&mut self, k: KeyEvent) {
         // The hand is here: a cursor is on, and its blink begins again.
         input::touch();
+        self.settle_summary();
         self.key_pressed(k);
         self.say_drawn_otherwise();
         self.settle_zoom();
@@ -11051,6 +11167,8 @@ impl App {
                     if let Some(rel) = self.doc.relation(r).cloned() {
                         self.relpick = Some(relpick::State::new(&self.doc, rel.from, rel.to, Some(r)));
                     }
+                } else if self.doc.metadata.view.is_summary() {
+                    self.open_where_drawn();
                 } else if let Some(id) = self.cursor {
                     self.holding = Some(id);
                 }
@@ -12591,7 +12709,7 @@ impl App {
             let at = self.drafted.get(&home).map_or_else(|| session.fresh(), |(at, _)| at.clone());
             // As the file would be written: on the tab in front, if it is one of these.
             let current = self.tabs.iter().enumerate().filter(|(_, t)| t.source == home).position(|(i, _)| i == self.tab).unwrap_or(0);
-            let ws = Workspace { version: crate::model::WORKSPACE_VERSION, grid: true, current, tabs, deprecated: false };
+            let ws = Workspace { version: crate::model::WORKSPACE_VERSION, grid: true, current, tabs, deprecated: false, experimental: false };
             let draft = crate::draft::Draft::of(&ws, home.clone().or_else(|| self.path.clone()), home.is_none());
             match session.write(&at, &draft) {
                 Ok(()) => {
@@ -13036,9 +13154,10 @@ impl App {
                     }
                     "freeform" | "f" => View::Freeform,
                     "frame" | "fr" => View::Frame,
+                    "summary" | "su" => View::Summary,
                     "architecture" | "a" | "arch" => View::Data,
                     other => {
-                        self.say(format!("a tab is architecture, frame or freeform, not {other:?}"), Tone::Bad);
+                        self.say(format!("a tab is architecture, frame, summary or freeform, not {other:?}"), Tone::Bad);
                         return;
                     }
                 };
@@ -13116,7 +13235,7 @@ impl App {
                 let px: f32 = words.next().and_then(|p| p.parse().ok()).unwrap_or(20.0);
                 let font = words.next();
                 let o = crate::export::Options { grid: self.doc.metadata.page.grid, font: font.map(str::to_string), block: Some(self.stamp(false)), ..crate::export::Options::default() };
-                let (doc, out) = (self.doc.clone(), PathBuf::from(out));
+                let (doc, out) = (self.as_drawn(&self.doc).into_owned(), PathBuf::from(out));
                 self.start_job(format!("rendering {}", file_name(&out)), move |_| match crate::render::to_png(&doc, &o, px, &out) {
                     Ok((cw, ch, w, h)) => (format!("rendered {cw}x{ch} cells → {w}x{h} px → {}", out.display()), Tone::Good),
                     Err(e) => (e, Tone::Bad),
@@ -13280,7 +13399,7 @@ impl App {
                 if let Err(e) = self.ready_for_render(&to) {
                     refused.get_or_insert(e);
                 }
-                wanted.push((doc.clone(), title, o, to));
+                wanted.push((self.as_drawn(doc).into_owned(), title, o, to));
             }
         }
         // The review sheet as it is now, built here — it is words and rules, and nothing a
@@ -13289,7 +13408,7 @@ impl App {
         let review: Option<(crate::export::Picture, String, PathBuf)> = reviewed.then(|| {
             let docs = self.layer_docs();
             let tab = &self.tabs[self.tab];
-            let said = crate::blueprint::Reviewed::tab(&tab.review, which.iter().map(|&i| crate::blueprint::layers_on(docs[i])).collect(), crate::blueprint::digest(docs.iter().copied()));
+            let said = crate::blueprint::Reviewed::tab(&tab.review, which.iter().map(|&i| crate::blueprint::layers_on(docs[i])).collect(), crate::blueprint::digest(docs.iter().copied())).with_lines(self.summed(docs[on]).map(|s| s.digest()));
             // Of the tab and of no one layer: the block's title or the tab's name.
             let stamp = crate::blueprint::Stamp {
                 title: if tab.block.title.trim().is_empty() { tab.name.clone() } else { tab.block.title.clone() },
@@ -13365,7 +13484,7 @@ impl App {
         let mut path = std::env::temp_dir();
         path.push(format!("shapes-preview-{}.png", exportdlg_slug(self.tab_name())));
         let o = crate::export::Options { referred: self.referred(), block: Some(self.stamp(true)), ..crate::export::Options::preview() };
-        let (doc, title) = (self.doc.clone(), self.tab_name().to_string());
+        let (doc, title) = (self.as_drawn(&self.doc).into_owned(), self.tab_name().to_string());
         self.start_job("rendering a preview".into(), move |_| match crate::export::write(&doc, &title, &o, &path) {
             Ok(said) => match crate::export::open_with_system(&path) {
                 Ok(()) => (format!("preview {said}"), Tone::Good),
@@ -13507,9 +13626,10 @@ impl App {
         let (o, folder) = (o.clone(), folder.to_path_buf());
         let called = crate::portfolio::name(&folder);
         let reveal = self.reveal;
+        let root = self.workbench_root.clone();
         // How many sheets there are is not known until the files are read, which is the
         // job's to do: the footer counts them from the first one on.
-        self.start_job(format!("exporting portfolio {called}"), move |sheet| match crate::portfolio::export(&folder, &into, &o, &bench, sheet) {
+        self.start_job(format!("exporting portfolio {called}"), move |sheet| match crate::portfolio::export(&folder, &into, &o, &bench, root.as_deref(), sheet) {
             Ok(done) => {
                 let files = match done.files {
                     n if n == done.sheets => String::new(),
@@ -13576,12 +13696,16 @@ impl App {
     /// carries the digest back: what the tab has is kept unless this takes a new one.
     fn set_review(&mut self, mut review: crate::model::Review) {
         let was = self.tabs[self.tab].review.clone();
-        review.of = was.of.clone();
+        (review.of, review.lines) = (was.of.clone(), was.lines.clone());
         let entered = crate::model::Review { enabled: was.enabled, ..review.clone() } != was;
         if review.decision == crate::model::Decision::Pending {
             review.of.clear();
+            review.lines.clear();
         } else if entered {
             review.of = crate::blueprint::digest(self.layer_docs());
+            // A summary's lines are the model's and are in no file: what they were when
+            // the decision was entered is sealed beside its shapes.
+            review.lines = self.summed(&self.doc).map(|s| s.digest()).unwrap_or_default();
         }
         self.tabs[self.tab].review = review;
     }
@@ -13892,7 +14016,8 @@ impl App {
         // The mark is the file's and not the session's: what is on disk has it, and saving
         // the diagram again does not take it off.
         let deprecated = self.registry.as_ref().is_some_and(|r| r.deprecated.contains(source));
-        match persistence::save(&Workspace { current, tabs, deprecated, ..all }, source) {
+        let experimental = self.registry.as_ref().is_some_and(|r| r.experimental.contains(source));
+        match persistence::save(&Workspace { current, tabs, deprecated, experimental, ..all }, source) {
             Ok(()) => {
                 // This file and no other: the rest of the session is as unsaved as it was,
                 // and this file's draft has nothing left to hold.
@@ -14049,8 +14174,9 @@ impl App {
             let refused: Vec<RelationId> = self.doc.lint().into_iter().map(|p| p.relation).collect();
             let chips = self.chips();
             let only = self.detailed();
+            let shown = self.as_drawn(&self.doc);
             canvas::Scene {
-                doc: &self.doc,
+                doc: &shown,
                 cursor: None,
                 focus_rel: None,
                 focus_node: Node::Centre,
@@ -14187,8 +14313,11 @@ impl App {
         let insert = self.insert.as_ref().zip(shown.as_deref()).map(|(i, shown)| (i.target, shown));
         let only = self.detailed();
         let pulled = self.pulled_route();
+        // A summary is drawn with the model's lines among its shapes; any other diagram
+        // as it is.
+        let shown = self.as_drawn(&self.doc);
         let scene = canvas::Scene {
-                doc: &self.doc,
+                doc: &shown,
                 cursor: self.cursor,
                 focus_rel: self.focused_relation(),
                 focus_node: self.node,
@@ -14429,7 +14558,7 @@ impl App {
         // The legend, over the diagram's bottom-right corner and under every panel.
         let stack = self.legend_layers();
         let added = self.legend_added();
-        let legend = legend::Legend { layers: &stack, showing: self.tabs[self.tab].layer, open: self.legend_open, frame: self.doc.metadata.view.is_frame(), added: &added };
+        let legend = legend::Legend { layers: &stack, showing: self.tabs[self.tab].layer, open: self.legend_open, one: Some(self.doc.metadata.view).filter(|v| v.crosses_layers()), added: &added };
         self.legend_area = legend.area(body);
         if let Some(area) = self.legend_area {
             // Only while a click there would be the legend's: with a dialog up, or a label
@@ -20315,7 +20444,7 @@ mod tests {
         // A command that takes a word from a short list is a menu of the words: → opens it.
         key(&mut a, KeyCode::Right);
         let words = said(a.ctx.as_ref().unwrap().sub.as_ref().unwrap().sub.as_ref().expect("a menu within the menu within the menu"));
-        assert_eq!(words, ["architecture [:tabnew architecture]", "frame [:tabnew frame]", "freeform [:tabnew freeform]"]);
+        assert_eq!(words, ["architecture [:tabnew architecture]", "frame [:tabnew frame]", "summary [:tabnew summary]", "freeform [:tabnew freeform]"]);
         // The keys are the innermost one's: j walks it, ← closes it and then the one before.
         press(&mut a, "j");
         assert_eq!(a.ctx.as_ref().unwrap().sub.as_ref().unwrap().sub.as_ref().unwrap().sel, 1);
@@ -21599,7 +21728,7 @@ mod tests {
             assert!(out.contains(view.kind()) && out.contains(view.kind_tagline()), "{}", view.kind());
         }
         let tiles = a.tabpick.as_ref().expect("the question").drawn.borrow().clone();
-        assert_eq!(tiles.len(), 3);
+        assert_eq!(tiles.len(), 4);
         // Off the panel: gone, and no tab made.
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 0, 29);
         assert!(a.tabpick.is_none() && a.tabs.len() == 1);
@@ -21787,11 +21916,11 @@ mod tests {
         a.start.as_mut().unwrap().folder.dir = dir.clone();
         shown(&mut a);
         let kinds: Vec<_> = a.start.as_ref().unwrap().drawn.borrow().iter().filter(|(_, h)| matches!(h, start::Hit::Kind(_))).copied().collect();
-        assert_eq!(kinds.len(), 3, "all three kinds are on screen");
-        let (freeform, _) = kinds[2];
+        assert_eq!(kinds.len(), 4, "all four kinds are on screen");
+        let (freeform, _) = kinds[3];
         // No name yet: the double click is the submit, and the submit says what is missing.
         click(&mut a, freeform.x + 3, freeform.y + 2);
-        assert_eq!(a.start.as_ref().map(|s| s.kind), Some(2), "one click picks the kind");
+        assert_eq!(a.start.as_ref().map(|s| s.kind), Some(3), "one click picks the kind");
         click(&mut a, freeform.x + 3, freeform.y + 2);
         assert!(a.start.as_ref().is_some_and(|s| s.error.as_deref().is_some_and(|e| e.contains("file name"))), "still up, asking for a name");
         // With a name, it is the form's submit.
@@ -24181,6 +24310,7 @@ mod tests {
         assert!(a.tabpick.is_some(), "asked which kind");
         key(&mut a, KeyCode::Down);
         key(&mut a, KeyCode::Down);
+        key(&mut a, KeyCode::Down);
         // Enter with no name, or with spaces for one, makes nothing and says what to type.
         for blank in ["", "  "] {
             press(&mut a, blank);
@@ -24193,7 +24323,7 @@ mod tests {
         key(&mut a, KeyCode::Backspace);
         key(&mut a, KeyCode::Backspace);
         press(&mut a, "jk:Payments");
-        assert_eq!(a.tabpick.as_ref().map(|p| (p.sel, p.name.as_str(), p.error.as_deref())), Some((2, "jk:Payments", None)));
+        assert_eq!(a.tabpick.as_ref().map(|p| (p.sel, p.name.as_str(), p.error.as_deref())), Some((3, "jk:Payments", None)));
         for _ in 0.."jk:Payments".len() {
             key(&mut a, KeyCode::Backspace);
         }
@@ -24202,7 +24332,7 @@ mod tests {
         assert!(a.tabpick.is_none() && a.cmdline.is_none(), "made, and no line left to fill in");
         assert_eq!(a.tabs.len(), 2);
         assert_eq!(a.tab, 1);
-        assert_eq!(a.doc.metadata.view, View::Freeform, "the third row is the whiteboard");
+        assert_eq!(a.doc.metadata.view, View::Freeform, "the last row is the whiteboard");
         assert_eq!(a.layers().0, [View::Freeform], "which has no layers");
         assert!(a.doc.elements.is_empty(), "a fresh diagram");
         assert_eq!(a.tab_name(), "Payments");
@@ -27105,9 +27235,9 @@ mod tests {
         // On a folder: what goes in it, and what can be done to it.
         let folder = bench_row(&mut a, "Billing");
         mouse(&mut a, MouseEventKind::Down(MouseButton::Right), folder.x + 4, folder.y);
-        assert_eq!(labels(&a), ["New diagram here… [n]", "New frame here… [F]", "New folder here… [N]", "Export portfolio… [E]", "Review portfolio… [R]", "Take out of portfolio [-]", "Rename… [r]", "Move: then p on a folder [m]", "Delete… [d]", "Show other folders [.]", "View by review [v]"]);
+        assert_eq!(labels(&a), ["New diagram here… [n]", "New frame here… [F]", "New summary here… [S]", "New folder here… [N]", "Export portfolio… [E]", "Review portfolio… [R]", "Take out of portfolio [-]", "Rename… [r]", "Move: then p on a folder [m]", "Delete… [d]", "Show other folders [.]", "View by review [v]"]);
         // New folder: the panel's own N, so the name is typed where it always is.
-        press(&mut a, "jj");
+        press(&mut a, "jjj");
         key(&mut a, KeyCode::Enter);
         assert!(matches!(a.workbench.as_ref().unwrap().editing, Some((workbench::Typing::NewFolder, _))));
         press(&mut a, "Archive");
@@ -27116,7 +27246,7 @@ mod tests {
         // On a diagram: its whole life, from opening it to deleting it.
         let row = bench_row(&mut a, "invoice.json");
         mouse(&mut a, MouseEventKind::Down(MouseButton::Right), row.x + 4, row.y);
-        assert_eq!(labels(&a), ["Open [enter]", "Open in a new tab [O]", "Rename… [r]", "Move: then p on a folder [m]", "Mark deprecated [D]", "Delete… [d]", "New diagram here… [n]", "New frame here… [F]", "New folder here… [N]", "View by review [v]"]);
+        assert_eq!(labels(&a), ["Open [enter]", "Open in a new tab [O]", "Rename… [r]", "Move: then p on a folder [m]", "Mark deprecated [D]", "Mark experimental [X]", "Delete… [d]", "New diagram here… [n]", "New frame here… [F]", "New summary here… [S]", "New folder here… [N]", "View by review [v]"]);
         press(&mut a, "D");
         assert!(a.ctx.is_none(), "an entry's own key does it");
         let file = wb.root.join("invoice.json");
@@ -27134,6 +27264,19 @@ mod tests {
         key(&mut a, KeyCode::Esc);
         press(&mut a, "D");
         assert!(!persistence::load(&file).unwrap().deprecated);
+        // A proposal is marked the same way, by its own key: the row says so, a save keeps
+        // the mark, and the key takes it off again.
+        press(&mut a, "X");
+        assert!(persistence::load(&file).unwrap().experimental, "{:?}", a.status);
+        assert!(drawn(&mut a).contains("invoice.json ~ experimental"), "and its row says so");
+        a.run_excmd("w".into());
+        assert!(persistence::load(&file).unwrap().experimental, "the mark is the file's, and a save keeps it");
+        let row = bench_row(&mut a, "invoice.json");
+        mouse(&mut a, MouseEventKind::Down(MouseButton::Right), row.x + 4, row.y);
+        assert!(labels(&a).contains(&"Unmark experimental [X]".to_string()));
+        key(&mut a, KeyCode::Esc);
+        press(&mut a, "X");
+        assert!(!persistence::load(&file).unwrap().experimental);
         let folder = bench_row(&mut a, "Billing");
         mouse(&mut a, MouseEventKind::Down(MouseButton::Left), folder.x + 4, folder.y);
         press(&mut a, "D");
@@ -28955,6 +29098,255 @@ mod tests {
         key(&mut a, KeyCode::Esc);
         assert!(a.importdlg.is_none());
         assert_eq!((a.doc.elements.len(), a.cursor), (2, Some(crm)));
+    }
+
+    // ─── a summary ──────────────────────────────────────────────────────────
+
+    /// A workbench whose model is `summary::tests::commerce` — a process, a system of two
+    /// services, an external system, a database — and the app in it, on a summary.
+    fn summary_bench(tag: &str) -> (App, Bench) {
+        let mut a = app();
+        let wb = in_bench(&mut a, tag);
+        key(&mut a, KeyCode::Esc);
+        crate::summary::tests::commerce(&wb.root.join("commerce.json"));
+        a.rescan_workbench();
+        a.run_excmd("tabnew summary Overview".into());
+        (a, wb)
+    }
+
+    /// A shape of the model put on the diagram by its kind and its name, as fingers do.
+    fn place(a: &mut App, kind: &str, name: &str) {
+        a.cursor = None;
+        a.run_excmd(format!("add {kind}"));
+        press(a, name);
+        key(a, KeyCode::Enter);
+    }
+
+    #[test]
+    fn a_summary_draws_the_models_lines_among_its_shapes_and_keeps_none() {
+        let (mut a, wb) = summary_bench("summarylines");
+        assert_eq!((a.doc.metadata.view, a.layers().0, a.tab_name()), (View::Summary, &[View::Summary][..], "Overview"));
+        place(&mut a, "process", "Order to cash");
+        place(&mut a, "system", "Commerce");
+        place(&mut a, "database", "Orders DB");
+        assert_eq!(a.doc.elements.len(), 3, "{:?}", a.status);
+        let kept = |a: &App| a.workspace().tabs[a.tab].layers[0].clone();
+        assert!(kept(&a).relations.is_empty() && kept(&a).laid.is_empty(), "nothing is joined as a shape comes on: a frame's shapes are, a summary's are not");
+        // A box is a tile here, and is not set around anything.
+        let commerce = a.doc.elements.iter().find(|e| e.label == "Commerce").unwrap().clone();
+        assert_eq!((commerce.w, commerce.h), crate::summary::TILE);
+        // Drawn, it has the model's lines, each with its verb, and the box says how many
+        // things it stands for.
+        let out = drawn(&mut a);
+        for want in ["Commerce · 2", "uses"] {
+            assert!(out.contains(want), "{want} is not drawn");
+        }
+        // The process is above what the screen shows; what is drawn is asked whole.
+        let shown = a.as_drawn(&a.doc).into_owned();
+        let said: Vec<String> = shown.relations.iter().filter_map(|r| shown.caption(r, crate::model::Node::Centre)).collect();
+        assert_eq!(said, ["realizes", "uses"]);
+        assert!(kept(&a).relations.is_empty() && a.doc.elements.iter().all(|e| !e.label.contains('·')), "and drawing it kept nothing");
+        // Saved, the file holds the shapes and no line; opened again it is a summary.
+        let file = wb.root.join("overview.json");
+        a.run_excmd(format!("w {}", file.display()));
+        let ws = persistence::load(&file).unwrap();
+        let kept = &ws.tabs.iter().find(|t| t.name == "Overview").unwrap().layers;
+        assert_eq!((kept.len(), kept[0].metadata.view, kept[0].relations.len(), kept[0].elements.len()), (1, View::Summary, 0, 3));
+        // And the workbench reads it as a summary, and takes nothing of the model from it.
+        a.rescan_workbench();
+        let reg = a.registry.as_ref().unwrap();
+        assert!(reg.kinds.get(&file).is_some_and(|k| k.contains(&"summary")), "{:?}", reg.kinds.get(&file));
+        assert!(reg.entries.values().filter(|e| e.name == "Commerce").count() == 1, "one Commerce, the layer's");
+    }
+
+    #[test]
+    fn no_key_and_no_press_draws_a_line_on_a_summary_and_each_says_where_to_draw_it() {
+        let (mut a, _wb) = summary_bench("summaryrefuses");
+        place(&mut a, "process", "Order to cash");
+        place(&mut a, "system", "Commerce");
+        let process = a.doc.elements.iter().find(|e| e.label == "Order to cash").unwrap().id;
+        a.set_cursor(process);
+        let refused = |a: &App| matches!(&a.status, Some((m, Tone::Bad)) if m.contains("a summary's lines are the model's"));
+        // A linked shape, the expansion, a reference: each is a line, and each is refused.
+        for keys in ["o", "e", "R"] {
+            a.status = None;
+            press(&mut a, keys);
+            assert!(refused(&a), "{keys}: {:?}", a.status);
+            assert!(a.holding.is_none() && a.palette.is_none() && a.doc.relations.len() == 1, "{keys}: the model's one line, and no other");
+        }
+        // Picked together, the two are not wrapped in a box: nothing is in anything here.
+        press(&mut a, "v");
+        a.status = None;
+        press(&mut a, "g");
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("stands for what the model draws in it")), "{:?}", a.status);
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.doc.elements.len(), 2);
+        // The mouse finds no arrow on a shape and no place on its outline to pull from.
+        drawn(&mut a);
+        let e = a.doc.element(process).unwrap().clone();
+        a.hover = Some(process);
+        assert!(a.hover_arrows(process).is_empty());
+        assert_eq!(a.pull_at((e.x, e.y + 2.0)), None);
+        // What was copied with its lines is pasted without them.
+        a.clip = Some((a.doc.elements.clone(), vec![Relation { id: 9, kind: RelationKind::Link, from: a.doc.elements[0].id, to: a.doc.elements[1].id, label: None, tail_label: None, head_label: None, style: None, from_port: None, to_port: None, layer: 0, locked: false, offsets: [(0.0, 0.0); 3], text: Default::default(), label_at: None, elbow: None, facts: Default::default(), bends: Vec::new() }]));
+        press(&mut a, "p");
+        assert!(a.doc.elements.len() == 4 && a.doc.relations.iter().all(|r| r.kind != RelationKind::Link), "{:?}", a.status);
+    }
+
+    #[test]
+    fn enter_on_a_shape_of_a_summary_opens_the_diagram_that_draws_it() {
+        let (mut a, wb) = summary_bench("summarydown");
+        place(&mut a, "system", "Commerce");
+        let commerce = a.doc.elements.iter().find(|e| e.label == "Commerce").unwrap().id;
+        a.set_cursor(commerce);
+        key(&mut a, KeyCode::Enter);
+        assert!(a.holding.is_none(), "it takes hold of no line");
+        assert_eq!(a.tabs[a.tab].source.as_deref(), Some(wb.root.join("commerce.json").as_path()), "{:?}", a.status);
+        assert_eq!(a.doc.metadata.view, View::Application, "on the layer the system is drawn on");
+        assert_eq!(a.cursor_element().map(|e| (e.kind, e.label.as_str())), Some((System, "Commerce")), "with the cursor on it");
+        assert!(a.doc.elements.len() > 1, "open, with what it stands for in it");
+    }
+
+    #[test]
+    fn a_summary_s_pictures_have_its_lines_and_its_review_is_sealed_to_them() {
+        let (mut a, wb) = summary_bench("summarysealed");
+        place(&mut a, "process", "Order to cash");
+        place(&mut a, "system", "Commerce");
+        place(&mut a, "database", "Orders DB");
+        // Reviewed and approved, the sheet on: sealed to the shapes, and to the lines the
+        // model gave them — which no file of the summary's holds.
+        a.run_excmd("review".into());
+        press(&mut a, "ljjjjjl");
+        key(&mut a, KeyCode::Esc);
+        let review = a.tabs[a.tab].review.clone();
+        assert_eq!(review.decision, crate::model::Decision::Approved);
+        assert_eq!(review.of, crate::blueprint::digest(a.layer_docs()));
+        assert_eq!(Some(review.lines.clone()), a.summed(&a.doc).map(|s| s.digest()));
+        assert!(!review.lines.is_empty());
+        // Exported, the drawing has the lines and what the box stands for, and the review
+        // says nothing has changed.
+        let file = wb.root.join("overview.json");
+        a.run_excmd(format!("w {}", file.display()));
+        let named = wb.root.join("out.svg");
+        let export = |a: &mut App| {
+            a.run_excmd(format!("export {}", named.display()));
+            a.settle();
+            (std::fs::read_to_string(&named).unwrap(), std::fs::read_to_string(wb.root.join("out-review.svg")).unwrap())
+        };
+        let (drawing, sheet) = export(&mut a);
+        for said in [">Commerce · 2<", ">realizes<", ">uses<"] {
+            assert!(drawing.contains(said), "the drawing does not say {said}: {:?}", a.status);
+        }
+        assert!(sheet.contains(">unchanged since the review<"));
+        // A portfolio is read from disk, and its summary is drawn with the lines too.
+        let o = crate::export::Options { format: crate::export::Format::Svg, ..crate::export::Options::blueprint() };
+        let done = crate::portfolio::export(&wb.root, &wb.root.join("pictures"), &o, "bench", Some(&wb.root), &|_, _| {}).unwrap();
+        let of_summary = std::fs::read_dir(&done.folder).unwrap().map(|e| e.unwrap().path()).find(|p| p.to_string_lossy().contains("overview") && !p.to_string_lossy().contains("review.svg")).expect("the summary's sheet");
+        assert!(std::fs::read_to_string(of_summary).unwrap().contains(">realizes<"));
+        // The model changes under it — the process no longer refers to the service — and
+        // the summary's shapes do not: the sheet says the lines are not those reviewed.
+        let model = wb.root.join("commerce.json");
+        let mut ws = persistence::load(&model).unwrap();
+        for doc in &mut ws.tabs[0].layers {
+            for e in doc.elements.iter_mut().filter(|e| e.kind == Process) {
+                e.refs.clear();
+            }
+        }
+        persistence::save(&ws, &model).unwrap();
+        a.rescan_workbench();
+        assert_eq!(a.tabs[a.tab].review.of, crate::blueprint::digest(a.layer_docs()), "the shapes are as they were");
+        let (drawing, sheet) = export(&mut a);
+        assert!(!drawing.contains(">realizes<") && drawing.contains(">uses<"));
+        assert!(sheet.contains("CHANGED SINCE THE REVIEW") && sheet.contains(">APPROVED<"), "the decision stands, and is of the lines reviewed");
+        let tab = &a.tabs[a.tab];
+        let said = crate::blueprint::Reviewed::tab(&tab.review, vec![], tab.review.of.clone()).with_lines(a.summed(&a.doc).map(|s| s.digest())).standing();
+        assert!(said.0.contains("the model's lines among these shapes have changed") && said.1, "{said:?}");
+    }
+
+    #[test]
+    fn a_summary_s_line_is_bent_and_routed_by_the_keys_and_the_file_keeps_how_it_is_laid_out_and_no_line() {
+        let (mut a, wb) = summary_bench("summarylaid");
+        place(&mut a, "process", "Order to cash");
+        place(&mut a, "system", "Commerce");
+        place(&mut a, "database", "Orders DB");
+        let file = wb.root.join("overview.json");
+        a.run_excmd(format!("w {}", file.display()));
+        assert!(!a.dirty());
+        let id = |a: &App, name: &str| a.doc.elements.iter().find(|e| e.label == name).unwrap().id;
+        let (process, commerce) = (id(&a, "Order to cash"), id(&a, "Commerce"));
+        // The process's line is stood on as a line is anywhere, and bent as one is.
+        a.set_cursor(process);
+        key(&mut a, KeyCode::Tab);
+        let line = a.focused_relation().expect("the model's line is there to stand on");
+        assert_eq!(a.doc.relation(line).map(|r| (r.from, r.to)), Some((process, commerce)));
+        press(&mut a, "b");
+        assert_eq!(a.whereami().mode, Mode::Bend, "{:?}", a.status);
+        press(&mut a, "LLjj");
+        key(&mut a, KeyCode::Esc);
+        let bends = a.doc.relation(line).unwrap().bends.clone();
+        assert_eq!(bends.len(), 1);
+        // And routed: s is the next route, kept as the line's own.
+        press(&mut a, "s");
+        let route = a.doc.relation(line).unwrap().notation().route;
+        // It is drawn so, still with the model's verb, and it is a change to save.
+        let shown = a.as_drawn(&a.doc).into_owned();
+        let drawn_line = shown.relations.iter().find(|r| (r.from, r.to) == (process, commerce)).unwrap();
+        assert_eq!((drawn_line.bends.clone(), drawn_line.notation().route, shown.caption(drawn_line, crate::model::Node::Centre).as_deref()), (bends.clone(), route, Some("realizes")));
+        assert!(a.dirty(), "how a line is laid out is the summary's, and unsaved");
+        // Saved, the file has how the line is laid out by its two shapes — and no line.
+        a.run_excmd("w".into());
+        let kept = persistence::load(&file).unwrap().tabs.iter().find(|t| t.name == "Overview").unwrap().layers[0].clone();
+        assert!(kept.relations.is_empty(), "no line is in the file");
+        assert_eq!(kept.laid.iter().map(|l| (l.from, l.to, l.bends.clone())).collect::<Vec<_>>(), [(process, commerce, bends.clone())]);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("realizes") && !text.contains("\"refers\""), "nor its verb or its kind");
+        // Opened again, the line is laid out as it was left.
+        a.run_excmd("tabclose".into());
+        a.workbench_open_diagram(file.clone());
+        a.set_cursor(process);
+        key(&mut a, KeyCode::Tab);
+        let again = a.focused_relation().and_then(|r| a.doc.relation(r).cloned()).expect("the line");
+        assert_eq!((again.bends.clone(), again.notation().route), (bends, route));
+        assert!(!a.dirty(), "and opening it changed nothing");
+        // u takes a bend back, as on any diagram.
+        press(&mut a, "b");
+        press(&mut a, "b");
+        key(&mut a, KeyCode::Esc);
+        assert_eq!(a.doc.relation(again.id).unwrap().bends.len(), 2);
+        press(&mut a, "u");
+        assert_eq!(a.doc.relation(again.id).unwrap().bends.len(), 1);
+    }
+
+    #[test]
+    fn lint_on_a_summary_says_which_box_stands_for_nothing_and_why() {
+        let (mut a, _wb) = summary_bench("summarylint");
+        place(&mut a, "system", "Commerce");
+        place(&mut a, "database", "Orders DB");
+        a.run_excmd("lint".into());
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.starts_with("nothing the rules refuse — ")), "{:?}", a.status);
+        // A lane is its tasks' and stands for nothing here: lint goes to it and says so.
+        place(&mut a, "role", "Clerk");
+        a.cursor = None;
+        a.run_excmd("lint".into());
+        assert!(matches!(&a.status, Some((m, Tone::Note)) if m.contains("Clerk — ") && m.contains(crate::ontology::sums_up(Role).unwrap_err())), "{:?}", a.status);
+        assert_eq!(a.cursor_element().map(|e| e.label.as_str()), Some("Clerk"));
+    }
+
+    #[test]
+    fn a_summary_with_no_workbench_is_its_shapes_and_nothing_else() {
+        let mut a = app();
+        a.run_excmd("tabnew summary Sketch".into());
+        assert_eq!(a.doc.metadata.view, View::Summary);
+        a.run_excmd("add system".into());
+        press(&mut a, "Commerce");
+        key(&mut a, KeyCode::Enter);
+        a.run_excmd("add database".into());
+        press(&mut a, "Orders DB");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.doc.elements.len(), 2, "with no model to hold them to, a shape is drawn as named: {:?}", a.status);
+        let out = drawn(&mut a);
+        assert!(out.contains("Commerce") && !out.contains("Commerce ·"), "no count, with no model to count in");
+        assert!(a.as_drawn(&a.doc).relations.is_empty());
     }
 }
 

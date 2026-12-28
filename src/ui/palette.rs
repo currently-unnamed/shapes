@@ -468,6 +468,7 @@ mod tests {
             // No one layer: the plain shapes' colour.
             (View::Freeform, Layer::Sketch),
             (View::Frame, Layer::Sketch),
+            (View::Summary, Layer::Sketch),
         ];
         for (view, layer) in views {
             let s = State::new(view);

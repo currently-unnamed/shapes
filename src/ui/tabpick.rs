@@ -1,6 +1,6 @@
-//! The question `^t` asks: which of the three kinds of diagram the new tab is.
+//! The question `^t` asks: which of the four kinds of diagram the new tab is.
 //!
-//! Three tiles, one under another, because there are three kinds and the choice shapes
+//! Four tiles, one under another, because there are four kinds and the choice shapes
 //! everything after it — what the palette offers, whether the rules have anything to say,
 //! whether the tab has layers. Asked up front, once, rather than discovered later by
 //! finding the palette full of things you did not want. Architecture is first, so enter
@@ -62,8 +62,8 @@ pub struct State {
     pub area: std::cell::Cell<Option<Rect>>,
 }
 
-/// The three kinds, in the order they are offered.
-pub const KINDS: [View; 3] = View::KINDS;
+/// The four kinds, in the order they are offered.
+pub const KINDS: [View; 4] = View::KINDS;
 
 impl State {
     pub fn new() -> State {
@@ -122,7 +122,7 @@ const ICON: u16 = 12;
 pub const WIDTH: u16 = 58;
 /// The name's caption, its field, and a row of air under them.
 const NAME: u16 = 3;
-/// The title, the name, the three tiles with a row between them — the row under the last
+/// The title, the name, the four tiles with a row between them — the row under the last
 /// is where a refusal is said — the buttons, a row of air and the hint.
 pub const HEIGHT: u16 = 1 + NAME + KINDS.len() as u16 * (TILE + 1) + 2 + 1;
 
@@ -212,7 +212,7 @@ mod tests {
         let buf = term.backend().buffer().clone();
         let rows: Vec<String> = buf.content.chunks(WIDTH as usize).map(|r| r.iter().map(|c| c.symbol()).collect()).collect();
         let drawn = s.drawn.borrow().clone();
-        assert_eq!(drawn.iter().map(|(_, i)| *i).collect::<Vec<_>>(), [0, 1, 2], "three tiles");
+        assert_eq!(drawn.iter().map(|(_, i)| *i).collect::<Vec<_>>(), [0, 1, 2, 3], "four tiles");
         for (rect, i) in &drawn {
             let view = KINDS[*i];
             assert!(rows[rect.y as usize].contains(view.kind()), "{}: its name", view.kind());

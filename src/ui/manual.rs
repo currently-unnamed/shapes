@@ -387,6 +387,7 @@ fn build_pages() -> Vec<Page> {
              |views|        which layer a diagram is looking at\n\
              |tabs|         several diagrams in one file, and the layers of each\n\
              |frame|        some of a model on one diagram, a reference drawn as a line\n\
+             |summary|      the model at a high level: a box for what is in it\n\
              |stack|        drawing layers: show, hide, lock, and the drawing order\n\
              |idioms|       worked shapes to start from\n\
              |rules|        the rules, in words\n\
@@ -444,7 +445,8 @@ fn build_pages() -> Vec<Page> {
              \n\
              Opened with no file, the title screen gives way to a dialog: NEW, OPEN, or\n\
              WORKBENCH. j/k or n/o/w choose; tab walks into the half that choice needs.\n\
-             New asks a file name and which kind of diagram — architecture, frame or freeform,\n\
+             New asks a file name and which kind of diagram — architecture, frame, summary or\n\
+             freeform,\n\
              drawn as pictures, h/l to pick; open walks the working directory like any\n\
              open dialog, enter into a folder, h up, enter on a file; workbench asks\n\
              for a FOLDER — a name, a path, or one from ~ — which is made if it is\n\
@@ -1366,10 +1368,11 @@ fn build_pages() -> Vec<Page> {
              workbench, the folder the app was started in — and opens beside what is\n\
              open. A name already taken is refused, not written over.\n\
              \n\
-             A tab is one of three kinds, chosen when it is made — and it stays that kind:\n\
+             A tab is one of four kinds, chosen when it is made — and it stays that kind:\n\
              \n\
              >  architecture   a model in five layers; the first offered, so enter makes one\n\
              >  frame          shapes of any layer on one diagram — see |frame|\n\
+             >  summary        the model at a high level, its lines the model's — see |summary|\n\
              >  freeform       plain shapes and plain links — no ontology, nothing refused\n\
              \n\
              # the five layers of an architecture tab\n\
@@ -1566,6 +1569,117 @@ fn build_pages() -> Vec<Page> {
              A frame adds nothing to the workbench's shapes: g/ lists a frame among the\n\
              diagrams that draw a shape, and the shapes section is read from the layers.\n"
                 .to_string(),
+        ),
+        page(
+            "summary",
+            format!(
+                "*summary*  the model at a high level\n\
+             \n\
+             A summary is a tab of one diagram that holds shapes of any of the five\n\
+             layers and keeps no line. Its lines are read from the workbench's model\n\
+             each time it is drawn. Each shape is in its layer's colour, and the\n\
+             legend, bottom right, lists the five; gk folds it.\n\
+             \n\
+             # making one\n\
+             \n\
+             >  ^t, then summary     an empty summary (:tabnew summary <name>)\n\
+             >  S                    in the |workbench| panel: a new file holding a\n\
+             >                       summary\n\
+             \n\
+             # putting shapes on it\n\
+             \n\
+             >  a                    the palette: every kind of the five layers. Type the\n\
+             >                       name of a shape of that kind in the workbench's\n\
+             >                       model, or pick one from the list (tab, enter)\n\
+             >  i                    in the workbench panel, on a shape: put it on the\n\
+             >                       summary\n\
+             >  p                    paste shapes copied (y) from a layer; their lines\n\
+             >                       are not pasted\n\
+             \n\
+             In a workbench a summary holds shapes the workbench's model has, as a\n\
+             |frame| does. To draw a new thing, draw it on its layer, save that\n\
+             diagram, then put it on the summary.\n\
+             \n\
+             # a box stands for what is in it\n\
+             \n\
+             A box is drawn closed, with nothing inside it. It stands for every thing\n\
+             the model draws in that box, at any depth, and its name ends in how\n\
+             many: Commerce · 12. Where a box and a box inside it are both on the\n\
+             summary, a thing is counted in the inner one.\n\
+             \n\
+             These boxes stand for what is in them:\n\
+             \n\
+             >  {stands}\n\
+             \n\
+             Any other box stands for nothing; :lint says why.\n\
+             \n\
+             # the lines\n\
+             \n\
+             A line is drawn from one shape to another where the model says something\n\
+             of the two, or of things they stand for:\n\
+             \n\
+             >  solid        a line or a reference the model has\n\
+             >  dashed       derived: what follows from references in a row, through\n\
+             >               things nothing on the summary stands for\n\
+             \n\
+             A derived line stops at the first thing a shape on the summary stands\n\
+             for. Everything said from one shape to another is one line. Its label\n\
+             lists each verb, and ×N where the model says it N times:\n\
+             realizes · uses ×3.\n\
+             \n\
+             No key and no drag draws a line on a summary: o, e, R and g on a\n\
+             selection are refused. To add a line, draw it on the layer its shapes\n\
+             are on and save that diagram. gs, gf, ^u, ^d and the planes are an\n\
+             architecture tab's.\n\
+             \n\
+             # laying the lines out\n\
+             \n\
+             A line is laid out as on any diagram, with the keys and the mouse:\n\
+             \n\
+             >  tab          on a shape: stand on its next line\n\
+             >  b            bend the line; hjkl move the bend, b adds another,\n\
+             >               x removes one, 0 straightens\n\
+             >  s            the next route: straight, orthogonal, curved\n\
+             >  c            the line's properties: elbow, label at, ports\n\
+             >  drag         a line to bend it, its end along the shape's outline,\n\
+             >               its label along the line\n\
+             >  u            undo\n\
+             \n\
+             The summary's file keeps how each line is laid out, by the two shapes\n\
+             it joins, and :w saves it. It keeps no line: when the model stops\n\
+             saying a line it is not drawn, and when the model says it again it is\n\
+             laid out as it was. x on a line lays it out afresh. A line's label is\n\
+             the model's and is written again each time.\n\
+             \n\
+             >  enter        on a shape: open the diagram that draws it, at the shape\n\
+             \n\
+             # experimental\n\
+             \n\
+             >  X            in the |workbench| panel, on a diagram: mark the file\n\
+             >               experimental, or take the mark off. Its row ends in\n\
+             >               ~ experimental.\n\
+             \n\
+             On a summary, a shape that only experimental files draw is drawn as\n\
+             experimental, and so is a box that stands for nothing else. A line\n\
+             that only such things say ends in (experimental). A shape whose STATUS\n\
+             is experimental is drawn the same way.\n\
+             \n\
+             # pictures and review\n\
+             \n\
+             :export, :render, V and a portfolio draw a summary with its lines. A\n\
+             review of a summary is sealed to its shapes and to its lines: when the\n\
+             model's lines among those shapes change, the review sheet says\n\
+             CHANGED SINCE THE REVIEW.\n\
+             \n\
+             # :lint on a summary\n\
+             \n\
+             :lint goes to the first box that stands for nothing and says why, then\n\
+             says how many shapes are not in the workbench. Neither is counted by\n\
+             the header's ⚠.\n\
+             \n\
+             With no workbench a summary is its shapes, and no line is drawn.\n",
+                stands = ShapeKind::ALL.iter().filter(|k| ontology::sums_up(**k).is_ok()).map(|k| k.name()).collect::<Vec<_>>().chunks(4).map(|row| row.join(", ")).collect::<Vec<_>>().join(",\n>  "),
+            ),
         ),
         page(
             "ink",
@@ -1777,7 +1891,7 @@ fn build_pages() -> Vec<Page> {
              has anything drawn, named <file>-<layer> — claims-data.png,\n\
              claims-application.png — and each sheet says which it is: 2 of 3. The\n\
              sheets are numbered from the top layer down: business first, data\n\
-             last. A frame or a freeform tab is one file. A frame's sheet names the layers\n\
+             last. A frame, a summary or a freeform tab is one file. A frame's sheet names the layers\n\
              its shapes are of, each shape says its kind and its layer, and each\n\
              reference its verb.\n\
              \n\
@@ -2331,6 +2445,7 @@ fn build_pages() -> Vec<Page> {
              >                 — in the folder under the cursor, or beside the diagram\n\
              >                 under it\n\
              >  F              the same as n, with |frame| selected\n\
+             >  S              the same as n, with |summary| selected\n\
              >  r              rename the row under the cursor\n\
              >  m              take hold of the row under the cursor, to move it\n\
              >  p              put what m took into the folder under the cursor now\n\
@@ -2345,6 +2460,8 @@ fn build_pages() -> Vec<Page> {
              >                 of the rows picked, then clears a search)\n\
              >  D              on a diagram: mark it deprecated, or take the mark off —\n\
              >                 it stays and still opens, its row struck through\n\
+             >  X              on a diagram: mark it experimental, or take the mark off —\n\
+             >                 its row ends in ~ experimental; see |summary|\n\
              >  click          on a diagram or a shape: stand on it, and no more. A\n\
              >                 double click brings it in — a diagram is opened as the\n\
              >                 preview; a shape is put in the diagram that is open, as\n\

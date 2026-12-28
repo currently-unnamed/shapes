@@ -133,6 +133,12 @@ pub fn spec() -> Value {
     position.insert("across".into(), Value::Object(across));
     top.insert("position".into(), Value::Object(position));
     top.insert("rules".into(), RULES.iter().map(|r| json!(r)).collect());
+    // What a box on a summary stands for: the kinds that stand for what is drawn in
+    // them, and for each other box the reason it does not (`ontology::sums_up`).
+    let mut summary = Map::new();
+    summary.insert("stands_for_its_contents".into(), ShapeKind::ALL.iter().filter(|k| k.is_composite() && super::sums_up(**k).is_ok()).map(|k| json!(k.slug())).collect());
+    summary.insert("stands_for_nothing".into(), Value::Object(ShapeKind::ALL.iter().filter(|k| k.is_composite()).filter_map(|k| super::sums_up(*k).err().map(|why| (k.slug().to_string(), json!(why)))).collect()));
+    top.insert("summary".into(), Value::Object(summary));
     // A thing drawn as one kind that is another kind the workbench has: which two, what
     // is compared, and what to draw instead. The one part of the grammar that is asked
     // of the workbench and not of the diagram, so whoever draws has to look first.

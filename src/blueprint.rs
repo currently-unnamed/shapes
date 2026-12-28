@@ -109,7 +109,11 @@ pub fn digest<'a>(layers: impl IntoIterator<Item = &'a crate::model::Document>) 
         h.update([0]);
         h.update(serde_json::to_vec(&d.elements).unwrap_or_default());
         h.update([0]);
-        h.update(serde_json::to_vec(&d.relations).unwrap_or_default());
+        // A summary's lines are the model's and are in no file: while it is open its
+        // document holds them, laid out, and they are no part of what the file says.
+        // What they were at a review is sealed apart (`Review.lines`).
+        let lines: &[crate::model::Relation] = if d.metadata.view.is_summary() { &[] } else { &d.relations };
+        h.update(serde_json::to_vec(lines).unwrap_or_default());
         h.update([0]);
     }
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
@@ -157,16 +161,17 @@ pub fn set_digest(diagrams: &BTreeMap<String, String>) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// What a sheet's LAYER cell says of a diagram: the layer it is — or, of a frame, which
-/// is of no one layer, the layers its shapes are of, the business first as the legend
-/// has them.
+/// What a sheet's LAYER cell says of a diagram: the layer it is — or, of a frame or a
+/// summary, which are of no one layer, the layers its shapes are of, the business first
+/// as the legend has them.
 pub fn layers_on(doc: &crate::model::Document) -> String {
     use crate::ontology::Layer;
-    if !doc.metadata.view.is_frame() {
-        return doc.metadata.view.name().to_string();
+    let view = doc.metadata.view;
+    if !view.crosses_layers() {
+        return view.name().to_string();
     }
     let on: Vec<&str> = Layer::FIVE.into_iter().rev().filter(|l| doc.elements.iter().any(|e| e.kind.layer() == *l)).map(|l| l.name()).collect();
-    if on.is_empty() { "frame".to_string() } else { format!("frame: {}", on.join(", ")) }
+    if on.is_empty() { view.name().to_string() } else { format!("{}: {}", view.name(), on.join(", ")) }
 }
 
 /// Today, as `YYYY-MM-DD`, by the clock on the wall. The standard library knows the time
@@ -520,6 +525,9 @@ pub struct Reviewed<'a> {
     /// Of a portfolio's review, the diagrams it is of: each under the folder now, and
     /// each that was reviewed and is gone. `None` for a tab's review, which is of sheets.
     pub diagrams: Option<Vec<Diagram>>,
+    /// Of a summary's review, the digest of the lines the model gives its shapes now
+    /// (`summary::Summed::digest`); `None` where there is no model to ask.
+    pub lines_now: Option<String>,
 }
 
 /// One diagram on a portfolio's review sheet: its path from the folder, where its own
@@ -534,7 +542,12 @@ pub struct Diagram {
 impl<'a> Reviewed<'a> {
     /// A tab's review: of `sheets`, whose drawings' digest is `now`.
     pub fn tab(review: &'a Review, sheets: Vec<String>, now: String) -> Reviewed<'a> {
-        Reviewed { review, sheets, now, diagrams: None }
+        Reviewed { review, sheets, now, diagrams: None, lines_now: None }
+    }
+
+    /// The same, of a summary: with what the model says among its shapes now.
+    pub fn with_lines(self, lines_now: Option<String>) -> Reviewed<'a> {
+        Reviewed { lines_now, ..self }
     }
 
     /// The review of the portfolio under `folder`, as the folder is on disk now.
@@ -542,7 +555,7 @@ impl<'a> Reviewed<'a> {
         let now = portfolio_digests(folder);
         let state = |path: &str| crate::persistence::load(&folder.join(path)).ok().map(|ws| ws.review_state());
         let diagrams = kept.drift(&now).into_iter().map(|(path, drift)| Diagram { state: if drift == crate::model::Drift::Removed { None } else { state(&path) }, path, drift }).collect();
-        Reviewed { review: &kept.review, sheets: Vec::new(), now: set_digest(&now), diagrams: Some(diagrams) }
+        Reviewed { review: &kept.review, sheets: Vec::new(), now: set_digest(&now), diagrams: Some(diagrams), lines_now: None }
     }
 }
 
@@ -558,6 +571,10 @@ impl Reviewed<'_> {
             ("no decision is recorded".into(), false)
         } else if r.of.is_empty() {
             (format!("the {what} reviewed are not recorded"), true)
+        } else if r.of == self.now && !r.lines.is_empty() && self.lines_now.as_ref().is_some_and(|now| *now != r.lines) {
+            // A summary's shapes are as they were and the model under them is not: the
+            // lines on the sheets before this one are not the lines the reviewer saw.
+            ("CHANGED SINCE THE REVIEW — the model's lines among these shapes have changed — the decision is of the lines reviewed".into(), true)
         } else if r.of == self.now {
             ("unchanged since the review".into(), false)
         } else if let Some(diagrams) = &self.diagrams {
@@ -1004,6 +1021,7 @@ mod tests {
             findings: vec!["The gateway has no second zone; one is to be added before the first release.".into(), "Claims data is stored in one region, as the policy asks.".into()],
             recommendations: vec!["Draw the second zone and review again before release.".into()],
             of: of.into(),
+            lines: String::new(),
             history: vec![crate::model::Past { reviewer: "R. E. Viewer".into(), date: "2026-11-02".into(), decision: Decision::Rejected, revision: "A".into(), summary: "Nothing was drawn of how a claim is paid.".into(), of: "0123456789abcdef".repeat(4), ..Default::default() }],
         }
     }

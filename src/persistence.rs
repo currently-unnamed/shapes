@@ -171,13 +171,13 @@ pub fn validate_workspace(ws: &Workspace) -> Result<(), String> {
         return Err("a workspace with no tabs".into());
     }
     for t in &ws.tabs {
-        // A tab is a whiteboard, a frame or the five layers, each in its place — the app
+        // A tab is a whiteboard, a frame, a summary or the five layers, each in its place — the app
         // finds a layer by where it is, so a file that shuffled them would open looking at
         // the wrong one and say nothing.
         let views: Vec<View> = t.layers.iter().map(|d| d.metadata.view).collect();
-        if views != [View::Freeform] && views != [View::Frame] && views != View::FIVE {
+        if views != [View::Freeform] && views != [View::Frame] && views != [View::Summary] && views != View::FIVE {
             return Err(format!(
-                "tab {:?}: a tab holds one freeform diagram, one frame, or the five layers in order — it holds {}",
+                "tab {:?}: a tab holds one freeform diagram, one frame, one summary, or the five layers in order — it holds {}",
                 t.name,
                 if views.is_empty() { "nothing".to_string() } else { views.iter().map(|v| v.name()).collect::<Vec<_>>().join(", ") }
             ));

@@ -177,6 +177,9 @@ pub struct Where {
     /// The tab is a frame: one diagram, of shapes of any layer. It has no layers either,
     /// and is told why in its own words.
     pub frame: bool,
+    /// The tab is a summary: one diagram, of shapes of any layer, whose lines are the
+    /// model's. It has no layers, and no line is drawn, changed or taken off it.
+    pub summary: bool,
     pub freeform: bool,
     /// How many things on other layers the cursor's shape refers to — `gr` follows one.
     pub refs: usize,
@@ -327,6 +330,20 @@ const ON_RELATION: &str = "put the cursor on a relation — tab walks them";
 const ORDER: &str = "put the cursor on a shape — a line has no place in the drawing order";
 const ZOOM: &str = "finish what is in hand first — esc — and then zoom";
 const ON_BODY: &str = "on a relation — esc back to the element";
+/// What is said wherever a line would be drawn on a summary. Its lines are worked out from
+/// the model each time it is drawn (`summary::Model::lines`) and none is kept, so one
+/// drawn there by hand would be the only thing on it the model does not say.
+pub const SUMMARY_LINES: &str = "a summary's lines are the model's — draw this line on the layer its shapes are on, and the summary draws it";
+const NO_STANDING: &str = "a freeform tab has no layers to stand over one another — V previews it as it is";
+
+/// Why a tab of one diagram has no layers to stand over one another, in its own words.
+fn no_standing(w: &Where) -> &'static str {
+    match (w.frame, w.summary) {
+        (true, _) => "a frame has no layers to stand over one another — V previews it as it is",
+        (_, true) => "a summary has no layers to stand over one another — V previews it as it is",
+        _ => NO_STANDING,
+    }
+}
 
 pub fn image_available(w: &Where) -> Avail {
     if !w.freeform { return Avail::No("open a freeform diagram to place an image"); }
@@ -383,6 +400,7 @@ pub static COMMANDS: &[Cmd] = &[
         on: &[Stroke::ctrl('y'), Stroke::ctrl('u'), Stroke::ctrl('b'), Stroke::ctrl('n')],
         prefix: None,
         avail: |w| match w.mode {
+            _ if w.summary => Avail::No(SUMMARY_LINES),
             Mode::Reshape => need(!w.held && !w.moving_end, "let go first — enter, or esc"),
             _ => Avail::No("only inside a shape — i"),
         },
@@ -398,7 +416,8 @@ pub static COMMANDS: &[Cmd] = &[
         on: &[Stroke::ctrl('h'), Stroke::ctrl('j'), Stroke::ctrl('k'), Stroke::ctrl('l')],
         prefix: None,
         avail: |w| {
-            need(!w.plain_keys, "this terminal sends shift+ctrl as ctrl, so ^hjkl move the shape here — ^y ^b ^n, o, or i then a side")
+            need(!w.summary, SUMMARY_LINES)
+                .and(need(!w.plain_keys, "this terminal sends shift+ctrl as ctrl, so ^hjkl move the shape here — ^y ^b ^n, o, or i then a side"))
                 .and(need(w.normal() && w.on_body() && !w.holding, ON_BODY))
         },
         run: &[],
@@ -412,7 +431,7 @@ pub static COMMANDS: &[Cmd] = &[
         section: Section::Relate,
         on: &[Stroke::ctrl('y'), Stroke::ctrl('b'), Stroke::ctrl('n')],
         prefix: None,
-        avail: |w| need(w.normal() && w.on_body() && !w.holding, ON_BODY),
+        avail: |w| need(!w.summary, SUMMARY_LINES).and(need(w.normal() && w.on_body() && !w.holding, ON_BODY)),
         run: &[],
     },
     Cmd {
@@ -426,6 +445,7 @@ pub static COMMANDS: &[Cmd] = &[
         on: &[Stroke::k('g')],
         prefix: None,
         avail: |w| match w.mode {
+            Mode::Visual if w.summary => Avail::No("a box on a summary stands for what the model draws in it — nothing is put in one here; draw the box on its layer"),
             Mode::Visual => need(w.picked > 0, "nothing picked yet — space"),
             Mode::Normal => Avail::Yes,
             _ => need(false, ONLY_NORMAL),
@@ -649,6 +669,7 @@ pub static COMMANDS: &[Cmd] = &[
             _ if w.mode == Mode::Reshape => "take hold of this handle — then hjkl drag it",
             _ if w.holding => "drop the relation on this element, and pick its kind",
             _ if w.on_relation() => "change this relation's kind",
+            _ if w.summary => "open the diagram that draws this shape — the first, of several",
             _ => "take hold of a new relation from this element",
         },
         section: Section::Relate,
@@ -668,6 +689,7 @@ pub static COMMANDS: &[Cmd] = &[
         on: &[Stroke::k('o')],
         prefix: None,
         avail: |w| match w.mode {
+            _ if w.summary => Avail::No(SUMMARY_LINES),
             Mode::Reshape => need(!w.held && !w.moving_end, "let go first — enter, or esc"),
             _ => need(w.normal() && w.on_body() && !w.holding, ON_BODY),
         },
@@ -682,7 +704,10 @@ pub static COMMANDS: &[Cmd] = &[
         section: Section::Relate,
         on: &[Stroke::k('e')],
         prefix: None,
-        avail: |w| need(w.normal() && w.on_body() && w.can_expand, "nothing an import or the workbench knows of is left to add to this shape — o opens a new one off it, already related"),
+        avail: |w| match w.summary {
+            true => Avail::No("a summary's lines are the model's — a adds the shape a line goes to, or i on its row in the workbench"),
+            false => need(w.normal() && w.on_body() && w.can_expand, "nothing an import or the workbench knows of is left to add to this shape — o opens a new one off it, already related"),
+        },
         run: &[Stroke::k('e')],
     },
     Cmd {
@@ -1128,7 +1153,7 @@ pub static COMMANDS: &[Cmd] = &[
     Cmd {
         keys: "^t",
         short: "",
-        what: |_| "a new tab — asks its name and whether it is architecture, a frame or freeform",
+        what: |_| "a new tab — asks its name and whether it is architecture, a frame, a summary or freeform",
         section: Section::Tab,
         on: &[Stroke::ctrl('t')],
         prefix: None,
@@ -1182,7 +1207,7 @@ pub static COMMANDS: &[Cmd] = &[
         section: Section::Tab,
         on: &[Stroke::k('x')],
         prefix: Some(Prefix::G),
-        avail: |w| need(w.normal() && w.layers > 1, if w.frame { "a frame has no layers to stand over one another — V previews it as it is" } else { "a freeform tab has no layers to stand over one another — V previews it as it is" }),
+        avail: |w| need(w.normal() && w.layers > 1, no_standing(w)),
         run: &[Stroke::k('g'), Stroke::k('x')],
     },
     Cmd {
@@ -1192,7 +1217,7 @@ pub static COMMANDS: &[Cmd] = &[
         section: Section::Tab,
         on: &[Stroke::k('k')],
         prefix: Some(Prefix::G),
-        avail: |w| need(w.normal() && (w.layers > 1 || w.frame), "a freeform tab has no layers, and so no legend of them"),
+        avail: |w| need(w.normal() && (w.layers > 1 || w.frame || w.summary), "a freeform tab has no layers, and so no legend of them"),
         run: &[Stroke::k('g'), Stroke::k('k')],
     },
     Cmd {
@@ -1215,6 +1240,7 @@ pub static COMMANDS: &[Cmd] = &[
         avail: |w| match w.layers > 1 {
             true => need(w.normal() && w.on_body(), "put the cursor on a shape — a shape refers to things, a line does not"),
             false if w.frame => Avail::No("a frame draws a reference as a line — v on this shape, carry the line to the other, and pick reference"),
+            false if w.summary => Avail::No(SUMMARY_LINES),
             false => Avail::No("a freeform tab has no other layers to refer to — references belong to an architecture tab"),
         },
         run: &[Stroke::k('R')],
@@ -1239,6 +1265,7 @@ pub static COMMANDS: &[Cmd] = &[
         avail: |w| match w.layers > 1 {
             true => need(w.normal() && w.on_body(), "put the cursor on a shape — gs traces one shape"),
             false if w.frame => Avail::No("a frame has no layers to trace through — the lines on it say what a shape rests on"),
+            false if w.summary => Avail::No("a summary has no layers to trace through — the lines on it say what a shape rests on"),
             false => Avail::No("a freeform tab has no other layers to trace through — the stack belongs to an architecture tab"),
         },
         run: &[Stroke::k('g'), Stroke::k('s')],
@@ -1253,6 +1280,7 @@ pub static COMMANDS: &[Cmd] = &[
         avail: |w| match w.layers > 1 {
             true => need(w.normal() && w.on_body(), "put the cursor on a shape — gf makes a frame of one shape; :tabnew frame makes an empty one"),
             false if w.frame => Avail::No("this is a frame already — i in the workbench puts a shape on it, e on a shape lists what it connects to"),
+            false if w.summary => Avail::No("a summary has no layers to make a frame from — :tabnew frame makes an empty one"),
             false => Avail::No("a freeform tab has no layers to make a frame from — :tabnew frame makes an empty one"),
         },
         run: &[Stroke::k('g'), Stroke::k('f')],
@@ -1264,7 +1292,7 @@ pub static COMMANDS: &[Cmd] = &[
         section: Section::Diagram,
         on: &[Stroke::k('V')],
         prefix: Some(Prefix::G),
-        avail: |w| need(w.normal() && w.layers > 1, if w.frame { "a frame has no layers to stand over one another — V previews it as it is" } else { "a freeform tab has no layers to stand over one another — V previews it as it is" }),
+        avail: |w| need(w.normal() && w.layers > 1, no_standing(w)),
         run: &[Stroke::k('g'), Stroke::k('V')],
     },
     Cmd {
@@ -1295,7 +1323,11 @@ pub static COMMANDS: &[Cmd] = &[
         section: Section::Tab,
         on: &[Stroke::ctrl('u'), Stroke::ctrl('d')],
         prefix: None,
-        avail: |w| need(w.normal() && w.layers > 1, if w.frame { "a frame has no layers — its shapes are on one diagram" } else { "a freeform tab has no layers — :tabnew architecture starts a model" }),
+        avail: |w| need(w.normal() && w.layers > 1, match (w.frame, w.summary) {
+            (true, _) => "a frame has no layers — its shapes are on one diagram",
+            (_, true) => "a summary has no layers — its shapes are on one diagram",
+            _ => "a freeform tab has no layers — :tabnew architecture starts a model",
+        }),
         run: &[Stroke::ctrl('u')],
     },
     // ── files ───────────────────────────────────────────────────────────────
@@ -1482,6 +1514,7 @@ pub(crate) fn sample_wheres() -> Vec<Where> {
         tabs: 2,
         layers: 5,
         frame: false,
+        summary: false,
         freeform: false,
         refs: 0,
         trail: false,
@@ -1496,7 +1529,7 @@ pub(crate) fn sample_wheres() -> Vec<Where> {
     };
     let body = Spot { focus: Focus::Body, composite: false, relations: 0, refused: false };
     let rel = Spot { focus: Focus::Relation, composite: false, relations: 2, refused: false };
-    let mut v = vec![base, Where { freeform: true, layers: 1, ..base }];
+    let mut v = vec![base, Where { freeform: true, layers: 1, ..base }, Where { frame: true, layers: 1, ..base }, Where { summary: true, layers: 1, ..base }, Where { summary: true, layers: 1, on: Some(body), ..base }];
     for mode in [Mode::Normal, Mode::Visual, Mode::Insert, Mode::Manual, Mode::Reshape, Mode::Present, Mode::Sheet, Mode::Text, Mode::View, Mode::Bend] {
         for on in [None, Some(body), Some(rel)] {
             for holding in [false, true] {

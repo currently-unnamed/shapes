@@ -268,7 +268,7 @@ pub static COMMANDS: &[ExCmd] = &[
     ExCmd { name: "about", aliases: &[], op: Op::About, arg: Arg::None, what: "the version, the day it was released, whose it is, its licence, and its repository — c copies the repository's address" },
     ExCmd { name: "upgrade", aliases: &[], op: Op::Upgrade, arg: Arg::None, what: "quit and install the newest release, the way this copy was installed — by brew, or by the installer's updater; with unsaved work a dialog asks first, and :upgrade! does not; with no newer release known, asks for one and says what it found (|upgrade|)" },
     ExCmd { name: "updates", aliases: &[], op: Op::Updates, arg: Arg::Verb(&["on", "off", "check"]), what: "whether a newer release is asked for at startup and every few hours — on or off, kept in the config file; check asks once now; bare, says which" },
-    ExCmd { name: "tabnew", aliases: &["tn"], op: Op::TabNew, arg: Arg::Verb(&["architecture", "frame", "freeform"]), what: "a new tab — architecture, frame or freeform, then its name; with no name the dialog asks for it (^t)" },
+    ExCmd { name: "tabnew", aliases: &["tn"], op: Op::TabNew, arg: Arg::Verb(&["architecture", "frame", "summary", "freeform"]), what: "a new tab — architecture, frame, summary or freeform, then its name; with no name the dialog asks for it (^t)" },
     ExCmd { name: "tabrename", aliases: &["tr"], op: Op::TabRename, arg: Arg::Text, what: "rename this tab" },
     ExCmd { name: "settings", aliases: &["titleblock", "tb"], op: Op::TitleBlock, arg: Arg::None, what: "the tab's diagram settings — the title block drawn on every sheet: title, description, project, revision, drawn by, and where the block is put" },
     ExCmd { name: "review", aliases: &["rv"], op: Op::Review, arg: Arg::None, what: "the tab's review — the reviewer, who drafted it, the decision, a summary, findings each with a weight, recommendations each with the findings it answers, the reviews before it, and whether the review sheet is exported after the diagrams" },
@@ -400,7 +400,7 @@ mod tests {
         assert_eq!(resolve("layer").map(|c| c.op), Some(Op::Layer), "and :layer is the same command");
         assert!(candidates("idiom v").contains(&"idiom value-chain".to_string()));
         assert!(candidates("new ").is_empty());
-        assert_eq!(candidates("tabnew "), vec!["tabnew architecture", "tabnew frame", "tabnew freeform"]);
+        assert_eq!(candidates("tabnew "), vec!["tabnew architecture", "tabnew frame", "tabnew freeform", "tabnew summary"]);
         assert_eq!(resolve("tr").map(|c| c.op), Some(Op::TabRename));
     }
 

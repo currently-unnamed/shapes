@@ -780,7 +780,7 @@ mod tests {
         let mut s = State::new(Part::Review, block, Review::default());
         s.renew();
         assert!(s.review.history.is_empty(), "with no decision there is nothing to file");
-        s.review = Review { enabled: true, reviewer: "R. E. Viewer".into(), role: "architect".into(), date: "2026-12-15".into(), decision: Decision::Conditional, summary: "Sound.".into(), findings: vec!["One zone.".into()], recommendations: vec!["Add one.".into()], drafted_by: String::new(), of: "abc".into(), history: Vec::new() };
+        s.review = Review { enabled: true, reviewer: "R. E. Viewer".into(), role: "architect".into(), date: "2026-12-15".into(), decision: Decision::Conditional, summary: "Sound.".into(), findings: vec!["One zone.".into()], recommendations: vec!["Add one.".into()], drafted_by: String::new(), of: "abc".into(), lines: String::new(), history: Vec::new() };
         s.renew();
         let past = &s.review.history[0];
         assert_eq!((past.decision, past.revision.as_str(), past.date.as_str(), past.of.as_str(), past.findings.len()), (Decision::Conditional, "B", "2026-12-15", "abc", 1));
