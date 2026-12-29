@@ -2,6 +2,9 @@
 # Cut a release: bump Cargo.toml's version, commit everything, tag it, push.
 # Pushing a tag shaped like a version (see .github/workflows/release.yml) is what
 # kicks off the actual GitHub release build — so this is the point of no easy return.
+#
+# The same from GitHub, with no checkout: Actions → Cut release → Run workflow
+# (.github/workflows/cut-release.yml).
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 

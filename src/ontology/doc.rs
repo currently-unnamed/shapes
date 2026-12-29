@@ -41,8 +41,21 @@ fn relations_of(doc: &Document, id: u32, kind: RelationKind) -> Vec<&Relation> {
     doc.relations.iter().filter(|r| r.kind == kind && (r.from == id || r.to == id)).collect()
 }
 
+/// A shape as a finding names it: its name — and, where another shape of the diagram has
+/// that name too, the box it is drawn in after it. An environment's network is named as
+/// the next environment's is, and a finding that said `svpc-spoke` of three shapes said
+/// which of them to nobody.
 fn name(doc: &Document, id: u32) -> String {
-    doc.element(id).map(|e| e.display()).unwrap_or_else(|| "?".into())
+    let Some(e) = doc.element(id) else { return "?".into() };
+    let who = e.display();
+    if !doc.elements.iter().any(|o| o.id != e.id && o.display() == who) {
+        return who;
+    }
+    let holds = |b: &&Element| b.id != e.id && b.kind.is_composite() && b.x <= e.x && b.y <= e.y && b.right() >= e.right() && b.bottom() >= e.bottom();
+    match doc.elements.iter().filter(holds).min_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h))) {
+        Some(b) => format!("{who} in {}", b.display()),
+        None => who,
+    }
 }
 
 /// The entities that back an object type: what it refers to on the data layer, by name.
@@ -313,6 +326,10 @@ pub fn check(doc: &Document) -> Vec<String> {
                 out.push(format!("the {} of {who} is {value:?}, which is not on the list — c on it, then h / l on {}: {}", fact.key, fact.key, fact.choices.join(", ")));
             }
         }
+        // The fact a shape of this kind is not finished without.
+        if let Some(fact) = e.kind.essential().filter(|f| !e.facts.contains_key(f.key)) {
+            out.push(format!("{who} has no {} — c on it: {}, like {}", fact.key, fact.what, fact.example));
+        }
         match e.kind {
             ShapeKind::Entity => {
                 if e.properties.is_empty() {
@@ -371,8 +388,21 @@ pub fn check(doc: &Document) -> Vec<String> {
             }
         }
         // The fact a line of this kind is not finished without.
-        if let Some(fact) = r.kind.essential().filter(|f| !r.facts.contains_key(f.key)) {
-            out.push(format!("the {} between {} and {} has no {} — c on it: {}, like {}", r.kind.name(), name(doc, r.from), name(doc, r.to), fact.key, fact.what, fact.example));
+        // The fact a line of this kind is not finished without — or the one that stands in
+        // its place, where the line has none of the first to give.
+        let stood_in = r.kind.in_its_place().filter(|f| r.facts.contains_key(f.key)).is_some();
+        if let Some(fact) = r.kind.essential().filter(|f| !stood_in && !r.facts.contains_key(f.key)) {
+            let or = r.kind.in_its_place().map(|o| format!("; one with no {} of its own says its {}, like peering", fact.key, o.key)).unwrap_or_default();
+            out.push(format!("the {} between {} and {} has no {} — c on it: {}, like {}{or}", r.kind.name(), name(doc, r.from), name(doc, r.to), fact.key, fact.what, fact.example));
+        }
+    }
+    // One rid on two shapes of a kind that are named differently: an address that is one
+    // thing in its state and not in the workbench, where the registry would make one thing
+    // of the two.
+    let with_rid: Vec<&Element> = doc.elements_in_order().into_iter().filter(|e| e.rid.as_deref().is_some_and(|r| !r.is_empty())).collect();
+    for (n, a) in with_rid.iter().enumerate() {
+        if let Some(b) = with_rid[n + 1..].iter().find(|b| b.kind == a.kind && b.rid == a.rid && b.display() != a.display()) {
+            out.push(format!("{} and {} have one rid, {:?} — a rid names one thing in the workbench: write the state or the module before the address", name(doc, a.id), name(doc, b.id), a.rid.as_deref().unwrap_or_default()));
         }
     }
     out
@@ -506,6 +536,75 @@ mod tests {
         d.relation_mut(rel).unwrap().kind = RelationKind::Identifying;
         d.element_mut(line).unwrap().properties[0].primary_key = true;
         assert!(check(&d).is_empty(), "and so does the solid one, once the key agrees");
+    }
+
+    #[test]
+    fn a_managed_service_is_not_finished_without_its_type_and_a_box_writes_what_is_set_on_it() {
+        let mut d = Document::on(View::Infrastructure);
+        let vault = d.add(ShapeKind::ManagedService, "kv-platform", 0.0, 0.0);
+        let w = check(&d);
+        assert!(w.len() == 1 && w[0].contains("kv-platform has no type") && w[0].contains("key vault"), "{w:?}");
+        d.element_mut(vault).unwrap().facts.insert("type".into(), "key vault".into());
+        assert!(check(&d).is_empty());
+        assert_eq!(d.element(vault).unwrap().tag_word(), "key vault");
+        let sub = d.add(ShapeKind::Account, "connectivity", 0.0, 20.0);
+        assert_eq!(d.element(sub).unwrap().under_name(), None);
+        let e = d.element_mut(sub).unwrap();
+        e.facts.insert("policies".into(), "allowed locations".into());
+        e.facts.insert("logs to".into(), "alz-log-analytics".into());
+        assert_eq!(e.under_name().as_deref(), Some("policies allowed locations · logs to alz-log-analytics"));
+    }
+
+    #[test]
+    fn a_policy_in_a_project_in_an_account_governs_the_project_and_is_listed_without_its_type() {
+        let mut d = Document::on(View::Infrastructure);
+        let account = d.add(ShapeKind::Account, "prod", 0.0, 0.0);
+        (d.element_mut(account).unwrap().w, d.element_mut(account).unwrap().h) = (80.0, 30.0);
+        let project = d.add(ShapeKind::Project, "app", 4.0, 4.0);
+        (d.element_mut(project).unwrap().w, d.element_mut(project).unwrap().h) = (60.0, 20.0);
+        let rule = d.add(ShapeKind::Policy, "no public ip", 8.0, 8.0);
+        let node = d.add(ShapeKind::Node, "vm", 34.0, 8.0);
+        let of = |id| d.held().into_iter().filter(|h| h.thing == id).map(|h| (h.boundary, h.says)).collect::<Vec<_>>();
+        assert_eq!(of(rule), [(project, Ok("governs"))], "set on the project, and not on the account around it");
+        assert_eq!(of(node).len(), 2, "a node is provisioned in both");
+        let w = check(&d);
+        assert!(w.len() == 1 && w[0].contains("no public ip has no type") && w[0].contains("role assignment"), "{w:?}");
+    }
+
+    #[test]
+    fn a_link_with_no_bandwidth_of_its_own_is_finished_by_its_medium() {
+        let mut d = Document::on(View::Infrastructure);
+        let a = d.add(ShapeKind::Network, "hub", 0.0, 0.0);
+        let b = d.add(ShapeKind::Network, "spoke", 60.0, 0.0);
+        let link = d.connect(RelationKind::NetworkLink, a, b).unwrap();
+        let w = check(&d);
+        assert!(w.len() == 1 && w[0].contains("has no bandwidth") && w[0].contains("says its medium"), "{w:?}");
+        d.relation_mut(link).unwrap().set_fact("medium", "peering");
+        assert!(check(&d).is_empty(), "a peering says what it is: {:?}", check(&d));
+    }
+
+    #[test]
+    fn two_shapes_of_one_name_are_told_apart_by_their_boxes_and_one_rid_on_two_names_is_listed() {
+        let mut d = Document::on(View::Infrastructure);
+        let hub = d.add(ShapeKind::Gateway, "hub", 200.0, 0.0);
+        let mut spokes = Vec::new();
+        for (n, env) in ["development", "production"].into_iter().enumerate() {
+            let project = d.add(ShapeKind::Project, env, 0.0, n as f64 * 40.0);
+            (d.element_mut(project).unwrap().w, d.element_mut(project).unwrap().h) = (80.0, 30.0);
+            let net = d.add(ShapeKind::Network, "svpc-spoke", 6.0, n as f64 * 40.0 + 6.0);
+            (d.element_mut(net).unwrap().w, d.element_mut(net).unwrap().h) = (40.0, 12.0);
+            d.connect(RelationKind::NetworkLink, net, hub).unwrap();
+            spokes.push(net);
+        }
+        let w = check(&d);
+        assert!(w.iter().any(|l| l.contains("between svpc-spoke in development and hub")) && w.iter().any(|l| l.contains("between svpc-spoke in production and hub")), "{w:?}");
+        // The same address in two states is two things: named differently, they are listed.
+        d.element_mut(spokes[0]).unwrap().rid = Some("module.shared_vpc".into());
+        d.element_mut(spokes[1]).unwrap().rid = Some("module.shared_vpc".into());
+        assert!(!check(&d).iter().any(|l| l.contains("one rid")), "one name and one rid is one thing drawn twice");
+        d.element_mut(spokes[1]).unwrap().label = "svpc-spoke-p".into();
+        let w = check(&d);
+        assert!(w.iter().any(|l| l.contains("svpc-spoke and svpc-spoke-p have one rid") && l.contains("write the state or the module")), "{w:?}");
     }
 
     #[test]

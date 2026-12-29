@@ -135,8 +135,8 @@ pub enum Hit {
     BenchFolder,
 }
 
-/// The two kinds, in the order they are drawn.
-pub const KINDS: [View; 3] = View::KINDS;
+/// The kinds, in the order they are drawn.
+pub const KINDS: [View; 4] = View::KINDS;
 
 impl State {
     pub fn new() -> State {
@@ -627,7 +627,8 @@ impl Dialog<'_> {
 
 /// The kind, as a small braille picture: a box and a circle joined by a line for freeform;
 /// five bars, each in its layer's colour and none of them joined, for architecture; two
-/// boxes of two layers and the line between them for a frame. The new-tab question
+/// boxes of two layers and the line between them for a frame; for a summary a thing and a
+/// box that stands for several, the one line between them level. The new-tab question
 /// (`tabpick`) draws the same ones, smaller, so a kind looks the same wherever it is chosen.
 pub fn picture(view: View, chosen: bool) -> impl Widget {
     let dim = move |c: Color| if chosen { c } else { theme::t().dim };
@@ -663,6 +664,13 @@ pub fn picture(view: View, chosen: bool) -> impl Widget {
                     draw(ctx, Shape::Rectangle, 1.0, 0.6, 10.0, 2.6, dim(theme::layer_color(Layer::Application)));
                     draw(ctx, Shape::Rectangle, 17.0, 4.4, 10.0, 2.6, dim(theme::layer_color(Layer::Infrastructure)));
                     ctx.draw(&CLine { x1: 11.0, y1: flip(1.9), x2: 17.0, y2: flip(5.7), color: dim(theme::t().sand) });
+                }
+                View::Summary => {
+                    // A thing, and a box with the things it stands for behind it.
+                    draw(ctx, Shape::Rectangle, 1.0, 2.6, 9.0, 2.8, dim(theme::layer_color(Layer::Business)));
+                    draw(ctx, Shape::Rectangle, 18.6, 1.4, 8.4, 2.8, dim(theme::layer_color(Layer::Application)));
+                    draw(ctx, Shape::Rectangle, 17.0, 2.6, 8.4, 2.8, dim(theme::layer_color(Layer::Application)));
+                    ctx.draw(&CLine { x1: 10.0, y1: flip(4.0), x2: 17.0, y2: flip(4.0), color: dim(theme::t().sand) });
                 }
                 _ => {
                     // Business on top and data at the bottom, the way a stack is read — and
@@ -847,7 +855,9 @@ mod tests {
         press(&mut s, KeyCode::Char('l'));
         assert_eq!(KINDS[s.kind], View::Frame, "architecture → frame");
         press(&mut s, KeyCode::Char('l'));
-        assert_eq!(KINDS[s.kind], View::Freeform, "frame → freeform");
+        assert_eq!(KINDS[s.kind], View::Summary, "frame → summary");
+        press(&mut s, KeyCode::Char('l'));
+        assert_eq!(KINDS[s.kind], View::Freeform, "summary → freeform");
         let out = press(&mut s, KeyCode::Enter);
         assert_eq!(out, Outcome::New { path: d.join("flow.json"), view: View::Freeform });
         // A name that is already a file is refused, with a way out.

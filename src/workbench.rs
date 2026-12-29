@@ -400,11 +400,22 @@ pub fn move_to(entry: &Entry, new_parent: &Path) -> io::Result<PathBuf> {
 /// with everything else as it was read. A file drawn before the five layers is refused —
 /// reading it converts it, and a mark is no reason to rewrite someone's picture unasked.
 pub fn set_deprecated(path: &Path, deprecated: bool) -> io::Result<()> {
+    mark(path, |ws| ws.deprecated = deprecated)
+}
+
+/// Mark a diagram experimental — a proposal — or take the mark off, the same way.
+pub fn set_experimental(path: &Path, experimental: bool) -> io::Result<()> {
+    mark(path, |ws| ws.experimental = experimental)
+}
+
+/// A mark of the file's own set, and the file written back with everything else as it was
+/// read: the one place a diagram is rewritten for a mark.
+fn mark(path: &Path, set: impl FnOnce(&mut crate::model::Workspace)) -> io::Result<()> {
     let (mut ws, converted) = persistence::load_noting(path).map_err(|e| io::Error::other(e.to_string()))?;
     if converted > 0 {
         return Err(io::Error::other("this file is in an older format — open it and :w it first, then mark it"));
     }
-    ws.deprecated = deprecated;
+    set(&mut ws);
     persistence::save(&ws, path)
 }
 

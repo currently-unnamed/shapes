@@ -57,7 +57,7 @@ fn slugs_are_unique_and_resolve_back_to_their_kind() {
 
 #[test]
 fn every_kind_lists_itself_exactly_once() {
-    assert_eq!(ShapeKind::ALL.len(), 80);
+    assert_eq!(ShapeKind::ALL.len(), 82);
     for (i, k) in ShapeKind::ALL.iter().enumerate() {
         assert!(!ShapeKind::ALL[i + 1..].contains(k), "{} appears twice", k.name());
     }
@@ -87,13 +87,16 @@ fn the_palette_is_limited_to_a_handful_of_kinds_a_layer() {
         // dataset, which is not the storage it sits in; sixteen with the artifact, the
         // built thing that is deployed; seventeen with the repository an application is
         // kept in; eighteen with the security group, the one box of the layer a thing is
-        // in several of. The infrastructure is let past ten because eight of its kinds are
+        // in several of; nineteen with the managed service, one kind for everything a
+        // provider runs that is none of the others — a vault, a queue, a DNS zone — told
+        // apart by its type; twenty with the policy, one kind for every rule set on who
+        // owns. The infrastructure is let past ten because eight of its kinds are
         // boxes: a thing is in several at once, and each says something different of it.
         // The application layer is let two past, for the same reason: three of its twelve
         // are boxes — a system, an ontology application, and the platform application an
         // ontology application runs on. (Eleven, until it took the screen.)
         let most = match l {
-            Layer::Infrastructure => 18,
+            Layer::Infrastructure => 20,
             Layer::Application => 12,
             _ => 10,
         };
@@ -432,12 +435,13 @@ fn every_element_kind_can_take_at_least_one_specific_relation_somewhere() {
     // them is linked. A project is the other exception: an artifact is deployed into it —
     // an install is into the project, and not into anything in it. And an ontology
     // application takes no line of its layer, but on a frame the reference it makes as a
-    // whole is drawn as one.
+    // whole is drawn as one. A policy is the one thing that takes no line: it is a rule on
+    // the box it is drawn in, and says what it says by being there, as a box does.
     for a in ShapeKind::ALL.into_iter().filter(|k| !k.is_sketch()) {
         let some = ShapeKind::ALL.iter().any(|b| {
             RelationKind::ALL.iter().any(|r| r.is_specific() && (allowed(*r, a, *b).is_ok() || allowed(*r, *b, a).is_ok()))
         });
-        assert_eq!(some, !a.is_composite() || matches!(a, Network | Project | OntologyApplication | PlatformApplication), "{}", a.name());
+        assert_eq!(some, (!a.is_composite() && a != Policy) || matches!(a, Network | Project | OntologyApplication | PlatformApplication), "{}", a.name());
         if matches!(a, OntologyApplication | PlatformApplication) {
             assert!(RelationKind::ALL.iter().all(|r| r.layer().is_none() || ShapeKind::ALL.iter().all(|b| allowed(*r, a, *b).is_err() && allowed(*r, *b, a).is_err())), "no layer's line ends on it");
         }
@@ -868,7 +872,60 @@ fn a_security_group_is_a_box_a_thing_is_in_several_of_and_its_rules_are_routes()
     }
     assert!(allowed(Routes, Node, SecurityGroup).unwrap_err().contains("a security group"));
     assert!(allowed(Routes, Gateway, Node).is_ok());
-    assert_eq!(Routes.facts().iter().map(|f| f.key).collect::<Vec<_>>(), ["protocol", "port", "source"]);
+    assert_eq!(Routes.facts().iter().map(|f| f.key).collect::<Vec<_>>(), ["protocol", "port", "source", "destination"]);
+    // A rule that refuses is said beside the rules with no caller, and is no line.
+    assert_eq!(SecurityGroup.facts().iter().map(|f| f.key).take(2).collect::<Vec<_>>(), ["admits", "denies"]);
+}
+
+#[test]
+fn a_managed_service_is_one_kind_told_apart_by_its_type_and_an_ownership_box_says_what_is_set_on_it() {
+    assert_eq!(ManagedService.layer(), Layer::Infrastructure);
+    assert_eq!(ManagedService.essential().map(|f| f.key), Some("type"));
+    assert!(ManagedService.facts().iter().any(|f| f.key == "type" && f.on_line), "its tag says which service it is");
+    // On the network, like a node: linked, and routed to and from.
+    for (a, b) in [(Node, ManagedService), (ManagedService, Gateway), (Network, ManagedService)] {
+        assert!(allowed(NetworkLink, a, b).is_ok() && allowed(Routes, a, b).is_ok(), "{a:?} {b:?}");
+    }
+    assert!(allowed(Input, ManagedService, Transform).is_err() && allowed(Replicates, ManagedService, ManagedService).is_err());
+    // In the boxes a node is in.
+    assert_eq!(holds(Network, ManagedService), Ok("is on"));
+    assert_eq!(holds(SecurityGroup, ManagedService), Ok("is guarded by"));
+    assert_eq!(holds(Project, ManagedService), Ok("is provisioned in"));
+    assert_eq!(holds(Location, ManagedService), Ok("is located in"));
+    // Used by an application as a whole; it refers to nothing itself.
+    assert_eq!(refers(OntologyApplication, ManagedService), Ok("uses"));
+    assert_eq!(refers(PlatformApplication, ManagedService), Ok("uses"));
+    assert!(refers(Service, ManagedService).is_err());
+    assert!(refers(ManagedService, Entity).unwrap_err().contains("refers to nothing"));
+    // What is set on an account, an organization, a workspace or a project as a whole.
+    for k in [Account, Organization, Workspace, Project] {
+        let keys: Vec<_> = k.facts().iter().map(|f| f.key).collect();
+        assert!(["policies", "access", "logs to"].iter().all(|want| keys.contains(want)), "{k:?}: {keys:?}");
+    }
+}
+
+#[test]
+fn a_policy_governs_the_box_it_is_drawn_in_takes_no_line_and_is_told_apart_by_its_type() {
+    assert_eq!(Policy.layer(), Layer::Infrastructure);
+    assert_eq!(Policy.essential().map(|f| f.key), Some("type"));
+    for owner in [Account, Organization, Workspace, Project] {
+        assert_eq!(holds(owner, Policy), Ok("governs"));
+        assert!(holds_nearest(owner, Policy) && !holds_alone(owner, Policy), "set on the nearest, and on as many as it is attached to");
+    }
+    for other in [Network, SecurityGroup, Datacenter, Location] {
+        assert!(holds(other, Policy).unwrap_err().contains("inside the one it governs"), "{other:?}");
+    }
+    for line in RelationKind::ALL.into_iter().filter(|r| r.is_specific()) {
+        assert!(allowed(line, Policy, Node).is_err() && allowed(line, Node, Policy).is_err(), "{line:?}");
+    }
+    assert!(allowed(Routes, Node, Policy).unwrap_err().contains("a rule, not a thing on the network"));
+    assert!(refers(Policy, Entity).unwrap_err().contains("refers to nothing"));
+    assert!(refers(OntologyApplication, Policy).unwrap_err().contains("the node it runs on"));
+    // What says which case of the code a shape is: on everything that says its provider.
+    for k in ShapeKind::ALL.into_iter().filter(|k| k.facts().iter().any(|f| f.key == "provider")) {
+        let keys: Vec<_> = k.facts().iter().map(|f| f.key).collect();
+        assert!(keys.contains(&"for each") && keys.contains(&"when"), "{k:?}: {keys:?}");
+    }
 }
 
 #[test]
@@ -1271,6 +1328,62 @@ fn a_data_connection_is_networked_to_the_source_and_feeds_the_sync_and_a_transfo
 }
 
 #[test]
+fn a_database_or_a_storage_is_replicated_to_another_of_the_same_and_to_nothing_else() {
+    // From the source to the copy, and the most specific line there is between the two.
+    ok(Replicates, Database, Database);
+    ok(Replicates, Storage, Storage);
+    // And it is the line offered first between two of a kind, before the network link.
+    assert_eq!(allowed_kinds(Database, Database)[..2], [Replicates, NetworkLink]);
+    assert_eq!(allowed_kinds(Storage, Storage).first(), Some(&Replicates));
+    assert_eq!(allowed_kinds(Database, Storage).first(), Some(&NetworkLink));
+    // A route still cannot start at a database: a copy is not traffic it starts.
+    assert!(allowed(Routes, Database, Database).is_err());
+    // A copy into storage is a backup, and says where to say that.
+    assert!(allowed(Replicates, Database, Storage).unwrap_err().contains("backup fact"));
+    assert!(allowed(Replicates, Storage, Database).unwrap_err().contains("transform"));
+    assert!(allowed(Replicates, Dataset, Dataset).unwrap_err().contains("output line"));
+    // Nothing that computes or carries is replicated, and a box takes no such line.
+    for k in [Node, Gateway, Network, External, Transform, Artifact, Repository, DataConnection] {
+        assert!(allowed(Replicates, k, Database).is_err() && allowed(Replicates, Database, k).is_err(), "{k:?}");
+    }
+    for b in [SecurityGroup, Account, Location, Project] {
+        assert!(allowed(Replicates, Database, b).unwrap_err().contains("a box around what is in it"), "{b:?}");
+    }
+    // It says what the copy is for, along the line.
+    let keys: Vec<&str> = Replicates.facts().iter().map(|f| f.key).collect();
+    assert_eq!(keys, ["mode", "role"]);
+    assert!(Replicates.facts().iter().all(|f| f.on_line));
+}
+
+#[test]
+fn the_replica_idiom_is_a_copy_joined_to_its_source_with_the_nodes_routed_to_each() {
+    let i = idiom::find("replica").expect("the idiom is there");
+    assert_eq!(i.view, View::Infrastructure);
+    let tab = idiom::build(i);
+    let doc = tab.layers.iter().find(|d| d.metadata.view == View::Infrastructure).unwrap();
+    assert!(doc.lint().is_empty());
+    let name = |id| doc.element(id).unwrap().label.as_str();
+    let copies: Vec<(&str, &str)> = doc.relations.iter().filter(|r| r.kind == Replicates).map(|r| (name(r.from), name(r.to))).collect();
+    assert_eq!(copies, [("Orders DB", "Orders DB replica")], "from the source to the copy");
+    // Each database is routed to and neither starts a route.
+    for r in doc.relations.iter().filter(|r| r.kind == Routes) {
+        assert_eq!((doc.element(r.from).unwrap().kind, doc.element(r.to).unwrap().kind), (Node, Database));
+    }
+    assert!(doc.relations.iter().any(|r| r.kind == Routes && name(r.to) == "Orders DB replica"), "something reads the copy");
+}
+
+#[test]
+fn a_security_group_says_the_rules_whose_callers_are_not_drawn_and_still_takes_no_line() {
+    let admits = SecurityGroup.facts().iter().find(|f| f.key == "admits").expect("the fact is declared");
+    assert!(!admits.on_line, "a rule is words under the box, never its tag");
+    assert!(admits.what.contains("a rule whose caller is drawn is a route"));
+    for line in [Routes, NetworkLink, Replicates] {
+        assert!(allowed(line, SecurityGroup, Database).is_err() && allowed(line, Node, SecurityGroup).is_err(), "{line:?}");
+    }
+    assert!(RULES.iter().any(|r| r.starts_with("A COPY IS REPLICATED; A RULE WITH NO CALLER IS A FACT")));
+}
+
+#[test]
 fn an_artifact_is_deployed_to_a_node_or_installed_into_a_project_and_delivery_is_the_business_s() {
     // Where a built thing lands: the node it runs on, or the project it is installed into
     // — the one line that ends on a box.
@@ -1338,7 +1451,8 @@ fn an_ontology_application_is_a_box_of_its_parts_and_as_a_whole_refers_to_the_on
     for k in ShapeKind::ALL.into_iter().filter(|k| k.is_thing()) {
         match k.layer() {
             Layer::Ontology => assert_eq!(refers(OntologyApplication, k), Ok("applies"), "{k:?}"),
-            Layer::Infrastructure => assert!(refers(OntologyApplication, k).is_ok(), "{k:?}"),
+            // But a policy: it governs the box it is in, and an application by running there.
+            Layer::Infrastructure => assert_eq!(refers(OntologyApplication, k).is_ok(), k != Policy, "{k:?}"),
             _ => assert!(refers(OntologyApplication, k).is_err(), "{k:?}"),
         }
     }
@@ -1384,7 +1498,7 @@ fn a_platform_application_is_the_box_an_application_runs_on_and_refers_to_the_in
     assert!(refers(OntologyApplication, PlatformApplication).unwrap_err().contains("same layer"));
     // As a whole: the infrastructure, each pair with its verb, and nothing else.
     for k in ShapeKind::ALL.into_iter().filter(|k| k.is_thing()) {
-        assert_eq!(refers(PlatformApplication, k).is_ok(), k.layer() == Layer::Infrastructure, "{k:?}");
+        assert_eq!(refers(PlatformApplication, k).is_ok(), k.layer() == Layer::Infrastructure && k != Policy, "{k:?}");
         assert_eq!(refers(PlatformApplication, k).ok(), refers(OntologyApplication, k).ok().filter(|_| k.layer() == Layer::Infrastructure), "{k:?}: what an application says of it");
     }
     assert_eq!((refers(PlatformApplication, Node), refers(PlatformApplication, Dataset)), (Ok("runs on"), Ok("uses")));

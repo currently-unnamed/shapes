@@ -173,6 +173,7 @@ pub const FILE_REVIEW: &[(&str, &str)] = &[
     ("findings", "a list of findings; a finding's number is its place, from one"),
     ("recommendations", "a list of recommendations, numbered the same way"),
     ("of", "the digest of the drawings the decision is of: written by the app when a decision is entered, and by nothing else"),
+    ("lines", "of a summary's review, the digest of the lines the model gave its shapes when the decision was entered: written by the app, and by nothing else"),
     ("history", "the reviews before this one, each as it stood: written by the app when the next review is begun"),
 ];
 
@@ -585,9 +586,9 @@ mod tests {
         let recommendation = Recommendation { says: "x".into(), answers: vec![1] };
         assert_eq!(keys(serde_json::to_value(&finding).unwrap()), sorted(FILE_FINDING));
         assert_eq!(keys(serde_json::to_value(&recommendation).unwrap()), sorted(FILE_RECOMMENDATION));
-        let mut review = Review { enabled: true, reviewer: "a".into(), role: "b".into(), drafted_by: "c".into(), date: "d".into(), decision: Decision::Approved, summary: "e".into(), findings: vec![finding], recommendations: vec![recommendation], of: "f".into(), history: Vec::new() };
+        let mut review = Review { enabled: true, reviewer: "a".into(), role: "b".into(), drafted_by: "c".into(), date: "d".into(), decision: Decision::Approved, summary: "e".into(), findings: vec![finding], recommendations: vec![recommendation], of: "f".into(), lines: "l".into(), history: Vec::new() };
         review.renew("A");
-        review = Review { date: "d".into(), decision: Decision::Approved, summary: "e".into(), findings: vec!["g".into()], recommendations: vec!["h".into()], drafted_by: "c".into(), of: "f".into(), ..review };
+        review = Review { date: "d".into(), decision: Decision::Approved, summary: "e".into(), findings: vec!["g".into()], recommendations: vec!["h".into()], drafted_by: "c".into(), of: "f".into(), lines: "l".into(), ..review };
         assert_eq!(keys(serde_json::to_value(&review).unwrap()), sorted(FILE_REVIEW));
         // A weight's name in the file is the name it is shown by.
         for w in Weight::ALL {
@@ -720,7 +721,7 @@ mod tests {
         };
         let finding = Finding { weight: Weight::Must, files: vec!["a.json".into()], check: "y".into(), ..Finding::from("x") };
         assert_eq!(keys(serde_json::to_value(&finding).unwrap()), sorted(FILE_PORTFOLIO_FINDING));
-        let mut review = Review { enabled: true, reviewer: "a".into(), role: "b".into(), drafted_by: "c".into(), date: "d".into(), decision: Decision::Approved, summary: "e".into(), findings: vec![finding], recommendations: vec![Recommendation { says: "x".into(), answers: vec![1] }], of: "f".into(), history: Vec::new() };
+        let mut review = Review { enabled: true, reviewer: "a".into(), role: "b".into(), drafted_by: "c".into(), date: "d".into(), decision: Decision::Approved, summary: "e".into(), findings: vec![finding], recommendations: vec![Recommendation { says: "x".into(), answers: vec![1] }], of: "f".into(), lines: String::new(), history: Vec::new() };
         review.renew("");
         review = Review { date: "d".into(), decision: Decision::Approved, summary: "e".into(), findings: vec!["g".into()], recommendations: vec!["h".into()], drafted_by: "c".into(), of: "f".into(), ..review };
         let whole = PortfolioReview { review, diagrams: [("a.json".to_string(), "0".to_string())].into(), ..PortfolioReview::default() };

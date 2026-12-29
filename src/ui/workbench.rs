@@ -874,6 +874,9 @@ impl Widget for Browser<'_> {
             let outside = folder && !s.portfolio.has(&row.path);
             // Marked as no longer the one to use: said, and struck through below.
             let deprecated = row.kind == RowKind::Diagram && self.registry.is_some_and(|r| r.deprecated.contains(&row.path));
+            // Marked as a proposal: its name ends in the mark a row wears for not being
+            // settled (`Status::TRYING`), as a property's row does.
+            let experimental = row.kind == RowKind::Diagram && self.registry.is_some_and(|r| r.experimental.contains(&row.path));
             let text = match (&s.editing, on, &row.kind) {
                 // Its words and a cell for the cursor after them: painted over below.
                 (Some((Typing::Rename, t)), true, _) => {
@@ -881,6 +884,7 @@ impl Widget for Browser<'_> {
                     format!(" {indent}{glyph} {t} ")
                 }
                 _ if deprecated => format!(" {indent}{glyph} {} (deprecated)", row.name),
+                _ if experimental => format!(" {indent}{glyph} {} {} experimental", row.name, crate::model::Status::TRYING),
                 // How many diagrams draw it, when it is more than one: worth a look for drift.
                 (_, _, RowKind::Element { seen_in, .. }) if *seen_in > 1 => format!(" {indent}{glyph} {} ({seen_in})", row.name),
                 _ if folder => format!(" {indent}{glyph} {}/", row.name),
@@ -992,12 +996,13 @@ pub const NOT_IN: &str = "not in portfolio";
 
 /// The words a diagram's row ends in, and the colour of each: one for each kind of tab the
 /// file holds (`Registry::kinds`). Short, since the panel is narrow and the name is what
-/// the row is for — `arch`, `frame`, `free`; the manual says what each is.
+/// the row is for — `arch`, `frame`, `sum`, `free`; the manual says what each is.
 fn kind_marks(kinds: &[&'static str]) -> Vec<(&'static str, Color)> {
     kinds
         .iter()
         .map(|kind| match *kind {
             "frame" => ("frame", theme::t().aqua),
+            "summary" => ("sum", theme::t().green),
             "freeform" => ("free", theme::t().sand),
             _ => ("arch", theme::t().structure),
         })

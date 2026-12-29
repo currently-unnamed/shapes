@@ -23,6 +23,7 @@ mod planes;
 mod registry;
 mod render;
 mod shapes;
+mod summary;
 mod tree;
 mod ui;
 mod update;

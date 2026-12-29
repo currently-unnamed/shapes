@@ -468,6 +468,7 @@ mod tests {
             // No one layer: the plain shapes' colour.
             (View::Freeform, Layer::Sketch),
             (View::Frame, Layer::Sketch),
+            (View::Summary, Layer::Sketch),
         ];
         for (view, layer) in views {
             let s = State::new(view);
@@ -500,7 +501,7 @@ mod tests {
         assert!(rows.contains(&ShapeKind::Node) && rows.contains(&ShapeKind::Network));
         assert!(!rows.contains(&ShapeKind::Service), "another layer's kinds are not offered");
         assert!(rows.contains(&ShapeKind::Note) && !rows.contains(&ShapeKind::Box), "a note is; the whiteboard is not");
-        assert_eq!(rows.len(), 20, "eighteen kinds — eight of them boxes — and two annotations");
+        assert_eq!(rows.len(), 22, "twenty kinds — eight of them boxes — and two annotations");
         assert!(rows.contains(&ShapeKind::Transform), "a transform is infrastructure");
     }
 

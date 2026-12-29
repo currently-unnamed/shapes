@@ -344,6 +344,17 @@ pub enum ShapeKind {
     /// A connection to a source system that data is brought in through — Foundry's Data
     /// Connection source, a replication link, an ingestion endpoint.
     DataConnection,
+    /// A service the provider runs and you configure, which is not a machine, a database,
+    /// a store or a gateway of yours — a key vault, a secret store, a DNS zone, a queue,
+    /// a log workspace. One kind for them all, told apart by its `type`: each is on the
+    /// network, is provisioned in a project and is used by an application, so the grammar
+    /// has nothing different to say of one than of another.
+    ManagedService,
+    /// A rule set on an organization, an account, a workspace or a project, or who is given
+    /// what on it — a service control policy, a policy assignment, a role assignment, a role
+    /// definition, a service perimeter. One kind, told apart by its `type`: each is drawn
+    /// inside the box it governs and takes no line, so the grammar says the same of all.
+    Policy,
     /// A network that is not yours: the internet, a partner's network, a provider.
     External,
     /// Code that builds data from data: a transform, in Foundry's word — a step of a pipeline.
@@ -490,9 +501,9 @@ use ShapeKind::*;
 impl ShapeKind {
     /// Palette order: layer by layer, and within a layer the thing the layer is named for
     /// first and the box around things last.
-    pub const ALL: [ShapeKind; 80] = [
+    pub const ALL: [ShapeKind; 82] = [
         Entity, Schema,
-        Node, Database, Storage, Dataset, Artifact, Repository, Gateway, DataConnection, External, Transform, Network, SecurityGroup, Datacenter, Location, Account, Organization, Workspace, Project,
+        Node, Database, Storage, Dataset, Artifact, Repository, Gateway, DataConnection, ManagedService, Policy, External, Transform, Network, SecurityGroup, Datacenter, Location, Account, Organization, Workspace, Project,
         ObjectType, Interface, ActionType, Function, SharedProperty, ValueType, ObjectTypeGroup,
         Service, Microservice, Monolith, Serverless, MicroUi, Screen, Api, Topic, ExternalSystem, OntologyApplication, PlatformApplication, System,
         Process, Task, Event, Decision, Role, Stakeholder, Value,
@@ -513,6 +524,8 @@ impl ShapeKind {
             Repository => "Repository",
             Gateway => "Gateway",
             DataConnection => "Data Connection",
+            ManagedService => "Managed Service",
+            Policy => "Policy",
             Transform => "Transform",
             External => "External Network",
             Network => "Network",
@@ -600,6 +613,8 @@ impl ShapeKind {
             Repository => "repository",
             Gateway => "gateway",
             DataConnection => "connection",
+            ManagedService => "managed",
+            Policy => "policy",
             Transform => "transform",
             External => "external",
             Network => "network",
@@ -686,6 +701,8 @@ impl ShapeKind {
             Repository => "repository",
             Gateway => "gateway",
             DataConnection => "data_connection",
+            ManagedService => "managed_service",
+            Policy => "policy",
             Transform => "transform",
             External => "external",
             Network => "network",
@@ -783,7 +800,7 @@ impl ShapeKind {
     pub fn layer(self) -> Layer {
         match self {
             Entity | Schema => Layer::Data,
-            Node | Database | Storage | Dataset | Artifact | Repository | Gateway | DataConnection | External | Transform | Network | SecurityGroup | Datacenter | Location | Account | Organization | Workspace | Project => Layer::Infrastructure,
+            Node | Database | Storage | Dataset | Artifact | Repository | Gateway | DataConnection | ManagedService | Policy | External | Transform | Network | SecurityGroup | Datacenter | Location | Account | Organization | Workspace | Project => Layer::Infrastructure,
             ObjectType | Interface | ActionType | Function | SharedProperty | ValueType | ObjectTypeGroup => Layer::Ontology,
             Service | Microservice | Monolith | Serverless | MicroUi | Screen | Api | Topic | ExternalSystem | OntologyApplication | PlatformApplication | System => Layer::Application,
             Process | Task | Event | Decision | Role | Stakeholder | Value => Layer::Business,
@@ -795,9 +812,9 @@ impl ShapeKind {
 
     pub fn category(self) -> Category {
         match self {
-            Node | Gateway | DataConnection | External | Service | Microservice | Monolith | Serverless | MicroUi | Screen | ExternalSystem | Stakeholder => Category::Active,
+            Node | Gateway | DataConnection | ManagedService | External | Service | Microservice | Monolith | Serverless | MicroUi | Screen | ExternalSystem | Stakeholder => Category::Active,
             ActionType | Function | Transform | Process | Task | Event | Decision => Category::Behaviour,
-            Entity | Database | Storage | Dataset | Artifact | Repository | ObjectType | Interface | SharedProperty | ValueType | Api | Topic | Value => Category::Passive,
+            Entity | Database | Storage | Dataset | Artifact | Repository | Policy | ObjectType | Interface | SharedProperty | ValueType | Api | Topic | Value => Category::Passive,
             Schema | Network | SecurityGroup | Datacenter | Location | Account | Organization | Workspace | Project | ObjectTypeGroup | OntologyApplication | PlatformApplication | System | Role | Grouping => Category::Composite,
             Box | RoundedBox | Circle | Diamond | Cylinder | Cloud | Parallelogram | Hexagon | Text => Category::Shape,
             Square | Ellipse | Triangle | PredefinedProcess | Document | InternalStorage | Cube | Step | Trapezoid | Tape | Note | Card | Callout | StickFigure | DataStorage | Delay | Display | ManualInput | OffPage | BlockArrow | DoubleArrow | UpDownArrow | And | Or => Category::Shape,
@@ -829,6 +846,12 @@ impl ShapeKind {
             // A data connection leans the way data comes in through it: the flowchart's
             // box for what goes in or out, which nothing else on the layer is.
             DataConnection => Shape::Parallelogram,
+            // A managed service is a node with its corners taken off: something that serves,
+            // with no machine of yours in it. Nothing else on the layer is rounded.
+            ManagedService => Shape::RoundedRectangle,
+            // A policy is a rule written down: the card with its corner cut, which nothing
+            // else on the layer is.
+            Policy => Shape::Card,
             // A step that stands for more inside it: the double-sided box of a routine.
             Transform => Shape::PredefinedProcess,
             External => Shape::Cloud,
@@ -923,6 +946,8 @@ impl ShapeKind {
             Repository => (16.0, 6.0),
             // Room for an ontology application inside it, which is a box of the usual size.
             PlatformApplication => (48.0, 20.0),
+            // Small: a box that is governed has several, set in a row under its name.
+            Policy => (20.0, 4.0),
             Microservice => (18.0, 5.0),
             // The cube's depth takes a row and two columns off the face the label is on.
             Monolith => (20.0, 6.0),
@@ -1010,6 +1035,8 @@ impl ShapeKind {
             Repository => "where source is kept, with its history — a Git repository, a code repository",
             Gateway => "what traffic passes through — a router, a firewall, a load balancer, a VPN endpoint",
             DataConnection => "a connection to a source system — what data is brought in through, to be synced",
+            ManagedService => "a service the provider runs for you — a key vault, a DNS zone, a queue",
+            Policy => "a rule set on the box it is drawn in — a control policy, a role assignment",
             Transform => "code that builds data from data — a transform, a step of a pipeline",
             External => "a network that is not yours — the internet, a partner, a provider",
             Network => "a network of your own — a subnet, a VLAN, a VPC — a box around what is on it",
@@ -1097,6 +1124,8 @@ impl ShapeKind {
             Repository => "Where source is kept, with its history: a Git repository, a Foundry code repository. An ontology application on the application layer, taken whole, refers to the repository it is kept in — the functions, routes and config drawn inside the application are in that repository with it. It is reached over the network like a storage service: a network link joins it, a route goes to it, and it starts no traffic. Draw it inside the project or the account it belongs to. It is not a dataset or an artifact: it keeps source, not a pipeline's data, and nothing is deployed from it but what is built — draw that as an artifact. A repository refers to nothing.",
             Gateway => "A device or service that traffic passes through and that decides what gets through: a router, a firewall, a load balancer, a VPN endpoint, a NAT. Draw one wherever two networks meet — a route that crosses a boundary without a gateway on it is a hole or an omission.",
             DataConnection => "A connection to a source system that data is brought in through: Foundry's Data Connection source, a replication link, an ingestion endpoint. Draw it inside the project or account that owns it. A network link or a route joins it to the database or the gateway of the system it reads; an input line takes what it reads to the transform that syncs it, and an output line to the dataset the sync writes. It keeps no data itself.",
+            Policy => "A rule set on an organization, an account, a workspace or a project, or who is given what on it: a service control policy, a policy assignment, an organization policy, a role assignment, a role definition, a service perimeter. Its type says which, and is written on its tag: give every one its type. Draw it inside the box it is set on: it governs that box and everything in it. A policy set on several boxes is drawn in each, with the one rid. It takes no line and refers to nothing. A rule about traffic between two things is a route, and a firewall around the things on a network is a security group.",
+            ManagedService => "A service the provider runs and you configure, which is not a machine, a database, a storage or a gateway of yours: a key vault, a secret store, a DNS zone, a message queue, a log workspace. Its type says which, and is written on its tag: give every one its type. It is on the network — link it, and route to it and from it — and is drawn inside the network, the project, the account and the location it is in. An application, taken whole, refers to it as something it uses. What keeps rows is a database and what keeps files is a storage: draw those as what they are.",
             Transform => "Code that builds data from data: Foundry's transform, the step a pipeline is made of. It is on the infrastructure layer. Its inputs come to it along input lines, from the database or storage that keeps the raw data or from the transform before it; the dataset it writes is the entity it outputs, on the data layer beneath; and the object type it builds refers to it, on the ontology layer above — the transform constructs the object type. An object type that is only ever edited has a transform and no dataset: draw the transform, and let it output nothing.",
             External => "A network you do not run: the public internet, a partner's network, a cloud provider's backbone. Drawn as a cloud; what is inside it is not drawn. It is where routes from outside begin and where routes to third parties end.",
             Network => "A network of your own — a subnet, a VLAN, a VPC, a site's LAN. A dashed box: what is drawn inside it is on that network and moves with it, and a network drawn inside it is part of it. A network drawn partly over a location or an account spans it. Network links between two networks say how they are joined and how much the join can carry.",
@@ -1209,6 +1238,11 @@ pub enum RelationKind {
     /// installed in — a Marketplace product into a project. The one line that may end on
     /// a box, since what an install is into is the project, not anything in it.
     Deploys,
+    /// What this keeps is copied to that, and kept up to date there: a read replica, a
+    /// standby, a bucket's copy in another region. From the source to the copy. Not a
+    /// route — a database starts no traffic — and not a network link, which has no
+    /// direction and says how much can pass, not that anything is copied.
+    Replicates,
     // ── the ontology layer's relations ──────────────────────────────────────────
     /// "The schema definition of a relationship between two object types"; its ends carry
     /// the cardinality — a bar for one, a crow's foot for many.
@@ -1805,10 +1839,15 @@ impl RelationKind {
     /// each layer's lines in the order of the layers, and last the plain link, which says
     /// nothing at all. The link must stay last: the picker's default is the first allowed
     /// row, and that has to be the most specific one.
-    pub const ALL: [RelationKind; 28] = [
+    pub const ALL: [RelationKind; 29] = [
         Identifying,
         NonIdentifying,
         Subtype,
+        // First of the infrastructure's: a network link is allowed between any two things
+        // on the network and would otherwise be the picker's default for two databases,
+        // where the line meant is nearly always the copy. It is refused everywhere but
+        // database to database and storage to storage, so it leads nowhere else.
+        Replicates,
         NetworkLink,
         Routes,
         Input,
@@ -1840,7 +1879,7 @@ impl RelationKind {
     pub fn family(self) -> Family {
         match self {
             Identifying | NonIdentifying | Subtype => Family::Relationships,
-            NetworkLink | Routes | Input | Output | Deploys => Family::Networking,
+            NetworkLink | Routes | Input | Output | Deploys | Replicates => Family::Networking,
             LinkType | Implements | Extends | Uses => Family::Schema,
             Creates | Modifies | Deletes | Links | Unlinks | Calls => Family::Rules,
             Request | Publishes | Subscribes | Stream => Family::Messaging,
@@ -1880,6 +1919,7 @@ impl RelationKind {
             Input => "input",
             Output => "output",
             Deploys => "deploys",
+            Replicates => "replicates",
             LinkType => "link-type",
             Implements => "implements",
             Extends => "extends",
@@ -1914,6 +1954,7 @@ impl RelationKind {
             Input => "is an input to",
             Output => "writes",
             Deploys => "is deployed to",
+            Replicates => "replicates to",
             LinkType => "is linked to",
             Implements => "implements",
             Extends => "extends",
@@ -1961,6 +2002,7 @@ impl RelationKind {
             Input => "data comes into this transform from that — where it is kept, or the transform before",
             Output => "this transform writes that — the dataset it builds",
             Deploys => "this artifact is deployed there — a node it runs on, or a project it is installed in",
+            Replicates => "what this keeps is copied to that and kept up to date — source to copy",
             LinkType => "a link type between two object types — the ends say one or many",
             Implements => "this object type conforms to that interface",
             Extends => "a child interface inheriting its parent's properties",
@@ -1989,11 +2031,12 @@ impl RelationKind {
             Identifying => "A relationship in which the child cannot be told apart without its parent: an order line is line 3 *of order 1017*, so the order's key is part of the line's own. Drawn solid, from the parent to the child. The ends are the cardinality, in crow's-foot notation — the mark nearest the entity says how many at most, a bar for one and a crow's foot for many; the mark behind it says how few, a bar for one and a ring for none. Exactly one parent to zero or many children by default; change an end on the sheet (c) to change the answer. Between two entities.",
             NonIdentifying => "A relationship in which the child has an identity of its own and points at the parent: an order has a customer, and is still order 1017 without one. The parent's key is a foreign key on the child, not part of its primary key. Drawn dashed, from the parent to the child, with the cardinality at each end — make the parent's end zero-or-one when the foreign key may be empty. Between two entities. If you are unsure which of the two a relationship is, it is this one.",
             Subtype => "A relationship in which the child is a kind of the parent: an address is a resource, and has every attribute of a resource beside its own. A supertype and its subtype, or a table that inherits another — PostgreSQL's INHERITS. Drawn solid, from the child to the parent, a hollow triangle at the parent. It has no cardinality, and its ends are not changed: a row of the child is a row of the parent. Between two entities. Where the child only holds the parent's key, the relationship is identifying or non-identifying.",
-            NetworkLink => "Connectivity: two pieces of infrastructure are joined and traffic can physically or logically pass — a cable, a peering, a VPN tunnel, an attachment to a subnet. It has no direction and no arrowhead. It carries a bandwidth, which says how much can pass; give every network link one.",
-            Routes => "Permission and direction: traffic may go from this to that, on this protocol and port. A firewall rule, a load balancer's listener, a path through a gateway. Drawn dashed with an arrow, from where the traffic starts. A database or a storage service is routed to, never from — it answers. Where a network link says traffic *can* pass, a route says which traffic *may*.",
+            NetworkLink => "Connectivity: two pieces of infrastructure are joined and traffic can physically or logically pass — a cable, a peering, a VPN tunnel, an attachment to a subnet. It has no direction and no arrowhead. It carries a bandwidth, which says how much can pass; give every network link one. A peering or an attachment has none of its own: give it its medium.",
+            Routes => "Permission and direction: traffic may go from this to that, on this protocol and port. A firewall rule, a load balancer's listener, a path through a gateway. Drawn dashed with an arrow, from where the traffic starts. A database or a storage service is routed to, never from — it answers. Where a network link says traffic *can* pass, a route says which traffic *may*. A route table's entry is a route too: from the network it is set on to the gateway it sends traffic to, with the addresses it is for as its destination.",
             Input => "Lineage: what a transform is built from. From the database or the storage that keeps the data to the transform that reads it, and from one transform to the next — the first one's output is the second one's input. Solid, with an arrow the way the data goes. Both its ends are on the infrastructure layer; the dataset a transform writes is on the data layer, and the transform refers to it as its output.",
             Output => "Lineage: what a transform writes. From the transform to the dataset it builds — or to the storage or the database that keeps it — and from a data connection to the dataset its sync lands. Solid, with an arrow the way the data goes. With input lines it reads as a pipeline: dataset, transform, dataset. The final dataset is the one the object type on the ontology layer is embodied by.",
             Deploys => "Delivery: where a built thing lands. From an artifact to the node it runs on, or to the project it is installed into — a version of a Marketplace product into the project that takes it. Dashed, with an arrow from the artifact: it is there once it has been deployed, and not before. It is the one line that may end on a box — a project — because an install is into the project and not into anything in it. The work of building and releasing is on the business layer, as a process that delivers the artifact.",
+            Replicates => "Replication: what one database or storage keeps is copied to another and kept up to date there — a read replica, a standby, a bucket's copy in another region. Solid, with an arrow from the source to the copy. Between two databases or two storages. It carries a mode — synchronous or asynchronous — and a role, which says what the copy is for. A copy that is not drawn is counted in the source's replicas fact; one that is drawn is joined by this line. A backup is not a replica: say it in the database's backup fact.",
             LinkType => "The schema definition of a relationship between two object types; a link is one instance. The ends are the cardinality, the way an entity-relationship diagram says it: a bar is one, a crow's foot is many — one-to-many by default, crow to crow for many-to-many (one-to-one is not offered). The centre label is the link type's name; the tail and head labels are the API name on each side. Between object types, or an interface as a link constraint.",
             Implements => "An object type conforms to an interface, mapping its properties to the interface's. Drawn from the object type to the interface, dashed, with a hollow head.",
             Extends => "A child interface inherits its parent's properties and constraints. Interface to interface, solid, hollow head.",
@@ -2022,7 +2065,7 @@ impl RelationKind {
         match self {
             // Structure, and what waits on the other end.
             // A reference is what a thing rests on.
-            Identifying | Subtype | NetworkLink | Input | Output | LinkType | Extends | Request | Stream | Sequence | Refers | Link => Tie::Holds,
+            Identifying | Subtype | NetworkLink | Input | Output | Replicates | LinkType | Extends | Request | Stream | Sequence | Refers | Link => Tie::Holds,
             // Apart in time, by permission, by conforming, on a condition.
             // What is derived holds only by way of what is between: dashed, as the planes
             // draw it.
@@ -2052,12 +2095,12 @@ impl RelationKind {
     /// (An action's five effects were once all the same dotted arrow, told apart only by
     /// their labels; the ends tell them apart now.)
     pub fn notation(self) -> Notation {
-        let n = |tail, head| Notation { line: self.tie().line(), tail, head, width: 1, color: None, route: crate::ontology::Route::Straight, end_size: crate::ontology::EndSize::Normal, opacity: 100 };
+        let n = |tail, head| Notation { line: self.tie().line(), tail, head, width: 1, color: None, route: crate::ontology::Route::Orthogonal, end_size: crate::ontology::EndSize::Normal, opacity: 100 };
         let heavy = |tail, head| Notation { width: 2, ..n(tail, head) };
         match self {
             Identifying | NonIdentifying => n(End::ExactlyOne, End::ZeroOrMany),
             NetworkLink => heavy(End::None, End::None),
-            Routes | Input | Output | Deploys => n(End::None, End::Arrow),
+            Routes | Input | Output | Deploys | Replicates => n(End::None, End::Arrow),
             LinkType => n(End::Bar, End::Crow),
             Subtype | Implements | Extends => n(End::None, End::Triangle),
             Creates => n(End::None, End::Arrow),
@@ -2184,6 +2227,9 @@ impl RelationKind {
     pub fn facts(self) -> &'static [Fact] {
         const BANDWIDTH: Fact = Fact::shown("bandwidth", "how much can pass", "10 Gbps");
         const MEDIUM: Fact = Fact::shown("medium", "what carries it", "fibre, VPN, peering");
+        // Written along the line: a route table's entry has no protocol or port, and with
+        // nothing written it was a dashed line under the link it runs beside.
+        const DESTINATION: Fact = Fact::shown("destination", "the addresses it is for, where it is a route table's entry", "0.0.0.0/0");
         const PROTOCOL: Fact = Fact::shown("protocol", "what is spoken", "HTTPS, gRPC, TCP");
         const PORT: Fact = Fact::shown("port", "the port it is allowed on", "443");
         const METHOD: Fact = Fact::shown("method", "the verb, where there is one", "GET");
@@ -2196,9 +2242,12 @@ impl RelationKind {
         const SOURCE: Fact = Fact::typed("source", "the addresses it is allowed from, where that is a range", "10.0.0.0/16");
         const ENVIRONMENT: Fact = Fact::shown("environment", "which environment it is deployed to", "production");
         const RID: Fact = Fact::typed("rid", "what it is in Foundry", "ri.ontology.main.relation.0a1b");
+        const MODE: Fact = Fact::shown("mode", "whether a write waits for the copy", "asynchronous, synchronous");
+        const ROLE: Fact = Fact::shown("role", "what the copy is for", "read replica, standby, cross-region copy");
         match self {
+            Replicates => &[MODE, ROLE],
             NetworkLink => &[BANDWIDTH, MEDIUM],
-            Routes => &[PROTOCOL, PORT, SOURCE],
+            Routes => &[PROTOCOL, PORT, SOURCE, DESTINATION],
             Request => &[PROTOCOL, METHOD, PATH],
             Publishes | Subscribes => &[MESSAGE, SCHEMA],
             Stream => &[PROTOCOL],
@@ -2218,9 +2267,33 @@ impl RelationKind {
             _ => None,
         }
     }
+
+    /// The fact that finishes a line of this kind where it has no [`essential`] one to
+    /// give: a network link's medium. A peering, a hub's attachment and a subnet's are
+    /// joins the provider makes, with no bandwidth of their own; what they are is what
+    /// there is to say of them. (Every link was asked for a bandwidth: a landing zone's
+    /// peerings were each listed, and the only way to clear the list was to make one up.)
+    ///
+    /// [`essential`]: RelationKind::essential
+    pub fn in_its_place(self) -> Option<Fact> {
+        match self {
+            NetworkLink => self.facts().get(1).copied(),
+            _ => None,
+        }
+    }
 }
 
 impl ShapeKind {
+    /// The fact a shape of this kind is not finished without, if there is one: a managed
+    /// service's type. Every other kind is one thing; this one is whatever its type says,
+    /// and with none it is a box that says only that somebody else runs it.
+    pub fn essential(self) -> Option<Fact> {
+        match self {
+            ManagedService | Policy => self.facts().first().copied(),
+            _ => None,
+        }
+    }
+
     /// What a shape of this kind carries beside its name, in the order the sheet lists it:
     /// a database's engine, a node's instance type, a topic's retention. The shape's half
     /// of what [`RelationKind::facts`] is for a line — what a thing *is like*, which no
@@ -2239,8 +2312,23 @@ impl ShapeKind {
     /// No key is the name of a field every shape's sheet has (`kind`, `size`, `line`): a
     /// test in `ui/form.rs` holds that, since the sheet finds a fact by its key.
     pub fn facts(self) -> &'static [Fact] {
+        // A diagram is one case of the code it was read from: parameters at their defaults,
+        // each condition taken one way, one account of every one a stack set lands in.
+        // These two say which case — so that a reader does not take one shape for the
+        // only one, or a shape that is there for one that always is.
+        const FOR_EACH: Fact = Fact::typed("for each", "what the code makes one of these for, where it makes several", "every account in Production, each availability zone");
+        const WHEN: Fact = Fact::typed("when", "the condition it is made under, where it is not always made", "parDdosEnabled, IsPrimaryRegion");
         const PROVIDER: Fact = Fact::typed("provider", "whose service it is", "AWS, Azure, on-premises");
         const RESOURCE: Fact = Fact::typed("resource", "what it is declared as, in the code that builds it", "aws_db_instance");
+        // A rule is a route between two things drawn (`allowed_infrastructure`), and a
+        // security group takes no line. Code that admits a group, or a range, none of
+        // whose members it defines leaves the route nothing to start from: the rule is
+        // then what the group is like, and is said here in words.
+        const POLICIES: Fact = Fact::typed("policies", "the rules that hold for everything in it", "allowed locations, no public IP, 12 assignments");
+        const GRANTED: Fact = Fact::typed("access", "who is given what on it", "platform team: owner; auditors: reader");
+        const LOGS_TO: Fact = Fact::typed("logs to", "where its logs are sent", "the log workspace alz-log-analytics");
+        const DENIES: Fact = Fact::typed("denies", "the traffic it refuses by a rule of its own — what no rule lets in is refused without one", "all outbound to the internet");
+        const ADMITS: Fact = Fact::typed("admits", "the traffic it lets in from callers that are not drawn — a rule whose caller is drawn is a route", "tcp 3306 from the group default");
         const ENVIRONMENT: Fact = Fact::typed("environment", "what it is used for", "production, staging");
         const OWNER: Fact = Fact::typed("owner", "who answers for it", "the payments team");
         const VERSION: Fact = Fact::typed("version", "which release of it", "16.3");
@@ -2270,6 +2358,8 @@ impl ShapeKind {
                     Fact::typed("memory", "how much memory", "16 GiB"),
                     Fact::typed("os", "the operating system or image it runs", "Ubuntu 24.04"),
                     Fact::typed("count", "how many of it there are, or between how many", "3, 2 to 6"),
+                    FOR_EACH,
+                    WHEN,
                     PROVIDER,
                     RESOURCE,
                 ]
@@ -2287,6 +2377,8 @@ impl ShapeKind {
                     Fact::typed("backup", "how long backups are kept", "7 days"),
                     ACCESS,
                     Fact::typed("endpoint", "the address and port it answers on", "orders.db.example.internal:5432"),
+                    FOR_EACH,
+                    WHEN,
                     PROVIDER,
                     RESOURCE,
                 ]
@@ -2300,6 +2392,8 @@ impl ShapeKind {
                     ENCRYPTION,
                     ACCESS,
                     Fact::typed("lifecycle", "what becomes of what is in it over time", "archive after 90 days"),
+                    FOR_EACH,
+                    WHEN,
                     PROVIDER,
                     RESOURCE,
                 ]
@@ -2309,6 +2403,8 @@ impl ShapeKind {
                     Fact::typed("format", "what it is written as", "Parquet, Delta, CSV"),
                     Fact::typed("partitioning", "what it is divided by", "by day"),
                     RETENTION,
+                    FOR_EACH,
+                    WHEN,
                     PROVIDER,
                     RESOURCE,
                 ]
@@ -2319,6 +2415,8 @@ impl ShapeKind {
                     VERSION,
                     Fact::typed("digest", "the hash that identifies the build", "sha256:0a1b…"),
                     Fact::typed("registry", "where it is kept until it is deployed", "registry.example.internal/orders"),
+                    FOR_EACH,
+                    WHEN,
                     PROVIDER,
                     RESOURCE,
                 ]
@@ -2328,6 +2426,8 @@ impl ShapeKind {
                     Fact::typed("host", "the service it is kept on", "GitHub, GitLab, Foundry"),
                     Fact::typed("url", "where it is cloned from", "https://git.example.internal/orders.git"),
                     Fact::typed("branch", "the branch that is released", "main"),
+                    FOR_EACH,
+                    WHEN,
                     PROVIDER,
                     RESOURCE,
                 ]
@@ -2339,6 +2439,8 @@ impl ShapeKind {
                     Fact::typed("listeners", "the ports and protocols it takes traffic on", "443 HTTPS"),
                     Fact::typed("tls", "the least version of TLS it accepts", "TLS 1.2"),
                     Fact::typed("waf", "whether a web application firewall is on it", "on"),
+                    FOR_EACH,
+                    WHEN,
                     PROVIDER,
                     RESOURCE,
                 ]
@@ -2348,6 +2450,32 @@ impl ShapeKind {
                     Fact::shown("source", "the sort of system it reads", "PostgreSQL, SAP, S3"),
                     Fact::typed("sync", "how what it reads is brought in", "batch, streaming, change data capture"),
                     SCHEDULE,
+                    FOR_EACH,
+                    WHEN,
+                    PROVIDER,
+                    RESOURCE,
+                ]
+            },
+            Policy => const {
+                &[
+                    Fact::shown("type", "which kind of rule it is", "service control policy, policy assignment, role assignment, role definition, service perimeter"),
+                    Fact::typed("effect", "what it does where it holds", "deny, allow, audit"),
+                    Fact::typed("principal", "who it is given to, where it gives access", "the platform team, a service account"),
+                    Fact::typed("rules", "what it says, in words", "no public IP, allowed locations"),
+                    FOR_EACH,
+                    WHEN,
+                    PROVIDER,
+                    RESOURCE,
+                ]
+            },
+            ManagedService => const {
+                &[
+                    Fact::shown("type", "which service it is", "key vault, secret store, DNS zone, queue, log workspace"),
+                    Fact::typed("tier", "the plan it is on", "standard, premium"),
+                    ACCESS,
+                    Fact::typed("retention", "how long what is in it is kept", "90 days"),
+                    FOR_EACH,
+                    WHEN,
                     PROVIDER,
                     RESOURCE,
                 ]
@@ -2358,6 +2486,8 @@ impl ShapeKind {
                     Fact::typed("language", "what it is written in", "Python, SQL"),
                     Fact::typed("mode", "how much it builds at a run", "batch, incremental, streaming"),
                     SCHEDULE,
+                    FOR_EACH,
+                    WHEN,
                     PROVIDER,
                     RESOURCE,
                 ]
@@ -2367,11 +2497,13 @@ impl ShapeKind {
                     Fact::shown("type", "what sort of network it is", "VPC, subnet, VLAN"),
                     Fact::typed("cidr", "the addresses in it", "10.0.0.0/16"),
                     Fact::typed("tier", "whether it has a way out to the internet", "public, private"),
+                    FOR_EACH,
+                    WHEN,
                     PROVIDER,
                     RESOURCE,
                 ]
             },
-            SecurityGroup => const { &[PROVIDER, RESOURCE] },
+            SecurityGroup => const { &[ADMITS, DENIES, FOR_EACH, WHEN, PROVIDER, RESOURCE] },
             Datacenter => const {
                 &[
                     Fact::typed("operator", "who runs the building", "a colocation provider"),
@@ -2382,11 +2514,26 @@ impl ShapeKind {
                 &[
                     Fact::shown("type", "what sort of place it is", "region, availability zone, city"),
                     Fact::typed("code", "what the provider calls it", "us-east-1, westeurope"),
+                    FOR_EACH,
+                    WHEN,
                     PROVIDER,
                 ]
             },
-            Account | Workspace | Project => const { &[ENVIRONMENT, OWNER, PROVIDER, RESOURCE] },
-            Organization => const { &[OWNER, PROVIDER, RESOURCE] },
+            // Each of the four says what its provider calls it, and its tag says that in
+            // place of the kind's word: a subscription is an account and a management group
+            // an organization, and a reader of Azure looks for the words Azure uses. A fact,
+            // not a kind for each provider's word: what may be inside what, and what it says,
+            // is the same for a subscription as for any account.
+            //
+            // And each says what is set on it as a whole: the policies that hold for what is
+            // in it, who is given access to it, and where its logs are sent. A box takes no
+            // line and makes no reference, so none of the three can be drawn; they are said
+            // in words and written under its name (`Element::under_name`), as a security
+            // group's rules with no caller are. Most of a landing zone's code is these.
+            Account => const { &[Fact::shown("type", "what its provider calls it", "AWS account, subscription, enrollment"), ENVIRONMENT, OWNER, POLICIES, GRANTED, LOGS_TO, FOR_EACH, WHEN, PROVIDER, RESOURCE] },
+            Workspace => const { &[Fact::shown("type", "what its provider calls it", "workspace, space"), ENVIRONMENT, OWNER, POLICIES, GRANTED, LOGS_TO, FOR_EACH, WHEN, PROVIDER, RESOURCE] },
+            Project => const { &[Fact::shown("type", "what its provider calls it", "resource group, project, compartment"), ENVIRONMENT, OWNER, POLICIES, GRANTED, LOGS_TO, FOR_EACH, WHEN, PROVIDER, RESOURCE] },
+            Organization => const { &[Fact::shown("type", "what its provider calls it", "management group, organizational unit, folder"), OWNER, POLICIES, GRANTED, LOGS_TO, FOR_EACH, WHEN, PROVIDER, RESOURCE] },
             // ── ontology: Foundry's metadata are the element's own fields ──
             ObjectType | Interface | ActionType | Function | SharedProperty | ValueType | ObjectTypeGroup => &[],
             // ── application ──
@@ -2676,8 +2823,18 @@ fn allowed_infrastructure(rel: RelationKind, src: ShapeKind, dst: ShapeKind) -> 
         },
         _ if boxed(src) || boxed(dst) => Err(NOT_A_THING),
         NetworkLink | Routes if src == Transform || dst == Transform => Err(NOT_NETWORKED),
+        NetworkLink | Routes | Input | Output if src == Policy || dst == Policy => Err("a policy is a rule, not a thing on the network — draw it inside the organization, the account, the workspace or the project it is set on; a rule about traffic between two things is the route between them"),
         NetworkLink | Routes | Input | Output if src == Artifact || dst == Artifact => Err("an artifact is a built thing, kept until it is deployed — it is not on the network and is no part of a pipeline's data; draw a deploys line from it to the node or the project it lands in"),
         Input | Output if src == Repository || dst == Repository => Err("a repository keeps source, not a pipeline's data — a transform reads a dataset, a database or a storage; join the repository to what reaches it with a network link or a route"),
+        // Asked before the network's own refusals: none of them is about a copy.
+        Replicates => match (src, dst) {
+            (Database, Database) | (Storage, Storage) => Ok(()),
+            (Database, Storage) => Err("a database copied into storage is a backup, not a replica — say it in the database's backup fact; a replica is another database"),
+            (Storage, Database) => Err("a storage is replicated to another storage — what loads a database from files is a transform: draw an input to it and an output from it"),
+            (Dataset, _) | (_, Dataset) => Err("a dataset is built by a transform, not replicated — draw an output line to it from the transform that writes it"),
+            (Database | Storage, _) => Err("a replica is another of the same — a database is replicated to a database, a storage to a storage"),
+            _ => Err("only what keeps data is replicated — draw the line from a database to its replica, or from a storage to its copy; between two things on the network the line is a network link or a route"),
+        },
         NetworkLink | Routes if src == Dataset || dst == Dataset => Err("a dataset is not on the network — it is data a transform writes and reads; draw an output line to it from the transform that builds it, and an input line from it to the one that reads it"),
         NetworkLink => Ok(()),
         Routes => match src {
@@ -2880,6 +3037,8 @@ pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static s
         Entity => return Err("an entity refers to nothing — the data layer is the lowest of the five; the database or storage that stores an entity refers to it"),
         Node | Gateway | DataConnection | External => return Err("only what keeps data refers to it — a database or a storage service stores entities; a node, a gateway, a data connection and an external network store nothing"),
         Repository => return Err("a repository refers to nothing — it keeps source, not entities; the ontology application kept in it refers to it"),
+        Policy => return Err("a policy refers to nothing — it is a rule on the box it is drawn in; draw it inside the organization, the account, the workspace or the project it governs"),
+        ManagedService => return Err("a managed service refers to nothing — it stores no entity of the model; the application that uses it refers to it"),
         Interface | ActionType | SharedProperty | ValueType => return Err("on the ontology layer it is the object type that refers — to the database or storage that embodies it, or the transform that constructs it; a function refers to the node it runs on"),
         Artifact => return Err("an artifact refers to nothing — it is a built thing, kept until it is deployed; the software packaged as it and the work that delivers it refer to it"),
         Topic => return Err("a topic refers to nothing — it is where messages wait; the services that publish and subscribe to it apply the ontology"),
@@ -2946,10 +3105,11 @@ pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static s
         (OntologyApplication | PlatformApplication, Gateway) => Ok("sits behind"),
         (OntologyApplication | PlatformApplication, Repository) => Ok("is kept in"),
         (OntologyApplication | PlatformApplication, Artifact) => Ok("is packaged as"),
-        (OntologyApplication | PlatformApplication, Database | Storage | Dataset | DataConnection | Transform | External) => Ok("uses"),
+        (OntologyApplication | PlatformApplication, Database | Storage | Dataset | DataConnection | ManagedService | Transform | External) => Ok("uses"),
+        (OntologyApplication | PlatformApplication, Policy) => Err("a policy governs the box it is drawn in, and an application by running on what is in that box — refer to the node it runs on"),
         (OntologyApplication, _) => Err(APPLICATION),
         (PlatformApplication, _) => Err(PLATFORM),
-        (Service | Microservice | Monolith | Serverless | Api | MicroUi, Database | Storage | Dataset | Transform | External) => Err("software runs on a node and sits behind a gateway — refer to those; the database or storage it uses is derived from the object types it applies"),
+        (Service | Microservice | Monolith | Serverless | Api | MicroUi, Database | Storage | Dataset | ManagedService | Transform | External) => Err("software runs on a node and sits behind a gateway — refer to those; the database or storage it uses is derived from the object types it applies"),
         (Service | Microservice | Monolith | Serverless | Api | MicroUi, Entity) => Err(SOFTWARE),
         (Service | Microservice | Monolith | Serverless | Api | MicroUi, _) => Err("software applies the ontology's object types, action types and functions — an interface, a shared property or a value type is applied through the object type that has it"),
         // A screen shows the ontology and is where a task is done; where it is deployed is
@@ -2980,7 +3140,8 @@ pub fn refers(src: ShapeKind, dst: ShapeKind) -> Result<&'static str, &'static s
 /// by every account that has anything there. Asked of the account alone, a workbench with
 /// two accounts' diagrams was told that us-east-2 could be in only one of them.
 pub fn holds_alone(boundary: ShapeKind, inside: ShapeKind) -> bool {
-    let shared = matches!((boundary, inside), (Account | Organization | Workspace | Project, Location));
+    // And a policy is set on as many boxes as it is attached to.
+    let shared = matches!((boundary, inside), (Account | Organization | Workspace | Project, Location | Policy));
     boundary.is_composite() && !boundary.is_sketch() && !matches!(boundary, ObjectTypeGroup | SecurityGroup) && !shared
 }
 
@@ -3023,12 +3184,15 @@ pub fn holds(boundary: ShapeKind, inside: ShapeKind) -> Result<&'static str, &'s
         // What a security group guards is what takes traffic. It is the one box of the
         // layer a thing is in several of, so two of them are drawn over each other and
         // neither is part of the other.
-        (SecurityGroup, Node | Database | Storage | Gateway | DataConnection) => Ok("is guarded by"),
+        // A policy is set on who owns: it governs the box it is drawn in.
+        (Account | Organization | Workspace | Project, Policy) => Ok("governs"),
+        (_, Policy) => Err("a policy is set on an organization, an account, a workspace or a project — draw it inside the one it governs; what guards the things on a network is a security group"),
+        (SecurityGroup, Node | Database | Storage | Gateway | DataConnection | ManagedService) => Ok("is guarded by"),
         (SecurityGroup, SecurityGroup) => Err("a security group has no other inside it — draw the two side by side, or over each other where a thing is in both"),
         (SecurityGroup, Network) => Err("a security group is defined in a network, not around one — draw the security group inside the network, or partly over each network it spans"),
         (SecurityGroup, _) => Err("a security group guards what takes traffic — a node, a database, a storage, a gateway or a data connection; draw this outside it"),
         (Network, SecurityGroup) => Ok("is defined in"),
-        (Network, Node | Database | Storage | Repository | Gateway | DataConnection) => Ok("is on"),
+        (Network, Node | Database | Storage | Repository | Gateway | DataConnection | ManagedService) => Ok("is on"),
         (Network, Artifact) => Err("an artifact is not on the network — it is a built thing, kept in a project or an account; draw it inside that, and outside the network"),
         (Network, Dataset) => Err("a dataset is not on the network — it is data, kept in a project or an account; draw it inside that, and outside the network"),
         (Network, Transform) => Err("a transform is not on the network — it is code that runs when its inputs change; draw it inside the location or the account, and outside the network"),
@@ -3070,6 +3234,38 @@ pub fn holds(boundary: ShapeKind, inside: ShapeKind) -> Result<&'static str, &'s
         (Role, _) => Ok("is done by"),
         _ => unreachable!("every box of the five layers is named above, and the plain grouping was refused"),
     }
+}
+
+/// Whether a box of this kind, on a summary, stands for what the model draws in it — or
+/// why it does not.
+///
+/// A summary is the high-level diagram of a model: a system drawn there is every service,
+/// API and topic the layers draw in it, and a line from any of them is drawn from the
+/// system (`summary::Model::lines`). That is true of a box that is a name for its
+/// contents or the owner of them, and this is the one place it is decided which those
+/// are. It says nothing new of any two kinds: the lines drawn from the box are the
+/// model's own, with the verbs [`allowed`], [`refers`] and [`derived`] give of the two
+/// things they join, so this is no fourth thing two kinds can have to do with each other
+/// — it is which shape a thing is drawn as, where the thing itself is left off.
+///
+/// A new box is a new row here: stands for its contents, or the reason it does not.
+pub fn sums_up(kind: ShapeKind) -> Result<(), &'static str> {
+    match kind {
+        Schema | ObjectTypeGroup | System | OntologyApplication | PlatformApplication | Datacenter | Location | Account | Organization | Workspace | Project => Ok(()),
+        Network => Err("a network is what its nodes are joined by, not a name for them — place the account, the location or the datacenter the network is in, or the nodes themselves"),
+        SecurityGroup => Err("a security group guards what is in it and a thing is in several — place the account or the location it is defined in, or the things it guards"),
+        Role => Err("a role is who does the work, not the work — place the process or its tasks, and the summary draws what they realize"),
+        Grouping => Err("a plain grouping has no kind and the model draws nothing in it — place a system, a schema, an account or another box of a layer"),
+        _ => Err("only a box stands for what is drawn in it — this is a thing, and on a summary it stands for itself"),
+    }
+}
+
+/// Whether a thing of kind `inside` says what [`holds`] says only of the nearest such box
+/// it is drawn in, and nothing of the boxes around that one. A node in a project in an
+/// account is provisioned in both; a policy drawn in a project in an account is set on
+/// the project — it governs what is in the project, not the account the project is in.
+pub fn holds_nearest(boundary: ShapeKind, inside: ShapeKind) -> bool {
+    matches!((boundary, inside), (Account | Organization | Workspace | Project, Policy))
 }
 
 /// What a box of kind `over` says of a box of kind `under` it is drawn partly over: that it
@@ -3240,7 +3436,7 @@ pub fn allowed_kinds(src: ShapeKind, dst: ShapeKind) -> Vec<RelationKind> {
 
 /// What a diagram is looking at — which decides what the palette offers.
 ///
-/// There are three kinds of diagram. A *freeform* one is a whiteboard: plain shapes, plain
+/// There are four kinds of diagram. A *freeform* one is a whiteboard: plain shapes, plain
 /// links, nothing refused. An *architecture* one is a layer of the five-layer model, and its
 /// view says which: the palette then offers that layer's handful of kinds and the picker that
 /// layer's lines — a menu of possibilities rather than of choices. A *frame* is a picture
@@ -3249,6 +3445,10 @@ pub fn allowed_kinds(src: ShapeKind, dst: ShapeKind) -> Vec<RelationKind> {
 /// layers is a reference, drawn as a line ([`RelationKind::Refers`], and
 /// [`RelationKind::Derived`] for what follows from references in a row). It is the planes
 /// with a hand on them: chosen and arranged, where the planes are everything, composed.
+/// A *summary* is the high-level diagram of a model: things of any layer chosen and
+/// arranged as on a frame, with a box standing for everything the model draws in it
+/// ([`sums_up`]) and no line of its own — every line the model has among what is placed
+/// is worked out each time it is drawn (`summary::lines`), and none is kept.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum View {
@@ -3267,10 +3467,13 @@ pub enum View {
     /// Some of a model on one diagram, whatever layers its things are on. Last, so that the
     /// five keep their order and every file written before there were frames reads as it did.
     Frame,
+    /// The high-level diagram of a model: its boxes and things, and the model's own lines
+    /// among them. After the frame, for the reason the frame is after the five.
+    Summary,
 }
 
 impl View {
-    pub const ALL: [View; 7] = [
+    pub const ALL: [View; 8] = [
         View::Freeform,
         View::Data,
         View::Infrastructure,
@@ -3278,23 +3481,25 @@ impl View {
         View::Application,
         View::Business,
         View::Frame,
+        View::Summary,
     ];
 
     /// The five views of an architecture diagram, in layer order.
     pub const FIVE: [View; 5] = [View::Data, View::Infrastructure, View::Ontology, View::Application, View::Business];
 
-    /// The three kinds of tab, as a new one is offered them: architecture first, because it
-    /// is what the tool is for and so what enter-enter makes; then the frame, which is drawn
-    /// from one; freeform last, for the whiteboard beside them. Each is named by the view a
-    /// fresh tab of that kind opens on.
-    pub const KINDS: [View; 3] = [View::Data, View::Frame, View::Freeform];
+    /// The four kinds of tab, as a new one is offered them: architecture first, because it
+    /// is what the tool is for and so what enter-enter makes; then the frame and the
+    /// summary, which are drawn from one; freeform last, for the whiteboard beside them.
+    /// Each is named by the view a fresh tab of that kind opens on.
+    pub const KINDS: [View; 4] = [View::Data, View::Frame, View::Summary, View::Freeform];
 
-    /// Which of the three kinds of tab a diagram with this view belongs to — and what the
+    /// Which of the four kinds of tab a diagram with this view belongs to — and what the
     /// workbench marks a diagram's row with.
     pub fn kind(self) -> &'static str {
         match self {
             View::Freeform => "freeform",
             View::Frame => "frame",
+            View::Summary => "summary",
             _ => "architecture",
         }
     }
@@ -3304,6 +3509,7 @@ impl View {
         match self {
             View::Freeform => "simple freeform diagramming",
             View::Frame => "re-present the architecture facts",
+            View::Summary => "the model at a high level",
             _ => "an architecture model in five dimensions",
         }
     }
@@ -3312,6 +3518,7 @@ impl View {
         match (self, self.layer()) {
             (_, Some(l)) => l.name(),
             (View::Frame, None) => "frame",
+            (View::Summary, None) => "summary",
             (_, None) => "freeform",
         }
     }
@@ -3332,15 +3539,16 @@ impl View {
         match (self, self.layer()) {
             (_, Some(l)) => l.tagline(),
             (View::Frame, None) => "shapes of any layer on one diagram — a reference is a line here, and so is what is derived",
+            (View::Summary, None) => "shapes of any layer — a box stands for what the model draws in it; the lines are the model's",
             (_, None) => "plain shapes, like a whiteboard — no ontology, nothing refused",
         }
     }
 
-    /// The layer this view looks at; none for a freeform diagram, and none for a frame,
-    /// which looks at all five.
+    /// The layer this view looks at; none for a freeform diagram, and none for a frame or
+    /// a summary, which look at all five.
     pub fn layer(self) -> Option<Layer> {
         match self {
-            View::Freeform | View::Frame => None,
+            View::Freeform | View::Frame | View::Summary => None,
             View::Data => Some(Layer::Data),
             View::Infrastructure => Some(Layer::Infrastructure),
             View::Ontology => Some(Layer::Ontology),
@@ -3373,6 +3581,22 @@ impl View {
         self == View::Frame
     }
 
+    /// Whether this is a summary.
+    pub fn is_summary(self) -> bool {
+        self == View::Summary
+    }
+
+    /// Whether this draws things of any of the five layers on one diagram: a frame and a
+    /// summary. What the two have in common follows from it — the shapes are copies of
+    /// the model's and carry no references, the tab has one diagram and no layers, and
+    /// nothing drawn here is the model's to read. What they differ in is their lines: a
+    /// frame's are drawn and kept ([`View::is_frame`]), a summary's worked out
+    /// ([`View::is_summary`]). Ask this where the question is the first, and one of
+    /// those two where it is the second.
+    pub fn crosses_layers(self) -> bool {
+        matches!(self, View::Frame | View::Summary)
+    }
+
     /// The layers this view is about: its own. (A note is offered on every layer, but that
     /// is a fact about notes — see [`View::shows`] — not about the view.)
     pub fn layers(self) -> &'static [Layer] {
@@ -3383,7 +3607,7 @@ impl View {
             View::Ontology => &[Layer::Ontology],
             View::Application => &[Layer::Application],
             View::Business => &[Layer::Business],
-            View::Frame => &Layer::FIVE,
+            View::Frame | View::Summary => &Layer::FIVE,
         }
     }
 
@@ -3393,11 +3617,14 @@ impl View {
     /// that what is drawn is a model.
     ///
     /// A frame is offered every kind of the five layers, and the plain box to draw around
-    /// things of more than one of them — no layer's boundary is the name for that.
+    /// things of more than one of them — no layer's boundary is the name for that. A
+    /// summary is offered the kinds and the annotations and no plain box: nothing is in
+    /// anything there.
     pub fn shows(self, k: ShapeKind) -> bool {
         match (self, self.layer()) {
             (_, Some(l)) => k.layer() == l || k.is_annotation(),
             (View::Frame, None) => !k.is_sketch() || k.is_annotation() || k == Grouping,
+            (View::Summary, None) => !k.is_sketch() || k.is_annotation(),
             (_, None) => k.is_sketch(),
         }
     }
@@ -3408,9 +3635,11 @@ impl View {
     /// between a relationship and a firewall rule.
     ///
     /// A frame's two lines are offered in a frame and nowhere else: on a layer there are
-    /// never two layers' things to draw one between.
+    /// never two layers' things to draw one between. A summary is offered none, the
+    /// plain link included: its lines are the model's, and none is drawn there.
     pub fn offers(self, r: RelationKind) -> bool {
         match (self, r.family()) {
+            (View::Summary, _) => false,
             (View::Frame, _) | (_, Family::Other) => true,
             (_, Family::Crossing) => false,
             _ => r.layer() == self.layer(),
@@ -3437,7 +3666,7 @@ impl View {
     /// boundary has a name of its own, because there a boundary says what kind it is.
     pub fn grouping(self) -> ShapeKind {
         match self {
-            View::Freeform | View::Frame => Grouping,
+            View::Freeform | View::Frame | View::Summary => Grouping,
             View::Data => Schema,
             View::Infrastructure => Network,
             View::Ontology => ObjectTypeGroup,
@@ -3540,9 +3769,18 @@ pub static RULES: &[&str] = &[
      request's path the route. Draw an external system only for software nobody in the \
      workbench runs. Give every API its base url, so that a caller can find it.",
     "A LINK CAN CARRY; A ROUTE MAY. On the infrastructure layer a network link says two things \
-     are joined and how much can pass — give it a bandwidth. A route says which traffic is \
+     are joined and how much can pass — give it a bandwidth, or its medium where it is a \
+     peering or an attachment with no bandwidth of its own. A route says which traffic is \
      allowed, in which direction, on which port. A diagram with links and no routes shows a \
      network with no rules; one with routes and no links shows rules with no network.",
+    "A COPY IS REPLICATED; A RULE WITH NO CALLER IS A FACT. A read replica or a standby is \
+     a database of its own, joined to its source by a replicates line from the source to \
+     the copy, with its mode and its role; a copy that is not drawn is counted in the \
+     source's replicas fact, and a backup is the backup fact. A security group's rule is a \
+     route from the caller to the thing guarded, with its protocol, port and source. Where \
+     the code admits a group or a range none of whose members it defines, there is no \
+     caller to draw: say the rule in the guarding security group's admits fact. A rule \
+     that refuses traffic is its denies fact: a route is traffic that may pass.",
     "IF THE CALLER WAITS, IT IS A REQUEST. On the application layer a request goes to \
      something that answers. If the caller does not wait, the message goes through a topic: \
      the sender publishes, the receivers subscribe, and neither knows the other. Where an \
@@ -3575,7 +3813,13 @@ pub static RULES: &[&str] = &[
      provisioned in a project — and a network drawn \
      partly over two locations spans both. Nothing is \
      stored for it and no line is drawn for it: move the shape and the statement moves. \
-     Give a box the kind of the thing it is; a network labelled as an account is a network.",
+     Give a box the kind of the thing it is; a network labelled as an account is a network. \
+     A rule set on an organization, an account, a workspace or a project — a control \
+     policy, a role assignment, a perimeter — is a policy drawn inside it, with its type; \
+     one set on several is drawn in each, with one rid. What sends a box's logs somewhere — \
+     a trail, a sink, a diagnostic setting — is a managed service drawn inside the box, \
+     with a route to the store. Where neither is drawn, say it in the box's policies, \
+     access and logs to facts.",
     "WHAT A THING IS LIKE IS A FACT, AND ONLY THAT. Each kind lists what it carries: a \
      database its engine, type and version, a node its instance type, a topic its retention. \
      Write each under the kind's own key, in the shape's facts, and leave out what the \
@@ -3589,7 +3833,12 @@ pub static RULES: &[&str] = &[
      inside the group. What the thing is called where it was defined — an ARN, a resource \
      ID, its address in the code that builds it — is its rid. The tags it was given are its \
      tags, a name and a value each. What depends on what is a line or a reference, in the \
-     pairs this ontology names, and nothing else.",
+     pairs this ontology names, and nothing else. A diagram is one case of the code: where \
+     a thing is made only under a condition, write the condition in its when fact, and \
+     where the code makes one for each of several — every account a stack set lands in, \
+     each zone — draw one and write what it is repeated over in its for each fact. What \
+     the code makes by running a program — a custom resource, a provisioner — is drawn \
+     as the thing made, its rid the resource that makes it.",
     "A PLAIN SHAPE IS A PICTURE, AND THAT IS ALLOWED. A freeform diagram is a whiteboard — \
      box, circle, diamond, cylinder, cloud, text — for brainstorming before anything has a \
      kind. The rules do not apply to it: a cylinder labelled 'customers' is not a \
@@ -3609,6 +3858,15 @@ pub static RULES: &[&str] = &[
      where references in a row lead from one to the other through a kind left off the \
      frame — the service uses the database. The line is labelled with the verb. Between \
      two shapes of one layer, use that layer's own lines.",
+    "A SUMMARY HOLDS SHAPES AND NO LINES. A summary is a tab of one diagram, of the view \
+     summary, with shapes of any layer and an empty list of relations: its lines are read \
+     from the layers each time it is drawn, and the app keeps how each is laid out under \
+     laid. Put on it the boxes and things to be shown at \
+     a high level, each by the name and kind the layers have; a box stands for what the \
+     layers draw inside it. To show a line on a summary, draw the line or the reference \
+     on the layers. For a proposal with no design yet, draw the coarse model on the \
+     layers — a system with one service in it, the database it uses — in a file whose \
+     experimental is true, and the summary over that.",
 ];
 
 #[cfg(test)]

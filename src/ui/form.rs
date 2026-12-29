@@ -947,7 +947,7 @@ mod tests {
         let by = |t: Tab| fs.iter().filter(|f| f.tab == t).map(|f| f.name).collect::<Vec<_>>();
         assert_eq!(by(Tab::Style), ["look", "fill", "outline", "colour", "line", "stroke", "opacity"]);
         // What the node is is on a tab of its own, and not among how its name is set.
-        assert_eq!(by(Tab::Facts), ["type", "instance type", "cpu", "memory", "os", "count", "provider", "resource", "description", "rid", "tags"]);
+        assert_eq!(by(Tab::Facts), ["type", "instance type", "cpu", "memory", "os", "count", "for each", "when", "provider", "resource", "description", "rid", "tags"]);
         assert_eq!(by(Tab::Text), ["label", "font", "size", "bold", "italic", "underline", "text colour", "label band", "wrap", "label width", "padding", "align", "valign"]);
         assert_eq!(by(Tab::Arrange), ["kind", "x", "y", "width", "height", "skew x", "skew y", "snap to grid", "to front", "to back", "bring forward", "send backward", "layer", "locked"]);
         assert_eq!(fs.iter().find(|f| f.name == "kind").unwrap().value, "node");

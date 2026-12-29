@@ -18,8 +18,10 @@ name: Release
 permissions:
   contents: read
 
+# The tag: the one pushed — or the one the workflow was started on by hand, which is
+# how cut-release.yml starts it (a tag pushed by a workflow's own token starts nothing).
 env:
-  RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+  RELEASE_TAG: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'tag')) && github.ref_name || '' }}
 
 # This task will run whenever you push a git tag that looks like a version
 # like "1.0.0", "v0.1.0-prerelease.1", "my-app/0.1.0", "releases/v1.0.0", etc.
@@ -47,6 +49,9 @@ on:
   push:
     tags:
       - '**[0-9]+.[0-9]+.[0-9]+*'
+  # By hand, on a tag (`gh workflow run release.yml --ref v1.2.3`). Started on a branch
+  # it plans and builds as a pull request does, and publishes nothing.
+  workflow_dispatch:
 
 jobs:
   # Plan the build for a tag push or pull request.
@@ -54,7 +59,7 @@ jobs:
     runs-on: "ubuntu-22.04"
     outputs:
       val: ${{ steps.plan.outputs.manifest }}
-      publishing: ${{ !github.event.pull_request }}
+      publishing: ${{ !github.event.pull_request && (github.event_name != 'workflow_dispatch' || github.ref_type == 'tag') }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
