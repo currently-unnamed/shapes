@@ -1,42 +1,22 @@
 # shapes
 
-Architecture diagrams as a model, in the terminal. shapes is a diagramming tool driven
-like vim, with an ontology under it: every box is a kind of thing, every line is a kind
-of relationship, and the rules say which may join which. A diagram is a JSON file that
-can be drawn by hand, generated from code, linted in CI and exported as PNG, SVG, PDF,
-HTML or draw.io.
+Architecture diagrams as a model. shapes is a diagramming tool with an ontology under it: every box is a kind of thing, every line is a kind of relationship, and the rules say which may join which. A diagram is a JSON file that can be drawn by hand, generated from code, linted in CI and exported as PNG, SVG, PDF, HTML or draw.io. For compatibility and portability, shapes is a Terminal UI.
 
-shapes is to Visio and draw.io what LaTeX is to Microsoft Word. LaTeX is not a
-what-you-see-is-what-you-get document editor: you say what a thing is — a section, a
-citation, an equation — and the typesetting follows. shapes is not a
-what-you-see-is-what-you-get diagramming tool: you say what a thing is and what it has
-to do with another, and where a line runs, what a tag reads and what a box says of what
-is in it follow from that.
+shapes is to Visio and draw.io what LaTeX is to Microsoft Word. LaTeX is not a what-you-see-is-what-you-get document editor: you say what a thing is — a section, a citation, an equation — and the typesetting follows. shapes is not a what-you-see-is-what-you-get diagramming tool: you say what a thing is and what it has to do with another, and where a line runs, what a tag reads and what a box says of what is in it follow from that.
 
-C4 is nearer: it too is a model before it is a picture. C4 names four levels of detail
-and leaves what a box and a line mean to whoever draws them. shapes names the kinds of
-thing and the kinds of line on each of five layers, and checks a diagram against them.
+C4 is nearer: it too is a model before it is a picture. C4 names four levels of detail and leaves what a box and a line mean to whoever draws them. shapes names the kinds of thing and the kinds of line on each of five layers, and checks a diagram against them.
 
-- **Five layers:** data, infrastructure, ontology, application and business. Each has
-  its own kinds and its own lines; what crosses layers is a named reference — a service
-  *runs on* a node, an object type *is embodied by* a database.
-- **Rules that explain themselves:** a line the rules refuse is still drawn, marked, and
-  listed with what is wrong and what to draw instead.
-- **Position means something:** a node drawn inside a network *is on* it; a network
-  inside an account *is provisioned in* it. No line is needed to say so.
-- **Summaries:** a high-level diagram whose boxes stand for what the model draws in
-  them, and whose lines are read from the model.
-- **Review and export:** each diagram can carry a review with findings and a decision,
-  sealed to the drawings it was of, and is exported on a titled sheet.
+- **Five layers:** data, infrastructure, ontology, application and business. Each has its own kinds and its own lines; what crosses layers is a named reference — a service *runs on* a node, an object type *is embodied by* a database.
+- **Rules that explain themselves:** a line the rules refuse is still drawn, marked, and listed with what is wrong and what to draw instead.
+- **Position means something:** a node drawn inside a network *is on* it; a network inside an account *is provisioned in* it. No line is needed to say so.
+- **Summaries:** a high-level diagram whose boxes stand for what the model draws in them, and whose lines are read from the model.
+- **Review and export:** each diagram can carry a review with findings and a decision, sealed to the drawings it was of, and is exported on a titled sheet.
 
-## Diagrams from code
+## Diagrams from code through Ontology
 
-The ontology is published by the tool itself. `shapes --ontology` prints the whole
-grammar as JSON: every kind and the facts it carries, every line and what it may join,
-every reference and its verb, what being drawn inside a box means, the file format, and
-the rules in words. Given that and a codebase, a language model can write a diagram
-file — from Terraform, CloudFormation, Bicep or program code — and `shapes --check`
-says whether the result holds to the grammar.
+Diagramming is not second nature for engineers, and the tooling in the industry has lagged behind the evolution of AI. shapes provides an ontology that defines a grammar for an LLM to produce well-formed and validated architecture diagrams within the five-layer framework. With modern tools, architecture diagramming can be streamlined and teams with heavy workloads can use it to diagram neglected brownfield or greenfield efforts at both a low-level and a high-level.
+
+The ontology is published by the tool itself. `shapes --ontology` prints the whole grammar as JSON: every kind and the facts it carries, every line and what it may join, every reference and its verb, what being drawn inside a box means, the file format, and the rules in words. Given that and a codebase, a language model can write a diagram file — from Terraform, CloudFormation, Bicep or program code — and `shapes --check` says whether the result holds to the grammar.
 
 ```
 shapes --ontology > ontology.json     # the grammar, for the model's prompt
@@ -49,10 +29,7 @@ Because the output is byte-stable, `ontology.json` can be cached as a prompt pre
 
 ### What the check catches
 
-`--check` reads every line, reference and nesting against the grammar and gives a
-reason a model can act on. Four mistakes put into the example below on purpose — a
-request between two machines, a route that starts at a database, a route that ends on a
-security group, and a service that refers to a database — and what it said of each:
+`--check` reads every line, reference and nesting against the grammar and gives a reason a model can act on. Four mistakes put into the example below on purpose — a request between two machines, a route that starts at a database, a route that ends on a security group, and a service that refers to a database — and what it said of each:
 
 ```
 relation 3: terraform-asg-example requests terraform-up-and-running — on the
@@ -70,19 +47,11 @@ reference: hello world web server → terraform-up-and-running (infrastructure) 
   storage it uses is derived from the object types it applies
 ```
 
-The check is of the diagram against the grammar. It does not read the code: a resource
-left out, or one read wrongly, is a valid diagram of something else. Each shape can
-carry where it was defined (`rid`: a Terraform address, an ARN, a resource ID), so a
-reader can go from a shape to its source and back.
+The check is of the diagram against the grammar. It does not read the code: a resource left out, or one read wrongly, is a valid diagram of something else. Each shape can carry where it was defined (`rid`: a Terraform address, an ARN, a resource ID), so a reader can go from a shape to its source and back.
 
 ### A worked example
 
-[`examples/terraform-two-tier/stage.json`](examples/terraform-two-tier/stage.json) was
-drawn from the staging web cluster and MySQL database in
-[terraform-up-and-running-code](https://github.com/brikis98/terraform-up-and-running-code/tree/3rd-edition/code/terraform/03-terraform-state/file-layout-example/stage)
-— about 150 lines of Terraform in two states — and passes `--check` as written.
-[`draw.py`](examples/terraform-two-tier/draw.py) beside it is the script that wrote the
-file, each shape commented with the resource it was read from.
+[`examples/terraform-two-tier/stage.json`](examples/terraform-two-tier/stage.json) was drawn from the staging web cluster and MySQL database in [terraform-up-and-running-code](https://github.com/brikis98/terraform-up-and-running-code/tree/3rd-edition/code/terraform/03-terraform-state/file-layout-example/stage) — about 150 lines of Terraform in two states — and passes `--check` as written. [`draw.py`](examples/terraform-two-tier/draw.py) beside it is the script that wrote the file, each shape commented with the resource it was read from.
 
 ![The Terraform example on the infrastructure layer](assets/terraform-two-tier-infrastructure.png)
 
@@ -97,14 +66,11 @@ file, each shape commented with the resource it was read from.
 | security group ingress, the listener rule | routes, each with its protocol, port and source |
 | `user-data.sh` | a service on the application layer that *runs on* the node and *sits behind* the gateway |
 
-Set out this way the picture shows two things the Terraform says and a reader may miss:
-the instances accept port 8080 from anywhere, not only from the load balancer, and no
-route is defined from the instances to the database.
+Set out this way the picture shows two things the Terraform says and a reader may miss: the instances accept port 8080 from anywhere, not only from the load balancer, and no route is defined from the instances to the database.
 
 ### Other sources tried
 
-The same was done by hand with three more public samples. Each diagram passed `--check`
-as first written; each folder has the diagram and the script that wrote it.
+The same was done by hand with three more public samples. Each diagram passed `--check` as first written; each folder has the diagram and the script that wrote it.
 
 | Source | Example | What was drawn |
 |---|---|---|
@@ -120,11 +86,7 @@ as first written; each folder has the diagram and the script that wrote it.
 
 Three landing zones were drawn the same way. All three pass `--check`.
 
-A rule set on an organization, an account or a project is drawn inside it as a policy,
-and what sends its logs to a store as a service inside it with a route to the store. A
-diagram is one case of its code: a shape's `when` fact says the condition it is made
-under, and its `for each` fact what the code makes one of it for — every account a
-stack set lands in, each zone.
+A rule set on an organization, an account or a project is drawn inside it as a policy, and what sends its logs to a store as a service inside it with a route to the store. A diagram is one case of its code: a shape's `when` fact says the condition it is made under, and its `for each` fact what the code makes one of it for — every account a stack set lands in, each zone.
 
 | Source | Example | What was drawn |
 |---|---|---|
@@ -138,10 +100,7 @@ stack set lands in, each zone.
 
 ![The AWS landing zone on the infrastructure layer](assets/cloudformation-landing-zone-infrastructure.png)
 
-A box says one thing of what is in it, and a sheet has room for one arrangement. What
-the first diagram leaves unsaid is drawn in a second, of the same shapes: same kind,
-name, `rid` and facts. `shapes --check examples/terraform-gcp-foundation` reads the two
-files as one model of ninety-six things, thirty of them drawn in both.
+A box says one thing of what is in it, and a sheet has room for one arrangement. What the first diagram leaves unsaid is drawn in a second, of the same shapes: same kind, name, `rid` and facts. `shapes --check examples/terraform-gcp-foundation` reads the two files as one model of ninety-six things, thirty of them drawn in both.
 
 ![The GCP foundation's subnets by region](assets/terraform-gcp-foundation-by-region.png)
 
@@ -167,107 +126,62 @@ cd shapes
 cargo install --path .
 ```
 
-`cargo install` puts `shapes` in `~/.cargo/bin`. To build without installing, run
-`cargo build --release`; the binary is `target/release/shapes`.
+`cargo install` puts `shapes` in `~/.cargo/bin`. To build without installing, run `cargo build --release`; the binary is `target/release/shapes`.
 
 Run `shapes` to start, and `:help` inside it for the manual.
 
 ### Upgrade
 
-`:upgrade` inside the app, or `shapes --upgrade` from the shell, installs the newest
-release the way the copy was installed: with `brew upgrade` for a Homebrew install, and
-with `shapes-update` — which the Windows and shell installers put beside `shapes` — for
-theirs. A copy built from the source is told the version; pull and `cargo install` again.
+`:upgrade` inside the app, or `shapes --upgrade` from the shell, installs the newest release the way the copy was installed: with `brew upgrade` for a Homebrew install, and with `shapes-update` — which the Windows and shell installers put beside `shapes` — for theirs. A copy built from the source is told the version; pull and `cargo install` again.
 
-The app asks for the newest release at startup, once a day at most, and says when there
-is one. `:updates off` in the app, or `SHAPES_NO_UPDATE_CHECK` set in the environment,
-stops it asking.
+The app asks for the newest release at startup, once a day at most, and says when there is one. `:updates off` in the app, or `SHAPES_NO_UPDATE_CHECK` set in the environment, stops it asking.
 
 ## For the best experience
 
-**We recommend Ghostty on macOS and Linux.** It is the terminal we have fully
-tested Shapes on. Start with its default settings and bundled font.
+**We recommend Ghostty on macOS and Linux.** It is the terminal we have fully tested Shapes on. Start with its default settings and bundled font.
 
-1. Install Ghostty for your platform, then open a local Ghostty window.
-   [Download Ghostty](https://ghostty.org/download)
-2. Check the characters Shapes uses by pasting this command into the shell.
-   You should see diagonal strokes, a box corner, braille dots, and a solid
-   upper-half block. An empty square or a gap indicates a missing glyph.
+1. Install Ghostty for your platform, then open a local Ghostty window. [Download Ghostty](https://ghostty.org/download)
+2. Check the characters Shapes uses by pasting this command into the shell. You should see diagonal strokes, a box corner, braille dots, and a solid upper-half block. An empty square or a gap indicates a missing glyph.
 
    ```sh
    printf '%s\n' '🮠🮡🮢  ┌  ⠿  ▀'
    ```
 
-3. Install Shapes using the [install instructions](#install), then run
-   `shapes`. If prompted, select two different folders for your home and
-   personal workbenches. Inside Shapes, type `:glyphs auto` and press Enter.
-   Type `:glyphs` and press Enter to check the result. In a local Ghostty
-   window, it should report rich mode.
-4. If you normally use tmux or SSH, repeat the checks in that session.
-   For tmux, also check that you can drag a shape with the mouse.
+3. Install Shapes using the [install instructions](#install), then run `shapes`. If prompted, select two different folders for your home and personal workbenches. Inside Shapes, type `:glyphs auto` and press Enter. Type `:glyphs` and press Enter to check the result. In a local Ghostty window, it should report rich mode.
+4. If you normally use tmux or SSH, repeat the checks in that session. For tmux, also check that you can drag a shape with the mouse.
 
-For other terminals, use UTF-8, 24-bit color, mouse reporting, and a monospace
-font or built-in support for the characters above.
+For other terminals, use UTF-8, 24-bit color, mouse reporting, and a monospace font or built-in support for the characters above.
 
-- **Diagonal lines.** `:glyphs auto` selects rich diagonals by terminal name.
-  Rich mode uses 15 characters from Symbols for Legacy Computing (U+1FBA0–U+1FBAE).
-  If diagonals appear as squares or gaps, run `:glyphs` to see the active setting,
-  then `:glyphs basic` for readable lines.
+- **Diagonal lines.** `:glyphs auto` selects rich diagonals by terminal name. Rich mode uses 15 characters from Symbols for Legacy Computing (U+1FBA0–U+1FBAE). If diagonals appear as squares or gaps, run `:glyphs` to see the active setting, then `:glyphs basic` for readable lines.
 
 ### Full-resolution images
 
-Run Shapes directly in a current version of Ghostty or kitty. Shapes automatically
-sends the original image at full resolution using the
-[Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/#unicode-placeholders).
-The terminal scales it to fit the shape. Drag a corner to see more detail.
-This works with images in saved diagrams and in either glyph mode.
+Run Shapes directly in a current version of Ghostty or kitty. Shapes automatically sends the original image at full resolution using the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/#unicode-placeholders). The terminal scales it to fit the shape. Drag a corner to see more detail. This works with images in saved diagrams and in either glyph mode.
 
-To check your setup, open a freeform diagram, type `:image /path/to/photo.png`
-and press Enter. If you see colored blocks, try the same diagram outside tmux
-or screen. Shapes uses block previews in those sessions and in unrecognized
-terminals.
+To check your setup, open a freeform diagram, type `:image /path/to/photo.png` and press Enter. If you see colored blocks, try the same diagram outside tmux or screen. Shapes uses block previews in those sessions and in unrecognized terminals.
 
-- In Ghostty, leave [`image-storage-limit`](https://ghostty.org/docs/config/reference#image-storage-limit)
-  at its default. If you set it to `0`, remove that setting and open a new
-  window to re-enable images.
-- If a compatible terminal goes undetected (for example over SSH), run
-  `SHAPES_GRAPHICS=kitty shapes` on the machine running Shapes. The terminal
-  must support Kitty Unicode placeholders.
-- If you see blank cells or missing characters, run `SHAPES_GRAPHICS=blocks shapes`
-  to use the block preview. Omit the variable to restore automatic detection.
-- If the image area exceeds 297 columns or 297 rows, Shapes uses blocks.
-  Resize the shape or zoom out to return to native graphics.
+- In Ghostty, leave [`image-storage-limit`](https://ghostty.org/docs/config/reference#image-storage-limit) at its default. If you set it to `0`, remove that setting and open a new window to re-enable images.
+- If a compatible terminal goes undetected (for example over SSH), run `SHAPES_GRAPHICS=kitty shapes` on the machine running Shapes. The terminal must support Kitty Unicode placeholders.
+- If you see blank cells or missing characters, run `SHAPES_GRAPHICS=blocks shapes` to use the block preview. Omit the variable to restore automatic detection.
+- If the image area exceeds 297 columns or 297 rows, Shapes uses blocks. Resize the shape or zoom out to return to native graphics.
 
 ### Images on a freeform diagram
 
-Copy an image or screenshot to your desktop clipboard, focus a freeform diagram,
-and press **Ctrl+V** (Control+V on macOS). If your terminal captures that key,
-type `:image` and press Enter. On Linux, install `wl-clipboard` for Wayland or
-`xclip` for X11. Clipboard paste reads from the desktop running Shapes.
+Copy an image or screenshot to your desktop clipboard, focus a freeform diagram, and press **Ctrl+V** (Control+V on macOS). If your terminal captures that key, type `:image` and press Enter. On Linux, install `wl-clipboard` for Wayland or `xclip` for X11. Clipboard paste reads from the desktop running Shapes.
 
-Drop a PNG or JPEG file onto the canvas in a terminal that sends dropped paths as
-bracketed paste. You can also type `:image /path/to/file.png` and press Enter.
-Over SSH, use a path on the machine running Shapes. Drag the image to move it,
-or drag a corner to resize it. Saving the diagram embeds the image, so you can
-move or share the file with its pictures.
+Drop a PNG or JPEG file onto the canvas in a terminal that sends dropped paths as bracketed paste. You can also type `:image /path/to/file.png` and press Enter. Over SSH, use a path on the machine running Shapes. Drag the image to move it, or drag a corner to resize it. Saving the diagram embeds the image, so you can move or share the file with its pictures.
 
 ## Gallery
 
-One diagram, a notional multi-account cloud landing zone, on the infrastructure layer:
-in the terminal, and exported three ways.
+One diagram, a notional multi-account cloud landing zone, on the infrastructure layer: in the terminal, and exported three ways.
 
 ![The landing zone open in shapes in a terminal](assets/screenshot-tui-diagram.png)
 
-The diagram in the terminal, where it is drawn and edited. The menu bar is in the
-colour of the layer on screen, and the panel at the bottom right lists the five
-architecture layers with the infrastructure layer selected.
+The diagram in the terminal, where it is drawn and edited. The menu bar is in the colour of the layer on screen, and the panel at the bottom right lists the five architecture layers with the infrastructure layer selected.
 
 ![The landing zone exported on a light sheet](assets/notional-landing-zone-light-infrastructure.png)
 
-The same diagram exported on a light sheet. Organizations, accounts and networks are
-dashed boxes, and what is drawn inside one is in it. The title block along the bottom
-carries the title, description, project, revision, date, workbench, file, layer and
-sheet number. A preview is stamped DRAFT.
+The same diagram exported on a light sheet. Organizations, accounts and networks are dashed boxes, and what is drawn inside one is in it. The title block along the bottom carries the title, description, project, revision, date, workbench, file, layer and sheet number. A preview is stamped DRAFT.
 
 ![The landing zone exported on a dark sheet](assets/notional-landing-zone-dark-infrastructure.png)
 
@@ -281,9 +195,4 @@ The blueprint: the same sheet in white on blue.
 
 Copyright (c) 2026 Jesse Anderson
 
-shapes is free software: you can redistribute it and/or modify it under the terms of
-the GNU General Public License, version 3, as published by the Free Software
-Foundation. It is distributed in the hope that it will be useful, but WITHOUT ANY
-WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
-PARTICULAR PURPOSE. See the GNU General Public License for more details: the full
-text is in [LICENSE](LICENSE).
+shapes is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License, version 3, as published by the Free Software Foundation. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details: the full text is in [LICENSE](LICENSE).
