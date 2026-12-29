@@ -60,10 +60,14 @@ def box(kind, label, kids, across=None, **more): return dict({"kind": kind, "lab
 GCP = {"provider": "gcp"}
 R1, R2 = "us-central1", "us-west1"          # default_region, default_region_2
 ENVS = [("development", "d"), ("nonproduction", "n"), ("production", "p")]
+def policy(label, kind, rid, resource="google_org_policy_policy", w=0, **f): return leaf("policy", label, w=w or max(22.0, len(label) + 4.0), h=4.0, rid=rid, facts=dict(GCP, type=kind, resource=resource, **{k.replace("_", " "): v for k, v in f.items()}))
 # 3-networks-hub-and-spoke/envs/shared/hierarchical_firewall.tf: one firewall policy,
-# associated with the bootstrap, common and network folders and each environment's
-FIREWALL = {"policies": "firewall policy common-firewall-rules"}
-def folder(label, kids, across=None, rid="", more=None): return box("organization", label, kids, across, rid=rid, facts=dict(GCP, type="folder", resource="google_folder", **(more or {})))
+# associated with the bootstrap, common and network folders and each environment's —
+# drawn in each of the six, with the one rid
+FIREWALL = True
+def folder(label, kids, across=None, rid="", more=None):
+    mine = [policy("common-firewall-rules", "firewall policy", "module.hierarchical_firewall_policy", "google_compute_firewall_policy", rules="RFC 1918 ingress and egress go on to the next policy")] if more else []
+    return box("organization", label, mine + list(kids), across, rid=rid, facts=dict(GCP, type="folder", resource="google_folder"))
 def project(label, kids=(), across=None, rid="", env=""): return box("project", label, kids, across, rid=rid, facts=dict(GCP, resource="google_project", **({"environment": env} if env else {})))
 def vpc(label, kids, rid="", across=True): return box("network", label, kids, across, rid=rid, facts=dict(GCP, type="VPC", resource="google_compute_network"))
 # every subnet is as wide as the widest name, so that a region's subnets stand in one
@@ -113,7 +117,8 @@ envs, peered, sample = [], {}, {}
 # an address is one thing only within the state it is in, and each environment is a state
 # of its own: the address is written after the environment, so that three are three
 def scoped(env, n):
-    if n.get("rid"): n["rid"] = f"{env}: {n['rid']}"
+    # but a policy set on several folders, which is one thing in all of them
+    if n.get("rid") and n["kind"] != "policy": n["rid"] = f"{env}: {n['rid']}"
     for k in n.get("kids", []): scoped(env, k)
     return n
 for env, c in ENVS:
@@ -135,13 +140,23 @@ for env, c in ENVS:
     ], rid="google_folder.env_business_unit")
     envs.append(scoped(env, folder(f"fldr-{env}", [box("organization", "", [project(f"prj-{c}-kms", [ring], rid="module.env_kms", env=env), project(f"prj-{c}-secrets", rid="module.env_secrets", env=env)], across=False), bu], rid="google_folder.env", more=FIREWALL)))
 
-org = box("organization", "organization", [network, box("organization", "", [box("organization", "", [bootstrap, common], across=True), envs[0]], across=False), box("organization", "", envs[1:], across=False)], across=True, facts=dict(GCP, **{
-    "resource": "google_organization",
-    # 1-org/envs/shared/org_policy.tf: fourteen boolean constraints and five with a list
-    "policies": "no nested virtualization, no serial port, no default network, OS Login, no public IP on SQL, no service account keys, uniform bucket access, no public buckets, no VM external IP, domain restricted sharing — 19 constraints",
-    # log_sinks.tf: module.logs_export, an organization sink to three destinations
-    "logs to": "prj-c-logging: org logs bucket, AggregatedLogs, ds_c_prj_aggregated_logs_analytics",
-}))
+# --- 1-org/envs/shared/org_policy.tf: set on the organization ---------------------------
+BOOLEAN = "no nested virtualization, no serial port, no default network, no project lien removal, no external IPv6, zonal DNS only, OS Login, no public IP on SQL, no authorized networks on SQL, no service account keys made or uploaded, no automatic grants, uniform bucket access, no public buckets"
+rules = [
+    policy("boolean constraints", "organization policy", "module.organization_policies_type_boolean", effect="deny", rules=BOOLEAN, for_each="14 constraints"),
+    policy("vmExternalIpAccess", "organization policy", "module.org_vm_external_ip_access", effect="deny", rules="no VM has an external address"),
+    policy("restrictProtocolForwarding", "organization policy", "module.restrict_protocol_fowarding", effect="allow", rules="internal only"),
+    policy("allowedPolicyMemberDomains", "organization policy", "module.org_domain_restricted_sharing", effect="allow", rules="the organization's own domain"),
+    policy("allowedContactDomains", "organization policy", "module.domain_restricted_contacts", effect="allow", rules="essential_contacts_domains_to_allow"),
+    policy("allowedWorkerPools", "organization policy", "module.allowed_worker_pools", effect="allow", rules="the private Cloud Build pool"),
+    policy("access policy", "access context policy", "google_access_context_manager_access_policy.access_policy", "google_access_context_manager_access_policy", when="create_access_context_manager_access_policy"),
+]
+# log_sinks.tf: module.logs_export, one sink on the organization to three destinations
+sink = leaf("managed_service", "organization log sink", rid="module.logs_export", facts=dict(GCP, type="log sink", resource="google_logging_organization_sink"))
+org = box("organization", "organization", [
+    box("organization", "", rules + [sink], across=True),
+    box("organization", "", [network, box("organization", "", [box("organization", "", [bootstrap, common], across=True), envs[0]], across=False), box("organization", "", envs[1:], across=False)], across=True),
+], across=False, facts=dict(GCP, resource="google_organization"))
 i.size(org)
 i.place(org, 4.0, 4.0)
 # a box with no name was only a row or a column of the layout
@@ -166,6 +181,7 @@ for c in "dnp":
     # module.peering: local_network to the environment's shared VPC
     i.line("network_link", peered[c], spokes[c], facts={"medium": "peering"})
 i.line("network_link", hub, ncc, facts={"medium": "NCC VPC spoke"})
+for store in (logs_bucket, logs_agg, logs_bq): i.line("routes", sink, store, facts={"protocol": "https"})
 
 ws = {"version": 4, "current": 0, "tabs": [{"name": "gcp foundation", "layers": [docs[l].out() for l in LAYERS], "layer": 1}]}
 json.dump(ws, open(sys.argv[1], "w"), indent=1)

@@ -57,7 +57,7 @@ fn slugs_are_unique_and_resolve_back_to_their_kind() {
 
 #[test]
 fn every_kind_lists_itself_exactly_once() {
-    assert_eq!(ShapeKind::ALL.len(), 81);
+    assert_eq!(ShapeKind::ALL.len(), 82);
     for (i, k) in ShapeKind::ALL.iter().enumerate() {
         assert!(!ShapeKind::ALL[i + 1..].contains(k), "{} appears twice", k.name());
     }
@@ -89,13 +89,14 @@ fn the_palette_is_limited_to_a_handful_of_kinds_a_layer() {
         // kept in; eighteen with the security group, the one box of the layer a thing is
         // in several of; nineteen with the managed service, one kind for everything a
         // provider runs that is none of the others — a vault, a queue, a DNS zone — told
-        // apart by its type. The infrastructure is let past ten because eight of its kinds are
+        // apart by its type; twenty with the policy, one kind for every rule set on who
+        // owns. The infrastructure is let past ten because eight of its kinds are
         // boxes: a thing is in several at once, and each says something different of it.
         // The application layer is let two past, for the same reason: three of its twelve
         // are boxes — a system, an ontology application, and the platform application an
         // ontology application runs on. (Eleven, until it took the screen.)
         let most = match l {
-            Layer::Infrastructure => 19,
+            Layer::Infrastructure => 20,
             Layer::Application => 12,
             _ => 10,
         };
@@ -434,12 +435,13 @@ fn every_element_kind_can_take_at_least_one_specific_relation_somewhere() {
     // them is linked. A project is the other exception: an artifact is deployed into it —
     // an install is into the project, and not into anything in it. And an ontology
     // application takes no line of its layer, but on a frame the reference it makes as a
-    // whole is drawn as one.
+    // whole is drawn as one. A policy is the one thing that takes no line: it is a rule on
+    // the box it is drawn in, and says what it says by being there, as a box does.
     for a in ShapeKind::ALL.into_iter().filter(|k| !k.is_sketch()) {
         let some = ShapeKind::ALL.iter().any(|b| {
             RelationKind::ALL.iter().any(|r| r.is_specific() && (allowed(*r, a, *b).is_ok() || allowed(*r, *b, a).is_ok()))
         });
-        assert_eq!(some, !a.is_composite() || matches!(a, Network | Project | OntologyApplication | PlatformApplication), "{}", a.name());
+        assert_eq!(some, (!a.is_composite() && a != Policy) || matches!(a, Network | Project | OntologyApplication | PlatformApplication), "{}", a.name());
         if matches!(a, OntologyApplication | PlatformApplication) {
             assert!(RelationKind::ALL.iter().all(|r| r.layer().is_none() || ShapeKind::ALL.iter().all(|b| allowed(*r, a, *b).is_err() && allowed(*r, *b, a).is_err())), "no layer's line ends on it");
         }
@@ -899,6 +901,30 @@ fn a_managed_service_is_one_kind_told_apart_by_its_type_and_an_ownership_box_say
     for k in [Account, Organization, Workspace, Project] {
         let keys: Vec<_> = k.facts().iter().map(|f| f.key).collect();
         assert!(["policies", "access", "logs to"].iter().all(|want| keys.contains(want)), "{k:?}: {keys:?}");
+    }
+}
+
+#[test]
+fn a_policy_governs_the_box_it_is_drawn_in_takes_no_line_and_is_told_apart_by_its_type() {
+    assert_eq!(Policy.layer(), Layer::Infrastructure);
+    assert_eq!(Policy.essential().map(|f| f.key), Some("type"));
+    for owner in [Account, Organization, Workspace, Project] {
+        assert_eq!(holds(owner, Policy), Ok("governs"));
+        assert!(holds_nearest(owner, Policy) && !holds_alone(owner, Policy), "set on the nearest, and on as many as it is attached to");
+    }
+    for other in [Network, SecurityGroup, Datacenter, Location] {
+        assert!(holds(other, Policy).unwrap_err().contains("inside the one it governs"), "{other:?}");
+    }
+    for line in RelationKind::ALL.into_iter().filter(|r| r.is_specific()) {
+        assert!(allowed(line, Policy, Node).is_err() && allowed(line, Node, Policy).is_err(), "{line:?}");
+    }
+    assert!(allowed(Routes, Node, Policy).unwrap_err().contains("a rule, not a thing on the network"));
+    assert!(refers(Policy, Entity).unwrap_err().contains("refers to nothing"));
+    assert!(refers(OntologyApplication, Policy).unwrap_err().contains("the node it runs on"));
+    // What says which case of the code a shape is: on everything that says its provider.
+    for k in ShapeKind::ALL.into_iter().filter(|k| k.facts().iter().any(|f| f.key == "provider")) {
+        let keys: Vec<_> = k.facts().iter().map(|f| f.key).collect();
+        assert!(keys.contains(&"for each") && keys.contains(&"when"), "{k:?}: {keys:?}");
     }
 }
 
@@ -1425,7 +1451,8 @@ fn an_ontology_application_is_a_box_of_its_parts_and_as_a_whole_refers_to_the_on
     for k in ShapeKind::ALL.into_iter().filter(|k| k.is_thing()) {
         match k.layer() {
             Layer::Ontology => assert_eq!(refers(OntologyApplication, k), Ok("applies"), "{k:?}"),
-            Layer::Infrastructure => assert!(refers(OntologyApplication, k).is_ok(), "{k:?}"),
+            // But a policy: it governs the box it is in, and an application by running there.
+            Layer::Infrastructure => assert_eq!(refers(OntologyApplication, k).is_ok(), k != Policy, "{k:?}"),
             _ => assert!(refers(OntologyApplication, k).is_err(), "{k:?}"),
         }
     }
@@ -1471,7 +1498,7 @@ fn a_platform_application_is_the_box_an_application_runs_on_and_refers_to_the_in
     assert!(refers(OntologyApplication, PlatformApplication).unwrap_err().contains("same layer"));
     // As a whole: the infrastructure, each pair with its verb, and nothing else.
     for k in ShapeKind::ALL.into_iter().filter(|k| k.is_thing()) {
-        assert_eq!(refers(PlatformApplication, k).is_ok(), k.layer() == Layer::Infrastructure, "{k:?}");
+        assert_eq!(refers(PlatformApplication, k).is_ok(), k.layer() == Layer::Infrastructure && k != Policy, "{k:?}");
         assert_eq!(refers(PlatformApplication, k).ok(), refers(OntologyApplication, k).ok().filter(|_| k.layer() == Layer::Infrastructure), "{k:?}: what an application says of it");
     }
     assert_eq!((refers(PlatformApplication, Node), refers(PlatformApplication, Dataset)), (Ok("runs on"), Ok("uses")));

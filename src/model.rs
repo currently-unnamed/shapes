@@ -3170,7 +3170,10 @@ impl Document {
             let around: Vec<&&Element> = boxes.iter().filter(|b| b.id != e.id && b.kind.layer() == e.kind.layer() && within(e, b)).collect();
             for b in &around {
                 let said_nearer = around.iter().any(|n| n.id != b.id && n.kind == b.kind && within(n, b));
-                if !said_nearer {
+                // And of the boxes a thing speaks only to the nearest of (`holds_nearest`:
+                // a policy and who owns), only that one — whatever its kind.
+                let set_nearer = ontology::holds_nearest(b.kind, e.kind) && around.iter().any(|n| n.id != b.id && ontology::holds_nearest(n.kind, e.kind) && within(n, b));
+                if !said_nearer && !set_nearer {
                     out.push(Held { thing: e.id, boundary: b.id, says: ontology::holds(b.kind, e.kind), spans: false });
                 }
             }

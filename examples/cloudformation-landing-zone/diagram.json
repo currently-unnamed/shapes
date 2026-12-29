@@ -22,6 +22,23 @@
      },
      "elements": [
       {
+       "kind": "policy",
+       "label": "PreventLeavingOrganization",
+       "w": 30.0,
+       "h": 4.0,
+       "rid": "PreventLeavingOrganizationSCP",
+       "facts": {
+        "provider": "aws",
+        "type": "service control policy",
+        "resource": "AWS::Organizations::Policy",
+        "effect": "deny",
+        "rules": "organizations:LeaveOrganization"
+       },
+       "id": 0,
+       "x": 7.0,
+       "y": 7.0
+      },
+      {
        "kind": "managed_service",
        "label": "sra-org-trail",
        "w": 30.0,
@@ -30,14 +47,15 @@
        "facts": {
         "provider": "aws",
         "type": "organization trail",
-        "resource": "AWS::CloudTrail::Trail"
+        "resource": "AWS::CloudTrail::Trail",
+        "for each": "every account of the organization"
        },
        "tags": {
         "events": "S3 and Lambda data events"
        },
-       "id": 0,
+       "id": 1,
        "x": 10.0,
-       "y": 11.0
+       "y": 17.0
       },
       {
        "kind": "managed_service",
@@ -49,11 +67,12 @@
         "provider": "aws",
         "type": "log group",
         "resource": "AWS::Logs::LogGroup",
-        "retention": "400 days"
+        "retention": "400 days",
+        "when": "pCreateCloudTrailLogGroup"
        },
-       "id": 1,
+       "id": 2,
        "x": 10.0,
-       "y": 19.0
+       "y": 25.0
       },
       {
        "kind": "node",
@@ -66,9 +85,9 @@
         "type": "function",
         "resource": "AWS::Lambda::Function"
        },
-       "id": 2,
+       "id": 3,
        "x": 10.0,
-       "y": 27.0
+       "y": 33.0
       },
       {
        "kind": "account",
@@ -81,9 +100,26 @@
        },
        "w": 36.0,
        "h": 26.0,
-       "id": 3,
+       "id": 4,
        "x": 7.0,
-       "y": 8.0
+       "y": 14.0
+      },
+      {
+       "kind": "policy",
+       "label": "PreventCloudTrailDisablement",
+       "w": 32.0,
+       "h": 4.0,
+       "rid": "PreventCloudTrailDisablementSCP",
+       "facts": {
+        "provider": "aws",
+        "type": "service control policy",
+        "resource": "AWS::Organizations::Policy",
+        "effect": "deny",
+        "rules": "deleting, stopping or changing a trail"
+       },
+       "id": 5,
+       "x": 10.0,
+       "y": 46.0
       },
       {
        "kind": "managed_service",
@@ -99,9 +135,9 @@
        "tags": {
         "rotation": "on"
        },
-       "id": 4,
+       "id": 6,
        "x": 13.0,
-       "y": 45.0
+       "y": 57.0
       },
       {
        "kind": "managed_service",
@@ -114,9 +150,9 @@
         "type": "secret",
         "resource": "AWS::SecretsManager::Secret"
        },
-       "id": 5,
+       "id": 7,
        "x": 13.0,
-       "y": 53.0
+       "y": 65.0
       },
       {
        "kind": "account",
@@ -130,9 +166,9 @@
        },
        "w": 36.0,
        "h": 19.0,
-       "id": 6,
+       "id": 8,
        "x": 10.0,
-       "y": 41.0
+       "y": 53.0
       },
       {
        "kind": "storage",
@@ -148,9 +184,9 @@
         "access": "private",
         "resource": "AWS::S3::Bucket"
        },
-       "id": 7,
+       "id": 9,
        "x": 13.0,
-       "y": 66.0
+       "y": 78.0
       },
       {
        "kind": "managed_service",
@@ -163,9 +199,9 @@
         "type": "secret",
         "resource": "AWS::SecretsManager::Secret"
        },
-       "id": 8,
+       "id": 10,
        "x": 13.0,
-       "y": 74.0
+       "y": 86.0
       },
       {
        "kind": "account",
@@ -178,9 +214,9 @@
        },
        "w": 40.0,
        "h": 18.0,
-       "id": 9,
+       "id": 11,
        "x": 10.0,
-       "y": 63.0
+       "y": 75.0
       },
       {
        "kind": "organization",
@@ -189,14 +225,13 @@
        "facts": {
         "provider": "aws",
         "type": "organizational unit",
-        "resource": "AWS::Organizations::OrganizationalUnit",
-        "policies": "SCP PreventCloudTrailDisablement"
+        "resource": "AWS::Organizations::OrganizationalUnit"
        },
        "w": 46.0,
-       "h": 46.0,
-       "id": 10,
+       "h": 52.0,
+       "id": 12,
        "x": 7.0,
-       "y": 37.0
+       "y": 43.0
       },
       {
        "kind": "gateway",
@@ -213,9 +248,9 @@
         "shared with": "Production (TgwResourceShare)",
         "attachments": "accepted automatically"
        },
-       "id": 11,
+       "id": 13,
        "x": 67.0,
-       "y": 17.0
+       "y": 16.0
       },
       {
        "kind": "database",
@@ -227,11 +262,12 @@
         "provider": "aws",
         "engine": "dynamodb",
         "type": "key-value",
+        "when": "IsPrimaryRegion",
         "resource": "AWS::DynamoDB::Table"
        },
-       "id": 12,
+       "id": 14,
        "x": 67.0,
-       "y": 25.0
+       "y": 24.0
       },
       {
        "kind": "node",
@@ -244,9 +280,9 @@
         "type": "function",
         "resource": "AWS::Lambda::Function"
        },
-       "id": 13,
+       "id": 15,
        "x": 67.0,
-       "y": 33.0
+       "y": 32.0
       },
       {
        "kind": "location",
@@ -258,9 +294,9 @@
        },
        "w": 36.0,
        "h": 26.0,
-       "id": 14,
+       "id": 16,
        "x": 64.0,
-       "y": 14.0
+       "y": 13.0
       },
       {
        "kind": "gateway",
@@ -277,9 +313,9 @@
         "shared with": "Production (TgwResourceShare)",
         "attachments": "accepted automatically"
        },
-       "id": 15,
+       "id": 17,
        "x": 108.0,
-       "y": 17.0
+       "y": 16.0
       },
       {
        "kind": "node",
@@ -292,9 +328,9 @@
         "type": "function",
         "resource": "AWS::Lambda::Function"
        },
-       "id": 16,
+       "id": 18,
        "x": 108.0,
-       "y": 25.0
+       "y": 24.0
       },
       {
        "kind": "location",
@@ -306,9 +342,9 @@
        },
        "w": 36.0,
        "h": 18.0,
-       "id": 17,
+       "id": 19,
        "x": 105.0,
-       "y": 14.0
+       "y": 13.0
       },
       {
        "kind": "gateway",
@@ -325,9 +361,9 @@
         "shared with": "Production (TgwResourceShare)",
         "attachments": "accepted automatically"
        },
-       "id": 18,
+       "id": 20,
        "x": 67.0,
-       "y": 46.0
+       "y": 45.0
       },
       {
        "kind": "node",
@@ -340,9 +376,9 @@
         "type": "function",
         "resource": "AWS::Lambda::Function"
        },
-       "id": 19,
+       "id": 21,
        "x": 67.0,
-       "y": 54.0
+       "y": 53.0
       },
       {
        "kind": "location",
@@ -354,9 +390,9 @@
        },
        "w": 36.0,
        "h": 18.0,
-       "id": 20,
+       "id": 22,
        "x": 64.0,
-       "y": 43.0
+       "y": 42.0
       },
       {
        "kind": "account",
@@ -369,9 +405,25 @@
        },
        "w": 83.0,
        "h": 52.0,
-       "id": 21,
+       "id": 23,
        "x": 61.0,
-       "y": 11.0
+       "y": 10.0
+      },
+      {
+       "kind": "policy",
+       "label": "DefineTagKeyCase",
+       "w": 22.0,
+       "h": 4.0,
+       "rid": "TagPolicy",
+       "facts": {
+        "provider": "aws",
+        "type": "tag policy",
+        "resource": "AWS::Organizations::Policy",
+        "rules": "the CostCenter tag is spelled CostCenter"
+       },
+       "id": 24,
+       "x": 152.0,
+       "y": 13.0
       },
       {
        "kind": "node",
@@ -385,9 +437,9 @@
         "instance type": "t2.micro",
         "resource": "AWS::EC2::Instance"
        },
-       "id": 22,
-       "x": 79.0,
-       "y": 86.0
+       "id": 25,
+       "x": 167.0,
+       "y": 36.0
       },
       {
        "kind": "security_group",
@@ -400,9 +452,9 @@
        },
        "w": 30.0,
        "h": 11.0,
-       "id": 23,
-       "x": 76.0,
-       "y": 82.0
+       "id": 26,
+       "x": 164.0,
+       "y": 32.0
       },
       {
        "kind": "gateway",
@@ -419,9 +471,9 @@
        "tags": {
         "services": "ssm, ssmmessages, ec2messages"
        },
-       "id": 24,
-       "x": 79.0,
-       "y": 99.0
+       "id": 27,
+       "x": 167.0,
+       "y": 49.0
       },
       {
        "kind": "security_group",
@@ -433,9 +485,9 @@
        },
        "w": 30.0,
        "h": 10.0,
-       "id": 25,
-       "x": 76.0,
-       "y": 96.0
+       "id": 28,
+       "x": 164.0,
+       "y": 46.0
       },
       {
        "kind": "network",
@@ -449,9 +501,25 @@
        },
        "w": 36.0,
        "h": 29.0,
-       "id": 26,
-       "x": 73.0,
-       "y": 79.0
+       "id": 29,
+       "x": 161.0,
+       "y": 29.0
+      },
+      {
+       "kind": "network",
+       "label": "attachment subnet",
+       "rid": "us-east-1: SubnetsForAzs",
+       "facts": {
+        "provider": "aws",
+        "type": "subnet",
+        "for each": "availability zone of the region",
+        "resource": "Custom::AzSubnets"
+       },
+       "w": 27.0,
+       "h": 7.0,
+       "id": 30,
+       "x": 202.0,
+       "y": 29.0
       },
       {
        "kind": "network",
@@ -460,13 +528,14 @@
        "facts": {
         "provider": "aws",
         "type": "VPC",
+        "for each": "account in Production",
         "resource": "AWS::EC2::VPC"
        },
-       "w": 42.0,
+       "w": 74.0,
        "h": 34.0,
-       "id": 27,
-       "x": 70.0,
-       "y": 76.0
+       "id": 31,
+       "x": 158.0,
+       "y": 26.0
       },
       {
        "kind": "location",
@@ -476,11 +545,11 @@
         "type": "region",
         "code": "us-east-1"
        },
-       "w": 48.0,
+       "w": 80.0,
        "h": 39.0,
-       "id": 28,
-       "x": 67.0,
-       "y": 73.0
+       "id": 32,
+       "x": 155.0,
+       "y": 23.0
       },
       {
        "kind": "node",
@@ -494,9 +563,9 @@
         "instance type": "t2.micro",
         "resource": "AWS::EC2::Instance"
        },
-       "id": 29,
-       "x": 132.0,
-       "y": 86.0
+       "id": 33,
+       "x": 252.0,
+       "y": 36.0
       },
       {
        "kind": "security_group",
@@ -509,9 +578,9 @@
        },
        "w": 30.0,
        "h": 11.0,
-       "id": 30,
-       "x": 129.0,
-       "y": 82.0
+       "id": 34,
+       "x": 249.0,
+       "y": 32.0
       },
       {
        "kind": "gateway",
@@ -528,9 +597,9 @@
        "tags": {
         "services": "ssm, ssmmessages, ec2messages"
        },
-       "id": 31,
-       "x": 132.0,
-       "y": 99.0
+       "id": 35,
+       "x": 252.0,
+       "y": 49.0
       },
       {
        "kind": "security_group",
@@ -542,9 +611,9 @@
        },
        "w": 30.0,
        "h": 10.0,
-       "id": 32,
-       "x": 129.0,
-       "y": 96.0
+       "id": 36,
+       "x": 249.0,
+       "y": 46.0
       },
       {
        "kind": "network",
@@ -558,9 +627,25 @@
        },
        "w": 36.0,
        "h": 29.0,
-       "id": 33,
-       "x": 126.0,
-       "y": 79.0
+       "id": 37,
+       "x": 246.0,
+       "y": 29.0
+      },
+      {
+       "kind": "network",
+       "label": "attachment subnet",
+       "rid": "us-east-2: SubnetsForAzs",
+       "facts": {
+        "provider": "aws",
+        "type": "subnet",
+        "for each": "availability zone of the region",
+        "resource": "Custom::AzSubnets"
+       },
+       "w": 27.0,
+       "h": 7.0,
+       "id": 38,
+       "x": 287.0,
+       "y": 29.0
       },
       {
        "kind": "network",
@@ -569,13 +654,14 @@
        "facts": {
         "provider": "aws",
         "type": "VPC",
+        "for each": "account in Production",
         "resource": "AWS::EC2::VPC"
        },
-       "w": 42.0,
+       "w": 74.0,
        "h": 34.0,
-       "id": 34,
-       "x": 123.0,
-       "y": 76.0
+       "id": 39,
+       "x": 243.0,
+       "y": 26.0
       },
       {
        "kind": "location",
@@ -585,11 +671,11 @@
         "type": "region",
         "code": "us-east-2"
        },
-       "w": 48.0,
+       "w": 80.0,
        "h": 39.0,
-       "id": 35,
-       "x": 120.0,
-       "y": 73.0
+       "id": 40,
+       "x": 240.0,
+       "y": 23.0
       },
       {
        "kind": "node",
@@ -603,9 +689,9 @@
         "instance type": "t2.micro",
         "resource": "AWS::EC2::Instance"
        },
-       "id": 36,
-       "x": 185.0,
-       "y": 86.0
+       "id": 41,
+       "x": 167.0,
+       "y": 78.0
       },
       {
        "kind": "security_group",
@@ -618,9 +704,9 @@
        },
        "w": 30.0,
        "h": 11.0,
-       "id": 37,
-       "x": 182.0,
-       "y": 82.0
+       "id": 42,
+       "x": 164.0,
+       "y": 74.0
       },
       {
        "kind": "gateway",
@@ -637,9 +723,9 @@
        "tags": {
         "services": "ssm, ssmmessages, ec2messages"
        },
-       "id": 38,
-       "x": 185.0,
-       "y": 99.0
+       "id": 43,
+       "x": 167.0,
+       "y": 91.0
       },
       {
        "kind": "security_group",
@@ -651,9 +737,9 @@
        },
        "w": 30.0,
        "h": 10.0,
-       "id": 39,
-       "x": 182.0,
-       "y": 96.0
+       "id": 44,
+       "x": 164.0,
+       "y": 88.0
       },
       {
        "kind": "network",
@@ -667,9 +753,25 @@
        },
        "w": 36.0,
        "h": 29.0,
-       "id": 40,
-       "x": 179.0,
-       "y": 79.0
+       "id": 45,
+       "x": 161.0,
+       "y": 71.0
+      },
+      {
+       "kind": "network",
+       "label": "attachment subnet",
+       "rid": "us-west-1: SubnetsForAzs",
+       "facts": {
+        "provider": "aws",
+        "type": "subnet",
+        "for each": "availability zone of the region",
+        "resource": "Custom::AzSubnets"
+       },
+       "w": 27.0,
+       "h": 7.0,
+       "id": 46,
+       "x": 202.0,
+       "y": 71.0
       },
       {
        "kind": "network",
@@ -678,13 +780,14 @@
        "facts": {
         "provider": "aws",
         "type": "VPC",
+        "for each": "account in Production",
         "resource": "AWS::EC2::VPC"
        },
-       "w": 42.0,
+       "w": 74.0,
        "h": 34.0,
-       "id": 41,
-       "x": 176.0,
-       "y": 76.0
+       "id": 47,
+       "x": 158.0,
+       "y": 68.0
       },
       {
        "kind": "location",
@@ -694,11 +797,11 @@
         "type": "region",
         "code": "us-west-1"
        },
-       "w": 48.0,
+       "w": 80.0,
        "h": 39.0,
-       "id": 42,
-       "x": 173.0,
-       "y": 73.0
+       "id": 48,
+       "x": 155.0,
+       "y": 65.0
       },
       {
        "kind": "account",
@@ -709,11 +812,11 @@
         "type": "AWS account",
         "resource": "AWS::Organizations::Account"
        },
-       "w": 160.0,
-       "h": 44.0,
-       "id": 43,
-       "x": 64.0,
-       "y": 70.0
+       "w": 171.0,
+       "h": 86.0,
+       "id": 49,
+       "x": 152.0,
+       "y": 20.0
       },
       {
        "kind": "organization",
@@ -722,14 +825,13 @@
        "facts": {
         "provider": "aws",
         "type": "organizational unit",
-        "resource": "AWS::Organizations::OrganizationalUnit",
-        "policies": "tag policy DefineTagKeyCase"
+        "resource": "AWS::Organizations::OrganizationalUnit"
        },
-       "w": 166.0,
-       "h": 50.0,
-       "id": 44,
-       "x": 61.0,
-       "y": 66.0
+       "w": 177.0,
+       "h": 98.0,
+       "id": 50,
+       "x": 149.0,
+       "y": 10.0
       },
       {
        "kind": "organization",
@@ -740,11 +842,11 @@
         "type": "organizational unit",
         "resource": "AWS::Organizations::OrganizationalUnit"
        },
-       "w": 172.0,
-       "h": 110.0,
-       "id": 45,
+       "w": 271.0,
+       "h": 103.0,
+       "id": 51,
        "x": 58.0,
-       "y": 8.0
+       "y": 7.0
       },
       {
        "kind": "organization",
@@ -753,13 +855,11 @@
        "facts": {
         "provider": "aws",
         "type": "organization",
-        "resource": "AWS::Organizations::Organization",
-        "policies": "SCP PreventLeavingOrganization",
-        "logs to": "sra-org-trail-logs in Log Archive, sra/sra-org-trail in the management account"
+        "resource": "AWS::Organizations::Organization"
        },
-       "w": 229.0,
-       "h": 116.0,
-       "id": 46,
+       "w": 328.0,
+       "h": 108.0,
+       "id": 52,
        "x": 4.0,
        "y": 4.0
       }
@@ -768,8 +868,8 @@
       {
        "id": 0,
        "kind": "routes",
-       "from": 22,
-       "to": 24,
+       "from": 25,
+       "to": 27,
        "facts": {
         "protocol": "tcp",
         "port": "443"
@@ -778,8 +878,8 @@
       {
        "id": 1,
        "kind": "network_link",
-       "from": 27,
-       "to": 11,
+       "from": 31,
+       "to": 13,
        "facts": {
         "medium": "transit gateway attachment"
        }
@@ -787,8 +887,8 @@
       {
        "id": 2,
        "kind": "routes",
-       "from": 27,
-       "to": 11,
+       "from": 31,
+       "to": 13,
        "facts": {
         "destination": "10.0.0.0/8"
        }
@@ -796,8 +896,8 @@
       {
        "id": 3,
        "kind": "routes",
-       "from": 29,
-       "to": 31,
+       "from": 33,
+       "to": 35,
        "facts": {
         "protocol": "tcp",
         "port": "443"
@@ -806,8 +906,8 @@
       {
        "id": 4,
        "kind": "network_link",
-       "from": 34,
-       "to": 15,
+       "from": 39,
+       "to": 17,
        "facts": {
         "medium": "transit gateway attachment"
        }
@@ -815,8 +915,8 @@
       {
        "id": 5,
        "kind": "routes",
-       "from": 34,
-       "to": 15,
+       "from": 39,
+       "to": 17,
        "facts": {
         "destination": "10.0.0.0/8"
        }
@@ -824,8 +924,8 @@
       {
        "id": 6,
        "kind": "routes",
-       "from": 36,
-       "to": 38,
+       "from": 41,
+       "to": 43,
        "facts": {
         "protocol": "tcp",
         "port": "443"
@@ -834,8 +934,8 @@
       {
        "id": 7,
        "kind": "network_link",
-       "from": 41,
-       "to": 18,
+       "from": 47,
+       "to": 20,
        "facts": {
         "medium": "transit gateway attachment"
        }
@@ -843,35 +943,35 @@
       {
        "id": 8,
        "kind": "routes",
-       "from": 41,
-       "to": 18,
+       "from": 47,
+       "to": 20,
        "facts": {
         "destination": "10.0.0.0/8"
        }
       },
       {
        "id": 9,
-       "kind": "network_link",
-       "from": 15,
-       "to": 11,
+       "kind": "routes",
+       "from": 1,
+       "to": 9,
        "facts": {
-        "medium": "transit gateway peering"
+        "protocol": "https"
        }
       },
       {
        "id": 10,
        "kind": "routes",
-       "from": 15,
-       "to": 11,
+       "from": 1,
+       "to": 2,
        "facts": {
-        "destination": "10.0.0.0/8"
+        "protocol": "https"
        }
       },
       {
        "id": 11,
        "kind": "network_link",
-       "from": 18,
-       "to": 11,
+       "from": 17,
+       "to": 13,
        "facts": {
         "medium": "transit gateway peering"
        }
@@ -879,15 +979,33 @@
       {
        "id": 12,
        "kind": "routes",
-       "from": 18,
-       "to": 11,
+       "from": 17,
+       "to": 13,
+       "facts": {
+        "destination": "10.0.0.0/8"
+       }
+      },
+      {
+       "id": 13,
+       "kind": "network_link",
+       "from": 20,
+       "to": 13,
+       "facts": {
+        "medium": "transit gateway peering"
+       }
+      },
+      {
+       "id": 14,
+       "kind": "routes",
+       "from": 20,
+       "to": 13,
        "facts": {
         "destination": "10.0.0.0/8"
        }
       }
      ],
-     "next_element_id": 47,
-     "next_relation_id": 13
+     "next_element_id": 53,
+     "next_relation_id": 15
     },
     {
      "version": 3,

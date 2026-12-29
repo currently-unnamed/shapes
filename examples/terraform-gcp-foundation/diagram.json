@@ -22,6 +22,156 @@
      },
      "elements": [
       {
+       "kind": "policy",
+       "label": "boolean constraints",
+       "w": 23.0,
+       "h": 4.0,
+       "rid": "module.organization_policies_type_boolean",
+       "facts": {
+        "provider": "gcp",
+        "type": "organization policy",
+        "resource": "google_org_policy_policy",
+        "effect": "deny",
+        "rules": "no nested virtualization, no serial port, no default network, no project lien removal, no external IPv6, zonal DNS only, OS Login, no public IP on SQL, no authorized networks on SQL, no service account keys made or uploaded, no automatic grants, uniform bucket access, no public buckets",
+        "for each": "14 constraints"
+       },
+       "id": 0,
+       "x": 7.0,
+       "y": 7.0
+      },
+      {
+       "kind": "policy",
+       "label": "vmExternalIpAccess",
+       "w": 22.0,
+       "h": 4.0,
+       "rid": "module.org_vm_external_ip_access",
+       "facts": {
+        "provider": "gcp",
+        "type": "organization policy",
+        "resource": "google_org_policy_policy",
+        "effect": "deny",
+        "rules": "no VM has an external address"
+       },
+       "id": 1,
+       "x": 35.0,
+       "y": 7.0
+      },
+      {
+       "kind": "policy",
+       "label": "restrictProtocolForwarding",
+       "w": 30.0,
+       "h": 4.0,
+       "rid": "module.restrict_protocol_fowarding",
+       "facts": {
+        "provider": "gcp",
+        "type": "organization policy",
+        "resource": "google_org_policy_policy",
+        "effect": "allow",
+        "rules": "internal only"
+       },
+       "id": 2,
+       "x": 62.0,
+       "y": 7.0
+      },
+      {
+       "kind": "policy",
+       "label": "allowedPolicyMemberDomains",
+       "w": 30.0,
+       "h": 4.0,
+       "rid": "module.org_domain_restricted_sharing",
+       "facts": {
+        "provider": "gcp",
+        "type": "organization policy",
+        "resource": "google_org_policy_policy",
+        "effect": "allow",
+        "rules": "the organization's own domain"
+       },
+       "id": 3,
+       "x": 97.0,
+       "y": 7.0
+      },
+      {
+       "kind": "policy",
+       "label": "allowedContactDomains",
+       "w": 25.0,
+       "h": 4.0,
+       "rid": "module.domain_restricted_contacts",
+       "facts": {
+        "provider": "gcp",
+        "type": "organization policy",
+        "resource": "google_org_policy_policy",
+        "effect": "allow",
+        "rules": "essential_contacts_domains_to_allow"
+       },
+       "id": 4,
+       "x": 132.0,
+       "y": 7.0
+      },
+      {
+       "kind": "policy",
+       "label": "allowedWorkerPools",
+       "w": 22.0,
+       "h": 4.0,
+       "rid": "module.allowed_worker_pools",
+       "facts": {
+        "provider": "gcp",
+        "type": "organization policy",
+        "resource": "google_org_policy_policy",
+        "effect": "allow",
+        "rules": "the private Cloud Build pool"
+       },
+       "id": 5,
+       "x": 162.0,
+       "y": 7.0
+      },
+      {
+       "kind": "policy",
+       "label": "access policy",
+       "w": 22.0,
+       "h": 4.0,
+       "rid": "google_access_context_manager_access_policy.access_policy",
+       "facts": {
+        "provider": "gcp",
+        "type": "access context policy",
+        "resource": "google_access_context_manager_access_policy",
+        "when": "create_access_context_manager_access_policy"
+       },
+       "id": 6,
+       "x": 189.0,
+       "y": 7.0
+      },
+      {
+       "kind": "managed_service",
+       "label": "organization log sink",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "module.logs_export",
+       "facts": {
+        "provider": "gcp",
+        "type": "log sink",
+        "resource": "google_logging_organization_sink"
+       },
+       "id": 7,
+       "x": 216.0,
+       "y": 7.0
+      },
+      {
+       "kind": "policy",
+       "label": "common-firewall-rules",
+       "w": 25.0,
+       "h": 4.0,
+       "rid": "module.hierarchical_firewall_policy",
+       "facts": {
+        "provider": "gcp",
+        "type": "firewall policy",
+        "resource": "google_compute_firewall_policy",
+        "rules": "RFC 1918 ingress and egress go on to the next policy"
+       },
+       "id": 8,
+       "x": 10.0,
+       "y": 18.0
+      },
+      {
        "kind": "network",
        "label": "sb-c-svpc-hub-us-central1",
        "w": 44.0,
@@ -34,9 +184,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 0,
+       "id": 9,
        "x": 16.0,
-       "y": 21.0
+       "y": 34.0
       },
       {
        "kind": "network",
@@ -51,9 +201,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 1,
+       "id": 10,
        "x": 16.0,
-       "y": 31.0
+       "y": 44.0
       },
       {
        "kind": "network",
@@ -68,9 +218,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 2,
+       "id": 11,
        "x": 65.0,
-       "y": 21.0
+       "y": 34.0
       },
       {
        "kind": "network",
@@ -85,9 +235,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 3,
+       "id": 12,
        "x": 65.0,
-       "y": 31.0
+       "y": 44.0
       },
       {
        "kind": "network",
@@ -100,9 +250,9 @@
        },
        "w": 99.0,
        "h": 25.0,
-       "id": 4,
+       "id": 13,
        "x": 13.0,
-       "y": 15.0
+       "y": 28.0
       },
       {
        "kind": "gateway",
@@ -118,9 +268,9 @@
        "tags": {
         "topology": "STAR"
        },
-       "id": 5,
+       "id": 14,
        "x": 13.0,
-       "y": 43.0
+       "y": 56.0
       },
       {
        "kind": "project",
@@ -133,9 +283,9 @@
        },
        "w": 105.0,
        "h": 38.0,
-       "id": 6,
+       "id": 15,
        "x": 10.0,
-       "y": 12.0
+       "y": 25.0
       },
       {
        "kind": "network",
@@ -150,9 +300,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 7,
+       "id": 16,
        "x": 16.0,
-       "y": 59.0
+       "y": 72.0
       },
       {
        "kind": "network",
@@ -167,9 +317,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 8,
+       "id": 17,
        "x": 16.0,
-       "y": 69.0
+       "y": 82.0
       },
       {
        "kind": "network",
@@ -184,9 +334,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 9,
+       "id": 18,
        "x": 65.0,
-       "y": 59.0
+       "y": 72.0
       },
       {
        "kind": "network",
@@ -201,9 +351,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 10,
+       "id": 19,
        "x": 65.0,
-       "y": 69.0
+       "y": 82.0
       },
       {
        "kind": "network",
@@ -216,9 +366,9 @@
        },
        "w": 99.0,
        "h": 22.0,
-       "id": 11,
+       "id": 20,
        "x": 13.0,
-       "y": 56.0
+       "y": 69.0
       },
       {
        "kind": "project",
@@ -231,9 +381,9 @@
        },
        "w": 105.0,
        "h": 27.0,
-       "id": 12,
+       "id": 21,
        "x": 10.0,
-       "y": 53.0
+       "y": 66.0
       },
       {
        "kind": "network",
@@ -248,9 +398,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 13,
+       "id": 22,
        "x": 16.0,
-       "y": 89.0
+       "y": 102.0
       },
       {
        "kind": "network",
@@ -265,9 +415,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 14,
+       "id": 23,
        "x": 16.0,
-       "y": 99.0
+       "y": 112.0
       },
       {
        "kind": "network",
@@ -282,9 +432,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 15,
+       "id": 24,
        "x": 65.0,
-       "y": 89.0
+       "y": 102.0
       },
       {
        "kind": "network",
@@ -299,9 +449,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 16,
+       "id": 25,
        "x": 65.0,
-       "y": 99.0
+       "y": 112.0
       },
       {
        "kind": "network",
@@ -314,9 +464,9 @@
        },
        "w": 99.0,
        "h": 22.0,
-       "id": 17,
+       "id": 26,
        "x": 13.0,
-       "y": 86.0
+       "y": 99.0
       },
       {
        "kind": "project",
@@ -329,9 +479,9 @@
        },
        "w": 105.0,
        "h": 27.0,
-       "id": 18,
+       "id": 27,
        "x": 10.0,
-       "y": 83.0
+       "y": 96.0
       },
       {
        "kind": "network",
@@ -346,9 +496,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 19,
+       "id": 28,
        "x": 16.0,
-       "y": 119.0
+       "y": 132.0
       },
       {
        "kind": "network",
@@ -363,9 +513,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 20,
+       "id": 29,
        "x": 16.0,
-       "y": 129.0
+       "y": 142.0
       },
       {
        "kind": "network",
@@ -380,9 +530,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 21,
+       "id": 30,
        "x": 65.0,
-       "y": 119.0
+       "y": 132.0
       },
       {
        "kind": "network",
@@ -397,9 +547,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 22,
+       "id": 31,
        "x": 65.0,
-       "y": 129.0
+       "y": 142.0
       },
       {
        "kind": "network",
@@ -412,9 +562,9 @@
        },
        "w": 99.0,
        "h": 22.0,
-       "id": 23,
+       "id": 32,
        "x": 13.0,
-       "y": 116.0
+       "y": 129.0
       },
       {
        "kind": "project",
@@ -427,9 +577,9 @@
        },
        "w": 105.0,
        "h": 27.0,
-       "id": 24,
+       "id": 33,
        "x": 10.0,
-       "y": 113.0
+       "y": 126.0
       },
       {
        "kind": "project",
@@ -442,9 +592,9 @@
        },
        "w": 30.0,
        "h": 7.0,
-       "id": 25,
+       "id": 34,
        "x": 10.0,
-       "y": 143.0
+       "y": 156.0
       },
       {
        "kind": "organization",
@@ -453,14 +603,29 @@
        "facts": {
         "provider": "gcp",
         "type": "folder",
-        "resource": "google_folder",
-        "policies": "firewall policy common-firewall-rules"
+        "resource": "google_folder"
        },
        "w": 111.0,
-       "h": 144.0,
-       "id": 26,
+       "h": 150.0,
+       "id": 35,
        "x": 7.0,
-       "y": 8.0
+       "y": 15.0
+      },
+      {
+       "kind": "policy",
+       "label": "common-firewall-rules",
+       "w": 25.0,
+       "h": 4.0,
+       "rid": "module.hierarchical_firewall_policy",
+       "facts": {
+        "provider": "gcp",
+        "type": "firewall policy",
+        "resource": "google_compute_firewall_policy",
+        "rules": "RFC 1918 ingress and egress go on to the next policy"
+       },
+       "id": 36,
+       "x": 126.0,
+       "y": 18.0
       },
       {
        "kind": "storage",
@@ -475,9 +640,9 @@
         "encryption": "customer-managed key",
         "resource": "google_storage_bucket"
        },
-       "id": 27,
+       "id": 37,
        "x": 129.0,
-       "y": 15.0
+       "y": 28.0
       },
       {
        "kind": "project",
@@ -489,9 +654,9 @@
        },
        "w": 36.0,
        "h": 10.0,
-       "id": 28,
+       "id": 38,
        "x": 126.0,
-       "y": 12.0
+       "y": 25.0
       },
       {
        "kind": "artifact",
@@ -505,9 +670,9 @@
         "registry": "Artifact Registry",
         "resource": "google_artifact_registry_repository"
        },
-       "id": 29,
+       "id": 39,
        "x": 129.0,
-       "y": 28.0
+       "y": 41.0
       },
       {
        "kind": "project",
@@ -519,9 +684,9 @@
        },
        "w": 36.0,
        "h": 10.0,
-       "id": 30,
+       "id": 40,
        "x": 126.0,
-       "y": 25.0
+       "y": 38.0
       },
       {
        "kind": "organization",
@@ -530,14 +695,29 @@
        "facts": {
         "provider": "gcp",
         "type": "folder",
-        "resource": "google_folder",
-        "policies": "firewall policy common-firewall-rules"
+        "resource": "google_folder"
        },
        "w": 42.0,
-       "h": 29.0,
-       "id": 31,
+       "h": 35.0,
+       "id": 41,
        "x": 123.0,
-       "y": 8.0
+       "y": 15.0
+      },
+      {
+       "kind": "policy",
+       "label": "common-firewall-rules",
+       "w": 25.0,
+       "h": 4.0,
+       "rid": "module.hierarchical_firewall_policy",
+       "facts": {
+        "provider": "gcp",
+        "type": "firewall policy",
+        "resource": "google_compute_firewall_policy",
+        "rules": "RFC 1918 ingress and egress go on to the next policy"
+       },
+       "id": 42,
+       "x": 173.0,
+       "y": 18.0
       },
       {
        "kind": "storage",
@@ -550,9 +730,9 @@
         "type": "object",
         "resource": "google_storage_bucket"
        },
-       "id": 32,
+       "id": 43,
        "x": 176.0,
-       "y": 15.0
+       "y": 28.0
       },
       {
        "kind": "storage",
@@ -565,9 +745,9 @@
         "type": "log bucket",
         "resource": "google_logging_project_bucket_config"
        },
-       "id": 33,
+       "id": 44,
        "x": 176.0,
-       "y": 23.0
+       "y": 36.0
       },
       {
        "kind": "database",
@@ -581,9 +761,9 @@
         "type": "warehouse",
         "resource": "google_logging_linked_dataset"
        },
-       "id": 34,
+       "id": 45,
        "x": 176.0,
-       "y": 31.0
+       "y": 44.0
       },
       {
        "kind": "project",
@@ -596,9 +776,9 @@
        },
        "w": 46.0,
        "h": 26.0,
-       "id": 35,
+       "id": 46,
        "x": 173.0,
-       "y": 12.0
+       "y": 25.0
       },
       {
        "kind": "database",
@@ -612,9 +792,9 @@
         "type": "warehouse",
         "resource": "google_bigquery_dataset"
        },
-       "id": 36,
-       "x": 227.0,
-       "y": 15.0
+       "id": 47,
+       "x": 176.0,
+       "y": 57.0
       },
       {
        "kind": "project",
@@ -627,9 +807,9 @@
        },
        "w": 36.0,
        "h": 10.0,
-       "id": 37,
-       "x": 224.0,
-       "y": 12.0
+       "id": 48,
+       "x": 173.0,
+       "y": 54.0
       },
       {
        "kind": "project",
@@ -642,9 +822,9 @@
        },
        "w": 26.0,
        "h": 7.0,
-       "id": 38,
+       "id": 49,
        "x": 173.0,
-       "y": 41.0
+       "y": 67.0
       },
       {
        "kind": "project",
@@ -657,9 +837,9 @@
        },
        "w": 26.0,
        "h": 7.0,
-       "id": 39,
+       "id": 50,
        "x": 204.0,
-       "y": 41.0
+       "y": 67.0
       },
       {
        "kind": "project",
@@ -672,9 +852,9 @@
        },
        "w": 26.0,
        "h": 7.0,
-       "id": 40,
+       "id": 51,
        "x": 235.0,
-       "y": 41.0
+       "y": 67.0
       },
       {
        "kind": "organization",
@@ -683,14 +863,29 @@
        "facts": {
         "provider": "gcp",
         "type": "folder",
-        "resource": "google_folder",
-        "policies": "firewall policy common-firewall-rules"
+        "resource": "google_folder"
        },
        "w": 94.0,
-       "h": 42.0,
-       "id": 41,
+       "h": 61.0,
+       "id": 52,
        "x": 170.0,
-       "y": 8.0
+       "y": 15.0
+      },
+      {
+       "kind": "policy",
+       "label": "common-firewall-rules",
+       "w": 25.0,
+       "h": 4.0,
+       "rid": "module.hierarchical_firewall_policy",
+       "facts": {
+        "provider": "gcp",
+        "type": "firewall policy",
+        "resource": "google_compute_firewall_policy",
+        "rules": "RFC 1918 ingress and egress go on to the next policy"
+       },
+       "id": 53,
+       "x": 126.0,
+       "y": 82.0
       },
       {
        "kind": "managed_service",
@@ -706,9 +901,9 @@
        "tags": {
         "key": "crypto-key-example"
        },
-       "id": 42,
-       "x": 129.0,
-       "y": 60.0
+       "id": 54,
+       "x": 159.0,
+       "y": 85.0
       },
       {
        "kind": "project",
@@ -721,9 +916,9 @@
        },
        "w": 36.0,
        "h": 10.0,
-       "id": 43,
-       "x": 126.0,
-       "y": 57.0
+       "id": 55,
+       "x": 156.0,
+       "y": 82.0
       },
       {
        "kind": "project",
@@ -736,9 +931,9 @@
        },
        "w": 26.0,
        "h": 7.0,
-       "id": 44,
-       "x": 126.0,
-       "y": 70.0
+       "id": 56,
+       "x": 156.0,
+       "y": 95.0
       },
       {
        "kind": "storage",
@@ -752,9 +947,9 @@
         "encryption": "customer-managed key",
         "resource": "google_storage_bucket"
        },
-       "id": 45,
+       "id": 57,
        "x": 132.0,
-       "y": 86.0
+       "y": 111.0
       },
       {
        "kind": "project",
@@ -767,9 +962,9 @@
        },
        "w": 36.0,
        "h": 10.0,
-       "id": 46,
+       "id": 58,
        "x": 129.0,
-       "y": 83.0
+       "y": 108.0
       },
       {
        "kind": "project",
@@ -782,9 +977,9 @@
        },
        "w": 35.0,
        "h": 7.0,
-       "id": 47,
+       "id": 59,
        "x": 129.0,
-       "y": 96.0
+       "y": 121.0
       },
       {
        "kind": "network",
@@ -799,9 +994,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 48,
+       "id": 60,
        "x": 176.0,
-       "y": 89.0
+       "y": 114.0
       },
       {
        "kind": "network",
@@ -814,9 +1009,9 @@
        },
        "w": 50.0,
        "h": 12.0,
-       "id": 49,
+       "id": 61,
        "x": 173.0,
-       "y": 86.0
+       "y": 111.0
       },
       {
        "kind": "project",
@@ -829,9 +1024,9 @@
        },
        "w": 56.0,
        "h": 17.0,
-       "id": 50,
+       "id": 62,
        "x": 170.0,
-       "y": 83.0
+       "y": 108.0
       },
       {
        "kind": "network",
@@ -846,9 +1041,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 51,
+       "id": 63,
        "x": 135.0,
-       "y": 112.0
+       "y": 137.0
       },
       {
        "kind": "network",
@@ -861,9 +1056,9 @@
        },
        "w": 50.0,
        "h": 12.0,
-       "id": 52,
+       "id": 64,
        "x": 132.0,
-       "y": 109.0
+       "y": 134.0
       },
       {
        "kind": "project",
@@ -876,9 +1071,9 @@
        },
        "w": 56.0,
        "h": 17.0,
-       "id": 53,
+       "id": 65,
        "x": 129.0,
-       "y": 106.0
+       "y": 131.0
       },
       {
        "kind": "network",
@@ -893,9 +1088,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 54,
+       "id": 66,
        "x": 196.0,
-       "y": 112.0
+       "y": 137.0
       },
       {
        "kind": "network",
@@ -908,9 +1103,9 @@
        },
        "w": 50.0,
        "h": 12.0,
-       "id": 55,
+       "id": 67,
        "x": 193.0,
-       "y": 109.0
+       "y": 134.0
       },
       {
        "kind": "project",
@@ -923,9 +1118,9 @@
        },
        "w": 56.0,
        "h": 17.0,
-       "id": 56,
+       "id": 68,
        "x": 190.0,
-       "y": 106.0
+       "y": 131.0
       },
       {
        "kind": "organization",
@@ -938,9 +1133,9 @@
        },
        "w": 123.0,
        "h": 45.0,
-       "id": 57,
+       "id": 69,
        "x": 126.0,
-       "y": 80.0
+       "y": 105.0
       },
       {
        "kind": "organization",
@@ -949,14 +1144,29 @@
        "facts": {
         "provider": "gcp",
         "type": "folder",
-        "resource": "google_folder",
-        "policies": "firewall policy common-firewall-rules"
+        "resource": "google_folder"
        },
        "w": 129.0,
-       "h": 74.0,
-       "id": 58,
+       "h": 73.0,
+       "id": 70,
        "x": 123.0,
-       "y": 53.0
+       "y": 79.0
+      },
+      {
+       "kind": "policy",
+       "label": "common-firewall-rules",
+       "w": 25.0,
+       "h": 4.0,
+       "rid": "module.hierarchical_firewall_policy",
+       "facts": {
+        "provider": "gcp",
+        "type": "firewall policy",
+        "resource": "google_compute_firewall_policy",
+        "rules": "RFC 1918 ingress and egress go on to the next policy"
+       },
+       "id": 71,
+       "x": 272.0,
+       "y": 18.0
       },
       {
        "kind": "managed_service",
@@ -972,9 +1182,9 @@
        "tags": {
         "key": "crypto-key-example"
        },
-       "id": 59,
-       "x": 275.0,
-       "y": 15.0
+       "id": 72,
+       "x": 305.0,
+       "y": 21.0
       },
       {
        "kind": "project",
@@ -987,9 +1197,9 @@
        },
        "w": 36.0,
        "h": 10.0,
-       "id": 60,
-       "x": 272.0,
-       "y": 12.0
+       "id": 73,
+       "x": 302.0,
+       "y": 18.0
       },
       {
        "kind": "project",
@@ -1002,9 +1212,9 @@
        },
        "w": 26.0,
        "h": 7.0,
-       "id": 61,
-       "x": 272.0,
-       "y": 25.0
+       "id": 74,
+       "x": 302.0,
+       "y": 31.0
       },
       {
        "kind": "storage",
@@ -1018,9 +1228,9 @@
         "encryption": "customer-managed key",
         "resource": "google_storage_bucket"
        },
-       "id": 62,
+       "id": 75,
        "x": 278.0,
-       "y": 41.0
+       "y": 47.0
       },
       {
        "kind": "project",
@@ -1033,9 +1243,9 @@
        },
        "w": 36.0,
        "h": 10.0,
-       "id": 63,
+       "id": 76,
        "x": 275.0,
-       "y": 38.0
+       "y": 44.0
       },
       {
        "kind": "project",
@@ -1048,9 +1258,9 @@
        },
        "w": 35.0,
        "h": 7.0,
-       "id": 64,
+       "id": 77,
        "x": 275.0,
-       "y": 51.0
+       "y": 57.0
       },
       {
        "kind": "network",
@@ -1065,9 +1275,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 65,
+       "id": 78,
        "x": 322.0,
-       "y": 44.0
+       "y": 50.0
       },
       {
        "kind": "network",
@@ -1080,9 +1290,9 @@
        },
        "w": 50.0,
        "h": 12.0,
-       "id": 66,
+       "id": 79,
        "x": 319.0,
-       "y": 41.0
+       "y": 47.0
       },
       {
        "kind": "project",
@@ -1095,9 +1305,9 @@
        },
        "w": 56.0,
        "h": 17.0,
-       "id": 67,
+       "id": 80,
        "x": 316.0,
-       "y": 38.0
+       "y": 44.0
       },
       {
        "kind": "network",
@@ -1112,9 +1322,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 68,
+       "id": 81,
        "x": 281.0,
-       "y": 67.0
+       "y": 73.0
       },
       {
        "kind": "network",
@@ -1127,9 +1337,9 @@
        },
        "w": 50.0,
        "h": 12.0,
-       "id": 69,
+       "id": 82,
        "x": 278.0,
-       "y": 64.0
+       "y": 70.0
       },
       {
        "kind": "project",
@@ -1142,9 +1352,9 @@
        },
        "w": 56.0,
        "h": 17.0,
-       "id": 70,
+       "id": 83,
        "x": 275.0,
-       "y": 61.0
+       "y": 67.0
       },
       {
        "kind": "network",
@@ -1159,9 +1369,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 71,
+       "id": 84,
        "x": 342.0,
-       "y": 67.0
+       "y": 73.0
       },
       {
        "kind": "network",
@@ -1174,9 +1384,9 @@
        },
        "w": 50.0,
        "h": 12.0,
-       "id": 72,
+       "id": 85,
        "x": 339.0,
-       "y": 64.0
+       "y": 70.0
       },
       {
        "kind": "project",
@@ -1189,9 +1399,9 @@
        },
        "w": 56.0,
        "h": 17.0,
-       "id": 73,
+       "id": 86,
        "x": 336.0,
-       "y": 61.0
+       "y": 67.0
       },
       {
        "kind": "organization",
@@ -1204,9 +1414,9 @@
        },
        "w": 123.0,
        "h": 45.0,
-       "id": 74,
+       "id": 87,
        "x": 272.0,
-       "y": 35.0
+       "y": 41.0
       },
       {
        "kind": "organization",
@@ -1215,14 +1425,29 @@
        "facts": {
         "provider": "gcp",
         "type": "folder",
-        "resource": "google_folder",
-        "policies": "firewall policy common-firewall-rules"
+        "resource": "google_folder"
        },
        "w": 129.0,
-       "h": 74.0,
-       "id": 75,
+       "h": 73.0,
+       "id": 88,
        "x": 269.0,
-       "y": 8.0
+       "y": 15.0
+      },
+      {
+       "kind": "policy",
+       "label": "common-firewall-rules",
+       "w": 25.0,
+       "h": 4.0,
+       "rid": "module.hierarchical_firewall_policy",
+       "facts": {
+        "provider": "gcp",
+        "type": "firewall policy",
+        "resource": "google_compute_firewall_policy",
+        "rules": "RFC 1918 ingress and egress go on to the next policy"
+       },
+       "id": 89,
+       "x": 272.0,
+       "y": 94.0
       },
       {
        "kind": "managed_service",
@@ -1238,9 +1463,9 @@
        "tags": {
         "key": "crypto-key-example"
        },
-       "id": 76,
-       "x": 275.0,
-       "y": 92.0
+       "id": 90,
+       "x": 305.0,
+       "y": 97.0
       },
       {
        "kind": "project",
@@ -1253,9 +1478,9 @@
        },
        "w": 36.0,
        "h": 10.0,
-       "id": 77,
-       "x": 272.0,
-       "y": 89.0
+       "id": 91,
+       "x": 302.0,
+       "y": 94.0
       },
       {
        "kind": "project",
@@ -1268,9 +1493,9 @@
        },
        "w": 26.0,
        "h": 7.0,
-       "id": 78,
-       "x": 272.0,
-       "y": 102.0
+       "id": 92,
+       "x": 302.0,
+       "y": 107.0
       },
       {
        "kind": "storage",
@@ -1284,9 +1509,9 @@
         "encryption": "customer-managed key",
         "resource": "google_storage_bucket"
        },
-       "id": 79,
+       "id": 93,
        "x": 278.0,
-       "y": 118.0
+       "y": 123.0
       },
       {
        "kind": "project",
@@ -1299,9 +1524,9 @@
        },
        "w": 36.0,
        "h": 10.0,
-       "id": 80,
+       "id": 94,
        "x": 275.0,
-       "y": 115.0
+       "y": 120.0
       },
       {
        "kind": "project",
@@ -1314,9 +1539,9 @@
        },
        "w": 35.0,
        "h": 7.0,
-       "id": 81,
+       "id": 95,
        "x": 275.0,
-       "y": 128.0
+       "y": 133.0
       },
       {
        "kind": "network",
@@ -1331,9 +1556,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 82,
+       "id": 96,
        "x": 322.0,
-       "y": 121.0
+       "y": 126.0
       },
       {
        "kind": "network",
@@ -1346,9 +1571,9 @@
        },
        "w": 50.0,
        "h": 12.0,
-       "id": 83,
+       "id": 97,
        "x": 319.0,
-       "y": 118.0
+       "y": 123.0
       },
       {
        "kind": "project",
@@ -1361,9 +1586,9 @@
        },
        "w": 56.0,
        "h": 17.0,
-       "id": 84,
+       "id": 98,
        "x": 316.0,
-       "y": 115.0
+       "y": 120.0
       },
       {
        "kind": "network",
@@ -1378,9 +1603,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 85,
+       "id": 99,
        "x": 281.0,
-       "y": 144.0
+       "y": 149.0
       },
       {
        "kind": "network",
@@ -1393,9 +1618,9 @@
        },
        "w": 50.0,
        "h": 12.0,
-       "id": 86,
+       "id": 100,
        "x": 278.0,
-       "y": 141.0
+       "y": 146.0
       },
       {
        "kind": "project",
@@ -1408,9 +1633,9 @@
        },
        "w": 56.0,
        "h": 17.0,
-       "id": 87,
+       "id": 101,
        "x": 275.0,
-       "y": 138.0
+       "y": 143.0
       },
       {
        "kind": "network",
@@ -1425,9 +1650,9 @@
         "resource": "google_compute_subnetwork"
        },
        "tags": {},
-       "id": 88,
+       "id": 102,
        "x": 342.0,
-       "y": 144.0
+       "y": 149.0
       },
       {
        "kind": "network",
@@ -1440,9 +1665,9 @@
        },
        "w": 50.0,
        "h": 12.0,
-       "id": 89,
+       "id": 103,
        "x": 339.0,
-       "y": 141.0
+       "y": 146.0
       },
       {
        "kind": "project",
@@ -1455,9 +1680,9 @@
        },
        "w": 56.0,
        "h": 17.0,
-       "id": 90,
+       "id": 104,
        "x": 336.0,
-       "y": 138.0
+       "y": 143.0
       },
       {
        "kind": "organization",
@@ -1470,9 +1695,9 @@
        },
        "w": 123.0,
        "h": 45.0,
-       "id": 91,
+       "id": 105,
        "x": 272.0,
-       "y": 112.0
+       "y": 117.0
       },
       {
        "kind": "organization",
@@ -1481,27 +1706,24 @@
        "facts": {
         "provider": "gcp",
         "type": "folder",
-        "resource": "google_folder",
-        "policies": "firewall policy common-firewall-rules"
+        "resource": "google_folder"
        },
        "w": 129.0,
-       "h": 74.0,
-       "id": 92,
+       "h": 73.0,
+       "id": 106,
        "x": 269.0,
-       "y": 85.0
+       "y": 91.0
       },
       {
        "kind": "organization",
        "label": "organization",
        "facts": {
         "provider": "gcp",
-        "resource": "google_organization",
-        "policies": "no nested virtualization, no serial port, no default network, OS Login, no public IP on SQL, no service account keys, uniform bucket access, no public buckets, no VM external IP, domain restricted sharing \u2014 19 constraints",
-        "logs to": "prj-c-logging: org logs bucket, AggregatedLogs, ds_c_prj_aggregated_logs_analytics"
+        "resource": "google_organization"
        },
        "w": 397.0,
-       "h": 157.0,
-       "id": 93,
+       "h": 163.0,
+       "id": 107,
        "x": 4.0,
        "y": 4.0
       },
@@ -1515,9 +1737,9 @@
         "type": "region",
         "code": "us-central1"
        },
-       "id": 94,
+       "id": 108,
        "x": 14.0,
-       "y": 18.0
+       "y": 31.0
       },
       {
        "kind": "location",
@@ -1529,17 +1751,17 @@
         "type": "region",
         "code": "us-west1"
        },
-       "id": 95,
+       "id": 109,
        "x": 63.0,
-       "y": 18.0
+       "y": 31.0
       }
      ],
      "relations": [
       {
        "id": 0,
        "kind": "network_link",
-       "from": 11,
-       "to": 5,
+       "from": 20,
+       "to": 14,
        "facts": {
         "medium": "NCC VPC spoke"
        }
@@ -1547,8 +1769,8 @@
       {
        "id": 1,
        "kind": "network_link",
-       "from": 55,
-       "to": 5,
+       "from": 67,
+       "to": 14,
        "facts": {
         "medium": "NCC VPC spoke"
        }
@@ -1556,8 +1778,8 @@
       {
        "id": 2,
        "kind": "network_link",
-       "from": 49,
-       "to": 11,
+       "from": 61,
+       "to": 20,
        "facts": {
         "medium": "peering"
        }
@@ -1565,8 +1787,8 @@
       {
        "id": 3,
        "kind": "network_link",
-       "from": 17,
-       "to": 5,
+       "from": 26,
+       "to": 14,
        "facts": {
         "medium": "NCC VPC spoke"
        }
@@ -1574,8 +1796,8 @@
       {
        "id": 4,
        "kind": "network_link",
-       "from": 72,
-       "to": 5,
+       "from": 85,
+       "to": 14,
        "facts": {
         "medium": "NCC VPC spoke"
        }
@@ -1583,8 +1805,8 @@
       {
        "id": 5,
        "kind": "network_link",
-       "from": 66,
-       "to": 17,
+       "from": 79,
+       "to": 26,
        "facts": {
         "medium": "peering"
        }
@@ -1592,8 +1814,8 @@
       {
        "id": 6,
        "kind": "network_link",
-       "from": 23,
-       "to": 5,
+       "from": 32,
+       "to": 14,
        "facts": {
         "medium": "NCC VPC spoke"
        }
@@ -1601,8 +1823,8 @@
       {
        "id": 7,
        "kind": "network_link",
-       "from": 89,
-       "to": 5,
+       "from": 103,
+       "to": 14,
        "facts": {
         "medium": "NCC VPC spoke"
        }
@@ -1610,8 +1832,8 @@
       {
        "id": 8,
        "kind": "network_link",
-       "from": 83,
-       "to": 23,
+       "from": 97,
+       "to": 32,
        "facts": {
         "medium": "peering"
        }
@@ -1619,15 +1841,42 @@
       {
        "id": 9,
        "kind": "network_link",
-       "from": 4,
-       "to": 5,
+       "from": 13,
+       "to": 14,
        "facts": {
         "medium": "NCC VPC spoke"
        }
+      },
+      {
+       "id": 10,
+       "kind": "routes",
+       "from": 7,
+       "to": 43,
+       "facts": {
+        "protocol": "https"
+       }
+      },
+      {
+       "id": 11,
+       "kind": "routes",
+       "from": 7,
+       "to": 44,
+       "facts": {
+        "protocol": "https"
+       }
+      },
+      {
+       "id": 12,
+       "kind": "routes",
+       "from": 7,
+       "to": 45,
+       "facts": {
+        "protocol": "https"
+       }
       }
      ],
-     "next_element_id": 96,
-     "next_relation_id": 10
+     "next_element_id": 110,
+     "next_relation_id": 13
     },
     {
      "version": 3,

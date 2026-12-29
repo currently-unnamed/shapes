@@ -61,8 +61,7 @@ class Doc:
 def leaf(kind, label, w=30.0, h=5.0, **more): return dict({"kind": kind, "label": label, "w": w, "h": h}, **more)
 def box(kind, label, kids, across=None, **more): return dict({"kind": kind, "label": label, "kids": kids, "across": across}, **more)
 AZ = {"provider": "azure"}
-# mgDiagSettingsAll.bicep: a diagnostic setting on every management group, to the workspace
-def mg(label, name, kids=(), across=None): return box("organization", label, list(kids), across, rid=name, facts=dict(AZ, **{"type": "management group", "logs to": "alz-log-analytics", "resource": "Microsoft.Management/managementGroups"}))
+def mg(label, name, kids=(), across=None): return box("organization", label, list(kids), across, rid=name, facts=dict(AZ, type="management group", resource="Microsoft.Management/managementGroups"))
 def sub(label, kids): return box("account", label, kids, facts=dict(AZ, type="subscription", resource="Microsoft.Resources/subscriptions"))
 def rg(label, kids, across=None): return box("project", label, kids, across, facts=dict(AZ, type="resource group", resource="Microsoft.Resources/resourceGroups"))
 def subnet(name, cidr, kids=()): return box("network", name, list(kids), facts=dict(AZ, type="subnet", cidr=cidr))
@@ -72,14 +71,14 @@ i = docs["infrastructure"]
 
 # --- hubNetworking.bicep ---------------------------------------------------------------
 # resBastion 'Microsoft.Network/bastionHosts' (Standard), with modBastionPublicIp
-bastion = leaf("gateway", "alz-bastion", rid="resBastion", facts=dict(AZ, type="bastion", scheme="internet-facing", listeners="443", resource="Microsoft.Network/bastionHosts"), tags={"sku": "Standard"})
+bastion = leaf("gateway", "alz-bastion", rid="resBastion", facts=dict(AZ, when="parAzBastionEnabled", type="bastion", scheme="internet-facing", listeners="443", resource="Microsoft.Network/bastionHosts"), tags={"sku": "Standard"})
 # resBastionNsg: the four inbound rules whose source is a service tag have no caller here
 nsg = box("security_group", "nsg-AzureBastionSubnet", [bastion], rid="resBastionNsg", facts=dict(AZ, resource="Microsoft.Network/networkSecurityGroups", admits="tcp 443 from GatewayManager, tcp 443 from AzureLoadBalancer, 8080 and 5701 from VirtualNetwork", denies="all other inbound, all other outbound"))
 # resGateway[0] and [1] 'Microsoft.Network/virtualNetworkGateways', each with its public address
-vpn = leaf("gateway", "alz-Vpn-Gateway", rid="resGateway[0]", facts=dict(AZ, type="VPN", resource="Microsoft.Network/virtualNetworkGateways"), tags={"sku": "VpnGw1Az", "vpn type": "RouteBased", "asn": "65515"})
-er = leaf("gateway", "alz-ExpressRoute-Gateway", rid="resGateway[1]", facts=dict(AZ, type="ExpressRoute", resource="Microsoft.Network/virtualNetworkGateways"), tags={"sku": "ErGw1Az"})
+vpn = leaf("gateway", "alz-Vpn-Gateway", rid="resGateway[0]", facts=dict(AZ, when="parVpnGatewayEnabled", type="VPN", resource="Microsoft.Network/virtualNetworkGateways"), tags={"sku": "VpnGw1Az", "vpn type": "RouteBased", "asn": "65515"})
+er = leaf("gateway", "alz-ExpressRoute-Gateway", rid="resGateway[1]", facts=dict(AZ, when="parExpressRouteGatewayEnabled", type="ExpressRoute", resource="Microsoft.Network/virtualNetworkGateways"), tags={"sku": "ErGw1Az"})
 # resAzureFirewall with resFirewallPolicies: the policy holds no rule by default
-fw = leaf("gateway", "alz-azfw", rid="resAzureFirewall", facts=dict(AZ, type="firewall", resource="Microsoft.Network/azureFirewalls"), tags={"tier": "Standard", "policy": "alz-azfwpolicy", "threat intel": "Alert", "dns proxy": "on"})
+fw = leaf("gateway", "alz-azfw", rid="resAzureFirewall", facts=dict(AZ, when="parAzFirewallEnabled", type="firewall", resource="Microsoft.Network/azureFirewalls"), tags={"tier": "Standard", "policy": "alz-azfwpolicy", "threat intel": "Alert", "dns proxy": "on"})
 # resHubVnet.properties.subnets, from parSubnets
 hub = box("network", "alz-hub", [
     subnet("AzureBastionSubnet", "10.10.15.0/24", [nsg]),
@@ -88,9 +87,9 @@ hub = box("network", "alz-hub", [
     subnet("AzureFirewallManagementSubnet", "10.10.253.0/24"),
 ], rid="resHubVnet", facts=dict(AZ, type="virtual network", cidr="10.10.0.0/16", resource="Microsoft.Network/virtualNetworks"))
 # resDdosProtectionPlan, which the hub's virtual network names
-ddos = leaf("managed_service", "alz-ddos-plan", rid="resDdosProtectionPlan", facts=dict(AZ, type="DDoS protection plan", resource="Microsoft.Network/ddosProtectionPlans"))
+ddos = leaf("managed_service", "alz-ddos-plan", rid="resDdosProtectionPlan", facts=dict(AZ, when="parDdosEnabled", type="DDoS protection plan", resource="Microsoft.Network/ddosProtectionPlans"))
 # modPrivateDnsZonesAVM: the private link zones, each linked to the hub's virtual network
-dns = leaf("managed_service", "private link DNS zones", rid="modPrivateDnsZonesAVM", facts=dict(AZ, type="private DNS zones", access="private", resource="Microsoft.Network/privateDnsZones"))
+dns = leaf("managed_service", "private link DNS zones", rid="modPrivateDnsZonesAVM", facts=dict(AZ, when="parPrivateDnsZonesEnabled", type="private DNS zones", access="private", resource="Microsoft.Network/privateDnsZones"))
 # resHubRouteTable (udr-default-azfw, 0.0.0.0/0 to the firewall) is set on no subnet by
 # default, and the spoke's table is made only with a next hop given: neither is a route here
 hub_rg = rg("hub networking resource group", [hub, box("project", "", [ddos, dns], across=False)])
@@ -106,7 +105,11 @@ spoke = box("network", "vnet-spoke", [], rid="resSpokeVirtualNetwork", facts=dic
 spoke_rg = rg("alz-spoke-networking", [spoke])
 
 # --- managementGroups.bicep; subscriptionPlacement.bicep --------------------------------
+# mgDiagSettingsAll.bicep: mgDiagSet, a diagnostic setting on every management group,
+# each sending that group's activity log to the workspace — drawn once, in the first
+diag = leaf("managed_service", "mgDiagSet", rid="modMgDiagSet", facts=dict(AZ, **{"type": "diagnostic setting", "for each": "management group", "resource": "Microsoft.Insights/diagnosticSettings"}))
 tree = mg("Azure Landing Zones", "alz", [
+    diag,
     mg("Platform", "alz-platform", [
         mg("Connectivity", "alz-platform-connectivity", [sub("connectivity subscription", [hub_rg])]),
         box("organization", "", [   # not a management group: only to set three small ones in a column
@@ -141,6 +144,7 @@ i.line("routes", bastion, cloud, facts={"protocol": "tcp", "port": "443"})
 i.line("routes", bastion, net, facts={"protocol": "tcp", "port": "80"})
 # vnetPeering.bicep, twice: hub to spoke and spoke to hub
 i.line("network_link", hub, spoke, facts={"medium": "peering"})
+i.line("routes", at("mgDiagSet"), at("alz-log-analytics"), facts={"protocol": "https"})
 # modPrivateDnsZonesAVM virtualNetworkLinks
 i.line("network_link", at("private link DNS zones"), hub, facts={"medium": "virtual network link"})
 

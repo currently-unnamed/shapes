@@ -556,6 +556,22 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_in_a_project_in_an_account_governs_the_project_and_is_listed_without_its_type() {
+        let mut d = Document::on(View::Infrastructure);
+        let account = d.add(ShapeKind::Account, "prod", 0.0, 0.0);
+        (d.element_mut(account).unwrap().w, d.element_mut(account).unwrap().h) = (80.0, 30.0);
+        let project = d.add(ShapeKind::Project, "app", 4.0, 4.0);
+        (d.element_mut(project).unwrap().w, d.element_mut(project).unwrap().h) = (60.0, 20.0);
+        let rule = d.add(ShapeKind::Policy, "no public ip", 8.0, 8.0);
+        let node = d.add(ShapeKind::Node, "vm", 34.0, 8.0);
+        let of = |id| d.held().into_iter().filter(|h| h.thing == id).map(|h| (h.boundary, h.says)).collect::<Vec<_>>();
+        assert_eq!(of(rule), [(project, Ok("governs"))], "set on the project, and not on the account around it");
+        assert_eq!(of(node).len(), 2, "a node is provisioned in both");
+        let w = check(&d);
+        assert!(w.len() == 1 && w[0].contains("no public ip has no type") && w[0].contains("role assignment"), "{w:?}");
+    }
+
+    #[test]
     fn a_link_with_no_bandwidth_of_its_own_is_finished_by_its_medium() {
         let mut d = Document::on(View::Infrastructure);
         let a = d.add(ShapeKind::Network, "hub", 0.0, 0.0);

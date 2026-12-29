@@ -118,10 +118,13 @@ as first written; each folder has the diagram and the script that wrote it.
 
 ### Landing zones
 
-Three landing zones were drawn the same way. All three pass `--check`. The first two
-were drawn before the model had a managed service, a link finished by its medium, and
-the `policies`, `access` and `logs to` facts, and passed once it did; the third was
-drawn after and passed as first written.
+Three landing zones were drawn the same way. All three pass `--check`.
+
+A rule set on an organization, an account or a project is drawn inside it as a policy,
+and what sends its logs to a store as a service inside it with a route to the store. A
+diagram is one case of its code: a shape's `when` fact says the condition it is made
+under, and its `for each` fact what the code makes one of it for — every account a
+stack set lands in, each zone.
 
 | Source | Example | What was drawn |
 |---|---|---|
@@ -141,55 +144,6 @@ name, `rid` and facts. `shapes --check examples/terraform-gcp-foundation` reads 
 files as one model of ninety-six things, thirty of them drawn in both.
 
 ![The GCP foundation's subnets by region](assets/terraform-gcp-foundation-by-region.png)
-
-### What does not map
-
-Found in the landing zones:
-
-- **Policy, access and logs are words.** An account, an organization, a workspace and a
-  project each have `policies`, `access` and `logs to` facts, written under the box's
-  name. Nothing checks them: `logs to` names a store and is not a line to it. Role
-  definitions and service perimeters have no kind.
-- **A route table on no subnet.** A route table's entry is a route with a `destination`,
-  from the network it is set on to its next hop. A table attached to nothing has no
-  network to start from and is not drawn; the Azure hub's is one.
-- **A rule that denies is words.** It is the security group's `denies` fact. Every
-  route drawn is traffic allowed.
-- **One kind for every managed service.** A key vault, a DNS zone, a queue and a log
-  workspace are each a managed service, told apart by `type`. The rules say the same of
-  all of them.
-- **One arrangement a diagram.** A thing is drawn in the boxes its position can reach.
-  A subnet in its network and in its region, or a project across a shared network, may
-  need a second diagram of the same shapes.
-- **One address in several states.** `module.peering_network` is three networks, one
-  in each environment's state. A `rid` names one thing in the workbench: the examples
-  write the environment before the address, and `--check` lists one `rid` on two
-  shapes of a kind with different names.
-- **Templates that do not say where they land.** A stack set puts one template in every
-  account of an organizational unit and in each region named, and three separate
-  sources do not say how they sit together. The AWS example states what it took: which
-  organizational unit holds the trail's accounts and which the network is shared with.
-- **Things made by code.** The organization trail is made by a Lambda function behind a
-  custom resource, and the member network's subnets by another. The trail is drawn from
-  the function's parameters; the subnets are not drawn.
-- **Projects with nothing in them.** Ten of the GCP foundation's thirty-three projects
-  define no resource at the defaults and are drawn empty.
-
-Found in the first four, and worth knowing before relying on a generated diagram:
-
-- **Things with no kind.** An IAM role has no kind on the infrastructure layer and was
-  left out. A secret store and a monitoring component (Application Insights) were left
-  out of these four; each is now a managed service.
-- **A rule with no caller.** A security group rule is drawn as a route between two
-  things. Where the template admits a group defined elsewhere, there is nothing in the
-  diagram for the route to start from: the rule is kept in the security group's
-  `admits` fact and written under the group's name on the sheet, in words, not as a line.
-- **Conditions and parameters.** A diagram is one case: parameters at their defaults,
-  each condition taken one way. The CloudFormation example creates its security group
-  in two regions only; the diagram shows that case.
-- **Resources folded into others.** A network interface, a public address, a listener
-  and a target group are how a thing is attached or reached, and are drawn as the route
-  or kept as a fact or a tag, not as shapes.
 
 ## Install
 

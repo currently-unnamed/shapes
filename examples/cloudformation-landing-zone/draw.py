@@ -73,6 +73,7 @@ def facts(**f): return dict(AWS, **{k.replace("_", " "): v for k, v in f.items()
 def ou(label, rid, kids, across=None, **f): return box("organization", label, kids, across, rid=rid, facts=facts(type="organizational unit", resource="AWS::Organizations::OrganizationalUnit", **f))
 def account(label, kids, across=None, rid="", **f): return box("account", label, kids, across, rid=rid, facts=facts(type="AWS account", resource="AWS::Organizations::Account", **f))
 def region(code, kids, across=None): return box("location", code, kids, across, facts=facts(type="region", code=code))
+def policy(label, kind, rid, **f): return leaf("policy", label, w=max(22.0, len(label) + 4.0), h=4.0, rid=rid, facts=facts(type=kind, resource="AWS::Organizations::Policy", **f))
 def managed(label, kind, rid, resource, w=30.0, **f): return leaf("managed_service", label, w=w, rid=rid, facts=facts(type=kind, resource=resource, **f))
 
 docs = {l: Doc(l) for l in LAYERS}
@@ -83,9 +84,9 @@ CIDR = "10.0.0.0/8"                                            # NetworkCidr
 
 # --- cloudtrail_org: sra-cloudtrail-org.yaml, in the management account -----------------
 # the trail is made by the Lambda function behind rLambdaCustomResource, not by a resource
-trail = managed("sra-org-trail", "organization trail", "management: rLambdaCustomResource", "AWS::CloudTrail::Trail")
+trail = managed("sra-org-trail", "organization trail", "management: rLambdaCustomResource", "AWS::CloudTrail::Trail", for_each="every account of the organization")
 trail["tags"] = {"events": "S3 and Lambda data events"}
-group = managed("sra/sra-org-trail", "log group", "management: rCloudTrailLogGroup", "AWS::Logs::LogGroup", retention="400 days")
+group = managed("sra/sra-org-trail", "log group", "management: rCloudTrailLogGroup", "AWS::Logs::LogGroup", retention="400 days", when="pCreateCloudTrailLogGroup")
 maker = leaf("node", "sra-cloudtrail-org", rid="management: rCloudTrailLambdaFunction", facts=facts(type="function", resource="AWS::Lambda::Function"))
 management = account("management account", [trail, group, maker], across=False)
 
@@ -108,7 +109,7 @@ for r in REGIONS:
     kids = [tgw[r]]
     if r == PRIMARY:
         # IsPrimaryRegion: the table of the members' addresses, and the function that keeps it
-        kids.append(leaf("database", "Network-network", rid="MetadataTable", facts=facts(engine="dynamodb", type="key-value", resource="AWS::DynamoDB::Table")))
+        kids.append(leaf("database", "Network-network", rid="MetadataTable", facts=facts(engine="dynamodb", type="key-value", when="IsPrimaryRegion", resource="AWS::DynamoDB::Table")))
     kids.append(leaf("node", "network helper", rid=f"{r}: HelperFunction", facts=facts(type="function", resource="AWS::Lambda::Function")))
     admin_regions.append(region(r, kids, across=False))
 admin = account("network admin account", admin_regions)
@@ -123,26 +124,26 @@ for r in REGIONS:
     # rSsmVpcEndpoint and the two beside it, in rSecurityGroupVpcEndpoint
     endpoints = leaf("gateway", "ssm endpoints", w=24.0, rid=f"{r}: rSsmVpcEndpoint", facts=facts(type="interface endpoint", listeners="443", resource="AWS::EC2::VPCEndpoint"), tags={"services": "ssm, ssmmessages, ec2messages"})
     ep_group = box("security_group", "endpoint group", [endpoints], rid=f"{r}: rSecurityGroupVpcEndpoint", facts=facts(resource="AWS::EC2::SecurityGroup"))
-    # rPrivateSubnet, in the region's first zone; SubnetsForAzs makes one more a zone, for
-    # the attachment, by a custom resource and so with nothing here to read them from
+    # rPrivateSubnet, in the region's first zone
     subnet = box("network", "private subnet", [vm_group, ep_group], rid=f"{r}: rPrivateSubnet", facts=facts(type="subnet", tier="private", resource="AWS::EC2::Subnet"))
-    # VPC: its range is given out of the network's by MemberMetadata when the stack is made
-    vpc[r] = box("network", "network", [subnet], rid=f"{r}: VPC", facts=facts(type="VPC", resource="AWS::EC2::VPC"))
+    # SubnetsForAzs: a custom resource whose function (AzSubnets.js) makes a subnet in
+    # every zone of the region, for the attachment — drawn as what it makes, once
+    attach = box("network", "attachment subnet", [], rid=f"{r}: SubnetsForAzs", facts=facts(type="subnet", for_each="availability zone of the region", resource="Custom::AzSubnets"))
+    # VPC: its range is given out of the network's by MemberMetadata when the stack is made.
+    # MemberStackSet and BaselineStackSet make all of this in every account of the
+    # organizational unit, now and as accounts are added (AutoDeployment)
+    vpc[r] = box("network", "network", [subnet, attach], rid=f"{r}: VPC", facts=facts(type="VPC", for_each="account in Production", resource="AWS::EC2::VPC"))
     vpc[r]["ends"] = (vm, endpoints)
     member_regions.append(region(r, [vpc[r]]))
 member = account("AccountA", member_regions, rid="AccountA")
 
 # --- CloudFormationForAWSOrganizations.yaml ---------------------------------------------
-production = ou("Production", "ProductionOU", [member], policies="tag policy DefineTagKeyCase")
+# the three AWS::Organizations::Policy, each drawn in what its TargetIds names
+production = ou("Production", "ProductionOU", [policy("DefineTagKeyCase", "tag policy", "TagPolicy", rules="the CostCenter tag is spelled CostCenter"), member], across=False)
 infrastructure = ou("Infrastructure", "InfrastructureOU", [admin, production])
-security = ou("Security", "SecurityOU", [audit, archive], policies="SCP PreventCloudTrailDisablement")
-root = box("organization", "organization root", [box("organization", "", [management, security], across=False), infrastructure], rid="OrganizationRoot", facts=facts(**{
-    "type": "organization",
-    "resource": "AWS::Organizations::Organization",
-    "policies": "SCP PreventLeavingOrganization",
-    # the organization trail: every account's events, to the bucket and to the log group
-    "logs to": "sra-org-trail-logs in Log Archive, sra/sra-org-trail in the management account",
-}))
+security = ou("Security", "SecurityOU", [policy("PreventCloudTrailDisablement", "service control policy", "PreventCloudTrailDisablementSCP", effect="deny", rules="deleting, stopping or changing a trail"), audit, archive], across=False)
+leaving = policy("PreventLeavingOrganization", "service control policy", "PreventLeavingOrganizationSCP", effect="deny", rules="organizations:LeaveOrganization")
+root = box("organization", "organization root", [box("organization", "", [leaving, management, security], across=False), infrastructure], rid="OrganizationRoot", facts=facts(type="organization", resource="AWS::Organizations::Organization"))
 i.size(root)
 i.place(root, 4.0, 4.0)
 # a box with no name was only a row of the layout
@@ -157,6 +158,10 @@ for r in REGIONS:
     i.line("network_link", vpc[r], tgw[r], facts={"medium": "transit gateway attachment"})
     # DefaultTgwRoute (AWS::EC2::Route), on the VPC's default route table
     i.line("routes", vpc[r], tgw[r], facts={"destination": CIDR})
+# the organization trail delivers every account's events to the bucket in Log Archive and
+# to the log group beside it
+i.line("routes", trail, bucket, facts={"protocol": "https"})
+i.line("routes", trail, group, facts={"protocol": "https"})
 for r in SECONDARY:
     # RegionRegistration: a peering to the primary region's gateway, and DefaultTgwRoute
     # (AWS::EC2::TransitGatewayRoute) over it

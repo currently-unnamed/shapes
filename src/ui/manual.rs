@@ -1221,15 +1221,28 @@ fn build_pages() -> Vec<Page> {
              provider calls them: a management group and a folder are organizations,\n\
              a resource group is a project.\n\
              \n\
-             Each of those four also has POLICIES, the rules that hold for everything\n\
-             in it; ACCESS, who is given what on it; and LOGS TO, where its logs are\n\
-             sent. They are written under the box's name on a sheet. A security group\n\
+             A rule set on one of those four is a |policy|: draw it inside the box\n\
+             it governs and give it its TYPE — service control policy, role\n\
+             assignment, service perimeter. A policy set on several boxes is drawn\n\
+             in each, with one RID. :lint lists a policy that has no type. What\n\
+             sends a box's logs to a store is a managed service drawn in the box,\n\
+             with a route to the store.\n\
+             \n\
+             Where those are not drawn, each of the four has POLICIES, the rules\n\
+             that hold for everything in it; ACCESS, who is given what on it; and\n\
+             LOGS TO, where its logs are sent. They are written under the box's\n\
+             name on a sheet. A security group\n\
              has ADMITS, a rule whose caller is not drawn, and DENIES, a rule that\n\
              refuses traffic; both are written under its name.\n\
              \n\
              A managed service is a service the provider runs: a key vault, a secret\n\
              store, a DNS zone, a queue, a log workspace. Its TYPE says which, and\n\
              :lint lists one that has none.\n\
+             \n\
+             Every infrastructure shape has FOR EACH and WHEN, for a diagram read\n\
+             from code. FOR EACH says what the code makes one of these for, where\n\
+             it makes several: every account in an organizational unit, each zone.\n\
+             WHEN says the condition it is made under, where it is not always made.\n\
              \n\
              After the facts: DESCRIPTION, what it is in a sentence; RID, what it is\n\
              called where it was defined — an ARN, a resource ID, an address in the code\n\
