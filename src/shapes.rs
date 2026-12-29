@@ -857,6 +857,159 @@ pub fn squared(p1: Point, out1: Option<(Out, f64)>, p2: Point, out2: Option<(Out
     ways.iter().filter_map(|w| settle(w, d1, d2)).min_by_key(|w| w.len()).unwrap_or(plain)
 }
 
+/// A rectangle a line is led round: its left, top, width and height, in cells.
+pub type Rect = (f64, f64, f64, f64);
+
+/// How far a line led round a shape stays clear of it, across and down: the same to the eye
+/// both ways — a cell is twice as tall as it is wide — and room for the line's own weight.
+pub const CLEAR: (f64, f64) = (2.0, 1.0);
+
+/// What a corner costs a line led round shapes, in cells of its length: a route with one
+/// corner fewer is taken until it is this much longer.
+const CORNER: f64 = 8.0;
+
+/// Whether the line through `pts` passes through the inside of any of `rects`. Along an
+/// edge is not through: a line may run beside a shape and touch it.
+pub fn crosses(pts: &[Point], rects: &[Rect]) -> bool {
+    const IN: f64 = 0.01;
+    pts.windows(2).any(|s| {
+        rects.iter().any(|r| {
+            let (lo, hi) = ((r.0 + IN, r.1 + IN), (r.0 + r.2 - IN, r.1 + r.3 - IN));
+            if lo.0 >= hi.0 || lo.1 >= hi.1 {
+                return false;
+            }
+            // Liang–Barsky: the stretch of the segment that is inside the rectangle.
+            let (d, mut t0, mut t1) = ((s[1].0 - s[0].0, s[1].1 - s[0].1), 0.0f64, 1.0f64);
+            for (p, q) in [(-d.0, s[0].0 - lo.0), (d.0, hi.0 - s[0].0), (-d.1, s[0].1 - lo.1), (d.1, hi.1 - s[0].1)] {
+                if p == 0.0 {
+                    if q < 0.0 {
+                        return false;
+                    }
+                } else if p < 0.0 {
+                    t0 = t0.max(q / p);
+                } else {
+                    t1 = t1.min(q / p);
+                }
+            }
+            t0 < t1
+        })
+    })
+}
+
+/// A right-angled line from `p1` to `p2` that goes through none of `rects`, or `None` where
+/// there is no such line. Each end says which way is out of its shape there, as for
+/// [`squared`]; the line runs out that far ([`CLEAR`]) before it may turn, and comes in the
+/// same way.
+///
+/// The line keeps to a grid ruled along the edges of the rectangles, each set out by
+/// [`CLEAR`], and through the two ends: the shortest way along it, a corner counted as
+/// [`CORNER`] cells, so the line turns no more than it has to. A rectangle an end is
+/// inside of is not in the way of it — that end could go nowhere.
+///
+/// (A line was drawn where its two ends put it and nowhere else: on a diagram of any size
+/// it went through whatever lay between them, name and all.)
+pub fn around(p1: Point, out1: Option<Out>, p2: Point, out2: Option<Out>, rects: &[Rect]) -> Option<Vec<Point>> {
+    use std::collections::BinaryHeap;
+    const NEAR: f64 = 0.001;
+    let off = |p: Point, out: Option<Out>| out.map_or(p, |d| (p.0 + d.step().0 as f64 * CLEAR.0, p.1 + d.step().1 as f64 * CLEAR.1));
+    let (a, b) = (off(p1, out1), off(p2, out2));
+    let inside = |p: Point, r: &Rect| p.0 > r.0 + NEAR && p.0 < r.0 + r.2 - NEAR && p.1 > r.1 + NEAR && p.1 < r.1 + r.3 - NEAR;
+    let walls: Vec<Rect> = rects
+        .iter()
+        .map(|r| (r.0 - CLEAR.0, r.1 - CLEAR.1, r.2 + CLEAR.0 * 2.0, r.3 + CLEAR.1 * 2.0))
+        .filter(|r| !inside(a, r) && !inside(b, r))
+        .collect();
+    let ruled = |own: [f64; 3], edges: &mut dyn Iterator<Item = f64>| {
+        let mut v: Vec<f64> = own.into_iter().chain(edges).collect();
+        v.sort_by(|x, y| x.total_cmp(y));
+        v.dedup_by(|x, y| (*x - *y).abs() < NEAR);
+        v
+    };
+    let xs = ruled([a.0, b.0, (a.0 + b.0) / 2.0], &mut walls.iter().flat_map(|r| [r.0, r.0 + r.2]));
+    let ys = ruled([a.1, b.1, (a.1 + b.1) / 2.0], &mut walls.iter().flat_map(|r| [r.1, r.1 + r.3]));
+    let at = |v: &[f64], x: f64| v.iter().position(|y| (*y - x).abs() < NEAR);
+    let (start, goal) = ((at(&xs, a.0)?, at(&ys, a.1)?), (at(&xs, b.0)?, at(&ys, b.1)?));
+    // A step from one ruling to the next is all inside a rectangle or all outside it, since
+    // every edge is a ruling: where its middle is says which.
+    let shut = |p: Point, q: Point| walls.iter().any(|r| inside(((p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0), r));
+    // Left, right, up, down; a state is a place and the way the line came to it.
+    const WAYS: [(i64, i64); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+    let way = |d: Out| WAYS.iter().position(|w| (w.0 as i8, w.1 as i8) == d.step()).unwrap_or(0);
+    let (w, h) = (xs.len(), ys.len());
+    let state = |i: usize, j: usize, d: usize| (j * w + i) * 4 + d;
+    let cost = |c: f64| (c * 64.0).round() as u64;
+    let mut best = vec![u64::MAX; w * h * 4];
+    let mut came: Vec<usize> = vec![usize::MAX; w * h * 4];
+    let mut heap = BinaryHeap::new();
+    for d in 0..4 {
+        // Setting out any way but straight on is a corner; back into the shape is no way.
+        let first = match out1.map(way) {
+            Some(o) if WAYS[o] == (-WAYS[d].0, -WAYS[d].1) => continue,
+            Some(o) if o != d => cost(CORNER),
+            _ => 0,
+        };
+        best[state(start.0, start.1, d)] = first;
+        heap.push(std::cmp::Reverse((first, state(start.0, start.1, d))));
+    }
+    // The way the line must be going as it reaches the far end: into its shape.
+    let into = out2.map(|o| WAYS.iter().position(|w| *w == (-WAYS[way(o)].0, -WAYS[way(o)].1)).unwrap_or(0));
+    let mut end = None;
+    while let Some(std::cmp::Reverse((c, s))) = heap.pop() {
+        if c > best[s] {
+            continue;
+        }
+        let (d, i, j) = (s % 4, (s / 4) % w, (s / 4) / w);
+        if (i, j) == goal && into.is_none_or(|o| o == d || (i, j) == start) {
+            end = Some(s);
+            break;
+        }
+        for (n, step) in WAYS.iter().enumerate() {
+            if *step == (-WAYS[d].0, -WAYS[d].1) {
+                continue;
+            }
+            let (ni, nj) = (i as i64 + step.0, j as i64 + step.1);
+            if ni < 0 || nj < 0 || ni >= w as i64 || nj >= h as i64 {
+                continue;
+            }
+            let (ni, nj) = (ni as usize, nj as usize);
+            let (p, q) = ((xs[i], ys[j]), (xs[ni], ys[nj]));
+            if shut(p, q) {
+                continue;
+            }
+            let next = c + cost((q.0 - p.0).abs() + (q.1 - p.1).abs() * ASPECT) + if n == d { 0 } else { cost(CORNER) };
+            let t = state(ni, nj, n);
+            if next < best[t] {
+                best[t] = next;
+                came[t] = s;
+                heap.push(std::cmp::Reverse((next, t)));
+            }
+        }
+    }
+    let mut back = vec![p2];
+    let mut s = end?;
+    loop {
+        back.push((xs[(s / 4) % w], ys[(s / 4) / w]));
+        if came[s] == usize::MAX {
+            break;
+        }
+        s = came[s];
+    }
+    back.push(p1);
+    back.reverse();
+    // Said once: no place twice running, and no corner in the middle of a straight stretch.
+    let mut out: Vec<Point> = Vec::new();
+    for p in back {
+        if out.last().is_some_and(|l| (l.0 - p.0).abs() < NEAR && (l.1 - p.1).abs() < NEAR) {
+            continue;
+        }
+        if matches!(out[..], [.., l, m] if ((l.0 - m.0).abs() < NEAR && (m.0 - p.0).abs() < NEAR) || ((l.1 - m.1).abs() < NEAR && (m.1 - p.1).abs() < NEAR)) {
+            out.pop();
+        }
+        out.push(p);
+    }
+    Some(out)
+}
+
 /// The line a relation takes from `p1` to `p2`, as the points it passes through.
 ///
 /// Straight is the two ends. Orthogonal leaves along the longer axis, turns at `elbow` cells
@@ -1156,6 +1309,29 @@ mod route_tests {
 
     fn plain() -> Notation {
         Notation { line: LineStyle::Solid, tail: End::None, head: End::Arrow, width: 1, color: None, route: Route::Straight, end_size: EndSize::Normal, opacity: 100 }
+    }
+
+    #[test]
+    fn a_line_led_round_a_rectangle_stays_clear_of_it_and_square() {
+        let wall: Rect = (20.0, 0.0, 10.0, 10.0);
+        let (p1, p2) = ((10.0, 5.0), (40.0, 5.0));
+        assert!(crosses(&[p1, p2], &[wall]), "end to end goes through it");
+        assert!(!crosses(&[(0.0, 0.0), (50.0, 0.0)], &[wall]), "along its edge is not through it");
+        let led = around(p1, Some(Out::Right), p2, Some(Out::Left), &[wall]).expect("there is a way round");
+        assert_eq!((led[0], led[led.len() - 1]), (p1, p2), "its ends are where they were: {led:?}");
+        assert!(!crosses(&led, &[wall]), "{led:?}");
+        assert!(led.windows(2).all(|s| s[0].0 == s[1].0 || s[0].1 == s[1].1), "every leg across or up and down: {led:?}");
+        assert!(led.iter().all(|p| p.1 >= 5.0 || p.1 <= -CLEAR.1), "and what goes over the top is clear of it: {led:?}");
+        assert_eq!(led.len(), 6, "out, up, over, down and in — no corner it does not need: {led:?}");
+        // Straight out of the first shape and straight into the second.
+        assert_eq!((led[0].1, led[led.len() - 2].1), (led[1].1, p2.1), "{led:?}");
+    }
+
+    #[test]
+    fn a_line_walled_in_on_every_side_has_no_way_round() {
+        // A ring of four rectangles round the far end, their corners closed by the clearance.
+        let ring: [Rect; 4] = [(30.0, 0.0, 20.0, 2.0), (30.0, 8.0, 20.0, 2.0), (30.0, 0.0, 2.0, 10.0), (48.0, 0.0, 2.0, 10.0)];
+        assert_eq!(around((0.0, 5.0), Some(Out::Right), (40.0, 5.0), None, &ring), None);
     }
 
     #[test]

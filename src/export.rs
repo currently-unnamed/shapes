@@ -384,21 +384,21 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
         if let Some(layer) = doc.layer_mark(e) {
             let chip = format!(" {} ", layer.tag());
             let x = match e.kind.is_composite() {
-                true => e.x + 4.0 + e.kind.short().chars().count() as f64,
+                true => e.x + 4.0 + e.tag_word().chars().count() as f64,
                 false => e.x + (e.w - chip.chars().count() as f64) / 2.0,
             };
             items.push(Item::Text { x: px(x), y: py(e.y), text: chip, color: ground_rgb, font: None, size: 14.0 * s, bold: true, italic: false, underline: false, band: Some(rgb(theme::layer_color(layer), light)) });
         }
         if e.kind.is_composite() {
-            items.push(Item::Text { x: px(e.x + 3.0), y: py(e.y), text: e.kind.short().into(), color: dim, font: None, size: 14.0 * s, bold: false, italic: false, underline: false, band: None });
+            items.push(Item::Text { x: px(e.x + 3.0), y: py(e.y), text: e.tag_word().into(), color: dim, font: None, size: 14.0 * s, bold: false, italic: false, underline: false, band: None });
             if !e.label.is_empty() {
                 items.push(Item::Text { x: px(e.x + 3.0), y: py(e.y + 1.0), text: e.label.clone(), color: ink, font: e.text.font.clone(), size: 16.0 * s, bold: true, italic: false, underline: false, band: None });
             }
             continue;
         }
         if !e.kind.is_sketch() && e.h >= 4.0 {
-            let tw = e.kind.short().chars().count() as f64;
-            items.push(Item::Text { x: px(e.x + (e.w - tw) / 2.0), y: py(e.y + 1.0), text: e.kind.short().into(), color: dim, font: None, size: 14.0 * s, bold: false, italic: false, underline: false, band: None });
+            let tw = e.tag_word().chars().count() as f64;
+            items.push(Item::Text { x: px(e.x + (e.w - tw) / 2.0), y: py(e.y + 1.0), text: e.tag_word().into(), color: dim, font: None, size: 14.0 * s, bold: false, italic: false, underline: false, band: None });
             // The deprecated mark after the kind, in red, as the screen draws it: a cell
             // font advances 0.6 em a character, and the mark sits one space past the kind.
             if let Some(m) = e.status.mark(false) {

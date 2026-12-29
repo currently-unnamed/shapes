@@ -1307,7 +1307,7 @@ impl Element {
 
     /// The same, with a letter for the mark where the face may not have the symbol.
     pub fn tag_marked(&self, plain: bool) -> String {
-        let word = self.fact_said().unwrap_or(self.kind.short());
+        let word = self.tag_word();
         match self.status.mark(plain) {
             Some(m) => format!("{word} {m}"),
             None => word.to_string(),
@@ -1338,6 +1338,14 @@ impl Element {
     /// `load balancer` on a gateway. The outline already says which kind it is; the tag
     /// has room for one word, and this is the one that tells two of a kind apart. A fact
     /// left over from a kind it used to be says nothing.
+    /// The word on the shape's tag: the fact it says there, or with none its kind's. For
+    /// a box as for any shape, on the screen and on paper. (A box and every picture wrote
+    /// the kind's word whatever the shape said: a subscription read `account` and a subnet
+    /// `network`, on the one surface that is read with nobody to ask.)
+    pub fn tag_word(&self) -> &str {
+        self.fact_said().unwrap_or(self.kind.short())
+    }
+
     pub fn fact_said(&self) -> Option<&str> {
         self.kind.facts().iter().filter(|f| f.on_line).find_map(|f| self.facts.get(f.key)).map(String::as_str)
     }
@@ -1348,8 +1356,17 @@ impl Element {
     /// left it off would show a guarded thing nothing is let in to. The one place it is
     /// decided what is written there.
     pub fn under_name(&self) -> Option<String> {
-        let rule = self.facts.get("admits").filter(|_| self.kind == ShapeKind::SecurityGroup)?;
-        Some(format!("admits {rule}"))
+        // A security group's rules that are not lines: what it lets in from callers not
+        // drawn, and what it refuses — a route is only ever traffic that may pass. And what
+        // is set on an account, an organization, a workspace or a project as a whole,
+        // which a box has no line or reference to say.
+        let keys: &[&str] = match self.kind {
+            ShapeKind::SecurityGroup => &["admits", "denies"],
+            ShapeKind::Account | ShapeKind::Organization | ShapeKind::Workspace | ShapeKind::Project => &["policies", "access", "logs to"],
+            _ => return None,
+        };
+        let said: Vec<String> = keys.iter().filter_map(|k| self.facts.get(*k).map(|v| format!("{k} {v}"))).collect();
+        (!said.is_empty()).then(|| said.join(" · "))
     }
 
     /// Set what the shape carries under `key`; an empty value takes it away.
@@ -2639,6 +2656,11 @@ impl Document {
     /// it runs out of a shape before it may turn is the `elbow`, at the tail, when there is
     /// one; else half way to the other shape, where that shape is ahead of it, so the turn
     /// is in the middle of the gap; else a short stub, enough to clear the outline.
+    ///
+    /// That line is the one drawn wherever it goes through nothing. Where a shape or a box's
+    /// name is in its way ([`Document::in_the_way`]) it is led round ([`crate::shapes::around`]).
+    /// Only a right-angled line: a straight one and a curved one are asked for, and go where
+    /// they are put, and so does a line with bends, which [`Document::route`] never brings here.
     pub fn lead(&self, from: Option<&Element>, p1: (f64, f64), to: Option<&Element>, p2: (f64, f64), route: ontology::Route, elbow: Option<i64>) -> Vec<(f64, f64)> {
         use crate::shapes::Out;
         let (out1, out2) = (from.and_then(|e| e.out_at(p1)), to.and_then(|e| e.out_at(p2)));
@@ -2657,7 +2679,70 @@ impl Document {
         };
         let tail = out1.map(|out| (out, elbow.map_or_else(|| reach(out, p1, to), |e| e as f64)));
         let head = out2.map(|out| (out, reach(out, p2, from)));
-        crate::shapes::squared(p1, tail, p2, head, plain)
+        let squared = crate::shapes::squared(p1, tail, p2, head, plain);
+        // The line as it always was, where nothing is in its way; led round what is, where
+        // something is. With no way round, it is drawn through: a line is never left out.
+        let in_the_way = self.in_the_way(from, to, p1, p2, true);
+        if !crate::shapes::crosses(&squared, &in_the_way) {
+            return squared;
+        }
+        // Led round, the line could come back through the shape it left, which the line
+        // above never does: its own two shapes are in its way as well. Round every box
+        // with no box in it first; where there is no such way, round the shapes and the
+        // names alone, through the boxes.
+        let ends = [from, to].into_iter().flatten().filter(|e| !e.kind.is_composite()).map(|e| (e.x, e.y, e.w, e.h));
+        let led = |mut walls: Vec<crate::shapes::Rect>| {
+            walls.extend(ends.clone());
+            crate::shapes::around(p1, out1, p2, out2, &walls)
+        };
+        led(in_the_way).or_else(|| led(self.in_the_way(from, to, p1, p2, false))).unwrap_or(squared)
+    }
+
+    /// What a line from `from` to `to` is led round: the one place that is decided.
+    ///
+    /// - Every shape that is drawn and is not a box around things.
+    /// - The name of every box, which is written at its top left-hand corner.
+    /// - With `boxes`, every box that has no box inside it — a subnet, a security group
+    ///   round one node, a project with nothing drawn in it. Such a box is read as one
+    ///   thing, and a line through it reads as a line to something in it. A box with boxes
+    ///   in it is crossed: a line into a network crosses the network's edge, and the
+    ///   account's it is in.
+    ///
+    /// A shape drawn round either end is crossed whatever it is: the line has to. The two
+    /// ends are not listed: [`Document::lead`] adds them where the line is led round
+    /// something.
+    ///
+    /// Only what lies near the two ends is looked at ([`REACH`]): a line is led round what is
+    /// between its shapes, and a diagram has too many shapes to ask each line about all of
+    /// them every time it is drawn.
+    ///
+    /// (Boxes were all crossed at first. A line then ran through the middle of a subnet it
+    /// had nothing to do with, under the subnet's name.)
+    fn in_the_way(&self, from: Option<&Element>, to: Option<&Element>, p1: (f64, f64), p2: (f64, f64), boxes: bool) -> Vec<crate::shapes::Rect> {
+        /// How far beyond its two ends a line looks for what is in its way, across and down.
+        const REACH: (f64, f64) = (40.0, 20.0);
+        let (lo, hi) = ((p1.0.min(p2.0) - REACH.0, p1.1.min(p2.1) - REACH.1), (p1.0.max(p2.0) + REACH.0, p1.1.max(p2.1) + REACH.1));
+        let near = |e: &&Element| e.x < hi.0 && e.right() > lo.0 && e.y < hi.1 && e.bottom() > lo.1;
+        let holds = |e: &Element, t: &Element| t.id != e.id && e.x <= t.x && e.y <= t.y && e.right() >= t.right() && e.bottom() >= t.bottom();
+        let around = |e: &Element| [from, to].into_iter().flatten().any(|t| holds(e, t));
+        let is_end = |e: &Element| [from, to].into_iter().flatten().any(|t| t.id == e.id);
+        let drawn: Vec<&Element> = self.elements.iter().filter(|e| self.element_visible(e.id)).collect();
+        let innermost = |e: &Element| !drawn.iter().any(|t| t.kind.is_composite() && holds(e, t));
+        drawn
+            .iter()
+            .copied()
+            .filter(near)
+            .filter(|e| !is_end(e))
+            .filter_map(|e| {
+                if !e.kind.is_composite() || (boxes && innermost(e)) {
+                    return (!around(e)).then_some((e.x, e.y, e.w, e.h));
+                }
+                // The kind's tag and the name under it: two rows, as wide as the longer.
+                let wide = e.display().chars().count().max(e.tag_word().chars().count()) as f64;
+                let rows = if e.under_name().is_some() { 3.0f64 } else { 2.0 };
+                (wide > 0.0).then_some((e.x + 1.0, e.y, (wide + 2.0).min(e.w - 1.0), rows.min(e.h)))
+            })
+            .collect()
     }
 
     pub fn add(&mut self, kind: ShapeKind, label: impl Into<String>, x: f64, y: f64) -> ElementId {
@@ -2937,8 +3022,8 @@ impl Document {
     /// layer after it, since paper may be read with no legend beside it.
     pub fn kind_tag(&self, e: &Element) -> String {
         match self.layer_mark(e) {
-            Some(l) => format!("{} · {}", e.kind.short(), l.tag()),
-            None => e.kind.short().to_string(),
+            Some(l) => format!("{} · {}", e.tag_word(), l.tag()),
+            None => e.tag_word().to_string(),
         }
     }
 
@@ -3702,5 +3787,129 @@ mod tests {
         let out = doc.connect(RelationKind::Sequence, a, r).unwrap();
         assert_eq!(doc.incident(a), vec![out, inc]);
         assert_eq!(doc.other_end(inc, a), Some(l));
+    }
+
+    /// Two nodes level with each other, eighty cells apart, and a routes line between them.
+    fn two_apart() -> (Document, ElementId, ElementId, RelationId) {
+        let mut doc = Document::on(View::Infrastructure);
+        let (a, b) = (doc.add(Node, "a", 0.0, 10.0), doc.add(Node, "b", 80.0, 10.0));
+        let r = doc.connect(RelationKind::Routes, a, b).unwrap();
+        (doc, a, b, r)
+    }
+
+    fn square(pts: &[(f64, f64)]) -> bool {
+        pts.windows(2).all(|s| s[0].0 == s[1].0 || s[0].1 == s[1].1)
+    }
+
+    #[test]
+    fn a_line_is_right_angled_and_goes_round_a_shape_between_its_ends() {
+        let (mut doc, _, _, r) = two_apart();
+        let clear = doc.route(doc.relation(r).unwrap()).unwrap();
+        assert!(square(&clear), "right-angled with nothing asked: {clear:?}");
+        let c = doc.add(Database, "in the way", 40.0, 10.0);
+        let e = doc.element(c).unwrap();
+        let wall = (e.x, e.y, e.w, e.h);
+        assert!(crate::shapes::crosses(&clear, &[wall]), "the line as it was goes through it");
+        let led = doc.route(doc.relation(r).unwrap()).unwrap();
+        assert!(!crate::shapes::crosses(&led, &[wall]), "{led:?}");
+        assert!(square(&led), "{led:?}");
+        assert_eq!((led[0], led[led.len() - 1]), (clear[0], clear[clear.len() - 1]), "its ends have not moved");
+        // Out of the way again, the line is as it was.
+        doc.element_mut(c).unwrap().y = 60.0;
+        assert_eq!(doc.route(doc.relation(r).unwrap()).unwrap(), clear);
+    }
+
+    #[test]
+    fn a_line_crosses_a_box_with_boxes_in_it_and_goes_round_its_name() {
+        let (mut doc, _, _, r) = two_apart();
+        let clear = doc.route(doc.relation(r).unwrap()).unwrap();
+        let level = clear[0].1;
+        // A network across the line's way with a subnet in it, both clear of the line's
+        // level and the name well above it: crossed, edge and all.
+        let n = doc.add(Network, "core network", 30.0, level - 14.0);
+        (doc.element_mut(n).unwrap().w, doc.element_mut(n).unwrap().h) = (30.0, 40.0);
+        let sub = doc.add(Network, "subnet", 34.0, level + 8.0);
+        (doc.element_mut(sub).unwrap().w, doc.element_mut(sub).unwrap().h) = (20.0, 8.0);
+        assert_eq!(doc.route(doc.relation(r).unwrap()).unwrap(), clear, "a box round boxes is not in a line's way");
+        // The same network with its name on the line's level: the line goes round the words.
+        doc.element_mut(n).unwrap().y = level - 1.0;
+        let led = doc.route(doc.relation(r).unwrap()).unwrap();
+        let e = doc.element(n).unwrap();
+        let name = (e.x + 1.0, e.y, "core network".len() as f64 + 2.0, 2.0);
+        assert!(crate::shapes::crosses(&clear, &[name]) && !crate::shapes::crosses(&led, &[name]), "{led:?}");
+        assert!(square(&led));
+    }
+
+    #[test]
+    fn a_line_goes_round_a_box_with_no_box_in_it_and_through_it_where_there_is_no_way_round() {
+        let (mut doc, _, b, r) = two_apart();
+        let clear = doc.route(doc.relation(r).unwrap()).unwrap();
+        let level = clear[0].1;
+        // A subnet the line has nothing to do with, a node in it, across the line's way.
+        let sub = doc.add(Network, "subnet", 30.0, level - 10.0);
+        (doc.element_mut(sub).unwrap().w, doc.element_mut(sub).unwrap().h) = (30.0, 20.0);
+        let wall = { let e = doc.element(sub).unwrap(); (e.x, e.y, e.w, e.h) };
+        let led = doc.route(doc.relation(r).unwrap()).unwrap();
+        assert!(crate::shapes::crosses(&clear, &[wall]) && !crate::shapes::crosses(&led, &[wall]), "round the whole of it: {led:?}");
+        assert!(square(&led));
+        // A box of the same kind drawn round the far end is the line's way in, not in its way.
+        let (x, y, w, h) = { let e = doc.element(b).unwrap(); (e.x, e.y, e.w, e.h) };
+        let own = doc.add(Network, "its own", x - 4.0, y - 4.0);
+        (doc.element_mut(own).unwrap().w, doc.element_mut(own).unwrap().h) = (w + 8.0, h + 8.0);
+        let into = doc.route(doc.relation(r).unwrap()).unwrap();
+        assert_eq!(into[into.len() - 1], clear[clear.len() - 1], "it still arrives: {into:?}");
+        assert!(!crate::shapes::crosses(&into, &[wall]));
+        // A ring of boxes shut round the far end's box leaves no way but through one.
+        for (dx, dy, bw, bh) in [(-12.0, -12.0, w + 24.0, 4.0), (-12.0, h + 8.0, w + 24.0, 4.0), (-12.0, -12.0, 4.0, h + 24.0), (w + 8.0, -12.0, 4.0, h + 24.0)] {
+            let ring = doc.add(Network, "", x + dx, y + dy);
+            (doc.element_mut(ring).unwrap().w, doc.element_mut(ring).unwrap().h) = (bw, bh);
+        }
+        let through = doc.route(doc.relation(r).unwrap()).unwrap();
+        assert!(square(&through) && through[through.len() - 1] == clear[clear.len() - 1], "drawn through, never left out: {through:?}");
+    }
+
+    #[test]
+    fn a_line_told_to_be_straight_and_a_line_with_bends_go_where_they_are_put() {
+        let (mut doc, _, _, r) = two_apart();
+        let c = doc.add(Database, "in the way", 40.0, 10.0);
+        let wall = { let e = doc.element(c).unwrap(); (e.x, e.y, e.w, e.h) };
+        let mut look = doc.relation(r).unwrap().notation();
+        look.route = ontology::Route::Straight;
+        doc.relation_mut(r).unwrap().style = Some(look);
+        let straight = doc.route(doc.relation(r).unwrap()).unwrap();
+        assert!(straight.len() == 2 && crate::shapes::crosses(&straight, &[wall]), "end to end, through it: {straight:?}");
+        doc.relation_mut(r).unwrap().style = None;
+        let mid = (wall.0 + wall.2 / 2.0, wall.1 + wall.3 / 2.0);
+        doc.relation_mut(r).unwrap().bends = vec![mid];
+        assert!(doc.route(doc.relation(r).unwrap()).unwrap().contains(&mid), "a bend is where the line was led by hand");
+    }
+
+    #[test]
+    fn a_line_between_a_shape_and_one_drawn_inside_a_box_is_not_turned_back_by_the_box() {
+        // A gateway in a subnet in a network, and a node outside all of it: the line goes in
+        // through both edges, as it has to.
+        let mut doc = Document::on(View::Infrastructure);
+        let (out, g) = (doc.add(Node, "out", 0.0, 20.0), doc.add(Gateway, "in", 90.0, 20.0));
+        for (name, grow) in [("subnet", 6.0), ("vnet", 14.0)] {
+            let (x, y, w, h) = { let e = doc.element(g).unwrap(); (e.x, e.y, e.w, e.h) };
+            let b = doc.add(Network, name, x - grow, y - grow);
+            (doc.element_mut(b).unwrap().w, doc.element_mut(b).unwrap().h) = (w + grow * 2.0, h + grow * 2.0);
+        }
+        let r = doc.connect(RelationKind::Routes, out, g).unwrap();
+        let route = doc.route(doc.relation(r).unwrap()).unwrap();
+        assert!(square(&route) && route.len() <= 4, "straight in, no way round looked for: {route:?}");
+    }
+
+    #[test]
+    fn a_box_s_tag_says_what_its_provider_calls_it_on_the_screen_and_on_paper() {
+        let mut doc = Document::on(View::Infrastructure);
+        let a = doc.add(Account, "connectivity", 0.0, 0.0);
+        assert_eq!((doc.element(a).unwrap().tag_word(), doc.kind_tag(doc.element(a).unwrap())), ("account", "account".to_string()));
+        doc.element_mut(a).unwrap().facts.insert("type".into(), "subscription".into());
+        assert_eq!((doc.element(a).unwrap().tag_word(), doc.kind_tag(doc.element(a).unwrap())), ("subscription", "subscription".to_string()));
+        // Each of the four boxes that say whose a thing is has the fact, and writes it there.
+        for k in [Account, Organization, Workspace, Project] {
+            assert!(k.facts().iter().any(|f| f.key == "type" && f.on_line), "{}", k.name());
+        }
     }
 }

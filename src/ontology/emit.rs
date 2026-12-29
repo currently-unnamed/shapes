@@ -33,7 +33,7 @@ pub const FILE_ELEMENT: &[(&str, &str)] = &[
     ("h", "its height, in cells"),
     ("facts", "what it carries: an object of the keys its kind lists under carries, each with a value as text"),
     ("tags", "its tags: an object of names, each with a value as text, or an empty text for a name alone"),
-    ("rid", "what it is called where it was defined: an ARN, a resource ID, an address in the code that builds it, a Foundry RID"),
+    ("rid", "what it is called where it was defined: an ARN, a resource ID, an address in the code that builds it, a Foundry RID. It names one thing in the whole workbench: where an address is one thing only within its state or its module, write that before it"),
     ("description", "what it is, in a sentence"),
     ("properties", "the rows of an entity, an object type, an interface or an action type: a list of attributes"),
     ("refs", "what it refers to on a layer beneath: a list, each with the layer's name and the id of the thing there"),
@@ -331,7 +331,20 @@ fn element(k: ShapeKind) -> Value {
     m.insert("summary".into(), json!(k.summary()));
     // What a shape of this kind carries beside its name — a database's engine, a node's
     // instance type — in the order the sheet lists it.
-    m.insert("carries".into(), k.facts().iter().map(|f| Value::Object(carried(f))).collect());
+    // What a shape of this kind carries, and whether it is unfinished without one of them.
+    m.insert(
+        "carries".into(),
+        k.facts()
+            .iter()
+            .map(|f| {
+                let mut c = carried(f);
+                if k.essential().is_some_and(|e| e.key == f.key) {
+                    c.insert("essential".into(), json!(true));
+                }
+                Value::Object(c)
+            })
+            .collect(),
+    );
     Value::Object(m)
 }
 
@@ -369,6 +382,8 @@ fn relation(r: RelationKind) -> Value {
                 // is on the sheet only.
                 let mut c = carried(f);
                 c.insert("essential".into(), json!(r.essential().is_some_and(|e| e.key == f.key)));
+                // The fact that finishes the line where it has no essential one to give.
+                c.insert("in_its_place".into(), json!(r.in_its_place().is_some_and(|e| e.key == f.key)));
                 Value::Object(c)
             })
             .collect(),

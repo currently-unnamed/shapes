@@ -881,9 +881,14 @@ fn build_pages() -> Vec<Page> {
              \n\
              # the shape of a line, and its bends\n\
              \n\
-             On a relation, s turns its ROUTE: straight, then orthogonal — right-angled,\n\
-             three legs with two elbows — then curved, and round again. (It is the\n\
-             route field of its properties.)\n\
+             A line is drawn ORTHOGONAL: at right angles, three legs with two elbows.\n\
+             Where a shape or the name of a box lies between its ends the line goes\n\
+             round it, turning as often as it has to. It crosses the edge of a box — a\n\
+             network, an account, a grouping. A straight line, a curved one and a line\n\
+             with bends go where they are put.\n\
+             \n\
+             On a relation, s turns its ROUTE: curved, then straight, then orthogonal\n\
+             again. (It is the route field of its properties.)\n\
              \n\
              b BENDS it: a break is put in the line where the cursor is on it, and is\n\
              in hand.\n\
@@ -938,7 +943,10 @@ fn build_pages() -> Vec<Page> {
              are fields on the facts tab of the relation's properties (c), and each\n\
              kind's page lists its own. A line with no label of its own is labelled by\n\
              what it carries — a link reads \"10 Gbps\" — and :lint asks for a network\n\
-             link's bandwidth. A link type carries its DESCRIPTION, its FOREIGN KEY and\n\
+             link's bandwidth. A peering or an attachment has no bandwidth of its own:\n\
+             give it its MEDIUM, and :lint asks for nothing more. A route table's entry\n\
+             is a route from the network to the gateway it sends traffic to, with the\n\
+             addresses it is for as its DESTINATION. A link type carries its DESCRIPTION, its FOREIGN KEY and\n\
              its RID: these are read on the sheet and are not written along the line.\n\
              \n\
              The kinds are described in |relation-kinds|.\n\
@@ -1188,9 +1196,9 @@ fn build_pages() -> Vec<Page> {
              valign; arrange — the kind, x, y, width, height in cells, snap to grid, the\n\
              drawing order (to front, to back, bring forward, send backward), its layer,\n\
              and its lock (see |stack|). A relation's: style — its kind and its look:\n\
-             a LOOK for the line colour, its ROUTE (straight; orthogonal, out along the\n\
+             a LOOK for the line colour, its ROUTE (orthogonal, out along the\n\
              longer axis, across, and in, turning where ELBOW on the arrange tab says;\n\
-             curved), line, width, either end, END SIZE, colour and opacity;\n\
+             curved; straight), line, width, either end, END SIZE, colour and opacity;\n\
              text — its three labels, their font, size, bold, italic, colour and band,\n\
              and LABEL AT for the centre one — auto, or per cent along the line; arrange — the\n\
              port at each end, REVERSE, which\n\
@@ -1207,7 +1215,21 @@ fn build_pages() -> Vec<Page> {
              it blank. A database's ENGINE and TYPE are chosen from a list: h / l choose,\n\
              and blank is none. A typed value that is not on the list is kept, and :lint\n\
              lists it. One fact is written in the shape's tag in place of its kind's\n\
-             word: a database with an engine is tagged postgresql.\n\
+             word: a database with an engine is tagged postgresql, and an account\n\
+             whose type is subscription is tagged subscription. An account, an\n\
+             organization, a workspace and a project each have a type for what their\n\
+             provider calls them: a management group and a folder are organizations,\n\
+             a resource group is a project.\n\
+             \n\
+             Each of those four also has POLICIES, the rules that hold for everything\n\
+             in it; ACCESS, who is given what on it; and LOGS TO, where its logs are\n\
+             sent. They are written under the box's name on a sheet. A security group\n\
+             has ADMITS, a rule whose caller is not drawn, and DENIES, a rule that\n\
+             refuses traffic; both are written under its name.\n\
+             \n\
+             A managed service is a service the provider runs: a key vault, a secret\n\
+             store, a DNS zone, a queue, a log workspace. Its TYPE says which, and\n\
+             :lint lists one that has none.\n\
              \n\
              After the facts: DESCRIPTION, what it is in a sentence; RID, what it is\n\
              called where it was defined — an ARN, a resource ID, an address in the code\n\
@@ -1639,7 +1661,7 @@ fn build_pages() -> Vec<Page> {
              >  tab          on a shape: stand on its next line\n\
              >  b            bend the line; hjkl move the bend, b adds another,\n\
              >               x removes one, 0 straightens\n\
-             >  s            the next route: straight, orthogonal, curved\n\
+             >  s            the next route: orthogonal, curved, straight\n\
              >  c            the line's properties: elbow, label at, ports\n\
              >  drag         a line to bend it, its end along the shape's outline,\n\
              >               its label along the line\n\
@@ -3231,7 +3253,8 @@ fn build_pages() -> Vec<Page> {
         a serverless function, an API or a micro UI RUNS ON a node and SITS\n\
         BEHIND a gateway, and a function RUNS ON a node. An ontology application\n\
         refers to anything on the ontology and infrastructure layers: it IS KEPT\n\
-        IN a repository and USES a database, a dataset or a data connection. A\n\
+        IN a repository and USES a database, a dataset, a data connection or a\n\
+        managed service. A\n\
         platform application refers to the infrastructure layer only. Each is a box:\n\
         put the cursor on the box and press R to refer from the whole of it.\n\
         \n\

@@ -6,6 +6,17 @@ of relationship, and the rules say which may join which. A diagram is a JSON fil
 can be drawn by hand, generated from code, linted in CI and exported as PNG, SVG, PDF,
 HTML or draw.io.
 
+shapes is to Visio and draw.io what LaTeX is to Microsoft Word. LaTeX is not a
+what-you-see-is-what-you-get document editor: you say what a thing is — a section, a
+citation, an equation — and the typesetting follows. shapes is not a
+what-you-see-is-what-you-get diagramming tool: you say what a thing is and what it has
+to do with another, and where a line runs, what a tag reads and what a box says of what
+is in it follow from that.
+
+C4 is nearer: it too is a model before it is a picture. C4 names four levels of detail
+and leaves what a box and a line mean to whoever draws them. shapes names the kinds of
+thing and the kinds of line on each of five layers, and checks a diagram against them.
+
 - **Five layers:** data, infrastructure, ontology, application and business. Each has
   its own kinds and its own lines; what crosses layers is a named reference — a service
   *runs on* a node, an object type *is embodied by* a database.
@@ -105,12 +116,70 @@ as first written; each folder has the diagram and the script that wrote it.
 
 ![The CloudFormation example on the infrastructure layer](assets/cloudformation-rds-replica-infrastructure.png)
 
+### Landing zones
+
+Three landing zones were drawn the same way. All three pass `--check`. The first two
+were drawn before the model had a managed service, a link finished by its medium, and
+the `policies`, `access` and `logs to` facts, and passed once it did; the third was
+drawn after and passed as first written.
+
+| Source | Example | What was drawn |
+|---|---|---|
+| Bicep | [`bicep-landing-zone`](examples/bicep-landing-zone) — the management groups, hub networking, logging, spoke networking, peering and diagnostic settings modules of Azure/ALZ-Bicep | eleven management groups as organizations inside each other, each with where its logs go, three subscriptions as accounts, their resource groups, the hub network with its four subnets, the bastion, the firewall and the two gateways, the log workspace, the DDoS plan and the private DNS zones as managed services, the spoke network and the peering between the two |
+| Terraform | [`terraform-gcp-foundation`](examples/terraform-gcp-foundation) — stages 0 to 4 of terraform-example-foundation, hub and spoke | the organization, nine folders, thirty-three projects, the hub and three spoke networks with their subnets in two regions, each region one location drawn across all four, the connectivity hub and the links to it, each business unit's networks and key ring, and on the organization and the folders their policies and where the logs go. A second diagram, `by-region.json`, draws the same subnets by region with each service project across the subnets shared with it |
+| CloudFormation | [`cloudformation-landing-zone`](examples/cloudformation-landing-zone) — the organization template from the AWS Security Blog, the organization trail of aws-security-reference-architecture-examples, and automated-multi-account-network | the organization root, three organizational units and five accounts with their service control and tag policies, the organization trail with its log group, key, secrets and bucket across three accounts, a transit gateway in each of three regions with the peerings between them, and in the member account a network a region, each attached to its region's gateway with the route table's entry as a route |
+
+![The Azure landing zone on the infrastructure layer](assets/bicep-landing-zone-infrastructure.png)
+
+![The GCP foundation on the infrastructure layer](assets/terraform-gcp-foundation-infrastructure.png)
+
+![The AWS landing zone on the infrastructure layer](assets/cloudformation-landing-zone-infrastructure.png)
+
+A box says one thing of what is in it, and a sheet has room for one arrangement. What
+the first diagram leaves unsaid is drawn in a second, of the same shapes: same kind,
+name, `rid` and facts. `shapes --check examples/terraform-gcp-foundation` reads the two
+files as one model of ninety-six things, thirty of them drawn in both.
+
+![The GCP foundation's subnets by region](assets/terraform-gcp-foundation-by-region.png)
+
 ### What does not map
 
-Found in those four, and worth knowing before relying on a generated diagram:
+Found in the landing zones:
 
-- **Things with no kind.** A secret, an IAM role and a monitoring component (Application
-  Insights) have no kind on the infrastructure layer and were left out.
+- **Policy, access and logs are words.** An account, an organization, a workspace and a
+  project each have `policies`, `access` and `logs to` facts, written under the box's
+  name. Nothing checks them: `logs to` names a store and is not a line to it. Role
+  definitions and service perimeters have no kind.
+- **A route table on no subnet.** A route table's entry is a route with a `destination`,
+  from the network it is set on to its next hop. A table attached to nothing has no
+  network to start from and is not drawn; the Azure hub's is one.
+- **A rule that denies is words.** It is the security group's `denies` fact. Every
+  route drawn is traffic allowed.
+- **One kind for every managed service.** A key vault, a DNS zone, a queue and a log
+  workspace are each a managed service, told apart by `type`. The rules say the same of
+  all of them.
+- **One arrangement a diagram.** A thing is drawn in the boxes its position can reach.
+  A subnet in its network and in its region, or a project across a shared network, may
+  need a second diagram of the same shapes.
+- **One address in several states.** `module.peering_network` is three networks, one
+  in each environment's state. A `rid` names one thing in the workbench: the examples
+  write the environment before the address, and `--check` lists one `rid` on two
+  shapes of a kind with different names.
+- **Templates that do not say where they land.** A stack set puts one template in every
+  account of an organizational unit and in each region named, and three separate
+  sources do not say how they sit together. The AWS example states what it took: which
+  organizational unit holds the trail's accounts and which the network is shared with.
+- **Things made by code.** The organization trail is made by a Lambda function behind a
+  custom resource, and the member network's subnets by another. The trail is drawn from
+  the function's parameters; the subnets are not drawn.
+- **Projects with nothing in them.** Ten of the GCP foundation's thirty-three projects
+  define no resource at the defaults and are drawn empty.
+
+Found in the first four, and worth knowing before relying on a generated diagram:
+
+- **Things with no kind.** An IAM role has no kind on the infrastructure layer and was
+  left out. A secret store and a monitoring component (Application Insights) were left
+  out of these four; each is now a managed service.
 - **A rule with no caller.** A security group rule is drawn as a route between two
   things. Where the template admits a group defined elsewhere, there is nothing in the
   diagram for the route to start from: the rule is kept in the security group's

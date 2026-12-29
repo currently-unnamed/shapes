@@ -1,0 +1,635 @@
+{
+ "version": 4,
+ "current": 0,
+ "tabs": [
+  {
+   "name": "azure landing zone",
+   "layers": [
+    {
+     "version": 3,
+     "metadata": {
+      "view": "data"
+     },
+     "elements": [],
+     "relations": [],
+     "next_element_id": 0,
+     "next_relation_id": 0
+    },
+    {
+     "version": 3,
+     "metadata": {
+      "view": "infrastructure"
+     },
+     "elements": [
+      {
+       "kind": "gateway",
+       "label": "alz-bastion",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "resBastion",
+       "facts": {
+        "provider": "azure",
+        "type": "bastion",
+        "scheme": "internet-facing",
+        "listeners": "443",
+        "resource": "Microsoft.Network/bastionHosts"
+       },
+       "tags": {
+        "sku": "Standard"
+       },
+       "id": 0,
+       "x": 54.0,
+       "y": 32.0
+      },
+      {
+       "kind": "security_group",
+       "label": "nsg-AzureBastionSubnet",
+       "rid": "resBastionNsg",
+       "facts": {
+        "provider": "azure",
+        "resource": "Microsoft.Network/networkSecurityGroups",
+        "admits": "tcp 443 from GatewayManager, tcp 443 from AzureLoadBalancer, 8080 and 5701 from VirtualNetwork",
+        "denies": "all other inbound, all other outbound"
+       },
+       "w": 36.0,
+       "h": 11.0,
+       "id": 1,
+       "x": 51.0,
+       "y": 28.0
+      },
+      {
+       "kind": "network",
+       "label": "AzureBastionSubnet",
+       "facts": {
+        "provider": "azure",
+        "type": "subnet",
+        "cidr": "10.10.15.0/24"
+       },
+       "w": 42.0,
+       "h": 16.0,
+       "id": 2,
+       "x": 48.0,
+       "y": 25.0
+      },
+      {
+       "kind": "gateway",
+       "label": "alz-Vpn-Gateway",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "resGateway[0]",
+       "facts": {
+        "provider": "azure",
+        "type": "VPN",
+        "resource": "Microsoft.Network/virtualNetworkGateways"
+       },
+       "tags": {
+        "sku": "VpnGw1Az",
+        "vpn type": "RouteBased",
+        "asn": "65515"
+       },
+       "id": 3,
+       "x": 98.0,
+       "y": 28.0
+      },
+      {
+       "kind": "gateway",
+       "label": "alz-ExpressRoute-Gateway",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "resGateway[1]",
+       "facts": {
+        "provider": "azure",
+        "type": "ExpressRoute",
+        "resource": "Microsoft.Network/virtualNetworkGateways"
+       },
+       "tags": {
+        "sku": "ErGw1Az"
+       },
+       "id": 4,
+       "x": 98.0,
+       "y": 36.0
+      },
+      {
+       "kind": "network",
+       "label": "GatewaySubnet",
+       "facts": {
+        "provider": "azure",
+        "type": "subnet",
+        "cidr": "10.10.252.0/24"
+       },
+       "w": 36.0,
+       "h": 18.0,
+       "id": 5,
+       "x": 95.0,
+       "y": 25.0
+      },
+      {
+       "kind": "gateway",
+       "label": "alz-azfw",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "resAzureFirewall",
+       "facts": {
+        "provider": "azure",
+        "type": "firewall",
+        "resource": "Microsoft.Network/azureFirewalls"
+       },
+       "tags": {
+        "tier": "Standard",
+        "policy": "alz-azfwpolicy",
+        "threat intel": "Alert",
+        "dns proxy": "on"
+       },
+       "id": 6,
+       "x": 51.0,
+       "y": 49.0
+      },
+      {
+       "kind": "network",
+       "label": "AzureFirewallSubnet",
+       "facts": {
+        "provider": "azure",
+        "type": "subnet",
+        "cidr": "10.10.254.0/24"
+       },
+       "w": 36.0,
+       "h": 10.0,
+       "id": 7,
+       "x": 48.0,
+       "y": 46.0
+      },
+      {
+       "kind": "network",
+       "label": "AzureFirewallManagementSubnet",
+       "facts": {
+        "provider": "azure",
+        "type": "subnet",
+        "cidr": "10.10.253.0/24"
+       },
+       "w": 39.0,
+       "h": 7.0,
+       "id": 8,
+       "x": 89.0,
+       "y": 46.0
+      },
+      {
+       "kind": "network",
+       "label": "alz-hub",
+       "rid": "resHubVnet",
+       "facts": {
+        "provider": "azure",
+        "type": "virtual network",
+        "cidr": "10.10.0.0/16",
+        "resource": "Microsoft.Network/virtualNetworks"
+       },
+       "w": 89.0,
+       "h": 36.0,
+       "id": 9,
+       "x": 45.0,
+       "y": 22.0
+      },
+      {
+       "kind": "managed_service",
+       "label": "alz-ddos-plan",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "resDdosProtectionPlan",
+       "facts": {
+        "provider": "azure",
+        "type": "DDoS protection plan",
+        "resource": "Microsoft.Network/ddosProtectionPlans"
+       },
+       "id": 10,
+       "x": 45.0,
+       "y": 61.0
+      },
+      {
+       "kind": "managed_service",
+       "label": "private link DNS zones",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "modPrivateDnsZonesAVM",
+       "facts": {
+        "provider": "azure",
+        "type": "private DNS zones",
+        "access": "private",
+        "resource": "Microsoft.Network/privateDnsZones"
+       },
+       "id": 11,
+       "x": 45.0,
+       "y": 69.0
+      },
+      {
+       "kind": "project",
+       "label": "hub networking resource group",
+       "facts": {
+        "provider": "azure",
+        "type": "resource group",
+        "resource": "Microsoft.Resources/resourceGroups"
+       },
+       "w": 95.0,
+       "h": 57.0,
+       "id": 12,
+       "x": 42.0,
+       "y": 19.0
+      },
+      {
+       "kind": "account",
+       "label": "connectivity subscription",
+       "facts": {
+        "provider": "azure",
+        "type": "subscription",
+        "resource": "Microsoft.Resources/subscriptions"
+       },
+       "w": 101.0,
+       "h": 62.0,
+       "id": 13,
+       "x": 39.0,
+       "y": 16.0
+      },
+      {
+       "kind": "organization",
+       "label": "Connectivity",
+       "rid": "alz-platform-connectivity",
+       "facts": {
+        "provider": "azure",
+        "type": "management group",
+        "logs to": "alz-log-analytics",
+        "resource": "Microsoft.Management/managementGroups"
+       },
+       "w": 107.0,
+       "h": 68.0,
+       "id": 14,
+       "x": 36.0,
+       "y": 12.0
+      },
+      {
+       "kind": "managed_service",
+       "label": "alz-log-analytics",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "resLogAnalyticsWorkspace",
+       "facts": {
+        "provider": "azure",
+        "type": "log workspace",
+        "tier": "PerGB2018",
+        "retention": "365 days",
+        "resource": "Microsoft.OperationalInsights/workspaces"
+       },
+       "tags": {
+        "solutions": "SecurityInsights, ChangeTracking"
+       },
+       "id": 15,
+       "x": 157.0,
+       "y": 22.0
+      },
+      {
+       "kind": "project",
+       "label": "logging resource group",
+       "facts": {
+        "provider": "azure",
+        "type": "resource group",
+        "resource": "Microsoft.Resources/resourceGroups"
+       },
+       "w": 36.0,
+       "h": 10.0,
+       "id": 16,
+       "x": 154.0,
+       "y": 19.0
+      },
+      {
+       "kind": "account",
+       "label": "management subscription",
+       "facts": {
+        "provider": "azure",
+        "type": "subscription",
+        "resource": "Microsoft.Resources/subscriptions"
+       },
+       "w": 42.0,
+       "h": 15.0,
+       "id": 17,
+       "x": 151.0,
+       "y": 16.0
+      },
+      {
+       "kind": "organization",
+       "label": "Management",
+       "rid": "alz-platform-management",
+       "facts": {
+        "provider": "azure",
+        "type": "management group",
+        "logs to": "alz-log-analytics",
+        "resource": "Microsoft.Management/managementGroups"
+       },
+       "w": 48.0,
+       "h": 21.0,
+       "id": 18,
+       "x": 148.0,
+       "y": 12.0
+      },
+      {
+       "kind": "organization",
+       "label": "Identity",
+       "rid": "alz-platform-identity",
+       "facts": {
+        "provider": "azure",
+        "type": "management group",
+        "logs to": "alz-log-analytics",
+        "resource": "Microsoft.Management/managementGroups"
+       },
+       "w": 26.0,
+       "h": 8.0,
+       "id": 19,
+       "x": 148.0,
+       "y": 36.0
+      },
+      {
+       "kind": "organization",
+       "label": "Security",
+       "rid": "alz-platform-security",
+       "facts": {
+        "provider": "azure",
+        "type": "management group",
+        "logs to": "alz-log-analytics",
+        "resource": "Microsoft.Management/managementGroups"
+       },
+       "w": 26.0,
+       "h": 8.0,
+       "id": 20,
+       "x": 148.0,
+       "y": 47.0
+      },
+      {
+       "kind": "organization",
+       "label": "Platform",
+       "rid": "alz-platform",
+       "facts": {
+        "provider": "azure",
+        "type": "management group",
+        "logs to": "alz-log-analytics",
+        "resource": "Microsoft.Management/managementGroups"
+       },
+       "w": 166.0,
+       "h": 74.0,
+       "id": 21,
+       "x": 33.0,
+       "y": 8.0
+      },
+      {
+       "kind": "network",
+       "label": "vnet-spoke",
+       "rid": "resSpokeVirtualNetwork",
+       "facts": {
+        "provider": "azure",
+        "type": "virtual network",
+        "cidr": "10.11.0.0/16",
+        "resource": "Microsoft.Network/virtualNetworks"
+       },
+       "w": 26.0,
+       "h": 7.0,
+       "id": 22,
+       "x": 216.0,
+       "y": 22.0
+      },
+      {
+       "kind": "project",
+       "label": "alz-spoke-networking",
+       "facts": {
+        "provider": "azure",
+        "type": "resource group",
+        "resource": "Microsoft.Resources/resourceGroups"
+       },
+       "w": 32.0,
+       "h": 12.0,
+       "id": 23,
+       "x": 213.0,
+       "y": 19.0
+      },
+      {
+       "kind": "account",
+       "label": "landing zone subscription",
+       "facts": {
+        "provider": "azure",
+        "type": "subscription",
+        "resource": "Microsoft.Resources/subscriptions"
+       },
+       "w": 38.0,
+       "h": 17.0,
+       "id": 24,
+       "x": 210.0,
+       "y": 16.0
+      },
+      {
+       "kind": "organization",
+       "label": "Corp",
+       "rid": "alz-landingzones-corp",
+       "facts": {
+        "provider": "azure",
+        "type": "management group",
+        "logs to": "alz-log-analytics",
+        "resource": "Microsoft.Management/managementGroups"
+       },
+       "w": 44.0,
+       "h": 23.0,
+       "id": 25,
+       "x": 207.0,
+       "y": 12.0
+      },
+      {
+       "kind": "organization",
+       "label": "Online",
+       "rid": "alz-landingzones-online",
+       "facts": {
+        "provider": "azure",
+        "type": "management group",
+        "logs to": "alz-log-analytics",
+        "resource": "Microsoft.Management/managementGroups"
+       },
+       "w": 26.0,
+       "h": 8.0,
+       "id": 26,
+       "x": 207.0,
+       "y": 38.0
+      },
+      {
+       "kind": "organization",
+       "label": "Landing Zones",
+       "rid": "alz-landingzones",
+       "facts": {
+        "provider": "azure",
+        "type": "management group",
+        "logs to": "alz-log-analytics",
+        "resource": "Microsoft.Management/managementGroups"
+       },
+       "w": 50.0,
+       "h": 40.0,
+       "id": 27,
+       "x": 204.0,
+       "y": 8.0
+      },
+      {
+       "kind": "organization",
+       "label": "Sandbox",
+       "rid": "alz-sandbox",
+       "facts": {
+        "provider": "azure",
+        "type": "management group",
+        "logs to": "alz-log-analytics",
+        "resource": "Microsoft.Management/managementGroups"
+       },
+       "w": 26.0,
+       "h": 8.0,
+       "id": 28,
+       "x": 33.0,
+       "y": 85.0
+      },
+      {
+       "kind": "organization",
+       "label": "Decommissioned",
+       "rid": "alz-decommissioned",
+       "facts": {
+        "provider": "azure",
+        "type": "management group",
+        "logs to": "alz-log-analytics",
+        "resource": "Microsoft.Management/managementGroups"
+       },
+       "w": 26.0,
+       "h": 8.0,
+       "id": 29,
+       "x": 64.0,
+       "y": 85.0
+      },
+      {
+       "kind": "organization",
+       "label": "Azure Landing Zones",
+       "rid": "alz",
+       "facts": {
+        "provider": "azure",
+        "type": "management group",
+        "logs to": "alz-log-analytics",
+        "resource": "Microsoft.Management/managementGroups"
+       },
+       "w": 227.0,
+       "h": 91.0,
+       "id": 30,
+       "x": 30.0,
+       "y": 4.0
+      },
+      {
+       "kind": "external",
+       "label": "internet",
+       "w": 18.0,
+       "h": 5.0,
+       "id": 31,
+       "x": 4.0,
+       "y": 32.0
+      },
+      {
+       "kind": "external",
+       "label": "AzureCloud",
+       "w": 18.0,
+       "h": 5.0,
+       "id": 32,
+       "x": 4.0,
+       "y": 44.0
+      }
+     ],
+     "relations": [
+      {
+       "id": 0,
+       "kind": "routes",
+       "from": 31,
+       "to": 0,
+       "facts": {
+        "protocol": "tcp",
+        "port": "443",
+        "source": "Internet"
+       }
+      },
+      {
+       "id": 1,
+       "kind": "routes",
+       "from": 0,
+       "to": 22,
+       "facts": {
+        "protocol": "tcp",
+        "port": "22, 3389"
+       }
+      },
+      {
+       "id": 2,
+       "kind": "routes",
+       "from": 0,
+       "to": 32,
+       "facts": {
+        "protocol": "tcp",
+        "port": "443"
+       }
+      },
+      {
+       "id": 3,
+       "kind": "routes",
+       "from": 0,
+       "to": 31,
+       "facts": {
+        "protocol": "tcp",
+        "port": "80"
+       }
+      },
+      {
+       "id": 4,
+       "kind": "network_link",
+       "from": 9,
+       "to": 22,
+       "facts": {
+        "medium": "peering"
+       }
+      },
+      {
+       "id": 5,
+       "kind": "network_link",
+       "from": 11,
+       "to": 9,
+       "facts": {
+        "medium": "virtual network link"
+       }
+      }
+     ],
+     "next_element_id": 33,
+     "next_relation_id": 6
+    },
+    {
+     "version": 3,
+     "metadata": {
+      "view": "ontology"
+     },
+     "elements": [],
+     "relations": [],
+     "next_element_id": 0,
+     "next_relation_id": 0
+    },
+    {
+     "version": 3,
+     "metadata": {
+      "view": "application"
+     },
+     "elements": [],
+     "relations": [],
+     "next_element_id": 0,
+     "next_relation_id": 0
+    },
+    {
+     "version": 3,
+     "metadata": {
+      "view": "business"
+     },
+     "elements": [],
+     "relations": [],
+     "next_element_id": 0,
+     "next_relation_id": 0
+    }
+   ],
+   "layer": 1
+  }
+ ]
+}

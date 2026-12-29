@@ -57,7 +57,7 @@ fn slugs_are_unique_and_resolve_back_to_their_kind() {
 
 #[test]
 fn every_kind_lists_itself_exactly_once() {
-    assert_eq!(ShapeKind::ALL.len(), 80);
+    assert_eq!(ShapeKind::ALL.len(), 81);
     for (i, k) in ShapeKind::ALL.iter().enumerate() {
         assert!(!ShapeKind::ALL[i + 1..].contains(k), "{} appears twice", k.name());
     }
@@ -87,13 +87,15 @@ fn the_palette_is_limited_to_a_handful_of_kinds_a_layer() {
         // dataset, which is not the storage it sits in; sixteen with the artifact, the
         // built thing that is deployed; seventeen with the repository an application is
         // kept in; eighteen with the security group, the one box of the layer a thing is
-        // in several of. The infrastructure is let past ten because eight of its kinds are
+        // in several of; nineteen with the managed service, one kind for everything a
+        // provider runs that is none of the others — a vault, a queue, a DNS zone — told
+        // apart by its type. The infrastructure is let past ten because eight of its kinds are
         // boxes: a thing is in several at once, and each says something different of it.
         // The application layer is let two past, for the same reason: three of its twelve
         // are boxes — a system, an ontology application, and the platform application an
         // ontology application runs on. (Eleven, until it took the screen.)
         let most = match l {
-            Layer::Infrastructure => 18,
+            Layer::Infrastructure => 19,
             Layer::Application => 12,
             _ => 10,
         };
@@ -868,7 +870,36 @@ fn a_security_group_is_a_box_a_thing_is_in_several_of_and_its_rules_are_routes()
     }
     assert!(allowed(Routes, Node, SecurityGroup).unwrap_err().contains("a security group"));
     assert!(allowed(Routes, Gateway, Node).is_ok());
-    assert_eq!(Routes.facts().iter().map(|f| f.key).collect::<Vec<_>>(), ["protocol", "port", "source"]);
+    assert_eq!(Routes.facts().iter().map(|f| f.key).collect::<Vec<_>>(), ["protocol", "port", "source", "destination"]);
+    // A rule that refuses is said beside the rules with no caller, and is no line.
+    assert_eq!(SecurityGroup.facts().iter().map(|f| f.key).take(2).collect::<Vec<_>>(), ["admits", "denies"]);
+}
+
+#[test]
+fn a_managed_service_is_one_kind_told_apart_by_its_type_and_an_ownership_box_says_what_is_set_on_it() {
+    assert_eq!(ManagedService.layer(), Layer::Infrastructure);
+    assert_eq!(ManagedService.essential().map(|f| f.key), Some("type"));
+    assert!(ManagedService.facts().iter().any(|f| f.key == "type" && f.on_line), "its tag says which service it is");
+    // On the network, like a node: linked, and routed to and from.
+    for (a, b) in [(Node, ManagedService), (ManagedService, Gateway), (Network, ManagedService)] {
+        assert!(allowed(NetworkLink, a, b).is_ok() && allowed(Routes, a, b).is_ok(), "{a:?} {b:?}");
+    }
+    assert!(allowed(Input, ManagedService, Transform).is_err() && allowed(Replicates, ManagedService, ManagedService).is_err());
+    // In the boxes a node is in.
+    assert_eq!(holds(Network, ManagedService), Ok("is on"));
+    assert_eq!(holds(SecurityGroup, ManagedService), Ok("is guarded by"));
+    assert_eq!(holds(Project, ManagedService), Ok("is provisioned in"));
+    assert_eq!(holds(Location, ManagedService), Ok("is located in"));
+    // Used by an application as a whole; it refers to nothing itself.
+    assert_eq!(refers(OntologyApplication, ManagedService), Ok("uses"));
+    assert_eq!(refers(PlatformApplication, ManagedService), Ok("uses"));
+    assert!(refers(Service, ManagedService).is_err());
+    assert!(refers(ManagedService, Entity).unwrap_err().contains("refers to nothing"));
+    // What is set on an account, an organization, a workspace or a project as a whole.
+    for k in [Account, Organization, Workspace, Project] {
+        let keys: Vec<_> = k.facts().iter().map(|f| f.key).collect();
+        assert!(["policies", "access", "logs to"].iter().all(|want| keys.contains(want)), "{k:?}: {keys:?}");
+    }
 }
 
 #[test]

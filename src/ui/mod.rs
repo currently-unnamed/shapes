@@ -15986,6 +15986,8 @@ mod tests {
         let e = a.doc.element(group).unwrap().clone();
         assert_eq!(e.facts.get("admits").map(String::as_str), Some("tcp 3306 from the group default"));
         assert_eq!(e.under_name().as_deref(), Some("admits tcp 3306 from the group default"));
+        form::apply(&mut a.doc, Target::Element(group), "denies", "all outbound").unwrap();
+        assert_eq!(a.doc.element(group).unwrap().under_name().as_deref(), Some("admits tcp 3306 from the group default · denies all outbound"));
         assert!(a.doc.lint().is_empty() && a.doc.relations.is_empty(), "a fact, and no line");
         // :idiom replica stamps the copy and its source, joined.
         a.run_excmd("idiom replica".into());
@@ -22353,6 +22355,9 @@ mod tests {
         let mut a = app();
         let (x, y) = two(&mut a);
         let r = a.doc.connect(RelationKind::Request, x, y).unwrap();
+        let mut look = a.doc.relation(r).unwrap().notation();
+        look.route = crate::ontology::Route::Straight;
+        a.doc.relation_mut(r).unwrap().style = Some(look);
         let marks = a.doc.node_marks(a.doc.relation(r).unwrap()).unwrap();
         for (node, at) in marks {
             a.last_click = None;
@@ -22460,6 +22465,9 @@ mod tests {
         let mut a = app();
         let (x, y) = two(&mut a);
         let r = a.doc.connect(RelationKind::Request, x, y).unwrap();
+        let mut look = a.doc.relation(r).unwrap().notation();
+        look.route = crate::ontology::Route::Straight;
+        a.doc.relation_mut(r).unwrap().style = Some(look);
         key(&mut a, KeyCode::Tab);
         assert_eq!(a.focused_relation(), Some(r));
         let straight = a.doc.route(a.doc.relation(r).unwrap()).unwrap();
@@ -22577,7 +22585,7 @@ mod tests {
     }
 
     #[test]
-    fn s_turns_a_line_straight_orthogonal_curved_and_round_again() {
+    fn s_turns_a_line_orthogonal_curved_straight_and_round_again() {
         use crate::ontology::Route;
         let mut a = app();
         let (x, y) = two(&mut a);
@@ -22585,15 +22593,16 @@ mod tests {
         let r = a.doc.connect(RelationKind::Request, x, y).unwrap();
         key(&mut a, KeyCode::Tab);
         let route = |a: &App| a.doc.relation(r).unwrap().notation().route;
-        assert_eq!(route(&a), Route::Straight);
-        press(&mut a, "s");
-        assert_eq!(route(&a), Route::Orthogonal);
-        assert!(matches!(&a.status, Some((m, _)) if m.starts_with("orthogonal")), "{:?}", a.status);
+        assert_eq!(route(&a), Route::Orthogonal, "a line is right-angled until it is told otherwise");
         assert_eq!(a.doc.route(a.doc.relation(r).unwrap()).unwrap().len(), 4, "three legs at right angles");
         press(&mut a, "s");
         assert_eq!(route(&a), Route::Curved);
         press(&mut a, "s");
         assert_eq!(route(&a), Route::Straight);
+        assert_eq!(a.doc.route(a.doc.relation(r).unwrap()).unwrap().len(), 2, "end to end");
+        press(&mut a, "s");
+        assert_eq!(route(&a), Route::Orthogonal);
+        assert!(matches!(&a.status, Some((m, _)) if m.starts_with("orthogonal")), "{:?}", a.status);
         press(&mut a, "uuu");
         assert_eq!(a.doc.relation(r).unwrap().style, None, "three undo steps back to the kind's own look");
         // Off a line, the table says where the key belongs.
@@ -22869,10 +22878,8 @@ mod tests {
         let (x, y) = two(&mut a);
         let e = a.doc.element_mut(y).unwrap();
         (e.x, e.y) = (60.0, 16.0);
+        // A line is right-angled as it is drawn: nothing is pressed to make it so.
         let r = a.doc.connect(RelationKind::Request, x, y).unwrap();
-        key(&mut a, KeyCode::Tab);
-        press(&mut a, "s");
-        key(&mut a, KeyCode::Esc);
         a.camera = (0.0, 0.0);
         a.undo.clear();
         (a, r)

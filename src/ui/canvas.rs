@@ -903,7 +903,7 @@ impl Scene<'_> {
             if composite {
                 // The kind on the top edge and the name under it, as one block: it stays at
                 // the view's edge while the box runs off the left or the top.
-                let (tag, name) = (format!(" {} ", e.kind.short()), format!(" {label} "));
+                let (tag, name) = (format!(" {} ", e.tag_word()), format!(" {label} "));
                 // A name being typed has its row while it is empty too: the cursor is on it.
                 let named = typing || !label.is_empty();
                 let (wide, tall) = match named {
@@ -1000,7 +1000,7 @@ impl Scene<'_> {
             let (tw, cw) = (edge.as_ref().map_or(0, |t| t.chars().count()), chip.as_ref().map_or(0, |(c, _)| c.chars().count()));
             let gap = if tw > 0 && cw > 0 { crate::model::EDGE_GAP } else { 0 };
             let mut x = match composite {
-                true => e.x + 5.0 + e.kind.short().chars().count() as f64,
+                true => e.x + 5.0 + e.tag_word().chars().count() as f64,
                 false => e.x + ((e.w - (tw + gap + cw) as f64) / 2.0).floor(),
             };
             if let Some(tag) = &edge {
@@ -1587,7 +1587,10 @@ mod tests {
         let mut doc = Document::on(crate::ontology::View::Application);
         let a = doc.add(ShapeKind::Service, "a", 2.0, 1.0);
         let b = doc.add(ShapeKind::Service, "b", 50.0, 8.0);
-        doc.connect(RelationKind::Link, a, b).unwrap();
+        let r = doc.connect(RelationKind::Link, a, b).unwrap();
+        let mut look = doc.relation(r).unwrap().notation();
+        look.route = crate::ontology::Route::Straight;
+        doc.relation_mut(r).unwrap().style = Some(look);
         let segment = |s: &str| s.chars().any(|c| ('\u{1FBA0}'..='\u{1FBAE}').contains(&c));
         let basic = screen(plain(&doc, crate::ui::wire::Ink::Lines), 80, 14);
         assert!(!segment(&basic), "{basic}");

@@ -1,0 +1,1666 @@
+{
+ "version": 4,
+ "current": 0,
+ "tabs": [
+  {
+   "name": "gcp foundation",
+   "layers": [
+    {
+     "version": 3,
+     "metadata": {
+      "view": "data"
+     },
+     "elements": [],
+     "relations": [],
+     "next_element_id": 0,
+     "next_relation_id": 0
+    },
+    {
+     "version": 3,
+     "metadata": {
+      "view": "infrastructure"
+     },
+     "elements": [
+      {
+       "kind": "network",
+       "label": "sb-c-svpc-hub-us-central1",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.8.0.0/18",
+        "tier": "private",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 0,
+       "x": 16.0,
+       "y": 21.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-c-svpc-hub-us-central1-proxy",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.26.0.0/23",
+        "tier": "proxy only",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 1,
+       "x": 16.0,
+       "y": 31.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-c-svpc-hub-us-west1",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.9.0.0/18",
+        "tier": "private",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 2,
+       "x": 65.0,
+       "y": 21.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-c-svpc-hub-us-west1-proxy",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.27.0.0/23",
+        "tier": "proxy only",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 3,
+       "x": 65.0,
+       "y": 31.0
+      },
+      {
+       "kind": "network",
+       "label": "svpc-hub",
+       "rid": "module.shared_vpc",
+       "facts": {
+        "provider": "gcp",
+        "type": "VPC",
+        "resource": "google_compute_network"
+       },
+       "w": 99.0,
+       "h": 25.0,
+       "id": 4,
+       "x": 13.0,
+       "y": 15.0
+      },
+      {
+       "kind": "gateway",
+       "label": "ncc-hub-common",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "module.shared_vpc.ncc_hub",
+       "facts": {
+        "provider": "gcp",
+        "type": "Network Connectivity Center hub",
+        "resource": "google_network_connectivity_hub"
+       },
+       "tags": {
+        "topology": "STAR"
+       },
+       "id": 5,
+       "x": 13.0,
+       "y": 43.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-net-hub",
+       "rid": "module.network_hub",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "network"
+       },
+       "w": 105.0,
+       "h": 38.0,
+       "id": 6,
+       "x": 10.0,
+       "y": 12.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-d-svpc-us-central1",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.8.64.0/18",
+        "tier": "private",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 7,
+       "x": 16.0,
+       "y": 59.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-d-svpc-us-central1-proxy",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.26.2.0/23",
+        "tier": "proxy only",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 8,
+       "x": 16.0,
+       "y": 69.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-d-svpc-us-west1",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.9.64.0/18",
+        "tier": "private",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 9,
+       "x": 65.0,
+       "y": 59.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-d-svpc-us-west1-proxy",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.27.2.0/23",
+        "tier": "proxy only",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 10,
+       "x": 65.0,
+       "y": 69.0
+      },
+      {
+       "kind": "network",
+       "label": "svpc-spoke",
+       "rid": "development: module.base_env.module.shared_vpc",
+       "facts": {
+        "provider": "gcp",
+        "type": "VPC",
+        "resource": "google_compute_network"
+       },
+       "w": 99.0,
+       "h": 22.0,
+       "id": 11,
+       "x": 13.0,
+       "y": 56.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-d-svpc",
+       "rid": "module.environment_network[\"development\"]",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "development"
+       },
+       "w": 105.0,
+       "h": 27.0,
+       "id": 12,
+       "x": 10.0,
+       "y": 53.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-n-svpc-us-central1",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.8.128.0/18",
+        "tier": "private",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 13,
+       "x": 16.0,
+       "y": 89.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-n-svpc-us-central1-proxy",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.26.4.0/23",
+        "tier": "proxy only",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 14,
+       "x": 16.0,
+       "y": 99.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-n-svpc-us-west1",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.9.128.0/18",
+        "tier": "private",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 15,
+       "x": 65.0,
+       "y": 89.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-n-svpc-us-west1-proxy",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.27.4.0/23",
+        "tier": "proxy only",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 16,
+       "x": 65.0,
+       "y": 99.0
+      },
+      {
+       "kind": "network",
+       "label": "svpc-spoke",
+       "rid": "nonproduction: module.base_env.module.shared_vpc",
+       "facts": {
+        "provider": "gcp",
+        "type": "VPC",
+        "resource": "google_compute_network"
+       },
+       "w": 99.0,
+       "h": 22.0,
+       "id": 17,
+       "x": 13.0,
+       "y": 86.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-n-svpc",
+       "rid": "module.environment_network[\"nonproduction\"]",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "nonproduction"
+       },
+       "w": 105.0,
+       "h": 27.0,
+       "id": 18,
+       "x": 10.0,
+       "y": 83.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-p-svpc-us-central1",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.8.192.0/18",
+        "tier": "private",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 19,
+       "x": 16.0,
+       "y": 119.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-p-svpc-us-central1-proxy",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.26.6.0/23",
+        "tier": "proxy only",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 20,
+       "x": 16.0,
+       "y": 129.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-p-svpc-us-west1",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.9.192.0/18",
+        "tier": "private",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 21,
+       "x": 65.0,
+       "y": 119.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-p-svpc-us-west1-proxy",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.27.6.0/23",
+        "tier": "proxy only",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 22,
+       "x": 65.0,
+       "y": 129.0
+      },
+      {
+       "kind": "network",
+       "label": "svpc-spoke",
+       "rid": "production: module.base_env.module.shared_vpc",
+       "facts": {
+        "provider": "gcp",
+        "type": "VPC",
+        "resource": "google_compute_network"
+       },
+       "w": 99.0,
+       "h": 22.0,
+       "id": 23,
+       "x": 13.0,
+       "y": 116.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-p-svpc",
+       "rid": "module.environment_network[\"production\"]",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "production"
+       },
+       "w": 105.0,
+       "h": 27.0,
+       "id": 24,
+       "x": 10.0,
+       "y": 113.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-net-interconnect",
+       "rid": "module.interconnect",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "network"
+       },
+       "w": 30.0,
+       "h": 7.0,
+       "id": 25,
+       "x": 10.0,
+       "y": 143.0
+      },
+      {
+       "kind": "organization",
+       "label": "fldr-network",
+       "rid": "google_folder.network",
+       "facts": {
+        "provider": "gcp",
+        "type": "folder",
+        "resource": "google_folder",
+        "policies": "firewall policy common-firewall-rules"
+       },
+       "w": 111.0,
+       "h": 144.0,
+       "id": 26,
+       "x": 7.0,
+       "y": 8.0
+      },
+      {
+       "kind": "storage",
+       "label": "terraform state bucket",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "module.seed_bootstrap.gcs_bucket_tfstate",
+       "facts": {
+        "provider": "gcp",
+        "type": "object",
+        "versioning": "on",
+        "encryption": "customer-managed key",
+        "resource": "google_storage_bucket"
+       },
+       "id": 27,
+       "x": 129.0,
+       "y": 15.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-b-seed",
+       "rid": "module.seed_bootstrap",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project"
+       },
+       "w": 36.0,
+       "h": 10.0,
+       "id": 28,
+       "x": 126.0,
+       "y": 12.0
+      },
+      {
+       "kind": "artifact",
+       "label": "tf-cloudbuilder",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "module.tf_cloud_builder",
+       "facts": {
+        "provider": "gcp",
+        "type": "container image",
+        "registry": "Artifact Registry",
+        "resource": "google_artifact_registry_repository"
+       },
+       "id": 29,
+       "x": 129.0,
+       "y": 28.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-b-cicd",
+       "rid": "module.tf_source",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project"
+       },
+       "w": 36.0,
+       "h": 10.0,
+       "id": 30,
+       "x": 126.0,
+       "y": 25.0
+      },
+      {
+       "kind": "organization",
+       "label": "fldr-bootstrap",
+       "rid": "google_folder.bootstrap",
+       "facts": {
+        "provider": "gcp",
+        "type": "folder",
+        "resource": "google_folder",
+        "policies": "firewall policy common-firewall-rules"
+       },
+       "w": 42.0,
+       "h": 29.0,
+       "id": 31,
+       "x": 123.0,
+       "y": 8.0
+      },
+      {
+       "kind": "storage",
+       "label": "org logs bucket",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "module.logs_export.storage",
+       "facts": {
+        "provider": "gcp",
+        "type": "object",
+        "resource": "google_storage_bucket"
+       },
+       "id": 32,
+       "x": 176.0,
+       "y": 15.0
+      },
+      {
+       "kind": "storage",
+       "label": "AggregatedLogs",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "module.logs_export.project",
+       "facts": {
+        "provider": "gcp",
+        "type": "log bucket",
+        "resource": "google_logging_project_bucket_config"
+       },
+       "id": 33,
+       "x": 176.0,
+       "y": 23.0
+      },
+      {
+       "kind": "database",
+       "label": "ds_c_prj_aggregated_logs_analytics",
+       "w": 40.0,
+       "h": 5.0,
+       "rid": "module.logs_export.linked_dataset",
+       "facts": {
+        "provider": "gcp",
+        "engine": "bigquery",
+        "type": "warehouse",
+        "resource": "google_logging_linked_dataset"
+       },
+       "id": 34,
+       "x": 176.0,
+       "y": 31.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-c-logging",
+       "rid": "module.org_audit_logs",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "common"
+       },
+       "w": 46.0,
+       "h": 26.0,
+       "id": 35,
+       "x": 173.0,
+       "y": 12.0
+      },
+      {
+       "kind": "database",
+       "label": "billing_data",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "google_bigquery_dataset.billing_dataset",
+       "facts": {
+        "provider": "gcp",
+        "engine": "bigquery",
+        "type": "warehouse",
+        "resource": "google_bigquery_dataset"
+       },
+       "id": 36,
+       "x": 227.0,
+       "y": 15.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-c-billing-export",
+       "rid": "module.org_billing_export",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "common"
+       },
+       "w": 36.0,
+       "h": 10.0,
+       "id": 37,
+       "x": 224.0,
+       "y": 12.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-c-kms",
+       "rid": "module.common_kms",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "common"
+       },
+       "w": 26.0,
+       "h": 7.0,
+       "id": 38,
+       "x": 173.0,
+       "y": 41.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-c-secrets",
+       "rid": "module.org_secrets",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "common"
+       },
+       "w": 26.0,
+       "h": 7.0,
+       "id": 39,
+       "x": 204.0,
+       "y": 41.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-c-scc",
+       "rid": "module.scc_notifications",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "common"
+       },
+       "w": 26.0,
+       "h": 7.0,
+       "id": 40,
+       "x": 235.0,
+       "y": 41.0
+      },
+      {
+       "kind": "organization",
+       "label": "fldr-common",
+       "rid": "google_folder.common",
+       "facts": {
+        "provider": "gcp",
+        "type": "folder",
+        "resource": "google_folder",
+        "policies": "firewall policy common-firewall-rules"
+       },
+       "w": 94.0,
+       "h": 42.0,
+       "id": 41,
+       "x": 170.0,
+       "y": 8.0
+      },
+      {
+       "kind": "managed_service",
+       "label": "sample-keyring",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "development: module.kms",
+       "facts": {
+        "provider": "gcp",
+        "type": "key ring",
+        "resource": "google_kms_key_ring"
+       },
+       "tags": {
+        "key": "crypto-key-example"
+       },
+       "id": 42,
+       "x": 129.0,
+       "y": 60.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-d-kms",
+       "rid": "development: module.env_kms",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "development"
+       },
+       "w": 36.0,
+       "h": 10.0,
+       "id": 43,
+       "x": 126.0,
+       "y": 57.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-d-secrets",
+       "rid": "development: module.env_secrets",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "development"
+       },
+       "w": 26.0,
+       "h": 7.0,
+       "id": 44,
+       "x": 126.0,
+       "y": 70.0
+      },
+      {
+       "kind": "storage",
+       "label": "cmek-encrypted bucket",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "development: module.gcs_buckets",
+       "facts": {
+        "provider": "gcp",
+        "type": "object",
+        "encryption": "customer-managed key",
+        "resource": "google_storage_bucket"
+       },
+       "id": 45,
+       "x": 132.0,
+       "y": 86.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-d-bu1-sample-svpc",
+       "rid": "development: module.shared_vpc_project",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "development"
+       },
+       "w": 36.0,
+       "h": 10.0,
+       "id": 46,
+       "x": 129.0,
+       "y": 83.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-d-bu1-sample-floating",
+       "rid": "development: module.floating_project",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "development"
+       },
+       "w": 35.0,
+       "h": 7.0,
+       "id": 47,
+       "x": 129.0,
+       "y": 96.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-d-bu1-peered-us-central1",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.3.64.0/21",
+        "tier": "private",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 48,
+       "x": 176.0,
+       "y": 89.0
+      },
+      {
+       "kind": "network",
+       "label": "vpc-d-peering-base",
+       "rid": "development: module.peering_network",
+       "facts": {
+        "provider": "gcp",
+        "type": "VPC",
+        "resource": "google_compute_network"
+       },
+       "w": 50.0,
+       "h": 12.0,
+       "id": 49,
+       "x": 173.0,
+       "y": 86.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-d-bu1-sample-peering",
+       "rid": "development: module.peering_project",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "development"
+       },
+       "w": 56.0,
+       "h": 17.0,
+       "id": 50,
+       "x": 170.0,
+       "y": 83.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-d-bu1-conf-space-us-central1",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.4.64.0/24",
+        "tier": "private",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 51,
+       "x": 135.0,
+       "y": 112.0
+      },
+      {
+       "kind": "network",
+       "label": "vpc-d-bu1-conf-space",
+       "rid": "development: module.confidential_space_network",
+       "facts": {
+        "provider": "gcp",
+        "type": "VPC",
+        "resource": "google_compute_network"
+       },
+       "w": 50.0,
+       "h": 12.0,
+       "id": 52,
+       "x": 132.0,
+       "y": 109.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-d-bu1-conf-space",
+       "rid": "development: module.confidential_space_project",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "development"
+       },
+       "w": 56.0,
+       "h": 17.0,
+       "id": 53,
+       "x": 129.0,
+       "y": 106.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-d-ncc-us-central1",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.100.0.0/24",
+        "tier": "private",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 54,
+       "x": 196.0,
+       "y": 112.0
+      },
+      {
+       "kind": "network",
+       "label": "sample-spoke",
+       "rid": "development: module.sample_ncc_vpc",
+       "facts": {
+        "provider": "gcp",
+        "type": "VPC",
+        "resource": "google_compute_network"
+       },
+       "w": 50.0,
+       "h": 12.0,
+       "id": 55,
+       "x": 193.0,
+       "y": 109.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-d-bu1-sample-ncc",
+       "rid": "development: module.ncc_project",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "development"
+       },
+       "w": 56.0,
+       "h": 17.0,
+       "id": 56,
+       "x": 190.0,
+       "y": 106.0
+      },
+      {
+       "kind": "organization",
+       "label": "fldr-development-bu1",
+       "rid": "development: google_folder.env_business_unit",
+       "facts": {
+        "provider": "gcp",
+        "type": "folder",
+        "resource": "google_folder"
+       },
+       "w": 123.0,
+       "h": 45.0,
+       "id": 57,
+       "x": 126.0,
+       "y": 80.0
+      },
+      {
+       "kind": "organization",
+       "label": "fldr-development",
+       "rid": "development: google_folder.env",
+       "facts": {
+        "provider": "gcp",
+        "type": "folder",
+        "resource": "google_folder",
+        "policies": "firewall policy common-firewall-rules"
+       },
+       "w": 129.0,
+       "h": 74.0,
+       "id": 58,
+       "x": 123.0,
+       "y": 53.0
+      },
+      {
+       "kind": "managed_service",
+       "label": "sample-keyring",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "nonproduction: module.kms",
+       "facts": {
+        "provider": "gcp",
+        "type": "key ring",
+        "resource": "google_kms_key_ring"
+       },
+       "tags": {
+        "key": "crypto-key-example"
+       },
+       "id": 59,
+       "x": 275.0,
+       "y": 15.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-n-kms",
+       "rid": "nonproduction: module.env_kms",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "nonproduction"
+       },
+       "w": 36.0,
+       "h": 10.0,
+       "id": 60,
+       "x": 272.0,
+       "y": 12.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-n-secrets",
+       "rid": "nonproduction: module.env_secrets",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "nonproduction"
+       },
+       "w": 26.0,
+       "h": 7.0,
+       "id": 61,
+       "x": 272.0,
+       "y": 25.0
+      },
+      {
+       "kind": "storage",
+       "label": "cmek-encrypted bucket",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "nonproduction: module.gcs_buckets",
+       "facts": {
+        "provider": "gcp",
+        "type": "object",
+        "encryption": "customer-managed key",
+        "resource": "google_storage_bucket"
+       },
+       "id": 62,
+       "x": 278.0,
+       "y": 41.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-n-bu1-sample-svpc",
+       "rid": "nonproduction: module.shared_vpc_project",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "nonproduction"
+       },
+       "w": 36.0,
+       "h": 10.0,
+       "id": 63,
+       "x": 275.0,
+       "y": 38.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-n-bu1-sample-floating",
+       "rid": "nonproduction: module.floating_project",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "nonproduction"
+       },
+       "w": 35.0,
+       "h": 7.0,
+       "id": 64,
+       "x": 275.0,
+       "y": 51.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-n-bu1-peered-us-central1",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.3.128.0/21",
+        "tier": "private",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 65,
+       "x": 322.0,
+       "y": 44.0
+      },
+      {
+       "kind": "network",
+       "label": "vpc-n-peering-base",
+       "rid": "nonproduction: module.peering_network",
+       "facts": {
+        "provider": "gcp",
+        "type": "VPC",
+        "resource": "google_compute_network"
+       },
+       "w": 50.0,
+       "h": 12.0,
+       "id": 66,
+       "x": 319.0,
+       "y": 41.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-n-bu1-sample-peering",
+       "rid": "nonproduction: module.peering_project",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "nonproduction"
+       },
+       "w": 56.0,
+       "h": 17.0,
+       "id": 67,
+       "x": 316.0,
+       "y": 38.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-n-bu1-conf-space-us-central1",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.4.128.0/24",
+        "tier": "private",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 68,
+       "x": 281.0,
+       "y": 67.0
+      },
+      {
+       "kind": "network",
+       "label": "vpc-n-bu1-conf-space",
+       "rid": "nonproduction: module.confidential_space_network",
+       "facts": {
+        "provider": "gcp",
+        "type": "VPC",
+        "resource": "google_compute_network"
+       },
+       "w": 50.0,
+       "h": 12.0,
+       "id": 69,
+       "x": 278.0,
+       "y": 64.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-n-bu1-conf-space",
+       "rid": "nonproduction: module.confidential_space_project",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "nonproduction"
+       },
+       "w": 56.0,
+       "h": 17.0,
+       "id": 70,
+       "x": 275.0,
+       "y": 61.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-n-ncc-us-central1",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.101.0.0/24",
+        "tier": "private",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 71,
+       "x": 342.0,
+       "y": 67.0
+      },
+      {
+       "kind": "network",
+       "label": "sample-spoke",
+       "rid": "nonproduction: module.sample_ncc_vpc",
+       "facts": {
+        "provider": "gcp",
+        "type": "VPC",
+        "resource": "google_compute_network"
+       },
+       "w": 50.0,
+       "h": 12.0,
+       "id": 72,
+       "x": 339.0,
+       "y": 64.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-n-bu1-sample-ncc",
+       "rid": "nonproduction: module.ncc_project",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "nonproduction"
+       },
+       "w": 56.0,
+       "h": 17.0,
+       "id": 73,
+       "x": 336.0,
+       "y": 61.0
+      },
+      {
+       "kind": "organization",
+       "label": "fldr-nonproduction-bu1",
+       "rid": "nonproduction: google_folder.env_business_unit",
+       "facts": {
+        "provider": "gcp",
+        "type": "folder",
+        "resource": "google_folder"
+       },
+       "w": 123.0,
+       "h": 45.0,
+       "id": 74,
+       "x": 272.0,
+       "y": 35.0
+      },
+      {
+       "kind": "organization",
+       "label": "fldr-nonproduction",
+       "rid": "nonproduction: google_folder.env",
+       "facts": {
+        "provider": "gcp",
+        "type": "folder",
+        "resource": "google_folder",
+        "policies": "firewall policy common-firewall-rules"
+       },
+       "w": 129.0,
+       "h": 74.0,
+       "id": 75,
+       "x": 269.0,
+       "y": 8.0
+      },
+      {
+       "kind": "managed_service",
+       "label": "sample-keyring",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "production: module.kms",
+       "facts": {
+        "provider": "gcp",
+        "type": "key ring",
+        "resource": "google_kms_key_ring"
+       },
+       "tags": {
+        "key": "crypto-key-example"
+       },
+       "id": 76,
+       "x": 275.0,
+       "y": 92.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-p-kms",
+       "rid": "production: module.env_kms",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "production"
+       },
+       "w": 36.0,
+       "h": 10.0,
+       "id": 77,
+       "x": 272.0,
+       "y": 89.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-p-secrets",
+       "rid": "production: module.env_secrets",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "production"
+       },
+       "w": 26.0,
+       "h": 7.0,
+       "id": 78,
+       "x": 272.0,
+       "y": 102.0
+      },
+      {
+       "kind": "storage",
+       "label": "cmek-encrypted bucket",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "production: module.gcs_buckets",
+       "facts": {
+        "provider": "gcp",
+        "type": "object",
+        "encryption": "customer-managed key",
+        "resource": "google_storage_bucket"
+       },
+       "id": 79,
+       "x": 278.0,
+       "y": 118.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-p-bu1-sample-svpc",
+       "rid": "production: module.shared_vpc_project",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "production"
+       },
+       "w": 36.0,
+       "h": 10.0,
+       "id": 80,
+       "x": 275.0,
+       "y": 115.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-p-bu1-sample-floating",
+       "rid": "production: module.floating_project",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "production"
+       },
+       "w": 35.0,
+       "h": 7.0,
+       "id": 81,
+       "x": 275.0,
+       "y": 128.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-p-bu1-peered-us-central1",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.3.192.0/21",
+        "tier": "private",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 82,
+       "x": 322.0,
+       "y": 121.0
+      },
+      {
+       "kind": "network",
+       "label": "vpc-p-peering-base",
+       "rid": "production: module.peering_network",
+       "facts": {
+        "provider": "gcp",
+        "type": "VPC",
+        "resource": "google_compute_network"
+       },
+       "w": 50.0,
+       "h": 12.0,
+       "id": 83,
+       "x": 319.0,
+       "y": 118.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-p-bu1-sample-peering",
+       "rid": "production: module.peering_project",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "production"
+       },
+       "w": 56.0,
+       "h": 17.0,
+       "id": 84,
+       "x": 316.0,
+       "y": 115.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-p-bu1-conf-space-us-central1",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.4.192.0/24",
+        "tier": "private",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 85,
+       "x": 281.0,
+       "y": 144.0
+      },
+      {
+       "kind": "network",
+       "label": "vpc-p-bu1-conf-space",
+       "rid": "production: module.confidential_space_network",
+       "facts": {
+        "provider": "gcp",
+        "type": "VPC",
+        "resource": "google_compute_network"
+       },
+       "w": 50.0,
+       "h": 12.0,
+       "id": 86,
+       "x": 278.0,
+       "y": 141.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-p-bu1-conf-space",
+       "rid": "production: module.confidential_space_project",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "production"
+       },
+       "w": 56.0,
+       "h": 17.0,
+       "id": 87,
+       "x": 275.0,
+       "y": 138.0
+      },
+      {
+       "kind": "network",
+       "label": "sb-p-ncc-us-central1",
+       "w": 44.0,
+       "h": 7.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "subnet",
+        "cidr": "10.102.0.0/24",
+        "tier": "private",
+        "resource": "google_compute_subnetwork"
+       },
+       "tags": {},
+       "id": 88,
+       "x": 342.0,
+       "y": 144.0
+      },
+      {
+       "kind": "network",
+       "label": "sample-spoke",
+       "rid": "production: module.sample_ncc_vpc",
+       "facts": {
+        "provider": "gcp",
+        "type": "VPC",
+        "resource": "google_compute_network"
+       },
+       "w": 50.0,
+       "h": 12.0,
+       "id": 89,
+       "x": 339.0,
+       "y": 141.0
+      },
+      {
+       "kind": "project",
+       "label": "prj-p-bu1-sample-ncc",
+       "rid": "production: module.ncc_project",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_project",
+        "environment": "production"
+       },
+       "w": 56.0,
+       "h": 17.0,
+       "id": 90,
+       "x": 336.0,
+       "y": 138.0
+      },
+      {
+       "kind": "organization",
+       "label": "fldr-production-bu1",
+       "rid": "production: google_folder.env_business_unit",
+       "facts": {
+        "provider": "gcp",
+        "type": "folder",
+        "resource": "google_folder"
+       },
+       "w": 123.0,
+       "h": 45.0,
+       "id": 91,
+       "x": 272.0,
+       "y": 112.0
+      },
+      {
+       "kind": "organization",
+       "label": "fldr-production",
+       "rid": "production: google_folder.env",
+       "facts": {
+        "provider": "gcp",
+        "type": "folder",
+        "resource": "google_folder",
+        "policies": "firewall policy common-firewall-rules"
+       },
+       "w": 129.0,
+       "h": 74.0,
+       "id": 92,
+       "x": 269.0,
+       "y": 85.0
+      },
+      {
+       "kind": "organization",
+       "label": "organization",
+       "facts": {
+        "provider": "gcp",
+        "resource": "google_organization",
+        "policies": "no nested virtualization, no serial port, no default network, OS Login, no public IP on SQL, no service account keys, uniform bucket access, no public buckets, no VM external IP, domain restricted sharing \u2014 19 constraints",
+        "logs to": "prj-c-logging: org logs bucket, AggregatedLogs, ds_c_prj_aggregated_logs_analytics"
+       },
+       "w": 397.0,
+       "h": 157.0,
+       "id": 93,
+       "x": 4.0,
+       "y": 4.0
+      },
+      {
+       "kind": "location",
+       "label": "us-central1",
+       "w": 48.0,
+       "h": 120.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "region",
+        "code": "us-central1"
+       },
+       "id": 94,
+       "x": 14.0,
+       "y": 18.0
+      },
+      {
+       "kind": "location",
+       "label": "us-west1",
+       "w": 48.0,
+       "h": 120.0,
+       "facts": {
+        "provider": "gcp",
+        "type": "region",
+        "code": "us-west1"
+       },
+       "id": 95,
+       "x": 63.0,
+       "y": 18.0
+      }
+     ],
+     "relations": [
+      {
+       "id": 0,
+       "kind": "network_link",
+       "from": 11,
+       "to": 5,
+       "facts": {
+        "medium": "NCC VPC spoke"
+       }
+      },
+      {
+       "id": 1,
+       "kind": "network_link",
+       "from": 55,
+       "to": 5,
+       "facts": {
+        "medium": "NCC VPC spoke"
+       }
+      },
+      {
+       "id": 2,
+       "kind": "network_link",
+       "from": 49,
+       "to": 11,
+       "facts": {
+        "medium": "peering"
+       }
+      },
+      {
+       "id": 3,
+       "kind": "network_link",
+       "from": 17,
+       "to": 5,
+       "facts": {
+        "medium": "NCC VPC spoke"
+       }
+      },
+      {
+       "id": 4,
+       "kind": "network_link",
+       "from": 72,
+       "to": 5,
+       "facts": {
+        "medium": "NCC VPC spoke"
+       }
+      },
+      {
+       "id": 5,
+       "kind": "network_link",
+       "from": 66,
+       "to": 17,
+       "facts": {
+        "medium": "peering"
+       }
+      },
+      {
+       "id": 6,
+       "kind": "network_link",
+       "from": 23,
+       "to": 5,
+       "facts": {
+        "medium": "NCC VPC spoke"
+       }
+      },
+      {
+       "id": 7,
+       "kind": "network_link",
+       "from": 89,
+       "to": 5,
+       "facts": {
+        "medium": "NCC VPC spoke"
+       }
+      },
+      {
+       "id": 8,
+       "kind": "network_link",
+       "from": 83,
+       "to": 23,
+       "facts": {
+        "medium": "peering"
+       }
+      },
+      {
+       "id": 9,
+       "kind": "network_link",
+       "from": 4,
+       "to": 5,
+       "facts": {
+        "medium": "NCC VPC spoke"
+       }
+      }
+     ],
+     "next_element_id": 96,
+     "next_relation_id": 10
+    },
+    {
+     "version": 3,
+     "metadata": {
+      "view": "ontology"
+     },
+     "elements": [],
+     "relations": [],
+     "next_element_id": 0,
+     "next_relation_id": 0
+    },
+    {
+     "version": 3,
+     "metadata": {
+      "view": "application"
+     },
+     "elements": [],
+     "relations": [],
+     "next_element_id": 0,
+     "next_relation_id": 0
+    },
+    {
+     "version": 3,
+     "metadata": {
+      "view": "business"
+     },
+     "elements": [],
+     "relations": [],
+     "next_element_id": 0,
+     "next_relation_id": 0
+    }
+   ],
+   "layer": 1
+  }
+ ]
+}

@@ -1711,7 +1711,10 @@ mod tests {
         let mut d = Document::on(crate::ontology::View::Ontology);
         let a = d.add(ShapeKind::ObjectType, "Order", 4.0, 4.0);
         let b = d.add(ShapeKind::ObjectType, "Invoice", 44.0, 22.0);
-        d.connect(RelationKind::LinkType, a, b).unwrap();
+        let r = d.connect(RelationKind::LinkType, a, b).unwrap();
+        let mut look = d.relation(r).unwrap().notation();
+        look.route = crate::ontology::Route::Straight;
+        d.relation_mut(r).unwrap().style = Some(look);
         let p = picture(&d, &o);
         let (ox, oy, ..) = crate::export::frame_of(&d, o.border);
         let boxed = |id| {
@@ -1909,6 +1912,9 @@ mod tests {
         let a = d.add(ShapeKind::Box, "a", 0.0, 0.0);
         let b = d.add(ShapeKind::Box, "b", 40.0, 20.0);
         let r = d.connect(RelationKind::Link, a, b).unwrap();
+        let mut look = d.relation(r).unwrap().notation();
+        look.route = crate::ontology::Route::Straight;
+        d.relation_mut(r).unwrap().style = Some(look);
         let straight = picture(&d, &o);
         let mut look = d.relation(r).unwrap().notation();
         look.route = crate::ontology::Route::Orthogonal;

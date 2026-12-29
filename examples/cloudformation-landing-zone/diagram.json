@@ -1,0 +1,926 @@
+{
+ "version": 4,
+ "current": 0,
+ "tabs": [
+  {
+   "name": "aws landing zone",
+   "layers": [
+    {
+     "version": 3,
+     "metadata": {
+      "view": "data"
+     },
+     "elements": [],
+     "relations": [],
+     "next_element_id": 0,
+     "next_relation_id": 0
+    },
+    {
+     "version": 3,
+     "metadata": {
+      "view": "infrastructure"
+     },
+     "elements": [
+      {
+       "kind": "managed_service",
+       "label": "sra-org-trail",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "management: rLambdaCustomResource",
+       "facts": {
+        "provider": "aws",
+        "type": "organization trail",
+        "resource": "AWS::CloudTrail::Trail"
+       },
+       "tags": {
+        "events": "S3 and Lambda data events"
+       },
+       "id": 0,
+       "x": 10.0,
+       "y": 11.0
+      },
+      {
+       "kind": "managed_service",
+       "label": "sra/sra-org-trail",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "management: rCloudTrailLogGroup",
+       "facts": {
+        "provider": "aws",
+        "type": "log group",
+        "resource": "AWS::Logs::LogGroup",
+        "retention": "400 days"
+       },
+       "id": 1,
+       "x": 10.0,
+       "y": 19.0
+      },
+      {
+       "kind": "node",
+       "label": "sra-cloudtrail-org",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "management: rCloudTrailLambdaFunction",
+       "facts": {
+        "provider": "aws",
+        "type": "function",
+        "resource": "AWS::Lambda::Function"
+       },
+       "id": 2,
+       "x": 10.0,
+       "y": 27.0
+      },
+      {
+       "kind": "account",
+       "label": "management account",
+       "rid": "",
+       "facts": {
+        "provider": "aws",
+        "type": "AWS account",
+        "resource": "AWS::Organizations::Account"
+       },
+       "w": 36.0,
+       "h": 26.0,
+       "id": 3,
+       "x": 7.0,
+       "y": 8.0
+      },
+      {
+       "kind": "managed_service",
+       "label": "sra-cloudtrail-org-key",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "audit: rOrganizationCloudTrailKey",
+       "facts": {
+        "provider": "aws",
+        "type": "KMS key",
+        "resource": "AWS::KMS::Key"
+       },
+       "tags": {
+        "rotation": "on"
+       },
+       "id": 4,
+       "x": 13.0,
+       "y": 45.0
+      },
+      {
+       "kind": "managed_service",
+       "label": "sra/cloudtrail_org_key_arn",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "audit: rOrganizationCloudTrailKeySecret",
+       "facts": {
+        "provider": "aws",
+        "type": "secret",
+        "resource": "AWS::SecretsManager::Secret"
+       },
+       "id": 5,
+       "x": 13.0,
+       "y": 53.0
+      },
+      {
+       "kind": "account",
+       "label": "Audit",
+       "rid": "",
+       "facts": {
+        "provider": "aws",
+        "type": "AWS account",
+        "resource": "AWS::Organizations::Account",
+        "access": "delegated administrator for CloudTrail"
+       },
+       "w": 36.0,
+       "h": 19.0,
+       "id": 6,
+       "x": 10.0,
+       "y": 41.0
+      },
+      {
+       "kind": "storage",
+       "label": "sra-org-trail-logs",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "log archive: rOrgTrailBucket",
+       "facts": {
+        "provider": "aws",
+        "type": "object",
+        "versioning": "on",
+        "encryption": "customer-managed key",
+        "access": "private",
+        "resource": "AWS::S3::Bucket"
+       },
+       "id": 7,
+       "x": 13.0,
+       "y": 66.0
+      },
+      {
+       "kind": "managed_service",
+       "label": "sra/cloudtrail_org_s3_bucket",
+       "w": 34.0,
+       "h": 5.0,
+       "rid": "log archive: rOrgTrailBucketSecret",
+       "facts": {
+        "provider": "aws",
+        "type": "secret",
+        "resource": "AWS::SecretsManager::Secret"
+       },
+       "id": 8,
+       "x": 13.0,
+       "y": 74.0
+      },
+      {
+       "kind": "account",
+       "label": "Log Archive",
+       "rid": "",
+       "facts": {
+        "provider": "aws",
+        "type": "AWS account",
+        "resource": "AWS::Organizations::Account"
+       },
+       "w": 40.0,
+       "h": 18.0,
+       "id": 9,
+       "x": 10.0,
+       "y": 63.0
+      },
+      {
+       "kind": "organization",
+       "label": "Security",
+       "rid": "SecurityOU",
+       "facts": {
+        "provider": "aws",
+        "type": "organizational unit",
+        "resource": "AWS::Organizations::OrganizationalUnit",
+        "policies": "SCP PreventCloudTrailDisablement"
+       },
+       "w": 46.0,
+       "h": 46.0,
+       "id": 10,
+       "x": 7.0,
+       "y": 37.0
+      },
+      {
+       "kind": "gateway",
+       "label": "network",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "us-east-1: TransitGateway",
+       "facts": {
+        "provider": "aws",
+        "type": "transit gateway",
+        "resource": "AWS::EC2::TransitGateway"
+       },
+       "tags": {
+        "shared with": "Production (TgwResourceShare)",
+        "attachments": "accepted automatically"
+       },
+       "id": 11,
+       "x": 67.0,
+       "y": 17.0
+      },
+      {
+       "kind": "database",
+       "label": "Network-network",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "MetadataTable",
+       "facts": {
+        "provider": "aws",
+        "engine": "dynamodb",
+        "type": "key-value",
+        "resource": "AWS::DynamoDB::Table"
+       },
+       "id": 12,
+       "x": 67.0,
+       "y": 25.0
+      },
+      {
+       "kind": "node",
+       "label": "network helper",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "us-east-1: HelperFunction",
+       "facts": {
+        "provider": "aws",
+        "type": "function",
+        "resource": "AWS::Lambda::Function"
+       },
+       "id": 13,
+       "x": 67.0,
+       "y": 33.0
+      },
+      {
+       "kind": "location",
+       "label": "us-east-1",
+       "facts": {
+        "provider": "aws",
+        "type": "region",
+        "code": "us-east-1"
+       },
+       "w": 36.0,
+       "h": 26.0,
+       "id": 14,
+       "x": 64.0,
+       "y": 14.0
+      },
+      {
+       "kind": "gateway",
+       "label": "network",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "us-east-2: TransitGateway",
+       "facts": {
+        "provider": "aws",
+        "type": "transit gateway",
+        "resource": "AWS::EC2::TransitGateway"
+       },
+       "tags": {
+        "shared with": "Production (TgwResourceShare)",
+        "attachments": "accepted automatically"
+       },
+       "id": 15,
+       "x": 108.0,
+       "y": 17.0
+      },
+      {
+       "kind": "node",
+       "label": "network helper",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "us-east-2: HelperFunction",
+       "facts": {
+        "provider": "aws",
+        "type": "function",
+        "resource": "AWS::Lambda::Function"
+       },
+       "id": 16,
+       "x": 108.0,
+       "y": 25.0
+      },
+      {
+       "kind": "location",
+       "label": "us-east-2",
+       "facts": {
+        "provider": "aws",
+        "type": "region",
+        "code": "us-east-2"
+       },
+       "w": 36.0,
+       "h": 18.0,
+       "id": 17,
+       "x": 105.0,
+       "y": 14.0
+      },
+      {
+       "kind": "gateway",
+       "label": "network",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "us-west-1: TransitGateway",
+       "facts": {
+        "provider": "aws",
+        "type": "transit gateway",
+        "resource": "AWS::EC2::TransitGateway"
+       },
+       "tags": {
+        "shared with": "Production (TgwResourceShare)",
+        "attachments": "accepted automatically"
+       },
+       "id": 18,
+       "x": 67.0,
+       "y": 46.0
+      },
+      {
+       "kind": "node",
+       "label": "network helper",
+       "w": 30.0,
+       "h": 5.0,
+       "rid": "us-west-1: HelperFunction",
+       "facts": {
+        "provider": "aws",
+        "type": "function",
+        "resource": "AWS::Lambda::Function"
+       },
+       "id": 19,
+       "x": 67.0,
+       "y": 54.0
+      },
+      {
+       "kind": "location",
+       "label": "us-west-1",
+       "facts": {
+        "provider": "aws",
+        "type": "region",
+        "code": "us-west-1"
+       },
+       "w": 36.0,
+       "h": 18.0,
+       "id": 20,
+       "x": 64.0,
+       "y": 43.0
+      },
+      {
+       "kind": "account",
+       "label": "network admin account",
+       "rid": "",
+       "facts": {
+        "provider": "aws",
+        "type": "AWS account",
+        "resource": "AWS::Organizations::Account"
+       },
+       "w": 83.0,
+       "h": 52.0,
+       "id": 21,
+       "x": 61.0,
+       "y": 11.0
+      },
+      {
+       "kind": "node",
+       "label": "instance",
+       "w": 24.0,
+       "h": 5.0,
+       "rid": "us-east-1: rEc2Instance",
+       "facts": {
+        "provider": "aws",
+        "type": "virtual machine",
+        "instance type": "t2.micro",
+        "resource": "AWS::EC2::Instance"
+       },
+       "id": 22,
+       "x": 79.0,
+       "y": 86.0
+      },
+      {
+       "kind": "security_group",
+       "label": "instance group",
+       "rid": "us-east-1: rSecurityGroupEc2Instance",
+       "facts": {
+        "provider": "aws",
+        "admits": "icmp from 10.0.0.0/8",
+        "resource": "AWS::EC2::SecurityGroup"
+       },
+       "w": 30.0,
+       "h": 11.0,
+       "id": 23,
+       "x": 76.0,
+       "y": 82.0
+      },
+      {
+       "kind": "gateway",
+       "label": "ssm endpoints",
+       "w": 24.0,
+       "h": 5.0,
+       "rid": "us-east-1: rSsmVpcEndpoint",
+       "facts": {
+        "provider": "aws",
+        "type": "interface endpoint",
+        "listeners": "443",
+        "resource": "AWS::EC2::VPCEndpoint"
+       },
+       "tags": {
+        "services": "ssm, ssmmessages, ec2messages"
+       },
+       "id": 24,
+       "x": 79.0,
+       "y": 99.0
+      },
+      {
+       "kind": "security_group",
+       "label": "endpoint group",
+       "rid": "us-east-1: rSecurityGroupVpcEndpoint",
+       "facts": {
+        "provider": "aws",
+        "resource": "AWS::EC2::SecurityGroup"
+       },
+       "w": 30.0,
+       "h": 10.0,
+       "id": 25,
+       "x": 76.0,
+       "y": 96.0
+      },
+      {
+       "kind": "network",
+       "label": "private subnet",
+       "rid": "us-east-1: rPrivateSubnet",
+       "facts": {
+        "provider": "aws",
+        "type": "subnet",
+        "tier": "private",
+        "resource": "AWS::EC2::Subnet"
+       },
+       "w": 36.0,
+       "h": 29.0,
+       "id": 26,
+       "x": 73.0,
+       "y": 79.0
+      },
+      {
+       "kind": "network",
+       "label": "network",
+       "rid": "us-east-1: VPC",
+       "facts": {
+        "provider": "aws",
+        "type": "VPC",
+        "resource": "AWS::EC2::VPC"
+       },
+       "w": 42.0,
+       "h": 34.0,
+       "id": 27,
+       "x": 70.0,
+       "y": 76.0
+      },
+      {
+       "kind": "location",
+       "label": "us-east-1",
+       "facts": {
+        "provider": "aws",
+        "type": "region",
+        "code": "us-east-1"
+       },
+       "w": 48.0,
+       "h": 39.0,
+       "id": 28,
+       "x": 67.0,
+       "y": 73.0
+      },
+      {
+       "kind": "node",
+       "label": "instance",
+       "w": 24.0,
+       "h": 5.0,
+       "rid": "us-east-2: rEc2Instance",
+       "facts": {
+        "provider": "aws",
+        "type": "virtual machine",
+        "instance type": "t2.micro",
+        "resource": "AWS::EC2::Instance"
+       },
+       "id": 29,
+       "x": 132.0,
+       "y": 86.0
+      },
+      {
+       "kind": "security_group",
+       "label": "instance group",
+       "rid": "us-east-2: rSecurityGroupEc2Instance",
+       "facts": {
+        "provider": "aws",
+        "admits": "icmp from 10.0.0.0/8",
+        "resource": "AWS::EC2::SecurityGroup"
+       },
+       "w": 30.0,
+       "h": 11.0,
+       "id": 30,
+       "x": 129.0,
+       "y": 82.0
+      },
+      {
+       "kind": "gateway",
+       "label": "ssm endpoints",
+       "w": 24.0,
+       "h": 5.0,
+       "rid": "us-east-2: rSsmVpcEndpoint",
+       "facts": {
+        "provider": "aws",
+        "type": "interface endpoint",
+        "listeners": "443",
+        "resource": "AWS::EC2::VPCEndpoint"
+       },
+       "tags": {
+        "services": "ssm, ssmmessages, ec2messages"
+       },
+       "id": 31,
+       "x": 132.0,
+       "y": 99.0
+      },
+      {
+       "kind": "security_group",
+       "label": "endpoint group",
+       "rid": "us-east-2: rSecurityGroupVpcEndpoint",
+       "facts": {
+        "provider": "aws",
+        "resource": "AWS::EC2::SecurityGroup"
+       },
+       "w": 30.0,
+       "h": 10.0,
+       "id": 32,
+       "x": 129.0,
+       "y": 96.0
+      },
+      {
+       "kind": "network",
+       "label": "private subnet",
+       "rid": "us-east-2: rPrivateSubnet",
+       "facts": {
+        "provider": "aws",
+        "type": "subnet",
+        "tier": "private",
+        "resource": "AWS::EC2::Subnet"
+       },
+       "w": 36.0,
+       "h": 29.0,
+       "id": 33,
+       "x": 126.0,
+       "y": 79.0
+      },
+      {
+       "kind": "network",
+       "label": "network",
+       "rid": "us-east-2: VPC",
+       "facts": {
+        "provider": "aws",
+        "type": "VPC",
+        "resource": "AWS::EC2::VPC"
+       },
+       "w": 42.0,
+       "h": 34.0,
+       "id": 34,
+       "x": 123.0,
+       "y": 76.0
+      },
+      {
+       "kind": "location",
+       "label": "us-east-2",
+       "facts": {
+        "provider": "aws",
+        "type": "region",
+        "code": "us-east-2"
+       },
+       "w": 48.0,
+       "h": 39.0,
+       "id": 35,
+       "x": 120.0,
+       "y": 73.0
+      },
+      {
+       "kind": "node",
+       "label": "instance",
+       "w": 24.0,
+       "h": 5.0,
+       "rid": "us-west-1: rEc2Instance",
+       "facts": {
+        "provider": "aws",
+        "type": "virtual machine",
+        "instance type": "t2.micro",
+        "resource": "AWS::EC2::Instance"
+       },
+       "id": 36,
+       "x": 185.0,
+       "y": 86.0
+      },
+      {
+       "kind": "security_group",
+       "label": "instance group",
+       "rid": "us-west-1: rSecurityGroupEc2Instance",
+       "facts": {
+        "provider": "aws",
+        "admits": "icmp from 10.0.0.0/8",
+        "resource": "AWS::EC2::SecurityGroup"
+       },
+       "w": 30.0,
+       "h": 11.0,
+       "id": 37,
+       "x": 182.0,
+       "y": 82.0
+      },
+      {
+       "kind": "gateway",
+       "label": "ssm endpoints",
+       "w": 24.0,
+       "h": 5.0,
+       "rid": "us-west-1: rSsmVpcEndpoint",
+       "facts": {
+        "provider": "aws",
+        "type": "interface endpoint",
+        "listeners": "443",
+        "resource": "AWS::EC2::VPCEndpoint"
+       },
+       "tags": {
+        "services": "ssm, ssmmessages, ec2messages"
+       },
+       "id": 38,
+       "x": 185.0,
+       "y": 99.0
+      },
+      {
+       "kind": "security_group",
+       "label": "endpoint group",
+       "rid": "us-west-1: rSecurityGroupVpcEndpoint",
+       "facts": {
+        "provider": "aws",
+        "resource": "AWS::EC2::SecurityGroup"
+       },
+       "w": 30.0,
+       "h": 10.0,
+       "id": 39,
+       "x": 182.0,
+       "y": 96.0
+      },
+      {
+       "kind": "network",
+       "label": "private subnet",
+       "rid": "us-west-1: rPrivateSubnet",
+       "facts": {
+        "provider": "aws",
+        "type": "subnet",
+        "tier": "private",
+        "resource": "AWS::EC2::Subnet"
+       },
+       "w": 36.0,
+       "h": 29.0,
+       "id": 40,
+       "x": 179.0,
+       "y": 79.0
+      },
+      {
+       "kind": "network",
+       "label": "network",
+       "rid": "us-west-1: VPC",
+       "facts": {
+        "provider": "aws",
+        "type": "VPC",
+        "resource": "AWS::EC2::VPC"
+       },
+       "w": 42.0,
+       "h": 34.0,
+       "id": 41,
+       "x": 176.0,
+       "y": 76.0
+      },
+      {
+       "kind": "location",
+       "label": "us-west-1",
+       "facts": {
+        "provider": "aws",
+        "type": "region",
+        "code": "us-west-1"
+       },
+       "w": 48.0,
+       "h": 39.0,
+       "id": 42,
+       "x": 173.0,
+       "y": 73.0
+      },
+      {
+       "kind": "account",
+       "label": "AccountA",
+       "rid": "AccountA",
+       "facts": {
+        "provider": "aws",
+        "type": "AWS account",
+        "resource": "AWS::Organizations::Account"
+       },
+       "w": 160.0,
+       "h": 44.0,
+       "id": 43,
+       "x": 64.0,
+       "y": 70.0
+      },
+      {
+       "kind": "organization",
+       "label": "Production",
+       "rid": "ProductionOU",
+       "facts": {
+        "provider": "aws",
+        "type": "organizational unit",
+        "resource": "AWS::Organizations::OrganizationalUnit",
+        "policies": "tag policy DefineTagKeyCase"
+       },
+       "w": 166.0,
+       "h": 50.0,
+       "id": 44,
+       "x": 61.0,
+       "y": 66.0
+      },
+      {
+       "kind": "organization",
+       "label": "Infrastructure",
+       "rid": "InfrastructureOU",
+       "facts": {
+        "provider": "aws",
+        "type": "organizational unit",
+        "resource": "AWS::Organizations::OrganizationalUnit"
+       },
+       "w": 172.0,
+       "h": 110.0,
+       "id": 45,
+       "x": 58.0,
+       "y": 8.0
+      },
+      {
+       "kind": "organization",
+       "label": "organization root",
+       "rid": "OrganizationRoot",
+       "facts": {
+        "provider": "aws",
+        "type": "organization",
+        "resource": "AWS::Organizations::Organization",
+        "policies": "SCP PreventLeavingOrganization",
+        "logs to": "sra-org-trail-logs in Log Archive, sra/sra-org-trail in the management account"
+       },
+       "w": 229.0,
+       "h": 116.0,
+       "id": 46,
+       "x": 4.0,
+       "y": 4.0
+      }
+     ],
+     "relations": [
+      {
+       "id": 0,
+       "kind": "routes",
+       "from": 22,
+       "to": 24,
+       "facts": {
+        "protocol": "tcp",
+        "port": "443"
+       }
+      },
+      {
+       "id": 1,
+       "kind": "network_link",
+       "from": 27,
+       "to": 11,
+       "facts": {
+        "medium": "transit gateway attachment"
+       }
+      },
+      {
+       "id": 2,
+       "kind": "routes",
+       "from": 27,
+       "to": 11,
+       "facts": {
+        "destination": "10.0.0.0/8"
+       }
+      },
+      {
+       "id": 3,
+       "kind": "routes",
+       "from": 29,
+       "to": 31,
+       "facts": {
+        "protocol": "tcp",
+        "port": "443"
+       }
+      },
+      {
+       "id": 4,
+       "kind": "network_link",
+       "from": 34,
+       "to": 15,
+       "facts": {
+        "medium": "transit gateway attachment"
+       }
+      },
+      {
+       "id": 5,
+       "kind": "routes",
+       "from": 34,
+       "to": 15,
+       "facts": {
+        "destination": "10.0.0.0/8"
+       }
+      },
+      {
+       "id": 6,
+       "kind": "routes",
+       "from": 36,
+       "to": 38,
+       "facts": {
+        "protocol": "tcp",
+        "port": "443"
+       }
+      },
+      {
+       "id": 7,
+       "kind": "network_link",
+       "from": 41,
+       "to": 18,
+       "facts": {
+        "medium": "transit gateway attachment"
+       }
+      },
+      {
+       "id": 8,
+       "kind": "routes",
+       "from": 41,
+       "to": 18,
+       "facts": {
+        "destination": "10.0.0.0/8"
+       }
+      },
+      {
+       "id": 9,
+       "kind": "network_link",
+       "from": 15,
+       "to": 11,
+       "facts": {
+        "medium": "transit gateway peering"
+       }
+      },
+      {
+       "id": 10,
+       "kind": "routes",
+       "from": 15,
+       "to": 11,
+       "facts": {
+        "destination": "10.0.0.0/8"
+       }
+      },
+      {
+       "id": 11,
+       "kind": "network_link",
+       "from": 18,
+       "to": 11,
+       "facts": {
+        "medium": "transit gateway peering"
+       }
+      },
+      {
+       "id": 12,
+       "kind": "routes",
+       "from": 18,
+       "to": 11,
+       "facts": {
+        "destination": "10.0.0.0/8"
+       }
+      }
+     ],
+     "next_element_id": 47,
+     "next_relation_id": 13
+    },
+    {
+     "version": 3,
+     "metadata": {
+      "view": "ontology"
+     },
+     "elements": [],
+     "relations": [],
+     "next_element_id": 0,
+     "next_relation_id": 0
+    },
+    {
+     "version": 3,
+     "metadata": {
+      "view": "application"
+     },
+     "elements": [],
+     "relations": [],
+     "next_element_id": 0,
+     "next_relation_id": 0
+    },
+    {
+     "version": 3,
+     "metadata": {
+      "view": "business"
+     },
+     "elements": [],
+     "relations": [],
+     "next_element_id": 0,
+     "next_relation_id": 0
+    }
+   ],
+   "layer": 1
+  }
+ ]
+}

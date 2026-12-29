@@ -754,7 +754,7 @@ pub static COMMANDS: &[Cmd] = &[
     Cmd {
         keys: "s",
         short: "",
-        what: |_| "the shape of this line: straight, then orthogonal — right-angled, with elbows — then curved, and round again",
+        what: |_| "the shape of this line: orthogonal — right-angled, with elbows — then curved, then straight, and round again",
         section: Section::Relate,
         on: &[Stroke::k('s')],
         prefix: None,
