@@ -316,14 +316,20 @@ pub fn definition(doc: &Document, referred: &[Referred]) -> Value {
 /// ends and the line *hold* — an object type's properties, an entity's keys, a link's
 /// bandwidth. They follow the kinds, not the view, so they say nothing on a diagram that
 /// has none of them.
+#[cfg(test)]
 pub fn check(doc: &Document) -> Vec<String> {
+    check_in(doc, &super::Scheme::default())
+}
+
+/// The same, in a workbench that says its own lists.
+pub fn check_in(doc: &Document, scheme: &super::Scheme) -> Vec<String> {
     let mut out = Vec::new();
     for e in doc.elements_in_order() {
         let who = e.display();
         // A fact chosen from a list, with a value the list does not have: kept, and said.
         for fact in e.kind.facts() {
-            if let Some(value) = e.facts.get(fact.key).filter(|v| !fact.takes(v)) {
-                out.push(format!("the {} of {who} is {value:?}, which is not on the list — c on it, then h / l on {}: {}", fact.key, fact.key, fact.choices.join(", ")));
+            if let Some(value) = e.facts.get(fact.key).filter(|v| !fact.takes_in(scheme, v)) {
+                out.push(format!("the {} of {who} is {value:?}, which is not on the list — c on it, then h / l on {}: {}", fact.key, fact.key, fact.choices_in(scheme).join(", ")));
             }
         }
         // The fact a shape of this kind is not finished without.

@@ -771,12 +771,69 @@ fn a_shape_s_facts_are_declared_by_its_kind_and_a_database_s_are_chosen_from_a_l
     assert!(of(Database, "engine").takes("postgresql") && !of(Database, "engine").takes("postgres"), "one spelling an engine");
     assert!(of(Database, "version").takes("anything at all"), "a typed fact takes what is typed");
     assert_eq!(Database.facts()[0].key, "engine", "what a database's tag says first");
+    // What a constraint is weighed by is chosen, so that a check can ask it: how sensitive
+    // the data is, and how much the business depends on the application that reaches it.
+    // Each is one of a workbench's own lists, and the ontology's is what stands with none.
+    assert_eq!(of(Entity, "classification").choices, DATA_CLASSIFICATIONS);
+    assert_eq!(of(OntologyApplication, "criticality").choices, CRITICALITY_TIERS);
+    assert_eq!((of(Entity, "classification").workbench, of(OntologyApplication, "criticality").workbench), (Some(Own::Classifications), Some(Own::Criticalities)));
+    assert!(of(Entity, "classification").takes("regulated") && !of(Entity, "classification").takes("personal data"));
+    assert!(of(OntologyApplication, "criticality").takes("tier 1") && !of(OntologyApplication, "criticality").takes("1"));
+    for list in Own::ALL {
+        assert_eq!(Scheme::default().list(list), list.default());
+        assert!(!list.file().ends_with(".json"), "every .json under a workbench is a diagram");
+    }
+    // No other fact is: a database's engines are the same in every enterprise.
+    for k in ShapeKind::ALL {
+        for f in k.facts().iter().filter(|f| f.workbench.is_some()) {
+            assert!(["classification", "criticality"].contains(&f.key), "{}: {:?}", k.name(), f.key);
+            assert_eq!(f.choices, f.workbench.unwrap().default());
+        }
+    }
+    // Neither stands in for the kind's word: a tier ranks a thing and does not say what it is.
+    assert!(!of(Entity, "classification").on_line && !of(OntologyApplication, "criticality").on_line);
+    // A tier is what the business depends on: an application, a system — which is how a
+    // traditional application is drawn — the platform one runs on, and a monolith or a
+    // service, drawn with nothing round it. One fact for all five, and no other kind's.
+    let tiered = [OntologyApplication, System, PlatformApplication, Monolith, Service];
+    for k in tiered {
+        assert_eq!(of(k, "criticality"), of(OntologyApplication, "criticality"), "{}", k.name());
+    }
+    for k in ShapeKind::ALL.into_iter().filter(|k| !tiered.contains(k)) {
+        assert!(!k.facts().iter().any(|f| f.key == "criticality"), "{} has a tier of its own", k.name());
+    }
     // Where a thing is, is a box; what may reach it, a route. Neither is a fact as well.
     for k in ShapeKind::ALL {
         for said_elsewhere in ["region", "zone", "network", "subnet", "vpc", "account", "security group", "ingress", "egress"] {
             assert!(!k.facts().iter().any(|f| f.key == said_elsewhere), "{}: {said_elsewhere:?} is said by a box or a route", k.name());
         }
     }
+}
+
+#[test]
+fn a_workbench_s_own_list_is_its_file_s_lines_in_order_and_the_ontology_s_with_none() {
+    // A level a line, as written: a comment and a blank passed over, a second mention too.
+    let said = Scheme::of(|list| (list == Own::Classifications).then(|| "# ours\n\nOpen\n  Customer Restricted \nOpen\nSecret\n".to_string()));
+    assert_eq!(said.classifications, ["Open", "Customer Restricted", "Secret"]);
+    assert_eq!(said.criticalities, CRITICALITY_TIERS, "no file, and the ontology's stand");
+    // A file that lists nothing says nothing.
+    assert_eq!(Scheme::of(|_| Some("# to be agreed\n".to_string())), Scheme::default());
+    // The same list read twice is one list: the watch reads it at every change.
+    let again = Scheme::of(|list| (list == Own::Classifications).then(|| "Open\nCustomer Restricted\nSecret".to_string()));
+    assert!(std::ptr::eq(said.classifications, again.classifications));
+    // A fact is chosen from the scheme's list where it is the workbench's, and judged by it.
+    let class = *Entity.facts().iter().find(|f| f.key == "classification").unwrap();
+    assert_eq!(class.choices_in(&said), said.classifications);
+    assert!(class.takes_in(&said, "Secret") && !class.takes_in(&said, "regulated"));
+    let engine = Database.facts()[0];
+    assert_eq!(engine.choices_in(&said), DATABASE_ENGINES);
+    // And the check says the workbench's list, not the ontology's.
+    let mut doc = crate::model::Document::default();
+    let id = doc.add(Entity, "Customer", 0.0, 0.0);
+    doc.element_mut(id).unwrap().set_fact("classification", "regulated");
+    assert!(!doc::check(&doc).iter().any(|l| l.contains("not on the list")));
+    let listed = doc::check_in(&doc, &said);
+    assert!(listed.iter().any(|l| l.contains("the classification of Customer is \"regulated\", which is not on the list") && l.ends_with("Open, Customer Restricted, Secret")), "{listed:?}");
 }
 
 #[test]

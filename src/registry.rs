@@ -1145,6 +1145,10 @@ pub struct Nesting {
 
 #[derive(Default)]
 pub struct Registry {
+    /// The workbench's own lists — its data classifications and criticality tiers — as
+    /// its folder has them ([`workbench::scheme`]). Here because the registry is what is
+    /// read of a workbench and goes where it goes: kept on a switch, brought by the watch.
+    pub scheme: crate::ontology::Scheme,
     pub entries: HashMap<Key, Entry>,
     pub edges: Vec<Edge>,
     /// The type groups of the workbench's export, each with the tokens of the object types
@@ -2041,7 +2045,7 @@ pub fn build(root: &Path) -> Registry {
             }
         }
     }
-    Registry { entries, edges, deprecated, experimental, not_approved, reviews, folder_reviews, kinds, nestings, record, record_error, record_disk, files_read, unread, ..Registry::default() }
+    Registry { scheme: crate::workbench::scheme(root), entries, edges, deprecated, experimental, not_approved, reviews, folder_reviews, kinds, nestings, record, record_error, record_disk, files_read, unread, ..Registry::default() }
 }
 
 #[cfg(test)]

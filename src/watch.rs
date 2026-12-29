@@ -84,7 +84,7 @@ fn looks(root: &Path) -> Looks {
                 if portfolio.has(&path) {
                     walk(&path, portfolio, out);
                 }
-            } else if ty.is_file() && (path.extension().is_some_and(|e| e == "json") || crate::workbench::is_page(&path) || entry.file_name() == crate::workbench::PORTFOLIO || entry.file_name() == crate::workbench::REVIEW || entry.file_name() == crate::workbench::LEGACY_RECORD) {
+            } else if ty.is_file() && (path.extension().is_some_and(|e| e == "json") || crate::workbench::is_page(&path) || entry.file_name() == crate::workbench::PORTFOLIO || entry.file_name() == crate::workbench::REVIEW || entry.file_name() == crate::workbench::LEGACY_RECORD || crate::ontology::Own::ALL.iter().any(|list| entry.file_name() == list.file())) {
                 out.push((path, stamp(&entry)));
             }
         }

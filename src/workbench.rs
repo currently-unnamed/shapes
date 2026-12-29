@@ -252,6 +252,15 @@ impl Portfolio {
     }
 }
 
+/// What the workbench at `root` says of the lists that are its own to say: its data
+/// classifications and its criticality tiers, each a file in its folder, one a line
+/// ([`ontology::Own::file`]). In the workbench and not in the config beside the app, as
+/// the portfolio is: a team sharing the folder shares the enterprise's levels. Written by
+/// hand; the app only reads them.
+pub fn scheme(root: &Path) -> crate::ontology::Scheme {
+    crate::ontology::Scheme::of(|list| fs::read_to_string(root.join(list.file())).ok())
+}
+
 /// The Foundry ontology export a workbench was last brought up to date from, kept in the
 /// workbench itself: `:import` copies the export here, byte for byte, and opening the
 /// workbench reads it back — so `:tree`, `e` and `:lint` do not begin every session with an

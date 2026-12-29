@@ -1253,6 +1253,24 @@ fn build_pages() -> Vec<Page> {
              |security_group| — is not a field: draw it inside that box.\n\
              What may reach it is a |route|.\n\
              \n\
+             # a workbench's own lists *lists*\n\
+             \n\
+             An |entity|'s CLASSIFICATION is chosen from the workbench's own list.\n\
+             So is the CRITICALITY of an application (|ontology-application|), a\n\
+             |system|, a |platform_application|, a |monolith| and a |service|.\n\
+             To set a list, write a file in the workbench's folder, one level a\n\
+             line: data.classifications, least sensitive first, and\n\
+             application.criticalities, most critical first. A line that starts\n\
+             with # is a comment. A workbench with no such file has these:\n\
+             \n\
+             >  classification  public, internal, confidential, regulated\n\
+             >  criticality     tier 1, tier 2, tier 3\n\
+             \n\
+             Choose regulated where a law or a contract says how the data is\n\
+             handled: personal data, card numbers. Tier 1 is customer-facing, earns\n\
+             revenue or meets a regulatory obligation; tier 2 supports a core\n\
+             internal function; tier 3 is supporting or internal tooling.\n\
+             \n\
              # the diagram's own properties\n\
              \n\
              :diagram (or c on an empty diagram) opens the dialog on the DIAGRAM itself,\n\
@@ -2981,7 +2999,12 @@ fn build_pages() -> Vec<Page> {
         if !k.facts().is_empty() {
             t.push_str("\n# what it carries — fields on the facts tab of its properties (c)\n\n");
             for f in k.facts() {
-                let _ = writeln!(t, ">  {:<14} {} — {}", f.key, f.what, if f.choices.is_empty() { f.example } else { "one of:" });
+                let _ = writeln!(t, ">  {:<14} {} — {}", f.key, f.what, match (f.choices.is_empty(), f.workbench) {
+                    (true, _) => f.example,
+                    (false, None) => "one of:",
+                    // The list is the workbench's to say; these are what it has with none.
+                    (false, Some(_)) => "one of the workbench's list (|lists|), or:",
+                });
                 for l in chrome::wrap(&f.choices.join(", "), 58) {
                     let _ = writeln!(t, ">  {:<14} {l}", "");
                 }

@@ -152,7 +152,8 @@ fn check_file(path: &Path, shown: String, registry: Option<&registry::Registry>)
             // And what it refers to on the other layers: still there, and something its
             // kind may refer to.
             let refs = emit::reference_findings(d, &all);
-            let mut findings = emit::findings(d);
+            let scheme = registry.map(|reg| reg.scheme).unwrap_or_default();
+            let mut findings = emit::findings_in(d, &scheme);
             findings.extend(refs);
             // And, in a workbench, an external system that is an API the workbench has:
             // a line each, after the diagram's own.
@@ -168,7 +169,7 @@ fn check_file(path: &Path, shown: String, registry: Option<&registry::Registry>)
                 .collect();
             let said: String = own.iter().map(|f| format!("{}\n", f.line)).collect();
             findings.extend(own);
-            tab.layers.push(Layer { name: d.metadata.view.name().to_string(), lines: format!("{}{}{said}", emit::report(d), emit::references(d, &all)), findings });
+            tab.layers.push(Layer { name: d.metadata.view.name().to_string(), lines: format!("{}{}{said}", emit::report_in(d, &scheme), emit::references(d, &all)), findings });
         }
         tab.layered &= !none;
         // The tab's review, held to its rules and to the lines just listed: every one is

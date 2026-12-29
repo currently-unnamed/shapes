@@ -1703,6 +1703,13 @@ impl App {
         doc.elements.iter().filter_map(|e| index.gone(e).map(|why| (e.id, why))).collect()
     }
 
+    /// The lists of the workbench the app is in — its data classifications and its
+    /// criticality tiers — or the ontology's, with no workbench or none of its own. The
+    /// one place the app asks: the sheet and `:lint` are handed this.
+    fn scheme(&self) -> crate::ontology::Scheme {
+        self.registry.as_ref().map(|reg| reg.scheme).unwrap_or_default()
+    }
+
     /// The shapes of a diagram that another diagram of the workbench draws in a different
     /// box of the same kind, each with both boxes and the files in words: `File in Approver
     /// — in Clerk in flow.json`. `Registry::elsewhere` decides; this walks the diagram as
@@ -5611,7 +5618,7 @@ impl App {
             // An ontology has more to get right than its lines: the schema's own checks.
             // They are a layer's: a frame is some of a model, drawn to be read, and an
             // object type on it with its properties left off is not an unfinished schema.
-            let schema = if self.doc.metadata.view.crosses_layers() { Vec::new() } else { crate::ontology::doc::check(&self.doc) };
+            let schema = if self.doc.metadata.view.crosses_layers() { Vec::new() } else { crate::ontology::doc::check_in(&self.doc, &self.scheme()) };
             if let Some(first) = schema.first() {
                 self.say(format!("{first}{}", if schema.len() > 1 { format!(" — and {} more (--check lists them)", schema.len() - 1) } else { String::new() }), Tone::Bad);
                 return;
@@ -11205,7 +11212,7 @@ impl App {
             }
             (_, KeyCode::Char('c')) => match &mut self.sheet {
                 Some(sh) => sh.focused = true,
-                None => self.sheet = Some(sheet::State::open(&self.doc, self.sheet_target(), &self.selection)),
+                None => self.sheet = Some(sheet::State::open(&self.doc, self.sheet_target(), &self.selection, self.scheme())),
             },
             (_, KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace) => {
                 if self.visual {
@@ -13260,11 +13267,11 @@ impl App {
             excmd::Op::Sheet => {
                 self.sheet = match self.sheet.take() {
                     Some(_) => None,
-                    None => Some(sheet::State::open(&self.doc, self.sheet_target(), &self.selection)),
+                    None => Some(sheet::State::open(&self.doc, self.sheet_target(), &self.selection, self.scheme())),
                 };
             }
             excmd::Op::Diagram => {
-                let mut sh = sheet::State::open(&self.doc, Some(Target::Diagram), &[]);
+                let mut sh = sheet::State::open(&self.doc, Some(Target::Diagram), &[], self.scheme());
                 sh.pinned = true;
                 self.sheet = Some(sh);
             }
@@ -17807,6 +17814,47 @@ mod tests {
         assert!(crate::check::run(&other, Some(&wb.root)).unwrap().text().contains("own api: order-svc"));
         let alone = crate::check::run(&other, None).unwrap();
         assert!(alone.clean() && !alone.text().contains("own api"), "{}", alone.text());
+    }
+
+    #[test]
+    fn a_classification_and_a_tier_are_chosen_from_the_workbench_s_own_lists() {
+        let mut a = app();
+        let wb = in_bench(&mut a, "ownlists");
+        key(&mut a, KeyCode::Esc);
+        let levels = |a: &mut App, kind: &str, fact: &str| {
+            a.run_excmd(format!("add {kind}"));
+            key(a, KeyCode::Esc);
+            press(a, "c");
+            let sh = a.sheet.as_mut().expect("c raises the properties");
+            sh.go_tab(form::Tab::Facts);
+            let said = sh.fields().into_iter().find(|f| f.name == fact).expect("the kind carries it").unit.choices().unwrap();
+            key(a, KeyCode::Esc);
+            said
+        };
+        // With no file of its own the workbench has the ontology's: blank, then the four.
+        assert_eq!(levels(&mut a, "entity", "classification"), ["", "public", "internal", "confidential", "regulated"]);
+        assert_eq!(levels(&mut a, "ontology-application", "criticality"), ["", "tier 1", "tier 2", "tier 3"]);
+        // The workbench says its own, a line each, and the folder is read again.
+        std::fs::write(wb.root.join("data.classifications"), "# least sensitive first\nOpen\nRestricted\nSecret\n").unwrap();
+        std::fs::write(wb.root.join("application.criticalities"), "platinum\ngold\n").unwrap();
+        a.rescan_workbench();
+        assert_eq!(levels(&mut a, "entity", "classification"), ["", "Open", "Restricted", "Secret"]);
+        assert_eq!(levels(&mut a, "system", "criticality"), ["", "platinum", "gold"]);
+        assert_eq!(levels(&mut a, "ontology-application", "criticality"), ["", "platinum", "gold"]);
+        // And a value is judged by the workbench's list: the ontology's word is not on it.
+        let id = a.cursor.expect("the application just added");
+        a.doc.element_mut(id).unwrap().set_fact("criticality", "tier 1");
+        // (`:lint` says the first thing wrong and counts the rest; the lines are asked for.)
+        let listed = |a: &App| crate::ontology::doc::check_in(&a.doc, &a.scheme()).into_iter().filter(|l| l.contains("not on the list")).collect::<Vec<_>>();
+        assert!(matches!(listed(&a).as_slice(), [l] if l.contains("\"tier 1\"") && l.ends_with("platinum, gold")), "{:?}", listed(&a));
+        a.doc.element_mut(id).unwrap().set_fact("criticality", "gold");
+        assert!(listed(&a).is_empty());
+        // A workbench checked from the command line is judged by its own lists too.
+        a.doc.element_mut(id).unwrap().set_fact("criticality", "tier 1");
+        let file = wb.root.join("apps.json");
+        persistence::save(&Workspace::single("apps".into(), a.doc.clone()), &file).unwrap();
+        let text = crate::check::run(&wb.root, None).unwrap().text();
+        assert!(text.contains("\"tier 1\", which is not on the list") && text.contains("platinum, gold"), "{text}");
     }
 
     #[test]

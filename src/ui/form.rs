@@ -287,6 +287,12 @@ pub fn fields(doc: &Document, target: Target) -> Option<Vec<Field>> {
 
 /// The same, with the picked set for `Target::Picked`.
 pub fn fields_for(doc: &Document, target: Target, picked: &[ElementId]) -> Option<Vec<Field>> {
+    fields_in(doc, target, picked, &crate::ontology::Scheme::default())
+}
+
+/// The same, in a workbench that says its own lists: a fact chosen from one of them is
+/// chosen from the workbench's.
+pub fn fields_in(doc: &Document, target: Target, picked: &[ElementId], scheme: &crate::ontology::Scheme) -> Option<Vec<Field>> {
     if target == Target::Picked {
         return set_fields(doc, picked);
     }
@@ -294,7 +300,7 @@ pub fn fields_for(doc: &Document, target: Target, picked: &[ElementId]) -> Optio
         Target::Picked => unreachable!("handled above"),
         Target::Element(id) => {
             let e = doc.element(id)?;
-            let mut v = element_fields(e);
+            let mut v = element_fields(e, scheme);
             v.push(Field { name: "snap to grid", unit: Unit::Action, value: "to the nearest grid dot".into(), tab: Tab::Arrange, mixed: false });
             v.extend(arrange_tail(doc, e.layer, e.locked));
             v
@@ -513,11 +519,12 @@ pub fn node_field(node: Node) -> &'static str {
 }
 
 /// How a fact is typed on the sheet: chosen from its list where it has one.
-fn fact_unit(fact: &crate::ontology::Fact) -> Unit {
-    if fact.choices.is_empty() { Unit::Text } else { Unit::Choice(fact.choices) }
+fn fact_unit(fact: &crate::ontology::Fact, scheme: &crate::ontology::Scheme) -> Unit {
+    let choices = fact.choices_in(scheme);
+    if choices.is_empty() { Unit::Text } else { Unit::Choice(choices) }
 }
 
-fn element_fields(e: &Element) -> Vec<Field> {
+fn element_fields(e: &Element, scheme: &crate::ontology::Scheme) -> Vec<Field> {
     let f = |tab, name, unit, value: String| Field { name, unit, value, tab, mixed: false };
     use Tab::*;
     // The facts tab. What a shape of this kind carries beside its name — a database's engine, a node's
@@ -525,7 +532,7 @@ fn element_fields(e: &Element) -> Vec<Field> {
     // tags. The ontology declares the facts per kind; the sheet only lists what is
     // declared. A plain shape is a picture and has none of them. An ontology type's
     // description and RID are among Foundry's own fields, below.
-    let mut carried: Vec<Field> = e.kind.facts().iter().map(|fact| f(Facts, fact.key, fact_unit(fact), e.facts.get(fact.key).cloned().unwrap_or_default())).collect();
+    let mut carried: Vec<Field> = e.kind.facts().iter().map(|fact| f(Facts, fact.key, fact_unit(fact, scheme), e.facts.get(fact.key).cloned().unwrap_or_default())).collect();
     if !e.kind.is_sketch() && e.kind.layer() != crate::ontology::Layer::Ontology {
         carried.push(f(Facts, "description", Unit::Text, e.description.clone().unwrap_or_default()));
         carried.push(f(Facts, "rid", Unit::Text, e.rid.clone().unwrap_or_default()));
@@ -642,7 +649,7 @@ fn relation_fields(r: &Relation) -> Vec<Field> {
     // shape's are. The ontology declares them per kind; the sheet only lists what is
     // declared.
     for fact in r.kind.facts() {
-        fields.push(f(Facts, fact.key, fact_unit(fact), r.facts.get(fact.key).cloned().unwrap_or_default()));
+        fields.push(f(Facts, fact.key, fact_unit(fact, &crate::ontology::Scheme::default()), r.facts.get(fact.key).cloned().unwrap_or_default()));
     }
     fields
 }

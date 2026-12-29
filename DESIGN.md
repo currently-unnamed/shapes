@@ -100,7 +100,7 @@ A shape has the same thing a line has: `ShapeKind::facts()` declares, per kind, 
 
 Three things are not facts, because the model already has a way to say each and a second would disagree with the first. Where a thing is — region, network, account, security group — is a box it is drawn inside. What may reach it is a route. What it is called where it was defined is its `rid`. A test refuses a fact named for any of them.
 
-A fact may be chosen from a list (`Fact::choices`): a database's engine and type are. The list is advisory, as every rule is — a value that is not on it is kept and `:lint` says so — and it is what a picture can pick a mark by. One fact per kind may be written in the shape's tag in place of the kind's word (`Element::fact_said`).
+A fact may be chosen from a list (`Fact::choices`): a database's engine and type are, and so are the two a constraint is weighed by — an entity's classification and the criticality of an application, a system, a platform application, a monolith or a service. Those two lists are the workbench's own (`ontology::Scheme`): an enterprise has its own levels and tiers, so each is a file of lines in the workbench's folder, shared as the portfolio is, and the ontology's four levels and three tiers stand where a workbench has none. `--ontology` is one text for every workbench and gives the defaults. The list is advisory, as every rule is — a value that is not on it is kept and `:lint` says so — and it is what a picture can pick a mark by. One fact per kind may be written in the shape's tag in place of the kind's word (`Element::fact_said`).
 
 Tags are the exception: a sorted map of names and values that no table declares, because they are whoever provisioned the thing's to choose.
 

@@ -433,7 +433,13 @@ pub fn references(doc: &Document, layers: &[&Document]) -> String {
 /// Everything the rules refuse on a diagram: every refused relation, every element outside
 /// the diagram's view, every shape in a box that cannot hold it, and what the schema's
 /// checks say. Empty when there is nothing.
+#[cfg(test)]
 pub fn findings(doc: &Document) -> Vec<Finding> {
+    findings_in(doc, &super::Scheme::default())
+}
+
+/// The same, in a workbench that says its own lists.
+pub fn findings_in(doc: &Document, scheme: &super::Scheme) -> Vec<Finding> {
     let mut out = Vec::new();
     let name = |id| doc.element(id).map(|e| e.display()).unwrap_or_else(|| "?".into());
     for p in doc.lint() {
@@ -451,7 +457,7 @@ pub fn findings(doc: &Document) -> Vec<Finding> {
             out.push(Finding { kind: "position", line: format!("position: {} in {} — {why}", name(h.thing), name(h.boundary)) });
         }
     }
-    for w in super::doc::check(doc) {
+    for w in super::doc::check_in(doc, scheme) {
         out.push(Finding { kind: "schema", line: format!("{}: {w}", doc.metadata.view.name()) });
     }
     out
@@ -459,8 +465,14 @@ pub fn findings(doc: &Document) -> Vec<Finding> {
 
 /// A diagram, checked — what `--check` prints: [`findings`], one per line, and a last line
 /// saying so if there were none.
+#[cfg(test)]
 pub fn report(doc: &Document) -> String {
-    let mut out: String = findings(doc).into_iter().map(|f| f.line + "\n").collect();
+    report_in(doc, &super::Scheme::default())
+}
+
+/// The same, in a workbench that says its own lists.
+pub fn report_in(doc: &Document, scheme: &super::Scheme) -> String {
+    let mut out: String = findings_in(doc, scheme).into_iter().map(|f| f.line + "\n").collect();
     if out.is_empty() {
         out.push_str(&format!(
             "ok: {} elements, {} relations, nothing the rules refuse\n",

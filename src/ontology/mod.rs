@@ -2169,25 +2169,87 @@ pub struct Fact {
     /// that is not on it is kept and listed by `:lint` — and it is what a picture can
     /// choose a mark by, which a typed word is not.
     pub choices: &'static [&'static str],
+    /// Which of a workbench's own lists this is chosen from, where it is one of them:
+    /// `choices` is then what stands where a workbench says nothing, and
+    /// [`Fact::choices_in`] is what to ask. An entity's classification and an
+    /// application's criticality are — an enterprise has its own levels and tiers, and
+    /// its own words for them.
+    pub workbench: Option<Own>,
+}
+
+/// A list that is a workbench's own to say ([`Scheme`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Own {
+    Classifications,
+    Criticalities,
+}
+
+impl Own {
+    pub const ALL: [Own; 2] = [Own::Classifications, Own::Criticalities];
+
+    /// The file in the workbench's folder the list is kept in: one a line. Not a `.json`
+    /// — every `.json` under a workbench is a diagram.
+    pub fn file(self) -> &'static str {
+        match self {
+            Own::Classifications => "data.classifications",
+            Own::Criticalities => "application.criticalities",
+        }
+    }
+
+    /// What stands where the workbench has no such file.
+    pub fn default(self) -> &'static [&'static str] {
+        match self {
+            Own::Classifications => DATA_CLASSIFICATIONS,
+            Own::Criticalities => CRITICALITY_TIERS,
+        }
+    }
 }
 
 impl Fact {
     /// A fact that is typed.
     const fn typed(key: &'static str, what: &'static str, example: &'static str) -> Fact {
-        Fact { key, what, example, on_line: false, choices: &[] }
+        Fact { key, what, example, on_line: false, choices: &[], workbench: None }
     }
 
     /// The same, written where the thing is drawn: along the line, or in the shape's tag.
     const fn shown(key: &'static str, what: &'static str, example: &'static str) -> Fact {
-        Fact { key, what, example, on_line: true, choices: &[] }
+        Fact { key, what, example, on_line: true, choices: &[], workbench: None }
     }
 
     /// A fact chosen from a list, and written where the thing is drawn.
     const fn chosen(key: &'static str, what: &'static str, choices: &'static [&'static str]) -> Fact {
-        Fact { key, what, example: choices[0], on_line: true, choices }
+        Fact { key, what, example: choices[0], on_line: true, choices, workbench: None }
+    }
+
+    /// A fact chosen from a list a workbench may say for itself, and read on the sheet.
+    /// A database's engine tells one database from another and stands in for the kind's
+    /// word; a classification or a tier ranks a thing, and an entity tagged `regulated`
+    /// no longer says it is an entity.
+    const fn of_the_workbench(key: &'static str, what: &'static str, list: Own) -> Fact {
+        let choices: &'static [&'static str] = match list {
+            Own::Classifications => DATA_CLASSIFICATIONS,
+            Own::Criticalities => CRITICALITY_TIERS,
+        };
+        Fact { key, what, example: choices[0], on_line: false, choices, workbench: Some(list) }
+    }
+
+    /// The list this fact is chosen from in a workbench of `scheme`. The one place it is
+    /// decided whose list is asked: the sheet, `:lint` and `--check` all ask here.
+    pub fn choices_in(&self, scheme: &Scheme) -> &'static [&'static str] {
+        match self.workbench {
+            Some(list) => scheme.list(list),
+            None => self.choices,
+        }
+    }
+
+    /// Whether a value is one this fact may be in a workbench of `scheme`.
+    pub fn takes_in(&self, scheme: &Scheme, value: &str) -> bool {
+        let choices = self.choices_in(scheme);
+        choices.is_empty() || choices.contains(&value)
     }
 
     /// Whether a value is one this fact may be: anything, for a fact that is typed.
+    #[cfg(test)]
     pub fn takes(&self, value: &str) -> bool {
         self.choices.is_empty() || self.choices.contains(&value)
     }
@@ -2210,6 +2272,104 @@ pub const DATABASE_ENGINES: &[&str] = &[
     "elasticsearch", "opensearch",
     "snowflake", "bigquery", "redshift", "synapse", "databricks sql", "clickhouse",
 ];
+
+/// How sensitive what an entity keeps records of is, least first. The list an entity's
+/// `classification` is chosen from. It was typed, and a check cannot ask whether a path
+/// reaches regulated data of a word spelt three ways: a constraint is weighed by the
+/// classification of the data reached, so the word has to be one of a few.
+///
+/// `regulated` is what a law or a contract says how to handle — personal data, card
+/// numbers, health records — and is above `confidential`, which is the enterprise's own to
+/// protect. These four are what stands where a workbench says nothing: an enterprise has
+/// its own levels — one models eight, another three — and says them in its workbench
+/// ([`Scheme`]). A value that is not on the list is kept and listed, like a database's
+/// engine.
+pub const DATA_CLASSIFICATIONS: &[&str] = &["public", "internal", "confidential", "regulated"];
+
+/// What a workbench says for itself of the lists the ontology only gives a default for:
+/// its data classifications, least sensitive first, and its criticality tiers, most
+/// critical first.
+///
+/// It is the workbench's and not the app's config, as the portfolio is: the levels are
+/// the enterprise's, and a team that shares the folder shares them. It is not in
+/// `--ontology`, which is one text for every workbench; the spec gives the defaults and
+/// says where a workbench's own are kept.
+///
+/// The slices are `'static` because a field of the sheet holds its list by reference
+/// (`form::Unit::Choice`): a list read from a file is kept for the life of the process,
+/// once for each different list ([`Scheme::listed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scheme {
+    pub classifications: &'static [&'static str],
+    pub criticalities: &'static [&'static str],
+}
+
+impl Default for Scheme {
+    fn default() -> Scheme {
+        Scheme { classifications: DATA_CLASSIFICATIONS, criticalities: CRITICALITY_TIERS }
+    }
+}
+
+impl Scheme {
+    /// One of its lists.
+    pub fn list(&self, list: Own) -> &'static [&'static str] {
+        match list {
+            Own::Classifications => self.classifications,
+            Own::Criticalities => self.criticalities,
+        }
+    }
+
+    /// The scheme of a workbench whose files say `text` of each list — `None` where it
+    /// has no such file.
+    pub fn of(text: impl Fn(Own) -> Option<String>) -> Scheme {
+        let list = |list: Own| text(list).and_then(|t| Scheme::listed(&t)).unwrap_or(list.default());
+        Scheme { classifications: list(Own::Classifications), criticalities: list(Own::Criticalities) }
+    }
+
+    /// The list a file says: one a line, in order, a line that starts with `#` passed
+    /// over, and one listed twice taken once. The words are kept as they are written —
+    /// they are the enterprise's. `None` for a file with nothing listed: it says nothing,
+    /// and the default stands.
+    pub fn listed(text: &str) -> Option<&'static [&'static str]> {
+        let mut lines: Vec<&str> = Vec::new();
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+        if lines.is_empty() {
+            return None;
+        }
+        // Every list ever read, so that reading one again — the watch does, at each
+        // change in the folder — keeps nothing new.
+        static KEPT: std::sync::Mutex<Vec<&'static [&'static str]>> = std::sync::Mutex::new(Vec::new());
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(list) = kept.iter().find(|list| **list == lines.as_slice()) {
+            return Some(list);
+        }
+        let list: &'static [&'static str] = std::boxed::Box::leak(lines.iter().map(|l| &*std::boxed::Box::leak(l.to_string().into_boxed_str())).collect::<Vec<&'static str>>().into_boxed_slice());
+        kept.push(list);
+        Some(list)
+    }
+}
+
+/// How much the business depends on an application, most first. The list a
+/// `criticality` is chosen from: an application's, a system's, a platform application's,
+/// a monolith's and a service's.
+///
+/// Three tiers, by what stops when it does: tier 1 is customer-facing, earns revenue or
+/// meets a regulatory obligation; tier 2 supports a core internal function, and the work
+/// goes on with effort or delay; tier 3 is supporting or internal tooling, and the work
+/// can wait. They are what stands where a workbench says nothing: the tiers are meant
+/// to be the ones a continuity or recovery plan already uses, and a workbench says its
+/// own ([`Scheme`]).
+///
+/// A system has one because a traditional application, with no ontology drawn, is drawn
+/// as a system; a monolith and a service because either is drawn with nothing round it;
+/// a platform application because what runs on it depends on it. A service drawn inside
+/// an application or a system that has a tier may still say its own, and nothing
+/// compares the two: say it on the whole, and on a part only where the part differs.
+pub const CRITICALITY_TIERS: &[&str] = &["tier 1", "tier 2", "tier 3"];
 
 impl RelationKind {
     /// Whether this kind's two ends are a cardinality — one, many, at least one — and so are
@@ -2338,12 +2498,16 @@ impl ShapeKind {
         const SCHEDULE: Fact = Fact::typed("schedule", "when it runs", "hourly, when an input changes");
         const RETENTION: Fact = Fact::typed("retention", "how long what is in it is kept", "7 days");
         const DURATION: Fact = Fact::typed("duration", "how long it takes, or may take", "2 working days");
+        // What the business depends on, as a tier: an application, a system, a platform
+        // application, and software that stands as an application by itself — a monolith,
+        // a service. One fact, by one key, so that a check asks it of each the same way.
+        const CRITICALITY: Fact = Fact::of_the_workbench("criticality", "how much the business depends on it", Own::Criticalities);
         match self {
             // ── data ──
             Entity => const {
                 &[
                     Fact::typed("table", "what the table is called in the database", "sales.orders"),
-                    Fact::typed("classification", "how sensitive what it holds is", "personal data, confidential"),
+                    Fact::of_the_workbench("classification", "how sensitive what it holds is", Own::Classifications),
                     RETENTION,
                     OWNER,
                 ]
@@ -2537,7 +2701,20 @@ impl ShapeKind {
             // ── ontology: Foundry's metadata are the element's own fields ──
             ObjectType | Interface | ActionType | Function | SharedProperty | ValueType | ObjectTypeGroup => &[],
             // ── application ──
-            Service | Microservice | Monolith => const {
+            // A service and a monolith have a tier: either is drawn with no application
+            // or system round it, and is then what the business depends on. A microservice
+            // is one of many that make an application up, and the tier is that
+            // application's or system's.
+            Service | Monolith => const {
+                &[
+                    CRITICALITY,
+                    Fact::typed("language", "what it is written in", "Go, Java 21"),
+                    Fact::typed("runtime", "what it runs in", "a container, the JVM"),
+                    VERSION,
+                    OWNER,
+                ]
+            },
+            Microservice => const {
                 &[
                     Fact::typed("language", "what it is written in", "Go, Java 21"),
                     Fact::typed("runtime", "what it runs in", "a container, the JVM"),
@@ -2594,8 +2771,11 @@ impl ShapeKind {
                     OWNER,
                 ]
             },
-            OntologyApplication | System => const { &[VERSION, OWNER] },
-            PlatformApplication => const { &[Fact::typed("vendor", "whose it is", "Palantir, ServiceNow"), VERSION, OWNER] },
+            // A system has a tier as an application has: a traditional application is drawn
+            // as a system, its ontology implicit, and with no tier there a principle that
+            // asks the tier had nothing to ask it of.
+            OntologyApplication | System => const { &[CRITICALITY, VERSION, OWNER] },
+            PlatformApplication => const { &[CRITICALITY, Fact::typed("vendor", "whose it is", "Palantir, ServiceNow"), VERSION, OWNER] },
             // ── business ──
             Process => const { &[OWNER, Fact::typed("frequency", "how often it is done", "daily, 200 a week"), DURATION] },
             Task => const { &[Fact::shown("type", "who or what does it", "manual, automated"), DURATION] },
@@ -3825,7 +4005,16 @@ pub static RULES: &[&str] = &[
      Write each under the kind's own key, in the shape's facts, and leave out what the \
      source does not say. Where a fact has a list of choices, write one of them as the list \
      spells it — an engine named aurora-postgresql is postgresql — and where none fits, \
-     write the source's own word. Keep the type a thing is declared as in its resource fact. \
+     write the source's own word. An entity's classification is one of the \
+     levels in the workbench's data.classifications file, as that file spells it; where \
+     the workbench has no such file it is public, internal, confidential or regulated — \
+     regulated where a law or a contract says how it is handled, as personal data and \
+     card numbers are. The criticality of an application, a system, a platform application, a \
+     monolith or a service is one of the \
+     tiers in the workbench's application.criticalities file; where the workbench has no \
+     such file it is tier 1 where it is customer-facing, earns revenue or meets a \
+     regulatory obligation, tier 2 where it supports a core internal function, and tier 3 \
+     where it is supporting or internal tooling. Keep the type a thing is declared as in its resource fact. \
      Four things are written somewhere else. Where a thing is — its region, its network, its \
      account, its security group — is a box: draw the shape inside it. What traffic may \
      reach it is a route from what sends the traffic, with its protocol, its port and, for \

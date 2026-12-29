@@ -67,6 +67,8 @@ pub struct State {
     all: Vec<Field>,
     /// The picked set, when the target is `Picked`.
     pub picked: Vec<ElementId>,
+    /// The lists of the workbench the sheet was opened in, for the facts chosen from them.
+    scheme: crate::ontology::Scheme,
     /// Where each tab and each field was last drawn — written by the draw, read by a click.
     pub drawn: std::cell::RefCell<Vec<(Rect, Hit)>>,
 }
@@ -74,8 +76,8 @@ pub struct State {
 impl State {
     /// Open on a target: the style tab for a shape; for a relation node, the text tab on that
     /// node's label, which is what you most often came for.
-    pub fn open(doc: &Document, target: Option<Target>, picked: &[ElementId]) -> State {
-        let mut s = State { target: None, pinned: false, tab: Tab::Style, sel: 0, editing: None, focused: true, remembered: None, all: Vec::new(), picked: Vec::new(), drawn: Default::default() };
+    pub fn open(doc: &Document, target: Option<Target>, picked: &[ElementId], scheme: crate::ontology::Scheme) -> State {
+        let mut s = State { scheme, target: None, pinned: false, tab: Tab::Style, sel: 0, editing: None, focused: true, remembered: None, all: Vec::new(), picked: Vec::new(), drawn: Default::default() };
         if let Some(Target::Relation(_, node)) = target {
             s.tab = Tab::Text;
             s.remembered = Some(form::node_field(node));
@@ -93,7 +95,7 @@ impl State {
         }
         self.target = target;
         self.picked = picked.to_vec();
-        self.all = target.and_then(|t| form::fields_for(doc, t, picked)).unwrap_or_default();
+        self.all = target.and_then(|t| form::fields_in(doc, t, picked, &self.scheme)).unwrap_or_default();
         // A tab is shown where the thing has fields on it: a plain shape has no facts.
         // The tab showing has gone with the thing it was on — the first there is.
         if !self.tabs().contains(&self.tab) {
@@ -347,16 +349,16 @@ mod tests {
     #[test]
     fn the_sheet_opens_on_style_for_a_shape_and_on_the_node_label_for_a_relation() {
         let (d, a, _, r) = doc();
-        let s = State::open(&d, Some(Target::Element(a)), &[]);
+        let s = State::open(&d, Some(Target::Element(a)), &[], Default::default());
         assert_eq!((s.tab, s.field().map(|f| f.name)), (Tab::Style, Some("look")));
-        let s = State::open(&d, Some(Target::Relation(r, Node::Head)), &[]);
+        let s = State::open(&d, Some(Target::Relation(r, Node::Head)), &[], Default::default());
         assert_eq!((s.tab, s.field().map(|f| f.name)), (Tab::Text, Some("head label")));
     }
 
     #[test]
     fn retargeting_keeps_the_tab_and_the_field_by_name_where_the_next_item_has_it() {
         let (d, a, _, r) = doc();
-        let mut s = State::open(&d, Some(Target::Element(a)), &[]);
+        let mut s = State::open(&d, Some(Target::Element(a)), &[], Default::default());
         s.move_by(5);
         assert_eq!(s.field().unwrap().name, "stroke");
         s.retarget(&d, Some(Target::Relation(r, Node::Centre)), &[]);
@@ -380,7 +382,7 @@ mod tests {
     #[test]
     fn tabs_cycle_and_t_goes_to_the_label_on_the_text_tab() {
         let (d, a, _, _) = doc();
-        let mut s = State::open(&d, Some(Target::Element(a)), &[]);
+        let mut s = State::open(&d, Some(Target::Element(a)), &[], Default::default());
         s.next_tab(true);
         assert_eq!(s.tab, Tab::Text);
         s.next_tab(true);
