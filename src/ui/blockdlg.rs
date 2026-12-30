@@ -78,6 +78,14 @@ pub enum Field {
     Summary,
     /// A finding of the review, by its place.
     Finding(usize),
+    /// The entries of the workbench's standards a finding is about, by id: a row under
+    /// the finding, there once it cites something, is accepted, or `c` asked for it.
+    Cites(usize),
+    /// Who accepted what a finding found, until when, and why: three rows under a
+    /// finding that is accepted (`a`), and under no other.
+    AcceptedBy(usize),
+    Until(usize),
+    Why(usize),
     /// The row a new finding is typed into.
     AddFinding,
     Recommendation(usize),
@@ -106,6 +114,10 @@ impl Field {
             Field::Decision => "decision".into(),
             Field::Summary => "summary".into(),
             Field::Finding(n) | Field::Recommendation(n) => format!("{}", n + 1),
+            Field::Cites(_) => " cites".into(),
+            Field::AcceptedBy(_) => " accepted by".into(),
+            Field::Until(_) => " until".into(),
+            Field::Why(_) => " why".into(),
             Field::AddFinding | Field::AddRecommendation => "add".into(),
         }
     }
@@ -125,7 +137,11 @@ impl Field {
             Field::Reviewed => "a date: 2026-12-15",
             Field::Decision => "h/l: one of four",
             Field::Summary => "a paragraph",
-            Field::Finding(_) => "h/l weight d delete",
+            Field::Finding(_) => "h/l a accept c cite",
+            Field::Cites(_) => "ids: D2 AWS/REL5",
+            Field::AcceptedBy(_) => "a name",
+            Field::Until(_) => "a day: 2027-06-30",
+            Field::Why(_) => "a sentence",
             Field::Recommendation(_) => "1-9 answers d delete",
             Field::AddFinding => "a finding",
             Field::AddRecommendation => "a recommendation",
@@ -148,6 +164,9 @@ pub struct State {
     /// it yet: that is the row being typed into, and `add` is the row under it. The
     /// review itself is not touched until what is typed is kept.
     adding: Option<Field>,
+    /// The finding whose `cites` row is shown though it cites nothing yet: `c` asked for
+    /// it. Put away when the row is left empty.
+    citing: Option<usize>,
     /// The summary, stepped into: text of several lines, edited in the pane under the
     /// rows by the markdown page's own editor — as a note's words are on the diagram.
     /// `enter` is a new line there and `esc` keeps it. Every other row is one line
@@ -178,7 +197,7 @@ pub enum AreaMouse {
 
 impl State {
     pub fn new(part: Part, block: TitleBlock, review: Review) -> State {
-        State { part, block, review, sel: 0, editing: None, adding: None, area: None, area_at: Default::default(), area_marking: false, drawn: Default::default(), folder: None }
+        State { part, block, review, sel: 0, editing: None, adding: None, citing: None, area: None, area_at: Default::default(), area_marking: false, drawn: Default::default(), folder: None }
     }
 
     /// The review of the portfolio under `folder`: the review's dialog, of a folder.
@@ -196,7 +215,14 @@ impl State {
         }
         // One more of whichever is being added: its row, numbered, before it is kept.
         let more = |add: Field| (self.adding == Some(add)) as usize;
-        let findings = (0..self.review.findings.len() + more(Field::AddFinding)).map(Field::Finding);
+        // Under a finding, what it cites and who accepted it: rows only where there is
+        // something in them, so a review of plain findings is the list it was.
+        let findings = (0..self.review.findings.len() + more(Field::AddFinding)).flat_map(|n| {
+            let f = self.review.findings.get(n);
+            let accepted = f.is_some_and(|f| f.accepted.is_some());
+            let cites = f.is_some_and(|f| !f.cites.is_empty()) || accepted || (f.is_some() && self.citing == Some(n));
+            [Some(Field::Finding(n)), cites.then_some(Field::Cites(n)), accepted.then_some(Field::AcceptedBy(n)), accepted.then_some(Field::Until(n)), accepted.then_some(Field::Why(n))].into_iter().flatten()
+        });
         let recommendations = (0..self.review.recommendations.len() + more(Field::AddRecommendation)).map(Field::Recommendation);
         Field::REVIEW.into_iter().chain([Field::Summary]).chain(findings).chain([Field::AddFinding]).chain(recommendations).chain([Field::AddRecommendation]).collect()
     }
@@ -216,8 +242,13 @@ impl State {
         self.sel = (self.sel as isize + delta).rem_euclid(n) as usize;
     }
 
-    pub fn value(&self, f: Field) -> &str {
-        match f {
+    pub fn value(&self, f: Field) -> std::borrow::Cow<'_, str> {
+        let accepted = |n: usize| self.review.findings.get(n).and_then(|f| f.accepted.as_ref());
+        std::borrow::Cow::Borrowed(match f {
+            Field::Cites(n) => return self.review.findings.get(n).map(|f| f.cites.join(" ")).unwrap_or_default().into(),
+            Field::AcceptedBy(n) => accepted(n).map_or("", |a| a.by.as_str()),
+            Field::Until(n) => accepted(n).map_or("", |a| a.until.as_str()),
+            Field::Why(n) => accepted(n).map_or("", |a| a.why.as_str()),
             Field::Title => &self.block.title,
             Field::Description => &self.block.description,
             Field::Project => &self.block.project,
@@ -234,7 +265,48 @@ impl State {
             Field::Finding(n) => self.review.findings.get(n).map_or("", |f| f.says.as_str()),
             Field::Recommendation(n) => self.review.recommendations.get(n).map_or("", |r| r.says.as_str()),
             Field::AddFinding | Field::AddRecommendation => "",
+        })
+    }
+
+    /// The finding the cursor is on, or is on a row under: its place.
+    fn finding(&self) -> Option<usize> {
+        match self.field() {
+            Field::Finding(n) | Field::Cites(n) | Field::AcceptedBy(n) | Field::Until(n) | Field::Why(n) if n < self.review.findings.len() => Some(n),
+            _ => None,
         }
+    }
+
+    /// Put the cursor on a row, wherever the rows now have it.
+    fn stand_on(&mut self, row: Field) {
+        if let Some(at) = self.rows().iter().position(|f| *f == row) {
+            self.sel = at;
+        }
+    }
+
+    /// `a` on a finding: what it found is accepted — to stand for a time, and not to be
+    /// put right first. Three rows open under the finding, who accepted it filled in
+    /// with the reviewer, and the cursor is in the day it stands until, typing. `a` on
+    /// one that is accepted takes the acceptance off.
+    pub fn accept(&mut self) {
+        let Some(n) = self.finding().filter(|_| !self.typing()) else { return };
+        let reviewer = self.review.reviewer.clone();
+        let f = &mut self.review.findings[n];
+        match f.accepted.take() {
+            Some(_) => self.stand_on(Field::Finding(n)),
+            None => {
+                f.accepted = Some(crate::model::Accepted { by: reviewer, ..Default::default() });
+                self.stand_on(Field::Until(n));
+                self.step_in();
+            }
+        }
+    }
+
+    /// `c` on a finding: type the entries of the workbench's standards it is about.
+    pub fn cite(&mut self) {
+        let Some(n) = self.finding().filter(|_| !self.typing()) else { return };
+        self.citing = Some(n);
+        self.stand_on(Field::Cites(n));
+        self.step_in();
     }
 
     /// `h`/`l` on a row that is chosen: `by` is one step right or left. The block's place
@@ -298,8 +370,26 @@ impl State {
     /// recommendation what it carries beside its words — the weight and what that asks
     /// for, the shapes it is about by their names on `layers`, whether it carries a line
     /// of the check, the findings answered.
-    fn heading(&self, layers: &[&Document]) -> String {
+    fn heading(&self, layers: &[&Document], catalogue: Option<&crate::standards::Catalogue>) -> String {
+        let entries = catalogue.map(|c| c.entries.as_slice()).unwrap_or_default();
         match self.field() {
+            // Typing what a finding cites: the entries whose id begins as the last word
+            // typed does, so an id is found without the page open.
+            Field::Cites(n) => match &self.editing {
+                Some(typed) if !entries.is_empty() => {
+                    let said = typed.to_string();
+                    let last = said.rsplit([' ', ',']).next().unwrap_or_default().to_lowercase();
+                    let found: Vec<String> = entries.iter().filter(|e| e.id.to_lowercase().contains(&last)).take(6).map(|e| format!("{} {}", e.id, e.title)).collect();
+                    match found.is_empty() {
+                        true => format!("finding {} cites — no entry of the workbench's standards has {last:?} in its id", n + 1),
+                        false => format!("finding {} cites — {}", n + 1, found.join("   ")),
+                    }
+                }
+                _ => format!("finding {} cites — the entries of the workbench's standards it is about, by id", n + 1),
+            },
+            Field::AcceptedBy(n) => format!("finding {} is accepted — by whom", n + 1),
+            Field::Until(n) => format!("finding {} is accepted — the last day it stands; listed again the day after", n + 1),
+            Field::Why(n) => format!("finding {} is accepted — why it may stand until then", n + 1),
             Field::Finding(n) => {
                 let mut said = vec![format!("finding {}", n + 1)];
                 if let Some(f) = self.review.findings.get(n) {
@@ -315,6 +405,17 @@ impl State {
                     }
                     if !f.check.is_empty() {
                         said.push("listed by --check".into());
+                    }
+                    if !f.cites.is_empty() {
+                        let cited: Vec<String> = f.cites.iter().map(|id| match entries.iter().find(|e| e.id == *id) {
+                            Some(e) => format!("{id} {}", e.title),
+                            None if entries.is_empty() => id.clone(),
+                            None => format!("{id} (not in the workbench's standards)"),
+                        }).collect();
+                        said.push(format!("cites {}", cited.join(", ")));
+                    }
+                    if let Some(a) = &f.accepted {
+                        said.push(format!("accepted until {}", if a.until.is_empty() { "a day not yet given" } else { a.until.as_str() }));
                     }
                 }
                 said.join(" — ")
@@ -345,7 +446,7 @@ impl State {
             }
             // The summary is a paragraph or several: a textarea, in the pane.
             Field::Summary => self.area = Some(markdown::State::editing(&self.review.summary)),
-            f if f.typed() => self.editing = Some(Input::new(self.value(f))),
+            f if f.typed() => self.editing = Some(Input::new(self.value(f).into_owned())),
             _ => {}
         }
     }
@@ -440,6 +541,26 @@ impl State {
                 (false, false) => review.recommendations.push(text.into()),
                 (true, false) => {}
             },
+            // The ids as they are typed, a space or a comma between. Left empty on a
+            // finding nobody accepted, the row is put away and the cursor is the finding's.
+            Field::Cites(n) => {
+                if let Some(f) = review.findings.get_mut(n) {
+                    f.cites = text.split([' ', ',']).map(str::trim).filter(|id| !id.is_empty()).map(str::to_string).collect();
+                }
+                self.citing = None;
+                if !self.rows().contains(&Field::Cites(n)) {
+                    self.stand_on(Field::Finding(n));
+                }
+            }
+            Field::AcceptedBy(n) | Field::Until(n) | Field::Why(n) => {
+                if let Some(a) = review.findings.get_mut(n).and_then(|f| f.accepted.as_mut()) {
+                    match field {
+                        Field::AcceptedBy(_) => a.by = text,
+                        Field::Until(_) => a.until = text,
+                        _ => a.why = text,
+                    }
+                }
+            }
             Field::AddFinding | Field::AddRecommendation | Field::Place | Field::Sheet | Field::Decision => {}
         }
         // One just added and kept: the cursor goes down to add, for the next. Typed
@@ -521,6 +642,9 @@ pub struct Dialog<'a> {
     pub tab: &'a str,
     /// The tab's diagrams: what the shapes a finding is about are called.
     pub layers: Vec<&'a Document>,
+    /// The workbench's catalogue of standards, where it has one: what an id a finding
+    /// cites is the id of.
+    pub catalogue: Option<&'a crate::standards::Catalogue>,
 }
 
 impl Widget for Dialog<'_> {
@@ -537,8 +661,8 @@ impl Widget for Dialog<'_> {
             (true, _) if s.area.is_some() => " type   enter: new line   arrows, click: move   double click: mark a word   esc: done",
             (true, _) => " type   ← → home end, click: move   double click: mark a word   enter or esc: done",
             (false, Part::Block) => " click a row to change it   j/k field   i type   h/l choose   esc close",
-            (false, Part::Review) => " click or i: type   j/k row   h/l choose   1-9 answers   d delete   s save draft   N new review   esc close",
-            (false, Part::Portfolio) => " click or i: type   j/k row   h/l choose   1-9 answers   d delete   N new review   s or esc: save and close",
+            (false, Part::Review) => " i type  j/k row  h/l weigh  a accept  c cite  1-9 answers  d delete  s save draft  N new review  esc close",
+            (false, Part::Portfolio) => " i type  j/k row  h/l weigh  a accept  c cite  1-9 answers  d delete  N new review  s or esc: save and close",
         };
         let body = chrome::hint(buf, inner, hint);
         // The rows that fit, with the cursor's among them: a review with many findings is
@@ -609,7 +733,7 @@ impl Widget for Dialog<'_> {
                 Some(text) => (text.shown(), Style::new().fg(t.ink)),
                 None => (s.value(f).to_string(), Style::new().fg(t.ink)),
             };
-            let what = chrome::fit(&s.heading(&self.layers), body.width.saturating_sub(2) as usize);
+            let what = chrome::fit(&s.heading(&self.layers, self.catalogue), body.width.saturating_sub(2) as usize);
             lines.push(Line::raw(""));
             lines.push(Line::styled(format!(" {what}"), Style::new().fg(t.dim)));
             let keep = pane.saturating_sub(2);
@@ -719,9 +843,9 @@ mod tests {
         s.step_in();
         assert!(s.editing.is_none(), "and the place is chosen, not typed");
         s.cycle(1);
-        assert_eq!((s.block.place, s.value(Field::Place)), (Place::Side, "side"));
+        assert_eq!((s.block.place, &*s.value(Field::Place)), (Place::Side, "side"));
         s.cycle(1);
-        assert_eq!((s.block.place, s.value(Field::Place)), (Place::Off, "off"));
+        assert_eq!((s.block.place, &*s.value(Field::Place)), (Place::Off, "off"));
         s.cycle(1);
         assert_eq!(s.block.place, Place::Bottom);
         s.cycle(-1);
@@ -780,7 +904,7 @@ mod tests {
         let mut s = State::new(Part::Review, block, Review::default());
         s.renew();
         assert!(s.review.history.is_empty(), "with no decision there is nothing to file");
-        s.review = Review { enabled: true, reviewer: "R. E. Viewer".into(), role: "architect".into(), date: "2026-12-15".into(), decision: Decision::Conditional, summary: "Sound.".into(), findings: vec!["One zone.".into()], recommendations: vec!["Add one.".into()], drafted_by: String::new(), of: "abc".into(), lines: String::new(), history: Vec::new() };
+        s.review = Review { enabled: true, reviewer: "R. E. Viewer".into(), role: "architect".into(), date: "2026-12-15".into(), decision: Decision::Conditional, summary: "Sound.".into(), findings: vec!["One zone.".into()], recommendations: vec!["Add one.".into()], drafted_by: String::new(), of: "abc".into(), lines: String::new(), standards: String::new(), history: Vec::new() };
         s.renew();
         let past = &s.review.history[0];
         assert_eq!((past.decision, past.revision.as_str(), past.date.as_str(), past.of.as_str(), past.findings.len()), (Decision::Conditional, "B", "2026-12-15", "abc", 1));

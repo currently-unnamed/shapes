@@ -86,23 +86,44 @@ pub static APPROVED: Rule = Rule {
 };
 pub static IN_THE_WAY: Rule = Rule {
     name: "in the way",
-    holds: "A review approved with conditions has no finding that weighs must.",
-    says: "must be put right first and the review is approved with conditions — decide not approved, or weigh the finding should",
+    holds: "A review approved with conditions has no finding that weighs must, but one that is accepted.",
+    says: "must be put right first and the review is approved with conditions — decide not approved, weigh the finding should, or accept it in :review",
 };
 pub static CONDITION: Rule = Rule {
     name: "condition",
-    holds: "A review approved with conditions has a finding that weighs should: the condition.",
+    holds: "A review approved with conditions has a finding that weighs should, or one that weighs must and is accepted: the condition.",
     says: "is approved with conditions and no finding weighs should — weigh the finding that is the condition, or decide approved",
 };
 pub static REFUSED: Rule = Rule {
     name: "refused",
-    holds: "A review that is not approved has a finding that weighs must: what is in the way.",
+    holds: "A review that is not approved has a finding that weighs must and is not accepted: what is in the way.",
     says: "is not approved and no finding weighs must — weigh the finding that is in the way, or decide again",
+};
+
+pub static CITES: Rule = Rule {
+    name: "cites",
+    holds: "A finding cites entries of the workbench's catalogue of standards, by their ids.",
+    says: "cites an entry the workbench's catalogue of standards does not have — write an id shapes --standards <folder> lists, or take it out of cites",
+};
+pub static ACCEPTED: Rule = Rule {
+    name: "accepted",
+    holds: "An accepted finding cites the standard it deviates from, and says who accepted it, why, and until when: a day, as 2027-06-30.",
+    says: "is accepted and does not say all of it — cite the standard in cites, and give accepted its by, its why and its until: a day, as 2027-06-30",
+};
+pub static LAPSED: Rule = Rule {
+    name: "lapsed",
+    holds: "An acceptance stands until its day: one whose day is past is put right, or accepted again.",
+    says: "was accepted until a day that is past — put it right, or accept it again in :review with a later day",
+};
+pub static EARLIER: Rule = Rule {
+    name: "standards",
+    holds: "A decision is entered against the workbench's catalogue of standards as it asks now.",
+    says: "was entered against the workbench's standards as they were, and they ask something else now — review the diagram again: N in :review begins the next review",
 };
 
 /// Every rule, in the order a draft meets them: the findings, the recommendations, the
 /// decision.
-pub static RULES: &[&Rule] = &[&WEIGHED, &ABOUT, &CARRIED, &LISTED, &ANSWERED, &ANSWERS, &ANSWERS_ONE, &SEALED, &APPROVED, &IN_THE_WAY, &CONDITION, &REFUSED];
+pub static RULES: &[&Rule] = &[&WEIGHED, &ABOUT, &CITES, &CARRIED, &LISTED, &ACCEPTED, &LAPSED, &ANSWERED, &ANSWERS, &ANSWERS_ONE, &SEALED, &EARLIER, &APPROVED, &IN_THE_WAY, &CONDITION, &REFUSED];
 
 pub static NAMES: Rule = Rule {
     name: "names",
@@ -138,14 +159,14 @@ pub static STANDS: Rule = Rule {
 /// Every rule a portfolio's review is held to, in the order a draft meets them. The rules
 /// of form and of decision are the tab's own rows; what a finding points at, and what an
 /// approval asks of the diagrams under the folder, are the portfolio's.
-pub static PORTFOLIO_RULES: &[&Rule] = &[&WEIGHED, &NAMES, &CARRIED_BETWEEN, &LISTED_BETWEEN, &ANSWERED, &ANSWERS, &ANSWERS_ONE, &PORTFOLIO_SEALED, &APPROVED, &IN_THE_WAY, &CONDITION, &REFUSED, &REVIEWED, &STANDS];
+pub static PORTFOLIO_RULES: &[&Rule] = &[&WEIGHED, &NAMES, &CITES, &CARRIED_BETWEEN, &LISTED_BETWEEN, &ACCEPTED, &LAPSED, &ANSWERED, &ANSWERS, &ANSWERS_ONE, &PORTFOLIO_SEALED, &APPROVED, &IN_THE_WAY, &CONDITION, &REFUSED, &REVIEWED, &STANDS];
 
 /// What each decision of a portfolio's review asks — or, of pending, what it is.
 pub fn decided_portfolio(d: Decision) -> &'static str {
     match d {
         Decision::Pending => "no decision is recorded: a draft, or a review in progress",
         Decision::Approved => "no finding weighs must or should, and every diagram under the folder is approved and unchanged since its own review",
-        Decision::Conditional => "a finding weighs should and none weighs must, and every diagram under the folder is approved and unchanged since its own review",
+        Decision::Conditional => "a finding weighs should or is accepted and none weighs must that is not, and every diagram under the folder is approved and unchanged since its own review",
         Decision::Rejected => "a finding weighs must; the diagrams stay in the workbench's model",
     }
 }
@@ -155,8 +176,8 @@ pub fn decided(d: Decision) -> &'static str {
     match d {
         Decision::Pending => "no decision is recorded: a draft, or a review in progress",
         Decision::Approved => "no finding weighs must or should",
-        Decision::Conditional => "a finding weighs should and none weighs must",
-        Decision::Rejected => "a finding weighs must; a workbench leaves the diagram out of its model until it is reviewed again",
+        Decision::Conditional => "a finding weighs should, or weighs must and is accepted, and none weighs must that is not",
+        Decision::Rejected => "a finding weighs must and is not accepted; a workbench leaves the diagram out of its model until it is reviewed again",
     }
 }
 
@@ -173,6 +194,7 @@ pub const FILE_REVIEW: &[(&str, &str)] = &[
     ("findings", "a list of findings; a finding's number is its place, from one"),
     ("recommendations", "a list of recommendations, numbered the same way"),
     ("of", "the digest of the drawings the decision is of: written by the app when a decision is entered, and by nothing else"),
+    ("standards", "the revision of the workbench's catalogue of standards the decision was entered against: written by the app, and by nothing else"),
     ("lines", "of a summary's review, the digest of the lines the model gave its shapes when the decision was entered: written by the app, and by nothing else"),
     ("history", "the reviews before this one, each as it stood: written by the app when the next review is begun"),
 ];
@@ -182,6 +204,8 @@ pub const FILE_FINDING: &[(&str, &str)] = &[
     ("weight", "must, should or note"),
     ("about", "the shapes it is about: a list, each with the layer's name and the id of the shape there, as a shape's refs are written"),
     ("check", "the line of shapes --check this finding carries, as it is printed (says, in the JSON); left out of a finding the check did not make"),
+    ("cites", "the entries of the workbench's catalogue of standards it is about: a list of ids, as shapes --standards <folder> lists them; left out where it is under none"),
+    ("accepted", "that what it found stands for a time: by, the name of who accepted it; why; and until, the last day it stands, as 2027-06-30. Entered by the reviewer in :review, and left out of a draft"),
 ];
 
 pub const FILE_RECOMMENDATION: &[(&str, &str)] = &[
@@ -211,6 +235,8 @@ pub const FILE_PORTFOLIO_FINDING: &[(&str, &str)] = &[
     ("weight", "must, should or note"),
     ("files", "the diagrams it is about: a list, each by its path from the folder, with / between"),
     ("check", "the line shapes --check lists between diagrams that this finding carries, as it is printed (says, in the JSON); left out of a finding the check did not make"),
+    ("cites", "the entries of the workbench's catalogue of standards it is about: a list of ids, as shapes --standards <folder> lists them; left out where it is under none"),
+    ("accepted", "that what it found stands for a time: by, the name of who accepted it; why; and until, the last day it stands, as 2027-06-30. Entered by the reviewer in :review, and left out of a draft"),
 ];
 
 /// A first draft of a portfolio's review, step by step.
@@ -228,10 +254,12 @@ pub const PORTFOLIO_STEPS: &[&str] = &[
 /// A first draft, step by step, for whoever writes one from the diagram and the spec.
 pub const STEPS: &[&str] = &[
     "Run shapes --check <file> --workbench <folder> --json and read every finding listed of the tab.",
-    "Write a finding for each line listed: copy the line into check, name in about the shapes it concerns, and say in says what is wrong and what follows from it.",
+    "Write a finding for each line listed: copy the line into check, name in about the shapes it concerns, and say in says what is wrong and what follows from it. Where the JSON gives the line cites or keeps, copy those ids into the finding's cites.",
+    "In a workbench with a catalogue of standards, run shapes --standards <folder>. For each entry that applies to the design and has no checks and no asks, see whether the diagram shows it; where it does not, add a finding of the diagram as a whole that cites the entry.",
     "Add a finding for each thing the rules do not list and a reviewer would: a thing with one of what it needs two of, data with no owner, a thing nothing reaches. Name in about the shapes it concerns.",
-    "Weigh every finding: must, should or note.",
+    "Weigh every finding: must, should or note. A finding of a standard starts at the weight the JSON gives it.",
     "Write a recommendation for every finding that weighs must or should, with the finding's number in answers.",
+    "Leave accepted out of every finding: a deviation is accepted by the reviewer, in :review.",
     "Write the summary: what the diagram is of, what was found, and which decision the findings are those of.",
     "Set drafted_by to your name. Leave decision, of and history out: the reviewer enters the decision in :review.",
     "Run the check again. Nothing is listed under review when the draft follows the rules.",
@@ -281,8 +309,8 @@ fn begun(review: &Review) -> bool {
 /// The decision the findings, as they are weighed, are those of: not approved with a
 /// must among them, approved with conditions with a should, else approved. `None` while
 /// the review is not begun or a finding is not weighed — there is nothing to read it off.
-pub fn supports(review: &Review) -> Option<Decision> {
-    let any = |w: Weight| review.findings.iter().any(|f| f.weight == w);
+pub fn supports(review: &Review, today: &str) -> Option<Decision> {
+    let any = |w: Weight| review.findings.iter().any(|f| f.weighs(today) == w);
     if !begun(review) || any(Weight::None) {
         None
     } else if any(Weight::Must) {
@@ -294,11 +322,27 @@ pub fn supports(review: &Review) -> Option<Decision> {
     }
 }
 
+/// What a review is judged in the light of, beside what it is of: the day, which an
+/// acceptance stands until, and the workbench's catalogue of standards, which a finding
+/// cites. Handed in — the judge asks no clock and reads no disk. With no day nothing
+/// has lapsed, and with no catalogue nothing is asked of what is cited.
+#[derive(Clone, Copy, Default)]
+pub struct Now<'a> {
+    pub today: &'a str,
+    pub catalogue: Option<&'a crate::standards::Catalogue>,
+}
+
+/// Whether a word is a day as a review writes one: `2027-06-30`.
+fn a_day(word: &str) -> bool {
+    let b = word.as_bytes();
+    b.len() == 10 && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() })
+}
+
 /// A tab's review, held to the rules: everything that does not hold, in the rules' own
 /// order. `layers` are the tab's diagrams and `refused` the lines `--check` lists of
 /// them. The one place a tab's review is judged.
-pub fn judge(review: &Review, layers: &[&Document], refused: &[String]) -> Vec<Problem> {
-    held(review, &Points { about: &ABOUT, there: &|f| f.about.iter().all(|r| named(layers, r).is_some()), carried: &CARRIED, listed: &LISTED, sealed: &SEALED }, refused)
+pub fn judge(review: &Review, layers: &[&Document], refused: &[String], now: &Now) -> Vec<Problem> {
+    held(review, &Points { about: &ABOUT, there: &|f| f.about.iter().all(|r| named(layers, r).is_some()), carried: &CARRIED, listed: &LISTED, sealed: &SEALED }, refused, now)
 }
 
 /// One diagram under a folder, as a portfolio's review is held to it.
@@ -321,9 +365,9 @@ pub struct Under {
 
 /// A portfolio's review, held to its rules: everything that does not hold, in the rules'
 /// own order. The one place a portfolio's review is judged.
-pub fn judge_portfolio(review: &Review, under: &Under) -> Vec<Problem> {
+pub fn judge_portfolio(review: &Review, under: &Under, now: &Now) -> Vec<Problem> {
     let is_under = |f: &Finding| f.files.iter().all(|file| under.diagrams.iter().any(|d| d.path == *file));
-    let mut out = held(review, &Points { about: &NAMES, there: &is_under, carried: &CARRIED_BETWEEN, listed: &LISTED_BETWEEN, sealed: &PORTFOLIO_SEALED }, &under.between);
+    let mut out = held(review, &Points { about: &NAMES, there: &is_under, carried: &CARRIED_BETWEEN, listed: &LISTED_BETWEEN, sealed: &PORTFOLIO_SEALED }, &under.between, now);
     // What an approval asks of the diagrams: each approved, and as it was approved.
     if matches!(review.decision, Decision::Approved | Decision::Conditional) {
         for d in &under.diagrams {
@@ -355,7 +399,7 @@ struct Points<'a> {
 /// recommendation, and what a decision asks of the findings — and to what `points` says
 /// of what its findings point at. `refused` are the lines the check lists of what is
 /// reviewed. Said once, so that a rule of form cannot hold for a tab and not for a folder.
-fn held(review: &Review, points: &Points, refused: &[String]) -> Vec<Problem> {
+fn held(review: &Review, points: &Points, refused: &[String], now: &Now) -> Vec<Problem> {
     if !begun(review) {
         return Vec::new();
     }
@@ -365,7 +409,10 @@ fn held(review: &Review, points: &Points, refused: &[String]) -> Vec<Problem> {
     let finding = |n: usize| format!("finding {}", n + 1);
     let recommendation = |n: usize| format!("recommendation {}", n + 1);
     let asks = |w: Weight| matches!(w, Weight::Must | Weight::Should);
-    let weighs = |w: Weight| review.findings.iter().any(|f| f.weight == w);
+    // What a decision is held to is what each finding weighs today: one that is
+    // accepted is a condition, and not in the way, while its day is not past.
+    let weighs = |w: Weight| review.findings.iter().any(|f| f.weighs(now.today) == w);
+    let catalogue = now.catalogue.filter(|c| !c.entries.is_empty());
 
     for (n, f) in review.findings.iter().enumerate() {
         if draft && f.weight == Weight::None {
@@ -373,6 +420,9 @@ fn held(review: &Review, points: &Points, refused: &[String]) -> Vec<Problem> {
         }
         if !(points.there)(f) {
             said(points.about, finding(n));
+        }
+        if catalogue.is_some_and(|c| f.cites.iter().any(|id| c.entry(id).is_none())) {
+            said(&CITES, finding(n));
         }
     }
     for line in refused {
@@ -383,6 +433,14 @@ fn held(review: &Review, points: &Points, refused: &[String]) -> Vec<Problem> {
     for (n, f) in review.findings.iter().enumerate() {
         if !f.check.is_empty() && !refused.contains(&f.check) {
             said(points.listed, finding(n));
+        }
+    }
+    for (n, f) in review.findings.iter().enumerate() {
+        let Some(a) = &f.accepted else { continue };
+        if f.cites.is_empty() || a.by.is_empty() || a.why.is_empty() || !a_day(&a.until) {
+            said(&ACCEPTED, finding(n));
+        } else if !a.stands(now.today) {
+            said(&LAPSED, finding(n));
         }
     }
     for (n, f) in review.findings.iter().enumerate() {
@@ -401,6 +459,12 @@ fn held(review: &Review, points: &Points, refused: &[String]) -> Vec<Problem> {
     if !draft && review.of.is_empty() {
         said(points.sealed, "the decision".into());
     }
+    // Only of a decision that says which catalogue it was entered against: one from
+    // before the workbench had any was entered against none, and what the catalogue
+    // asks of its diagram is listed as lines no finding carries.
+    if !draft && !review.standards.is_empty() && catalogue.is_some_and(|c| c.revision != review.standards) {
+        said(&EARLIER, "the decision".into());
+    }
     // A decision that wants a finding of some weight is not asked for one while a
     // finding has no weight: it may be that one.
     let all_weighed = !weighs(Weight::None);
@@ -408,14 +472,14 @@ fn held(review: &Review, points: &Points, refused: &[String]) -> Vec<Problem> {
         Decision::Pending => {}
         Decision::Approved => {
             for (n, f) in review.findings.iter().enumerate() {
-                if asks(f.weight) {
+                if asks(f.weighs(now.today)) {
                     said(&APPROVED, finding(n));
                 }
             }
         }
         Decision::Conditional => {
             for (n, f) in review.findings.iter().enumerate() {
-                if f.weight == Weight::Must {
+                if f.weighs(now.today) == Weight::Must {
                     said(&IN_THE_WAY, finding(n));
                 }
             }
@@ -442,6 +506,28 @@ mod tests {
         Finding { weight, ..Finding::from(says) }
     }
 
+    // Most of what is held is held whatever the day and whatever the workbench asks.
+    fn judge(review: &Review, layers: &[&Document], refused: &[String]) -> Vec<Problem> {
+        super::judge(review, layers, refused, &Now::default())
+    }
+
+    fn judge_portfolio(review: &Review, under: &Under) -> Vec<Problem> {
+        super::judge_portfolio(review, under, &Now::default())
+    }
+
+    fn supports(review: &Review) -> Option<Decision> {
+        super::supports(review, "")
+    }
+
+    /// A catalogue of one entry, `A1`, and a deviation from it accepted until `until`.
+    fn catalogue() -> crate::standards::Catalogue {
+        crate::standards::Catalogue::of("p.md", |_| Some("#### A1. Backups are kept\n\n- **Statement:** A database has a backup.\n- **Requires:** database says backup\n".into()))
+    }
+
+    fn accepted(until: &str) -> Option<crate::model::Accepted> {
+        Some(crate::model::Accepted { by: "R. E. Viewer".into(), until: until.into(), why: "The estate is replaced in the spring.".into() })
+    }
+
     fn names(found: &[Problem]) -> Vec<&'static str> {
         found.iter().map(|p| p.rule.name).collect()
     }
@@ -456,7 +542,7 @@ mod tests {
             drafted_by: "a model".into(),
             summary: "One node, and one line the rules refuse.".into(),
             findings: vec![
-                Finding { weight: Weight::Must, about: vec![Ref { layer: Layer::Infrastructure, id: node }], check: line.clone(), says: "The call is refused.".into(), files: Vec::new() },
+                Finding { weight: Weight::Must, about: vec![Ref { layer: Layer::Infrastructure, id: node }], check: line.clone(), says: "The call is refused.".into(), ..Finding::default() },
                 weighed("The worker is the only node.", Weight::Should),
                 weighed("The node is named for what it does.", Weight::Note),
             ],
@@ -478,6 +564,26 @@ mod tests {
         milder.findings[1].weight = Weight::None;
         assert_eq!(supports(&milder), None, "a finding not weighed supports nothing");
         assert_eq!(supports(&Review::default()), None);
+    }
+
+    #[test]
+    fn an_accepted_finding_is_a_condition_and_not_in_the_way_until_its_day_is_past() {
+        let doc = Document::on(View::Infrastructure);
+        let cat = catalogue();
+        let mut review = Review { decision: Decision::Conditional, of: "abc".into(), findings: vec![Finding { weight: Weight::Must, cites: vec!["A1".into()], accepted: accepted("2027-06-30"), ..Finding::from("The orders database has no backup.") }], ..Review::default() };
+        let on = |review: &Review, today: &'static str| names(&super::judge(review, &[&doc], &[], &Now { today, catalogue: Some(&cat) }));
+        assert!(on(&review, "2026-12-30").is_empty(), "{:?}", on(&review, "2026-12-30"));
+        assert_eq!(super::supports(&review, "2026-12-30"), Some(Decision::Conditional));
+        // It is not nothing: the review cannot be approved outright while it stands.
+        review.decision = Decision::Approved;
+        assert_eq!(on(&review, "2026-12-30"), ["approved"]);
+        // Past its day it is what it was: listed, and in the way.
+        review.decision = Decision::Conditional;
+        assert_eq!(on(&review, "2027-07-01"), ["lapsed", "in the way", "condition"]);
+        assert_eq!(super::supports(&review, "2027-07-01"), Some(Decision::Rejected));
+        // And one nobody accepted is in the way today.
+        review.findings[0].accepted = None;
+        assert_eq!(on(&review, "2026-12-30"), ["in the way", "condition"]);
     }
 
     #[test]
@@ -550,6 +656,34 @@ mod tests {
         r.findings[0].weight = Weight::Should;
         expect(&r, &REFUSED, &format!("review: the review {}", REFUSED.says));
 
+        // What a finding cites, and what is accepted: held in the light of the
+        // workbench's catalogue and of the day.
+        let cat = catalogue();
+        let now = Now { today: "2026-12-30", catalogue: Some(&cat) };
+        let mut listed = |r: &Review, rule: &Rule, line: &str| {
+            let found = super::judge(r, &[&doc], &refused, &now);
+            assert_eq!(names(&found), [rule.name], "{line}");
+            assert_eq!(found[0].line(), line);
+            seen.push(rule.name);
+        };
+        let mut r = good.clone();
+        r.findings[1].cites = vec!["A1".into(), "Z9".into()];
+        listed(&r, &CITES, &format!("review: finding 2 {}", CITES.says));
+        let mut r = good.clone();
+        r.findings[1].accepted = accepted("2027-06-30");
+        listed(&r, &ACCEPTED, &format!("review: finding 2 {}", ACCEPTED.says));
+        r.findings[1].cites = vec!["A1".into()];
+        r.findings[1].accepted = accepted("in the spring");
+        listed(&r, &ACCEPTED, &format!("review: finding 2 {}", ACCEPTED.says));
+        r.findings[1].accepted = accepted("2026-12-29");
+        listed(&r, &LAPSED, &format!("review: finding 2 {}", LAPSED.says));
+        r.findings[1].accepted = accepted("2026-12-30");
+        assert!(super::judge(&r, &[&doc], &refused, &now).is_empty(), "the last day is a day it stands");
+        let r = Review { decision: Decision::Rejected, standards: "as it was".into(), ..sealed.clone() };
+        listed(&r, &EARLIER, &format!("review: the decision {}", EARLIER.says));
+        let r = Review { standards: cat.revision.clone(), ..r };
+        assert!(super::judge(&r, &[&doc], &refused, &now).is_empty());
+
         for rule in RULES {
             assert!(seen.contains(&rule.name), "no review was listed for {:?}", rule.name);
         }
@@ -582,13 +716,13 @@ mod tests {
             names.sort();
             names
         };
-        let finding = Finding { says: "x".into(), weight: Weight::Must, about: vec![Ref { layer: Layer::Data, id: 1 }], check: "y".into(), files: Vec::new() };
+        let finding = Finding { says: "x".into(), weight: Weight::Must, about: vec![Ref { layer: Layer::Data, id: 1 }], check: "y".into(), files: Vec::new(), cites: vec!["D2".into()], accepted: Some(crate::model::Accepted { by: "a".into(), until: "2027-06-30".into(), why: "b".into() }) };
         let recommendation = Recommendation { says: "x".into(), answers: vec![1] };
         assert_eq!(keys(serde_json::to_value(&finding).unwrap()), sorted(FILE_FINDING));
         assert_eq!(keys(serde_json::to_value(&recommendation).unwrap()), sorted(FILE_RECOMMENDATION));
-        let mut review = Review { enabled: true, reviewer: "a".into(), role: "b".into(), drafted_by: "c".into(), date: "d".into(), decision: Decision::Approved, summary: "e".into(), findings: vec![finding], recommendations: vec![recommendation], of: "f".into(), lines: "l".into(), history: Vec::new() };
+        let mut review = Review { enabled: true, reviewer: "a".into(), role: "b".into(), drafted_by: "c".into(), date: "d".into(), decision: Decision::Approved, summary: "e".into(), findings: vec![finding], recommendations: vec![recommendation], of: "f".into(), lines: "l".into(), standards: "s".into(), history: Vec::new() };
         review.renew("A");
-        review = Review { date: "d".into(), decision: Decision::Approved, summary: "e".into(), findings: vec!["g".into()], recommendations: vec!["h".into()], drafted_by: "c".into(), of: "f".into(), lines: "l".into(), ..review };
+        review = Review { date: "d".into(), decision: Decision::Approved, summary: "e".into(), findings: vec!["g".into()], recommendations: vec!["h".into()], drafted_by: "c".into(), of: "f".into(), lines: "l".into(), standards: "s".into(), ..review };
         assert_eq!(keys(serde_json::to_value(&review).unwrap()), sorted(FILE_REVIEW));
         // A weight's name in the file is the name it is shown by.
         for w in Weight::ALL {
@@ -700,6 +834,23 @@ mod tests {
         assert!(judge_portfolio(&Review { decision: Decision::Rejected, ..sealed.clone() }, &one).is_empty());
         assert!(judge_portfolio(&good, &one).is_empty());
 
+        let cat = catalogue();
+        let now = Now { today: "2026-12-30", catalogue: Some(&cat) };
+        let mut listed = |r: &Review, rule: &Rule, line: &str| {
+            let found = super::judge_portfolio(r, &under, &now);
+            assert_eq!(names(&found), [rule.name], "{line}");
+            assert_eq!(found[0].line_of("portfolio review"), line);
+            seen.push(rule.name);
+        };
+        let mut r = good.clone();
+        r.findings[0].cites = vec!["Z9".into()];
+        listed(&r, &CITES, &format!("portfolio review: finding 1 {}", CITES.says));
+        r.findings[0].cites = vec!["A1".into()];
+        r.findings[0].accepted = Some(crate::model::Accepted::default());
+        listed(&r, &ACCEPTED, &format!("portfolio review: finding 1 {}", ACCEPTED.says));
+        r.findings[0].accepted = accepted("2026-01-31");
+        listed(&r, &LAPSED, &format!("portfolio review: finding 1 {}", LAPSED.says));
+
         for rule in PORTFOLIO_RULES {
             assert!(seen.contains(&rule.name), "no portfolio review was listed for {:?}", rule.name);
         }
@@ -719,9 +870,9 @@ mod tests {
             names.sort();
             names
         };
-        let finding = Finding { weight: Weight::Must, files: vec!["a.json".into()], check: "y".into(), ..Finding::from("x") };
+        let finding = Finding { weight: Weight::Must, files: vec!["a.json".into()], check: "y".into(), cites: vec!["D2".into()], accepted: Some(crate::model::Accepted::default()), ..Finding::from("x") };
         assert_eq!(keys(serde_json::to_value(&finding).unwrap()), sorted(FILE_PORTFOLIO_FINDING));
-        let mut review = Review { enabled: true, reviewer: "a".into(), role: "b".into(), drafted_by: "c".into(), date: "d".into(), decision: Decision::Approved, summary: "e".into(), findings: vec![finding], recommendations: vec![Recommendation { says: "x".into(), answers: vec![1] }], of: "f".into(), lines: String::new(), history: Vec::new() };
+        let mut review = Review { enabled: true, reviewer: "a".into(), role: "b".into(), drafted_by: "c".into(), date: "d".into(), decision: Decision::Approved, summary: "e".into(), findings: vec![finding], recommendations: vec![Recommendation { says: "x".into(), answers: vec![1] }], of: "f".into(), lines: String::new(), standards: String::new(), history: Vec::new() };
         review.renew("");
         review = Review { date: "d".into(), decision: Decision::Approved, summary: "e".into(), findings: vec!["g".into()], recommendations: vec!["h".into()], drafted_by: "c".into(), of: "f".into(), ..review };
         let whole = PortfolioReview { review, diagrams: [("a.json".to_string(), "0".to_string())].into(), ..PortfolioReview::default() };

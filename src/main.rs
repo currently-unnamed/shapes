@@ -23,6 +23,7 @@ mod planes;
 mod registry;
 mod render;
 mod shapes;
+mod standards;
 mod summary;
 mod tree;
 mod ui;
@@ -281,6 +282,21 @@ fn main() -> io::Result<()> {
                 std::process::exit(1);
             }
             print!("{}", stack.listing());
+            return Ok(());
+        }
+        Some("--standards") => {
+            // A workbench's catalogue of principles and standards, as its pages have it:
+            // what a design or a review is drafted against, beside --ontology.
+            let Some(root) = args.get(1).map(std::path::Path::new).filter(|p| p.is_dir()) else {
+                eprintln!("usage: shapes --standards <folder>");
+                std::process::exit(2);
+            };
+            let catalogue = standards::read(root);
+            if catalogue.is_empty() {
+                eprintln!("{} has no catalogue of standards — list its pages in {}, one a line", root.display(), standards::PAGES);
+                std::process::exit(1);
+            }
+            println!("{}", serde_json::to_string_pretty(&catalogue.json()).expect("the catalogue serializes"));
             return Ok(());
         }
         Some("--check") => {

@@ -36,6 +36,9 @@ struct Layer {
     /// `emit::report` and then `emit::references`: the layer's lines.
     lines: String,
     findings: Vec<Finding>,
+    /// What the workbench's catalogue of standards asks of the layer's shapes and they
+    /// do not have (`standards::gaps`): each is among `findings` too, by its line.
+    gaps: Vec<crate::standards::Gap>,
 }
 
 struct Tab {
@@ -49,6 +52,9 @@ struct Tab {
     reviewed: Option<(Decision, Option<Decision>)>,
     /// Whether the tab has more layers than one, and so says which each is.
     layered: bool,
+    /// The lines a finding of the tab's review has accepted, while the acceptance
+    /// stands: listed, said to be accepted, and not what makes a file unclean.
+    accepted: std::collections::BTreeMap<String, crate::model::Accepted>,
 }
 
 /// One file, checked.
@@ -65,7 +71,7 @@ struct File {
 
 impl File {
     fn clean(&self) -> bool {
-        self.error.is_none() && self.tabs.iter().all(|t| t.review.is_empty() && t.layers.iter().all(|l| l.findings.is_empty()))
+        self.error.is_none() && self.tabs.iter().all(|t| t.review.is_empty() && t.layers.iter().all(|l| l.findings.iter().all(|f| t.accepted.contains_key(&f.line))))
     }
 }
 
@@ -90,7 +96,7 @@ impl Portfolio {
 /// The review of the portfolio under `folder`, held to its rules — `None` where the
 /// folder keeps none, or one nobody has begun. `registry` is the folder's own, where it
 /// is the folder that was asked.
-fn check_portfolio(folder: &Path, shown: String, registry: Option<&registry::Registry>) -> Option<Portfolio> {
+fn check_portfolio(folder: &Path, shown: String, registry: Option<&registry::Registry>, now: &review::Now) -> Option<Portfolio> {
     let kept = match crate::workbench::review_of(folder) {
         Ok(kept) => kept?,
         Err(e) => return Some(Portfolio { shown, error: Some(e), findings: Vec::new(), reviewed: None }),
@@ -99,8 +105,8 @@ fn check_portfolio(folder: &Path, shown: String, registry: Option<&registry::Reg
     if !r.in_progress() && r.decision == Decision::Pending {
         return None;
     }
-    let findings = review::judge_portfolio(r, &crate::portfolio::under(folder, registry)).into_iter().map(|p| Finding { kind: p.rule.name, line: p.line_of("portfolio review") }).collect();
-    Some(Portfolio { shown, error: None, findings, reviewed: Some((r.decision, review::supports(r))) })
+    let findings = review::judge_portfolio(r, &crate::portfolio::under(folder, registry), now).into_iter().map(|p| Finding { kind: p.rule.name, check: p.rule.name, line: p.line_of("portfolio review") }).collect();
+    Some(Portfolio { shown, error: None, findings, reviewed: Some((r.decision, review::supports(r, now.today))) })
 }
 
 /// What was asked to be checked, checked.
@@ -121,6 +127,10 @@ pub struct Checked {
     /// The reviews of the portfolios under a workbench that was asked: its own, and that
     /// of each folder in it that keeps one. None for a file checked alone.
     portfolios: Vec<Portfolio>,
+    /// The catalogue of standards of the workbench the diagrams were checked in: what a
+    /// check is said to show, and what is wrong with the catalogue itself. Empty for a
+    /// file checked alone, and for a workbench that names no pages.
+    catalogue: std::sync::Arc<crate::standards::Catalogue>,
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -128,7 +138,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
     real(a) == real(b)
 }
 
-fn check_file(path: &Path, shown: String, registry: Option<&registry::Registry>) -> File {
+fn check_file(path: &Path, shown: String, registry: Option<&registry::Registry>, today: &str) -> File {
     let mut file = File { path: path.to_path_buf(), shown, error: None, tabs: Vec::new(), party_to: Vec::new() };
     let ws = match persistence::load(path) {
         Ok(ws) => ws,
@@ -138,8 +148,12 @@ fn check_file(path: &Path, shown: String, registry: Option<&registry::Registry>)
         }
     };
     for t in &ws.tabs {
-        let mut tab = Tab { name: t.name.clone(), layers: Vec::new(), review: Vec::new(), reviewed: None, layered: t.layers.len() > 1 };
+        let mut tab = Tab { name: t.name.clone(), layers: Vec::new(), review: Vec::new(), reviewed: None, layered: t.layers.len() > 1, accepted: crate::standards::accepted_lines(&t.review, today) };
         let all: Vec<&Document> = t.layers.iter().collect();
+        let scheme = registry.map(|reg| reg.scheme).unwrap_or_default();
+        // What the workbench's standards ask of the tab's shapes, once for the tab: a
+        // shape's tier and classification are read across its layers.
+        let asked = registry.map(|reg| crate::standards::gaps(&reg.catalogue, &all, &scheme, ws.experimental)).unwrap_or_default();
         // Every layer is checked, and each says which it is: an empty one has nothing
         // wrong with it and nothing worth a line — but a tab of nothing but empty layers
         // still says that it was read.
@@ -152,7 +166,6 @@ fn check_file(path: &Path, shown: String, registry: Option<&registry::Registry>)
             // And what it refers to on the other layers: still there, and something its
             // kind may refer to.
             let refs = emit::reference_findings(d, &all);
-            let scheme = registry.map(|reg| reg.scheme).unwrap_or_default();
             let mut findings = emit::findings_in(d, &scheme);
             findings.extend(refs);
             // And, in a workbench, an external system that is an API the workbench has:
@@ -164,20 +177,24 @@ fn check_file(path: &Path, shown: String, registry: Option<&registry::Registry>)
                 .map(|(id, api, says)| {
                     let name = d.element(id).map(|e| e.display()).unwrap_or_default();
                     let files = api.seen_paths.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect::<Vec<_>>().join(", ");
-                    emit::Finding { kind: "own api", line: format!("own api: {name} is the API {} ({files}) — {says}", api.name) }
+                    emit::Finding { kind: "own api", check: crate::ontology::doc::OWN_API.name, line: format!("own api: {name} is the API {} ({files}) — {says}", api.name) }
                 })
                 .collect();
+            // And what the workbench's standards ask of this layer's shapes, last.
+            let gaps: Vec<crate::standards::Gap> = asked.iter().filter(|g| std::ptr::eq(all[g.at], d)).cloned().collect();
+            let own = own.into_iter().chain(gaps.iter().map(|g| emit::Finding { kind: "standard", check: crate::ontology::doc::STANDARD.name, line: g.line.clone() })).collect::<Vec<_>>();
             let said: String = own.iter().map(|f| format!("{}\n", f.line)).collect();
             findings.extend(own);
-            tab.layers.push(Layer { name: d.metadata.view.name().to_string(), lines: format!("{}{}{said}", emit::report_in(d, &scheme), emit::references(d, &all)), findings });
+            tab.layers.push(Layer { name: d.metadata.view.name().to_string(), lines: format!("{}{}{said}", emit::report_in(d, &scheme), emit::references(d, &all)), findings, gaps });
         }
         tab.layered &= !none;
         // The tab's review, held to its rules and to the lines just listed: every one is
         // to be carried by a finding, and a finding carries only one that is listed.
         let refused: Vec<String> = tab.layers.iter().flat_map(|l| l.findings.iter().map(|f| f.line.clone())).collect();
-        tab.review = review::judge(&t.review, &all, &refused).into_iter().map(|p| Finding { kind: p.rule.name, line: p.line() }).collect();
+        let now = review::Now { today, catalogue: registry.map(|reg| &*reg.catalogue) };
+        tab.review = review::judge(&t.review, &all, &refused, &now).into_iter().map(|p| Finding { kind: p.rule.name, check: p.rule.name, line: p.line() }).collect();
         if t.review.in_progress() || t.review.decision != Decision::Pending {
-            tab.reviewed = Some((t.review.decision, review::supports(&t.review)));
+            tab.reviewed = Some((t.review.decision, review::supports(&t.review, today)));
         }
         file.tabs.push(tab);
     }
@@ -188,12 +205,17 @@ fn check_file(path: &Path, shown: String, registry: Option<&registry::Registry>)
 /// file is to be compared in; with a folder it is the folder itself and is not given.
 /// `Err` is a request that cannot be carried out, in words.
 pub fn run(path: &Path, workbench: Option<&Path>) -> Result<Checked, String> {
+    run_on(path, workbench, &crate::blueprint::today())
+}
+
+/// The same, on a day that is given: an acceptance stands until its day.
+pub fn run_on(path: &Path, workbench: Option<&Path>, today: &str) -> Result<Checked, String> {
     if path.is_dir() {
         if workbench.is_some() {
             return Err(format!("{} is a folder and is checked as a workbench — give --workbench with a file", path.display()));
         }
         let built = registry::build(path);
-        let mut files: Vec<File> = registry::diagram_files(path).iter().map(|f| check_file(f, f.strip_prefix(path).unwrap_or(f).display().to_string(), Some(&built))).collect();
+        let mut files: Vec<File> = registry::diagram_files(path).iter().map(|f| check_file(f, f.strip_prefix(path).unwrap_or(f).display().to_string(), Some(&built), today)).collect();
         let found = built.disagreements();
         for f in &mut files {
             f.party_to = found.iter().filter(|d| d.places.iter().any(|p| p.path == f.path)).map(|d| d.thing.clone()).collect();
@@ -201,19 +223,20 @@ pub fn run(path: &Path, workbench: Option<&Path>) -> Result<Checked, String> {
         // Each folder's review of its portfolio: the root's against the registry just
         // built, a folder's under it against that folder read as a workbench — the lines
         // its review carries are the ones a check of that folder lists.
+        let now = review::Now { today, catalogue: Some(&*built.catalogue) };
         let portfolios = crate::portfolio::folders(path)
             .iter()
             .filter_map(|folder| match folder == path {
-                true => check_portfolio(folder, ".".into(), Some(&built)),
-                false => check_portfolio(folder, crate::blueprint::path_from(path, folder), None),
+                true => check_portfolio(folder, ".".into(), Some(&built), &now),
+                false => check_portfolio(folder, crate::blueprint::path_from(path, folder), None, &now),
             })
             .collect();
-        return Ok(Checked { asked: path.to_path_buf(), folder: true, files, between: Some((path.to_path_buf(), found)), drift: built.drift(), record_error: built.record_error.clone(), portfolios });
+        return Ok(Checked { asked: path.to_path_buf(), folder: true, files, between: Some((path.to_path_buf(), found)), drift: built.drift(), record_error: built.record_error.clone(), portfolios, catalogue: built.catalogue.clone() });
     }
     // In a workbench the file is read against what the workbench has; alone, against
     // nothing.
     let built = workbench.filter(|root| root.is_dir()).map(registry::build);
-    let mut file = check_file(path, path.display().to_string(), built.as_ref());
+    let mut file = check_file(path, path.display().to_string(), built.as_ref(), today);
     let between = match workbench {
         None => None,
         Some(root) => {
@@ -235,14 +258,15 @@ pub fn run(path: &Path, workbench: Option<&Path>) -> Result<Checked, String> {
         _ => Vec::new(),
     };
     let record_error = built.as_ref().and_then(|reg| reg.record_error.clone());
-    Ok(Checked { asked: path.to_path_buf(), folder: false, files: vec![file], between, drift, record_error, portfolios: Vec::new() })
+    let catalogue = built.as_ref().map(|reg| reg.catalogue.clone()).unwrap_or_default();
+    Ok(Checked { asked: path.to_path_buf(), folder: false, files: vec![file], between, drift, record_error, portfolios: Vec::new(), catalogue })
 }
 
 impl Checked {
     /// Nothing refused in any file, nothing two diagrams say against each other, and
     /// nothing drawn otherwise than the registry says.
     pub fn clean(&self) -> bool {
-        self.files.iter().all(File::clean) && self.between.as_ref().is_none_or(|(_, found)| found.is_empty()) && self.drift.is_empty() && self.record_error.is_none() && self.portfolios.iter().all(Portfolio::clean)
+        self.files.iter().all(File::clean) && self.between.as_ref().is_none_or(|(_, found)| found.is_empty()) && self.drift.is_empty() && self.record_error.is_none() && self.portfolios.iter().all(Portfolio::clean) && self.catalogue.problems.is_empty()
     }
 
     /// A place as it is written: the file from the workbench's root, the tab where the
@@ -284,7 +308,14 @@ impl Checked {
                     if t.layered {
                         out.push_str(&format!("{}:\n", l.name));
                     }
-                    out.push_str(&l.lines);
+                    // A line a finding of the review has accepted is still listed, and
+                    // says under it who accepted it and until when.
+                    for line in l.lines.lines() {
+                        out.push_str(&format!("{line}\n"));
+                        if let Some(a) = t.accepted.get(line) {
+                            out.push_str(&format!("  accepted by {} until {} — {}\n", a.by, a.until, a.why));
+                        }
+                    }
                 }
                 // A draft says which decision its findings are those of; then what the
                 // review does not hold to, a line each.
@@ -335,6 +366,14 @@ impl Checked {
             }
             if !self.drift.is_empty() {
                 out.push_str(&format!("  {DRIFTED}\n"));
+            }
+        }
+        // What is wrong with the workbench's catalogue of standards itself: a block of
+        // its own — it is put right in a page, or in the file that names the pages.
+        if let Some((root, _)) = self.between.as_ref().filter(|_| !self.catalogue.problems.is_empty()) {
+            out.push_str(&format!("\nstandards of {}:\n", root.display()));
+            for p in &self.catalogue.problems {
+                out.push_str(&format!("standards: {p}\n"));
             }
         }
         // A folder's review of its portfolio: a block of its own, as what is between
@@ -395,9 +434,30 @@ impl Checked {
                 let mut reviews = Vec::new();
                 for t in &f.tabs {
                     for l in &t.layers {
-                        findings.extend(l.findings.iter().map(|x| json!({ "scope": "file", "tab": t.name, "layer": l.name, "kind": x.kind, "says": x.line })));
+                        findings.extend(l.findings.iter().map(|x| {
+                            let mut one = json!({ "scope": "file", "tab": t.name, "layer": l.name, "kind": x.kind, "check": x.check, "says": x.line });
+                            // Of a standard: the entry that asks, and what a finding of
+                            // it weighs to begin with. Of the app's own check: the
+                            // entries of the catalogue that check is said to show.
+                            match l.gaps.iter().find(|g| g.line == x.line) {
+                                Some(g) => {
+                                    one["cites"] = json!([g.entry]);
+                                    one["weight"] = json!(g.weight.name());
+                                }
+                                None => {
+                                    let keeps = self.catalogue.shown_by(x.check);
+                                    if !keeps.is_empty() {
+                                        one["keeps"] = json!(keeps);
+                                    }
+                                }
+                            }
+                            if let Some(a) = t.accepted.get(&x.line) {
+                                one["accepted"] = json!({ "by": a.by, "until": a.until, "why": a.why });
+                            }
+                            one
+                        }));
                     }
-                    findings.extend(t.review.iter().map(|x| json!({ "scope": "review", "tab": t.name, "layer": null, "kind": x.kind, "says": x.line })));
+                    findings.extend(t.review.iter().map(|x| json!({ "scope": "review", "tab": t.name, "layer": null, "kind": x.kind, "check": x.check, "says": x.line })));
                     if let Some((decision, supported)) = t.reviewed {
                         reviews.push(json!({ "tab": t.name, "decision": decision.name(), "findings_support": supported.map(Decision::name) }));
                     }
@@ -448,6 +508,7 @@ impl Checked {
             "between_diagrams": between,
             "registry": registry,
             "registry_error": self.record_error,
+            "standards": (!self.catalogue.is_empty()).then(|| json!({ "revision": self.catalogue.revision, "entries": self.catalogue.entries.len(), "problems": self.catalogue.problems })),
         })
     }
 }
@@ -493,6 +554,80 @@ mod tests {
         boxed(ShapeKind::Role, role, (4.0, 4.0, 100.0, 10.0));
         boxed(ShapeKind::Task, task, (8.0, 7.0, 16.0, 5.0));
         persistence::save(&Workspace::single("t".into(), doc), path).unwrap();
+    }
+
+    /// A workbench whose catalogue asks every database for its backup, and a file of one
+    /// infrastructure diagram with a database that says none — reviewed as `review` says.
+    fn held_to_a_standard(tag: &str, review: crate::model::Review) -> (PathBuf, PathBuf) {
+        let root = tmp(tag);
+        std::fs::write(root.join(crate::standards::PAGES), "# the pages\nstandards.md\n").unwrap();
+        std::fs::write(root.join("standards.md"), "# Standards\n\n#### REL5. Backups are kept apart\n\n- **Standard:** A database has a backup.\n- **Requires:** database says backup\n\n#### D2. Every entity is identified\n\n- **Statement:** Every entity has a key.\n- **Check:** primary key\n").unwrap();
+        let mut doc = Document::on(View::Infrastructure);
+        let db = doc.add(ShapeKind::Database, "orders-pg", 0.0, 0.0);
+        doc.element_mut(db).unwrap().facts.insert("engine".into(), "postgresql".into());
+        let mut ws = Workspace::single("t".into(), doc);
+        ws.tabs[0].review = review;
+        let file = root.join("orders.json");
+        persistence::save(&ws, &file).unwrap();
+        (root, file)
+    }
+
+    const GAP: &str = "standard REL5: orders-pg says no backup — Backups are kept apart (asked of database says backup)";
+
+    #[test]
+    fn a_shape_that_lacks_what_a_standard_asks_is_listed_with_the_entry_and_a_weight() {
+        let (root, file) = held_to_a_standard("standard", Default::default());
+        let checked = run_on(&file, Some(&root), "2026-12-30").unwrap();
+        assert!(!checked.clean());
+        assert!(checked.text().contains(&format!("{GAP}\n")), "{}", checked.text());
+        let j = checked.json();
+        let found = &j["files"][0]["findings"][0];
+        assert_eq!((found["kind"].as_str(), found["check"].as_str(), found["says"].as_str(), found["weight"].as_str()), (Some("standard"), Some("standard"), Some(GAP), Some("should")), "{found}");
+        assert_eq!(found["cites"], json!(["REL5"]));
+        assert_eq!((j["standards"]["entries"].as_u64(), j["standards"]["problems"].as_array().map(Vec::len)), (Some(2), Some(0)));
+        // Alone, a file is held to no workbench's standards.
+        assert!(run_on(&file, None, "2026-12-30").unwrap().clean());
+        // A proposal is held to it more firmly.
+        let mut ws = persistence::load(&file).unwrap();
+        ws.experimental = true;
+        persistence::save(&ws, &file).unwrap();
+        assert_eq!(run_on(&file, Some(&root), "2026-12-30").unwrap().json()["files"][0]["findings"][0]["weight"], "must");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_accepted_deviation_is_listed_and_said_to_be_accepted_and_the_file_is_clean_until_its_day() {
+        use crate::model::{Accepted, Finding as Found, Recommendation, Review, Weight};
+        let finding = Found { weight: Weight::Must, check: GAP.into(), cites: vec!["REL5".into()], accepted: Some(Accepted { by: "R. E. Viewer".into(), until: "2027-06-30".into(), why: "Replaced in the spring.".into() }), ..Found::from("The orders database has no backup.") };
+        let review = Review { reviewer: "R. E. Viewer".into(), summary: "One database.".into(), findings: vec![finding], recommendations: vec![Recommendation { says: "Set up the backup.".into(), answers: vec![1] }], ..Review::default() };
+        let (root, file) = held_to_a_standard("accepted", review);
+        let checked = run_on(&file, Some(&root), "2026-12-30").unwrap();
+        assert!(checked.clean(), "{}", checked.text());
+        assert!(checked.text().contains(&format!("{GAP}\n  accepted by R. E. Viewer until 2027-06-30 — Replaced in the spring.\n")), "{}", checked.text());
+        assert!(checked.text().contains("those of a review that is approved with conditions"), "{}", checked.text());
+        assert_eq!(checked.json()["files"][0]["findings"][0]["accepted"]["until"], "2027-06-30");
+        // The day after its last, it is a problem again and the review says so.
+        let later = run_on(&file, Some(&root), "2027-07-01").unwrap();
+        assert!(!later.clean());
+        assert!(later.text().contains(&format!("review: finding 1 {}", review::LAPSED.says)), "{}", later.text());
+        assert!(!later.text().contains("accepted by"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_is_wrong_with_a_catalogue_is_the_workbenchs_and_a_check_names_the_entries_it_shows() {
+        let (root, _) = held_to_a_standard("catalogue", Default::default());
+        std::fs::write(root.join(crate::standards::PAGES), "standards.md\ngone.md\n").unwrap();
+        let mut doc = Document::on(View::Data);
+        let entity = doc.add(ShapeKind::Entity, "Order", 0.0, 0.0);
+        doc.element_mut(entity).unwrap().properties.push(crate::model::Property::new("placed"));
+        persistence::save(&Workspace::single("t".into(), doc), &root.join("data.json")).unwrap();
+        let checked = run_on(&root, None, "2026-12-30").unwrap();
+        assert!(checked.text().contains(&format!("\nstandards of {}:\nstandards: gone.md is listed in standards.pages", root.display())), "{}", checked.text());
+        let j = checked.json();
+        let keyless = j["files"].as_array().unwrap().iter().flat_map(|f| f["findings"].as_array().unwrap().clone()).find(|f| f["check"] == "primary key").expect("the entity has no key");
+        assert_eq!(keyless["keeps"], json!(["D2"]), "{keyless}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -658,7 +793,7 @@ mod tests {
         // The draft as the rules have it: only the diagram's own line is left, and the
         // check says which decision the findings are those of.
         ws.tabs[0].review.findings = vec![
-            Found { says: "The relationship is a line of the data layer.".into(), weight: Weight::Must, about: vec![Ref { layer: On::Infrastructure, id: node }], check: line.clone(), files: Vec::new() },
+            Found { says: "The relationship is a line of the data layer.".into(), weight: Weight::Must, about: vec![Ref { layer: On::Infrastructure, id: node }], check: line.clone(), ..Found::default() },
             Found { weight: Weight::Note, ..Found::from("The worker is named for what it does.") },
         ];
         ws.tabs[0].review.recommendations = vec![Recommendation { says: "Draw a network link.".into(), answers: vec![1] }];

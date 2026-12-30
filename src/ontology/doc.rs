@@ -311,6 +311,51 @@ pub fn definition(doc: &Document, referred: &[Referred]) -> Value {
     Value::Object(top)
 }
 
+/// One thing `--check` can say of a diagram, by a name that does not change: what a
+/// reader of `--check --json` sorts by, and what a workbench's catalogue of standards
+/// points at when it says which check shows a principle holds (`standards::Entry.checks`).
+/// The line is still the one home of the words; the name is beside it.
+///
+/// Until these had names a line said only which of six sorts of thing it was about, and
+/// "every entity has a primary key" in a workbench's principles had nothing to point at
+/// but the words of a message.
+pub struct Check {
+    pub name: &'static str,
+    /// What holds where the check lists nothing, in a sentence.
+    pub holds: &'static str,
+}
+
+macro_rules! checks {
+    ($($id:ident: $name:literal, $holds:literal;)*) => {
+        $(pub static $id: Check = Check { name: $name, holds: $holds };)*
+        /// Every check, the grammar's first and then the schema's, in the order they are listed.
+        pub static CHECKS: &[&Check] = &[$(&$id),*];
+    };
+}
+
+checks! {
+    LINE: "line", "Every line joins two kinds its layer's rules allow.";
+    IN_VIEW: "in view", "Every shape is of a kind its diagram's layer has.";
+    POSITION: "position", "Every shape drawn in a box is of a kind the box may hold.";
+    REFERENCE: "reference", "Every reference points at a shape that is there, in a pair the rules name.";
+    LISTED_VALUE: "listed value", "A fact chosen from a list has a value that is on the list.";
+    ESSENTIAL: "essential fact", "Every shape says the fact its kind is not finished without.";
+    ATTRIBUTES: "attributes", "Every entity has attributes, and every object type has properties.";
+    PRIMARY_KEY: "primary key", "Every entity and every object type has a primary key.";
+    ONE_KEY: "one primary key", "An object type has one primary key.";
+    TITLE: "title", "Every object type has a title property, and it is a string.";
+    IMPLEMENTED: "implemented", "Every interface is implemented by an object type.";
+    ACTION_RULE: "action rule", "Every action type says what it creates, modifies, deletes, links, unlinks or calls.";
+    LINK_NAMED: "link named", "Every link type has a name.";
+    FOREIGN_KEY: "foreign key", "Every relationship has its foreign key in the child, and an identifying one has it in the child's key.";
+    LINE_FACT: "line fact", "Every line says the fact its kind is not finished without.";
+    ONE_RID: "one rid", "A rid names one thing: two shapes of a kind with one rid have one name.";
+    OWN_API: "own api", "No external system is at the address and routes of an API the workbench has.";
+    ONE_BOX: "one box", "No two diagrams of a workbench draw a thing in two boxes of one kind.";
+    AS_RECORDED: "as recorded", "No diagram draws a thing differently from the workbench's registry.";
+    STANDARD: "standard", "Every shape has what the workbench's catalogue of standards asks of its kind.";
+}
+
 /// What a diagram has to get right beyond which line may join which shape, each with the
 /// fix in words. The rules (`allowed`) judge a line by its two ends; these judge what the
 /// ends and the line *hold* — an object type's properties, an entity's keys, a link's
@@ -323,50 +368,55 @@ pub fn check(doc: &Document) -> Vec<String> {
 
 /// The same, in a workbench that says its own lists.
 pub fn check_in(doc: &Document, scheme: &super::Scheme) -> Vec<String> {
+    checked_in(doc, scheme).into_iter().map(|(_, line)| line).collect()
+}
+
+/// The same, each with the check that said it ([`CHECKS`]).
+pub fn checked_in(doc: &Document, scheme: &super::Scheme) -> Vec<(&'static Check, String)> {
     let mut out = Vec::new();
     for e in doc.elements_in_order() {
         let who = e.display();
         // A fact chosen from a list, with a value the list does not have: kept, and said.
         for fact in e.kind.facts() {
             if let Some(value) = e.facts.get(fact.key).filter(|v| !fact.takes_in(scheme, v)) {
-                out.push(format!("the {} of {who} is {value:?}, which is not on the list — c on it, then h / l on {}: {}", fact.key, fact.key, fact.choices_in(scheme).join(", ")));
+                out.push((&LISTED_VALUE, format!("the {} of {who} is {value:?}, which is not on the list — c on it, then h / l on {}: {}", fact.key, fact.key, fact.choices_in(scheme).join(", "))));
             }
         }
         // The fact a shape of this kind is not finished without.
         if let Some(fact) = e.kind.essential().filter(|f| !e.facts.contains_key(f.key)) {
-            out.push(format!("{who} has no {} — c on it: {}, like {}", fact.key, fact.what, fact.example));
+            out.push((&ESSENTIAL, format!("{who} has no {} — c on it: {}, like {}", fact.key, fact.what, fact.example)));
         }
         match e.kind {
             ShapeKind::Entity => {
                 if e.properties.is_empty() {
-                    out.push(format!("{who} has no attributes — P adds them"));
+                    out.push((&ATTRIBUTES, format!("{who} has no attributes — P adds them")));
                 } else if !e.properties.iter().any(|p| p.primary_key) {
-                    out.push(format!("{who} has no primary key — p on a row in the attribute browser"));
+                    out.push((&PRIMARY_KEY, format!("{who} has no primary key — p on a row in the attribute browser")));
                 }
             }
             ShapeKind::ObjectType => {
                 let keys = e.properties.iter().filter(|p| p.primary_key).count();
                 if e.properties.is_empty() {
-                    out.push(format!("{who} has no properties — P adds them"));
+                    out.push((&ATTRIBUTES, format!("{who} has no properties — P adds them")));
                 } else if keys == 0 {
-                    out.push(format!("{who} has no primary key — p on a row in the property browser"));
+                    out.push((&PRIMARY_KEY, format!("{who} has no primary key — p on a row in the property browser")));
                 } else if keys > 1 {
-                    out.push(format!("{who} has {keys} primary keys — one identifies an object"));
+                    out.push((&ONE_KEY, format!("{who} has {keys} primary keys — one identifies an object")));
                 }
                 if e.properties.iter().any(|p| p.title && !matches!(p.base_type, crate::model::BaseType::String)) {
-                    out.push(format!("{who}'s title is not a string — a title is what an object is shown by"));
+                    out.push((&TITLE, format!("{who}'s title is not a string — a title is what an object is shown by")));
                 }
                 if !e.properties.is_empty() && !e.properties.iter().any(|p| p.title) {
-                    out.push(format!("{who} has no title property — l on a row"));
+                    out.push((&TITLE, format!("{who} has no title property — l on a row")));
                 }
             }
             ShapeKind::Interface => {
                 if !doc.relations.iter().any(|r| r.kind == RelationKind::Implements && r.to == e.id) {
-                    out.push(format!("nothing implements {who} — draw implements from an object type to it"));
+                    out.push((&IMPLEMENTED, format!("nothing implements {who} — draw implements from an object type to it")));
                 }
             }
             ShapeKind::ActionType if !doc.relations.iter().any(|r| r.from == e.id && matches!(r.kind, RelationKind::Creates | RelationKind::Modifies | RelationKind::Deletes | RelationKind::Links | RelationKind::Unlinks | RelationKind::Calls)) => {
-                out.push(format!("{who} has no rule — draw creates, modifies, deletes, links, unlinks or calls from it"));
+                out.push((&ACTION_RULE, format!("{who} has no rule — draw creates, modifies, deletes, links, unlinks or calls from it")));
             }
             _ => {}
         }
@@ -377,7 +427,7 @@ pub fn check_in(doc: &Document, scheme: &super::Scheme) -> Vec<String> {
         // of it in words is its description, on its sheet.
         let named = [&r.label, &r.tail_label, &r.head_label].into_iter().any(|l| l.as_deref().is_some_and(|l| !l.is_empty()));
         if r.kind == RelationKind::LinkType && !named {
-            out.push(format!("the link type between {} and {} has no name — t on its centre node, or on an end for the API name there", name(doc, r.from), name(doc, r.to)));
+            out.push((&LINK_NAMED, format!("the link type between {} and {} has no name — t on its centre node, or on an end for the API name there", name(doc, r.from), name(doc, r.to))));
         }
         // A relationship runs from the parent to the child, and the child is where it is
         // stored: as a foreign key — and, if the relationship is identifying, as part of
@@ -388,9 +438,9 @@ pub fn check_in(doc: &Document, scheme: &super::Scheme) -> Vec<String> {
         {
             let (parent, child_name) = (name(doc, r.from), child.display());
             if !child.properties.iter().any(|p| p.foreign_key) {
-                out.push(format!("{child_name} has no foreign key for its relationship with {parent} — f on the attribute that holds {parent}'s key"));
+                out.push((&FOREIGN_KEY, format!("{child_name} has no foreign key for its relationship with {parent} — f on the attribute that holds {parent}'s key")));
             } else if r.kind == RelationKind::Identifying && !child.properties.iter().any(|p| p.foreign_key && p.primary_key) {
-                out.push(format!("{parent} identifies {child_name}, so {parent}'s key is part of {child_name}'s — p on the foreign key, or make the relationship non-identifying"));
+                out.push((&FOREIGN_KEY, format!("{parent} identifies {child_name}, so {parent}'s key is part of {child_name}'s — p on the foreign key, or make the relationship non-identifying")));
             }
         }
         // The fact a line of this kind is not finished without.
@@ -399,7 +449,7 @@ pub fn check_in(doc: &Document, scheme: &super::Scheme) -> Vec<String> {
         let stood_in = r.kind.in_its_place().filter(|f| r.facts.contains_key(f.key)).is_some();
         if let Some(fact) = r.kind.essential().filter(|f| !stood_in && !r.facts.contains_key(f.key)) {
             let or = r.kind.in_its_place().map(|o| format!("; one with no {} of its own says its {}, like peering", fact.key, o.key)).unwrap_or_default();
-            out.push(format!("the {} between {} and {} has no {} — c on it: {}, like {}{or}", r.kind.name(), name(doc, r.from), name(doc, r.to), fact.key, fact.what, fact.example));
+            out.push((&LINE_FACT, format!("the {} between {} and {} has no {} — c on it: {}, like {}{or}", r.kind.name(), name(doc, r.from), name(doc, r.to), fact.key, fact.what, fact.example)));
         }
     }
     // One rid on two shapes of a kind that are named differently: an address that is one
@@ -408,7 +458,7 @@ pub fn check_in(doc: &Document, scheme: &super::Scheme) -> Vec<String> {
     let with_rid: Vec<&Element> = doc.elements_in_order().into_iter().filter(|e| e.rid.as_deref().is_some_and(|r| !r.is_empty())).collect();
     for (n, a) in with_rid.iter().enumerate() {
         if let Some(b) = with_rid[n + 1..].iter().find(|b| b.kind == a.kind && b.rid == a.rid && b.display() != a.display()) {
-            out.push(format!("{} and {} have one rid, {:?} — a rid names one thing in the workbench: write the state or the module before the address", name(doc, a.id), name(doc, b.id), a.rid.as_deref().unwrap_or_default()));
+            out.push((&ONE_RID, format!("{} and {} have one rid, {:?} — a rid names one thing in the workbench: write the state or the module before the address", name(doc, a.id), name(doc, b.id), a.rid.as_deref().unwrap_or_default())));
         }
     }
     out

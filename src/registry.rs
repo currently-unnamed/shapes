@@ -1149,6 +1149,10 @@ pub struct Registry {
     /// its folder has them ([`workbench::scheme`]). Here because the registry is what is
     /// read of a workbench and goes where it goes: kept on a switch, brought by the watch.
     pub scheme: crate::ontology::Scheme,
+    /// The workbench's catalogue of principles and standards, as its pages have it
+    /// ([`crate::standards::read`]) — here for the reason the scheme is. Empty for a
+    /// workbench that names no pages.
+    pub catalogue: std::sync::Arc<crate::standards::Catalogue>,
     pub entries: HashMap<Key, Entry>,
     pub edges: Vec<Edge>,
     /// The type groups of the workbench's export, each with the tokens of the object types
@@ -2045,7 +2049,7 @@ pub fn build(root: &Path) -> Registry {
             }
         }
     }
-    Registry { scheme: crate::workbench::scheme(root), entries, edges, deprecated, experimental, not_approved, reviews, folder_reviews, kinds, nestings, record, record_error, record_disk, files_read, unread, ..Registry::default() }
+    Registry { scheme: crate::workbench::scheme(root), catalogue: std::sync::Arc::new(crate::standards::read(root)), entries, edges, deprecated, experimental, not_approved, reviews, folder_reviews, kinds, nestings, record, record_error, record_disk, files_read, unread, ..Registry::default() }
 }
 
 #[cfg(test)]

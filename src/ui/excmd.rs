@@ -67,6 +67,7 @@ pub enum Op {
     Workbench,
     Tree,
     Preferences,
+    Lists,
     Home,
     Personal,
 }
@@ -116,7 +117,7 @@ impl Op {
             Op::Add | Op::Idiom | Op::Sheet | Op::Props | Op::Refer | Op::Trace | Op::Frame | Op::Convert => (Menu::Shapes, true),
             Op::Layout | Op::Lint | Op::Problems | Op::Diagram => (Menu::Diagram, true),
             Op::Title => (Menu::Diagram, false),
-            Op::Workbench | Op::Tree | Op::Home | Op::Personal | Op::Registry => (Menu::Workbench, true),
+            Op::Workbench | Op::Tree | Op::Home | Op::Personal | Op::Registry | Op::Lists => (Menu::Workbench, true),
             Op::Help | Op::About | Op::Upgrade | Op::Updates => (Menu::Help, true),
         }
     }
@@ -186,6 +187,7 @@ impl Op {
             Op::Upgrade => "Upgrade",
             Op::Updates => "Update checks",
             Op::Preferences => "Preferences",
+            Op::Lists => "Lists",
             Op::Home => "Home",
             Op::Personal => "Personal",
         }
@@ -246,7 +248,8 @@ pub static COMMANDS: &[ExCmd] = &[
     ExCmd { name: "add", aliases: &["a"], op: Op::Add, arg: Arg::Kind, what: "add an element — bare opens the palette, :add <kind> skips it" },
     ExCmd { name: "idiom", aliases: &["i"], op: Op::Idiom, arg: Arg::Idiom, what: "stamp a worked shape into the diagram — bare lists them" },
     ExCmd { name: "layout", aliases: &["l"], op: Op::Layout, arg: Arg::Verb(&["flow", "kinds"]), what: "arrange everything: by flow (default) — what leads to what — or in rows by kind" },
-    ExCmd { name: "lint", aliases: &[], op: Op::Lint, arg: Arg::None, what: "list every relation the rules refuse, and jump to the first — then a refused reference, then a shape inside a box that cannot hold its kind" },
+    // `li` is lint's own, as it was while lint was the only name it began: `lists` begins so too.
+    ExCmd { name: "lint", aliases: &["li"], op: Op::Lint, arg: Arg::None, what: "list every relation the rules refuse, and jump to the first — then a refused reference, then a shape inside a box that cannot hold its kind" },
     // Canonically `view`, so `:lay…` still means layout; `:layer` reaches it as an alias.
     ExCmd { name: "view", aliases: &["layer"], op: Op::Layer, arg: Arg::View, what: "look at another layer of this tab — data, infrastructure, ontology, application, business; bare, says which this is (^u / ^d step through them)" },
     ExCmd { name: "refer", aliases: &["ref"], op: Op::Refer, arg: Arg::None, what: "what the cursor's shape refers to on the other layers — pick, enter makes or takes away (R); gr follows one" },
@@ -288,6 +291,7 @@ pub static COMMANDS: &[ExCmd] = &[
     ExCmd { name: "workbench", aliases: &["wb"], op: Op::Workbench, arg: Arg::Path, what: "the architecture workbench, docked on the left: a live folder of diagrams — open, new, rename, move, delete; bare, shows or hides it, or offers the folders opened before (W)" },
     ExCmd { name: "tree", aliases: &[], op: Op::Tree, arg: Arg::None, what: "the model tree: what the workbench's Foundry ontology export holds, by type group — fold, search, enter starts a tab from an object type or an action, or from a link with both its ends" },
     ExCmd { name: "preferences", aliases: &["prefs"], op: Op::Preferences, arg: Arg::None, what: "the settings kept in the config file: the folders of the two workbenches — home, which opens at startup, and personal; the dialog opens at startup until both are set" },
+    ExCmd { name: "lists", aliases: &[], op: Op::Lists, arg: Arg::None, what: "the lists of the workbench the session is in: its data classifications and its criticality tiers — a adds a level, enter renames, K and J move it up and down, d deletes, D puts the defaults back, s saves (|lists|)" },
     ExCmd { name: "home", aliases: &[], op: Op::Home, arg: Arg::None, what: "switch to the home workbench — it opens at startup, and diagrams are promoted into it" },
     ExCmd { name: "personal", aliases: &[], op: Op::Personal, arg: Arg::None, what: "switch to the personal workbench — U on a row there promotes it into home" },
     ExCmd { name: "stack", aliases: &[], op: Op::Stack, arg: Arg::None, what: "the drawing-layer browser: show, hide, lock, reorder and rename the drawing layers of this diagram, and move things between them" },

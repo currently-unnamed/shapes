@@ -85,6 +85,9 @@ pub enum Fix {
     Update,
     /// `Update`, for every thing listed.
     UpdateAll,
+    /// What a standard of the workbench's asks and the shape does not have is made a
+    /// finding of the tab's review, carrying the line and citing the standard.
+    Find,
 }
 
 impl Fix {
@@ -97,6 +100,7 @@ impl Fix {
             Fix::ConvertAll => 'C',
             Fix::Update => 'u',
             Fix::UpdateAll => 'U',
+            Fix::Find => 'f',
         }
     }
 
@@ -109,6 +113,7 @@ impl Fix {
             Fix::ConvertAll => "Take registry's for all",
             Fix::Update => "Update diagrams",
             Fix::UpdateAll => "Update all",
+            Fix::Find => "Add to review",
         }
     }
 }
@@ -267,7 +272,7 @@ impl Widget for Panel<'_> {
         let hint = match (s.workbench, s.fixable()) {
             (true, true) => " j/k or a click: read one   enter: open a diagram that draws it   u U: the fix on the button   esc: close",
             (true, false) => " j/k or a click: read one   enter: open a diagram that draws it   esc: close",
-            (false, true) => " j/k or a click: read one   enter: go to it   c m p C: the fix on the button   esc: close",
+            (false, true) => " j/k or a click: read one   enter: go to it   c m p C f: the fix on the button   esc: close",
             (false, false) => " j/k or a click: read one   enter or a double click: go to it   esc: close",
         };
         let body = chrome::hint(buf, inner, hint);

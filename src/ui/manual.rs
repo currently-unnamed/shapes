@@ -392,6 +392,7 @@ fn build_pages() -> Vec<Page> {
              |idioms|       worked shapes to start from\n\
              |rules|        the rules, in words\n\
              |review-rules|  what a review is held to\n\
+             |standards|    a workbench's own principles and standards, and what they ask\n\
              |portfolio-review-rules|  what a portfolio's review is held to\n\
              |files|        saving, opening, exporting\n\
              |workbench|    a folder of diagrams, docked on the left, kept as it is on disk\n\
@@ -1135,6 +1136,8 @@ fn build_pages() -> Vec<Page> {
              registry says under REGISTRY. A dash is nothing said. Its buttons:\n\
              \n\
              >  c   Take registry's: :convert on this shape.\n\
+             >  f   Add to review: on a row a standard of the workbench asks\n\
+             >      (|standards|), a finding of the tab's review is made of it.\n\
              >  m   Merge both: this shape and the registry take what either says.\n\
              >      Where the two differ, this shape's is kept.\n\
              >  p   Record this one: the registry takes what this shape says. What\n\
@@ -1258,10 +1261,31 @@ fn build_pages() -> Vec<Page> {
              An |entity|'s CLASSIFICATION is chosen from the workbench's own list.\n\
              So is the CRITICALITY of an application (|ontology-application|), a\n\
              |system|, a |platform_application|, a |monolith| and a |service|.\n\
-             To set a list, write a file in the workbench's folder, one level a\n\
-             line: data.classifications, least sensitive first, and\n\
-             application.criticalities, most critical first. A line that starts\n\
-             with # is a comment. A workbench with no such file has these:\n\
+             \n\
+             :lists (Lists on the Workbench menu) opens the two lists of the\n\
+             workbench the session is in. Classifications run least sensitive\n\
+             first and criticality tiers most critical first.\n\
+             \n\
+             >  tab          the other list\n\
+             >  j / k        the level under or over\n\
+             >  a            add a level under the cursor's row, and type its name\n\
+             >  enter        rename the level\n\
+             >  K / J        move the level up or down\n\
+             >  d            delete the level\n\
+             >  D            put the defaults back\n\
+             >  s            save both lists\n\
+             >  esc          close; over a change not saved, press it twice\n\
+             \n\
+             Every key is a button on the dialog, and a double click on a level\n\
+             renames it. A row ends in how many of the workbench's shapes say that\n\
+             level. A level the shapes say that is not on the list is named under\n\
+             the rows: renaming or deleting a level changes no diagram, and :lint\n\
+             and :problems list each shape that says it.\n\
+             \n\
+             Each list is a file in the workbench's folder, one level a line:\n\
+             data.classifications and application.criticalities. A line that starts\n\
+             with # is a comment, and is kept when the list is saved. A list set to\n\
+             the defaults has no file. A workbench with no such file has these:\n\
              \n\
              >  classification  public, internal, confidential, regulated\n\
              >  criticality     tier 1, tier 2, tier 3\n\
@@ -1875,6 +1899,14 @@ fn build_pages() -> Vec<Page> {
              >                    h/l on a finding sets its weight: none, must,\n\
              >                    should, note. The weight is after the row's\n\
              >                    number, and before the finding on the sheet.\n\
+             >                    c on a finding types what it CITES: the ids of the\n\
+             >                    entries of the workbench's |standards| it is about,\n\
+             >                    a space between. While you type, the pane lists the\n\
+             >                    entries whose id has the last word typed.\n\
+             >                    a on a finding ACCEPTS it: three rows open under\n\
+             >                    it — ACCEPTED BY, UNTIL and WHY — and the cursor is\n\
+             >                    in UNTIL. Type the last day it stands, as\n\
+             >                    2027-06-30. a again takes the acceptance off.\n\
              >  RECOMMENDATIONS   the same. 1 to 9 on a recommendation sets or\n\
              >                    clears the finding of that number as one it\n\
              >                    answers. The pane and the sheet list them.\n\
@@ -1895,6 +1927,13 @@ fn build_pages() -> Vec<Page> {
              The pane names the shapes a finding is about and says when it is a\n\
              line shapes --check lists. Those two are written in the file, by\n\
              whoever drafts the review from the check: see |review-rules|.\n\
+             \n\
+             An ACCEPTED finding stands until its day. Until then the line it\n\
+             carries is not listed in g! and the shape wears no mark; a finding\n\
+             that weighs must is a condition of the approval and is not in the way\n\
+             of one. The day after, the line is listed again and shapes --check\n\
+             lists the finding as lapsed. The review sheet prints what a finding\n\
+             cites after it, and who accepted it until when.\n\
              \n\
              A review is IN PROGRESS while its decision is pending and something\n\
              is written in it, or a review before it has been filed (N). Its tab\n\
@@ -2323,6 +2362,13 @@ fn build_pages() -> Vec<Page> {
              --check <file> compares the file with no other. Add --workbench <folder>\n\
              to list what the other diagrams of its workbench contradict in it.\n\
              \n\
+             In a workbench that has |standards|, a layer's lines end with each\n\
+             thing a standard asks of a shape and the shape does not have:\n\
+             standard <id>: <shape> says no <fact>. A line a finding of the review\n\
+             has accepted is still listed, with who accepted it and until when on\n\
+             the line under it, and does not make the file unclean. standards of\n\
+             <folder> lists what is wrong with the catalogue itself.\n\
+             \n\
              Under a tab's lines, review: lists what the tab's review does not\n\
              hold to (|review-rules|), a line each. A review with no decision and\n\
              every finding weighed has a line that names the decision its findings\n\
@@ -2337,7 +2383,13 @@ fn build_pages() -> Vec<Page> {
              In the JSON, files is a list of file, clean, error, findings, reviews and\n\
              between_diagrams (the names of its shapes listed for the workbench). A\n\
              finding has scope file, tab, layer, kind (relation, element, position,\n\
-             reference or schema) and says; one of a review has scope review, no\n\
+             reference, schema or standard), check (the check's name: |standards|\n\
+             lists them) and says. One a standard of the workbench asks has cites,\n\
+             the entry's id, and weight, what a finding of it starts at. One of the\n\
+             app's own checks has keeps, the entries that check shows. One a finding\n\
+             of the review has accepted has accepted: by, until and why. standards\n\
+             at the top has revision, entries and problems.\n\
+             One of a review has scope review, no\n\
              layer, and the rule's name as its kind. reviews lists each tab's review\n\
              that is begun: tab, decision and findings_support. between_diagrams at the top has scope\n\
              workbench, shape, says (the line as it is printed), places (box, file,\n\
@@ -2345,6 +2397,7 @@ fn build_pages() -> Vec<Page> {
              portfolio_reviews lists each folder's review that is begun: folder,\n\
              clean, error, decision, findings_support and findings, each with scope\n\
              portfolio, the rule's name as its kind, and says.\n\
+             >  shapes --standards <folder>  the workbench's principles and standards, as JSON\n\
              >  shapes --ontology        the whole ontology, as JSON\n\
              >  shapes --version         the version\n"
                 .to_string(),
@@ -3242,6 +3295,81 @@ fn build_pages() -> Vec<Page> {
             asked while the decision is pending. The rules of a decision, and of\n\
             the diagrams under an approved portfolio, are asked once one is chosen.\n");
         pages.push(page("portfolio-review-rules", t));
+    }
+
+    // A workbench's standards: how a page is read, off the tables the reader reads by,
+    // and the checks an entry may name.
+    {
+        use crate::standards::{CONDITIONS, FORMS, LABELS, PAGES};
+        let mut t = format!("*standards*  a workbench's own principles and standards\n\n\
+            A workbench's principles and standards are entries on its markdown pages.\n\
+            A finding of a review cites an entry by its id (|render|), and an entry\n\
+            says what it asks of a diagram: g!, :lint and shapes --check list each\n\
+            shape that does not have it.\n\n\
+            # the pages\n\n\
+            Name the pages in the file {PAGES} in the workbench's folder, one a\n\
+            line, each by its path from the folder. A line that starts with # is a\n\
+            comment. Where two pages number their entries alike, write a prefix\n\
+            and = before the path; the prefix and / go before each id of that page.\n\n\
+            >  Framework/Principles.md\n\
+            >  AWS = Framework/Standards - AWS.md\n\n\
+            The pages are read when the workbench is opened, and again within a\n\
+            few seconds of a change to a page or to that file.\n\n\
+            # an entry\n\n\
+            An entry is a heading whose first word is an id — capitals, then\n\
+            digits, then a full stop — and the bullets under it that start with a\n\
+            bold label. Every other line of the page is not read.\n\n\
+            >  #### REL5. Backups are kept apart\n\
+            >\n\
+            >  - **Standard:** A database has a backup in another account.\n\
+            >  - **Level:** Required for tier 1.\n\
+            >  - **Keeps:** I3.\n\
+            >  - **Requires:** database says backup when tier is tier 1\n\n\
+            # labels\n\n");
+        let table = |t: &mut String, rows: &[(&str, &str)]| {
+            for (name, what) in rows {
+                let _ = writeln!(t, ">  {name}");
+                for l in chrome::wrap(what, 68) {
+                    let _ = writeln!(t, ">      {l}");
+                }
+            }
+        };
+        table(&mut t, LABELS);
+        t.push_str("\n# what an entry asks\n\n\
+            Write one requirement after Requires or Recommends, or several with a\n\
+            semicolon between. A kind is named as |layers| names it; several kinds\n\
+            have or between them. A fact is named by its key on the shape's sheet.\n\n");
+        table(&mut t, FORMS);
+        t.push_str("\n# conditions\n\n\
+            Write when and a condition after a requirement, or several with and\n\
+            between. The levels and tiers are the workbench's own: :lists.\n\n");
+        table(&mut t, CONDITIONS);
+        t.push_str("\n# checks\n\n\
+            After Check, name the checks of shapes --check that show the entry\n\
+            holds. A line of the check then names the entry, in the JSON, under\n\
+            keeps.\n\n");
+        for c in crate::ontology::doc::CHECKS {
+            let _ = writeln!(t, ">  {}", c.name);
+            for l in chrome::wrap(c.holds, 68) {
+                let _ = writeln!(t, ">      {l}");
+            }
+        }
+        t.push_str("\n# on a diagram\n\n\
+            A shape that does not have what an entry asks wears ⚠, and g! lists\n\
+            it under standard with the entry, what the entry says and its page.\n\n\
+            >  enter   go to the shape; c on it opens its sheet, where the fact is set\n\
+            >  f       Add to review: a finding of the tab's review is made of the\n\
+            >          row — what the entry says, about the shape, citing the\n\
+            >          entry, weighed must on a diagram marked experimental and\n\
+            >          should on any other (should and note for Recommends)\n\n\
+            In :review, a on the finding accepts it until a day (|render|). An\n\
+            accepted row is not listed until the day after.\n\n\
+            A frame, a summary and a freeform tab are asked nothing.\n\n\
+            # the command line\n\n\
+            >  shapes --standards <folder>   every entry, with what it says and asks\n\
+            >  shapes --check <folder>       what is wrong with the catalogue, under\n\
+            >                                standards of <folder>\n");
+        pages.push(page("standards", t));
     }
 
     // commands

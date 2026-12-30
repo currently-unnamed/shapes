@@ -684,7 +684,22 @@ pub fn review(r: &Reviewed, s: &Stamp, scale: f64, dark: bool, ground: Option<[u
     // never cut.
     // A finding is set after its weight, and a recommendation before the findings it
     // answers; one with neither is its words, as it always was.
-    let findings: Vec<String> = review.findings.iter().map(|f| if f.weight.name().is_empty() { f.says.clone() } else { format!("{} — {}", f.weight.name().to_uppercase(), f.says) }).collect();
+    // And after its words, what it is a finding under and whether it is accepted: the
+    // entries of the workbench's standards it cites, and who accepted it until when.
+    let findings: Vec<String> = review
+        .findings
+        .iter()
+        .map(|f| {
+            let mut said = if f.weight.name().is_empty() { f.says.clone() } else { format!("{} — {}", f.weight.name().to_uppercase(), f.says) };
+            if !f.cites.is_empty() {
+                said.push_str(&format!(" [{}]", f.cites.join(", ")));
+            }
+            if let Some(a) = &f.accepted {
+                said.push_str(&format!(" ACCEPTED by {} until {}: {}", a.by, a.until, a.why));
+            }
+            said
+        })
+        .collect();
     let recommendations: Vec<String> = review
         .recommendations
         .iter()
@@ -1022,8 +1037,20 @@ mod tests {
             recommendations: vec!["Draw the second zone and review again before release.".into()],
             of: of.into(),
             lines: String::new(),
+            standards: String::new(),
             history: vec![crate::model::Past { reviewer: "R. E. Viewer".into(), date: "2026-11-02".into(), decision: Decision::Rejected, revision: "A".into(), summary: "Nothing was drawn of how a claim is paid.".into(), of: "0123456789abcdef".repeat(4), ..Default::default() }],
         }
+    }
+
+    #[test]
+    fn the_review_sheet_says_what_a_finding_cites_and_who_accepted_it() {
+        let mut r = reviewed(Decision::Conditional, "abc");
+        r.findings[0].cites = vec!["AWS/REL2".into(), "I3".into()];
+        r.findings[0].accepted = Some(crate::model::Accepted { by: "R. E. Viewer".into(), until: "2027-06-30".into(), why: "Funded for the spring.".into() });
+        let said = Reviewed::tab(&r, vec!["application".into()], "abc".into());
+        let s = Stamp { layer: "review".into(), sheet: "2 of 2".into(), ..stamp(false, Place::Bottom) };
+        let all = texts(&super::review(&said, &s, 1.0, false, Some([255, 255, 255])).items).join(" ");
+        assert!(all.contains("[AWS/REL2, I3]") && all.contains("ACCEPTED by R. E. Viewer until 2027-06-30:"), "{all}");
     }
 
     #[test]

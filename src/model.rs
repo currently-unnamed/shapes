@@ -53,7 +53,11 @@ pub type RelationId = u32;
 ///    carry `lines`, the digest of the lines a summary drew when its decision was
 ///    recorded. A summary's diagram may carry `laid`: how each of its lines is laid out
 ///    — bends, ports, route, a label's place — by the two shapes the line joins, and
-///    nothing of what the line says. Each absent means not, so every earlier file opens
+///    nothing of what the line says. A finding may carry `cites` — the entries of the
+///    workbench's catalogue of standards it is about, by id — and `accepted`: who
+///    accepted what it found, why and until when. A review may carry `standards`, the
+///    revision of that catalogue its decision was entered against. Each absent means
+///    not, so every earlier file opens
 ///    as it did. No bump: an
 ///    older build refuses a file with a summary in it, by the name it does not know, and
 ///    reads the other two and drops them.
@@ -251,6 +255,12 @@ pub struct Review {
     /// summary sealed with no workbench in hand.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lines: String,
+    /// The revision of the workbench's catalogue of standards the decision was entered
+    /// against (`standards::Catalogue.revision`), written where `of` is and by nothing
+    /// else. Empty with no decision, and in a workbench with no catalogue. A catalogue
+    /// that asks something else since is said of the review; the decision stands.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub standards: String,
     /// The reviews before this one, the earliest first: each as it stood when the next
     /// was begun (`Review::renew`), and not changed after. The sheet lists them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -347,6 +357,51 @@ pub struct Finding {
     /// between. A portfolio's review only (`PortfolioReview`): a tab's finding is about
     /// shapes, and names them in `about`.
     pub files: Vec<String>,
+    /// The entries of the workbench's catalogue it is about, by their ids
+    /// (`standards::Entry.id`): the principle or the standard the finding is a finding
+    /// under. Empty where it is under none, and in a workbench with no catalogue.
+    pub cites: Vec<String>,
+    /// That what it found is to stand for a time, and is not to be put right first: a
+    /// deviation from a standard, accepted. `None` for a finding nobody has accepted.
+    pub accepted: Option<Accepted>,
+}
+
+/// A deviation a reviewer accepted: who, why, and until when. While it stands the line
+/// of the check the finding carries is on record and is not listed as a problem, and the
+/// finding is not in the way of an approval — it is a condition of it. When its day is
+/// past it is listed again (`ontology::review::LAPSED`). An estate that was built before
+/// a standard is the case: what it does not meet is known, weighed and dated, and the
+/// diagram is not red until the day it is put right.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct Accepted {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub by: String,
+    /// The last day it stands, as a review's date is written: `2027-06-30`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub until: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
+}
+
+impl Accepted {
+    /// Whether it stands on `today`: it has a last day, and that day is not past. Dates
+    /// are written year first, so the words compare as the days do. With no day to
+    /// compare with — nothing asked what today is — it stands.
+    pub fn stands(&self, today: &str) -> bool {
+        !self.until.is_empty() && (today.is_empty() || self.until.as_str() >= today)
+    }
+}
+
+impl Finding {
+    /// What the finding weighs for a decision on `today`: its weight — but one that must
+    /// be put right and is accepted, while the acceptance stands, is a condition and is
+    /// not in the way. The one place an acceptance changes what a finding asks.
+    pub fn weighs(&self, today: &str) -> Weight {
+        match (self.weight, &self.accepted) {
+            (Weight::Must, Some(a)) if a.stands(today) => Weight::Should,
+            (weight, _) => weight,
+        }
+    }
 }
 
 /// One thing a review says is to be done, and the findings it answers, by their numbers
@@ -409,7 +464,7 @@ macro_rules! text_or_object {
     };
 }
 
-text_or_object!(Finding, WholeFinding { weight: Weight => "Weight::is_default", about: Vec<Ref> => "Vec::is_empty", check: String => "String::is_empty", files: Vec<String> => "Vec::is_empty" });
+text_or_object!(Finding, WholeFinding { weight: Weight => "Weight::is_default", about: Vec<Ref> => "Vec::is_empty", check: String => "String::is_empty", files: Vec<String> => "Vec::is_empty", cites: Vec<String> => "Vec::is_empty", accepted: Option<Accepted> => "Option::is_none" });
 text_or_object!(Recommendation, WholeRecommendation { answers: Vec<usize> => "Vec::is_empty" });
 
 impl Decision {

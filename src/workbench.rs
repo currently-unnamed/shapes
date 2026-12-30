@@ -256,9 +256,39 @@ impl Portfolio {
 /// classifications and its criticality tiers, each a file in its folder, one a line
 /// ([`ontology::Own::file`]). In the workbench and not in the config beside the app, as
 /// the portfolio is: a team sharing the folder shares the enterprise's levels. Written by
-/// hand; the app only reads them.
+/// hand, or by [`set_list`] for the `:lists` dialog.
 pub fn scheme(root: &Path) -> crate::ontology::Scheme {
     crate::ontology::Scheme::of(|list| fs::read_to_string(root.join(list.file())).ok())
+}
+
+/// Say one of the workbench's own lists: its file written with these levels, one a line,
+/// in this order. The one writer of either file.
+///
+/// The comment lines the file had are kept, at its head — it may have been written by
+/// hand, and what someone noted there is theirs — and a file with none starts with a line
+/// saying what it is, for whoever finds it in the folder.
+///
+/// A list that is the ontology's own is said by having no file, so the file is removed:
+/// [`scheme`] reads a workbench with no file as the defaults, and a file that repeated
+/// them would stop following them.
+pub fn set_list(root: &Path, list: crate::ontology::Own, levels: &[String]) -> io::Result<()> {
+    let path = root.join(list.file());
+    if levels.iter().map(String::as_str).eq(list.default().iter().copied()) {
+        return match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    let had = fs::read_to_string(&path).unwrap_or_default();
+    let mut text: String = had.lines().filter(|l| l.trim_start().starts_with('#')).map(|l| format!("{l}\n")).collect();
+    if text.is_empty() {
+        text = format!("# The {} of this workbench, one a line, {}.\n# shapes writes this file: :lists.\n", list.title(), list.order());
+    }
+    for level in levels {
+        text.push_str(level);
+        text.push('\n');
+    }
+    persistence::write_atomic(&path, text.as_bytes())
 }
 
 /// The Foundry ontology export a workbench was last brought up to date from, kept in the

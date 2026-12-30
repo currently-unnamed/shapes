@@ -168,6 +168,21 @@ pub fn spec() -> Value {
     }
     top.insert("file".into(), Value::Object(file));
     top.insert("review".into(), review());
+    // Every check by its name: what --check --json says beside a line, and what a
+    // workbench's catalogue of standards names.
+    top.insert(
+        "checks".into(),
+        super::doc::CHECKS
+            .iter()
+            .map(|c| {
+                let mut one = Map::new();
+                one.insert("name".into(), json!(c.name));
+                one.insert("holds".into(), json!(c.holds));
+                Value::Object(one)
+            })
+            .collect(),
+    );
+    top.insert("standards".into(), standards());
     top.insert(
         "idioms".into(),
         idiom::IDIOMS
@@ -268,6 +283,24 @@ fn review() -> Value {
     );
     m.insert("check".into(), json!("shapes --check <file> --workbench <folder> --json lists each rule a review does not hold to, with the scope review"));
     m.insert("portfolio".into(), portfolio_review());
+    Value::Object(m)
+}
+
+/// A workbench's catalogue of principles and standards, for whoever writes one or drafts
+/// against one: where it is kept and how a page is read. The entries are the
+/// workbench's and are not here — this is one text for every workbench — and
+/// `shapes --standards <folder>` prints them.
+fn standards() -> Value {
+    use crate::standards::{CONDITIONS, FORMS, LABELS, PAGES};
+    let pairs = |rows: &[(&str, &str)]| Value::Object(rows.iter().map(|(name, what)| (name.to_string(), json!(what))).collect());
+    let mut m = Map::new();
+    m.insert("in".into(), json!(format!("the markdown pages of a workbench that its file {PAGES} names: one a line, by its path from the workbench's folder, with a prefix and = before it where two pages number their entries alike")));
+    m.insert("entry".into(), json!("a heading whose first word is an id — capitals, digits and a full stop, as D2. — and the bullets under it that start with a bold label"));
+    m.insert("labels".into(), pairs(LABELS));
+    m.insert("requirements".into(), pairs(FORMS));
+    m.insert("conditions".into(), pairs(CONDITIONS));
+    m.insert("print".into(), json!("shapes --standards <folder> prints the workbench's entries, each with what it says and asks"));
+    m.insert("check".into(), json!("shapes --check <file> --workbench <folder> --json lists each requirement a diagram does not meet as a finding of kind standard, and what is wrong with the catalogue itself under standards"));
     Value::Object(m)
 }
 
@@ -412,6 +445,9 @@ fn relation(r: RelationKind) -> Value {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finding {
     pub kind: &'static str,
+    /// The check that said it, by its name (`doc::CHECKS`) — or, of a review's finding,
+    /// the rule it does not hold to.
+    pub check: &'static str,
     pub line: String,
 }
 
@@ -421,7 +457,7 @@ pub fn reference_findings(doc: &Document, layers: &[&Document]) -> Vec<Finding> 
     let name = |id| doc.element(id).map(|e| e.display()).unwrap_or_else(|| "?".into());
     doc.referred(layers)
         .into_iter()
-        .filter_map(|r| r.says.err().map(|why| Finding { kind: "reference", line: format!("reference: {} → {} ({}) — {why}", name(r.from), r.name.as_deref().unwrap_or("?"), r.to.layer.name()) }))
+        .filter_map(|r| r.says.err().map(|why| Finding { kind: "reference", check: super::doc::REFERENCE.name, line: format!("reference: {} → {} ({}) — {why}", name(r.from), r.name.as_deref().unwrap_or("?"), r.to.layer.name()) }))
         .collect()
 }
 
@@ -444,21 +480,21 @@ pub fn findings_in(doc: &Document, scheme: &super::Scheme) -> Vec<Finding> {
     let name = |id| doc.element(id).map(|e| e.display()).unwrap_or_else(|| "?".into());
     for p in doc.lint() {
         if let Some(r) = doc.relation(p.relation) {
-            out.push(Finding { kind: "relation", line: format!("relation {}: {} {} {} — {}", r.id, name(r.from), r.kind.verb(), name(r.to), p.why) });
+            out.push(Finding { kind: "relation", check: super::doc::LINE.name, line: format!("relation {}: {} {} {} — {}", r.id, name(r.from), r.kind.verb(), name(r.to), p.why) });
         }
     }
     for id in doc.out_of_view() {
         if let Some(e) = doc.element(id) {
-            out.push(Finding { kind: "element", line: format!("element {}: {} is {} — outside a {} view", e.id, e.display(), e.kind.name(), doc.metadata.view.name()) });
+            out.push(Finding { kind: "element", check: super::doc::IN_VIEW.name, line: format!("element {}: {} is {} — outside a {} view", e.id, e.display(), e.kind.name(), doc.metadata.view.name()) });
         }
     }
     for h in doc.held() {
         if let Err(why) = h.says {
-            out.push(Finding { kind: "position", line: format!("position: {} in {} — {why}", name(h.thing), name(h.boundary)) });
+            out.push(Finding { kind: "position", check: super::doc::POSITION.name, line: format!("position: {} in {} — {why}", name(h.thing), name(h.boundary)) });
         }
     }
-    for w in super::doc::check_in(doc, scheme) {
-        out.push(Finding { kind: "schema", line: format!("{}: {w}", doc.metadata.view.name()) });
+    for (check, w) in super::doc::checked_in(doc, scheme) {
+        out.push(Finding { kind: "schema", check: check.name, line: format!("{}: {w}", doc.metadata.view.name()) });
     }
     out
 }

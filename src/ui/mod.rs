@@ -29,6 +29,7 @@ pub mod input;
 pub mod job;
 pub mod keymap;
 pub mod layers;
+pub mod lists;
 pub mod legend;
 pub mod manual;
 pub mod markdown;
@@ -121,6 +122,14 @@ fn known(e: &crate::model::Element) -> String {
 
 use canvas::Target;
 use keymap::{Avail, Focus, Mode, Prefix, Resolved, Spot, Where};
+
+/// What a row of the problems list says of a shape that lacks what a standard asks:
+/// the two ways out, in the app's words. What the standard says is the workbench's, and
+/// is among the row's facts.
+const STANDARD_ASKS: &str = "a standard of the workbench asks this of the shape — say it on the shape, or f adds it to the review as a finding";
+/// The fact a standard's row keeps its line of the check under: what a finding made of
+/// the row carries, as `--check` prints it.
+const LISTED_AS: &str = "listed as";
 
 /// How wide the words beside a shape that has a problem are, at most: a reason is a
 /// sentence, and wrapped any narrower it is taller than the shapes it is beside.
@@ -813,6 +822,8 @@ pub struct App {
     tabpick: Option<tabpick::State>,
     /// The preferences dialog, while it is up (`:preferences`).
     prefs: Option<prefs::State>,
+    /// The workbench's own lists, while they are being set (`:lists`).
+    lists: Option<lists::State>,
     /// `:about`: what this is, which release, whose, and where its source is.
     about: Option<about::State>,
     /// The repository's address, copied and not yet given to the terminal: the loop takes
@@ -1139,6 +1150,7 @@ impl App {
             trail: Vec::new(),
             tabpick: None,
             prefs: None,
+            lists: None,
             about: None,
             copied: None,
             copied_at: None,
@@ -1692,7 +1704,51 @@ impl App {
                 out.push(problems::Row { thing: None, at, layer, what: problems::What::Thing(id), title: called(id), who, kind: "another diagram".into(), facts, why: crate::registry::CONTRADICTED, differs: Vec::new(), fixes: Vec::new() });
             }
         }
+        // And what the workbench's standards ask of the tab's shapes, last: asked of the
+        // tab once, since a shape's tier and classification are read across its layers.
+        // One a finding of the review has accepted, while that stands, is on record
+        // there and is not a problem here.
+        for (g, entry) in self.gaps_of(tab, &docs) {
+            let d = docs[g.at];
+            let name = d.element(g.thing).map(|e| e.display()).unwrap_or_else(|| "?".into());
+            let facts = vec![("shape", name.clone()), ("standard", format!("{} — {}", entry.id, entry.title)), ("says", entry.says.clone()), ("page", entry.page.clone()), (LISTED_AS, g.line.clone())];
+            out.push(problems::Row { thing: None, at: g.at, layer: d.metadata.view.layer(), what: problems::What::Thing(g.thing), title: format!("{name} — {}", entry.id), who: g.line.clone(), kind: "standard".into(), facts, why: STANDARD_ASKS, differs: Vec::new(), fixes: vec![problems::Fix::Find] });
+        }
         out
+    }
+
+    /// What the workbench's catalogue of standards asks of a tab's shapes and they do
+    /// not have, each with the entry that asks — less what a finding of the tab's review
+    /// has accepted, while the acceptance stands. `standards::gaps` decides; this hands
+    /// it the tab as it is now and whether its file is a proposal, for the two things
+    /// that read it: the problems list, and the finding made from a row of it.
+    fn gaps_of(&self, tab: usize, docs: &[&Document]) -> Vec<(crate::standards::Gap, crate::standards::Entry)> {
+        let (Some(reg), Some(slot)) = (self.registry.as_ref().filter(|reg| !reg.catalogue.entries.is_empty()), self.tabs.get(tab)) else { return Vec::new() };
+        let file = slot.source.as_deref().or(self.path.as_deref());
+        let proposed = file.is_some_and(|f| reg.experimental.contains(f));
+        let accepted = crate::standards::accepted_lines(&slot.review, &crate::standards::today());
+        crate::standards::gaps(&reg.catalogue, docs, &reg.scheme, proposed).into_iter().filter(|g| !accepted.contains_key(&g.line)).filter_map(|g| reg.catalogue.entry(&g.entry).cloned().map(|e| (g, e))).collect()
+    }
+
+    /// `f` on a row of the problems list that a standard asks: the gap is made a finding
+    /// of the tab's review — what the standard says, weighed as a gap starts, about the
+    /// shape, carrying the line and citing the entry — by the review's one writer. One
+    /// the review already carries is not added twice.
+    fn find_gap(&mut self, row: &problems::Row) {
+        let Some(line) = row.facts.iter().find(|(what, _)| *what == LISTED_AS).map(|(_, line)| line.clone()) else { return };
+        let docs = self.layer_docs();
+        let Some((gap, entry)) = self.gaps_of(self.tab, &docs).into_iter().find(|(g, _)| g.line == line) else { return };
+        let mut review = self.tabs[self.tab].review.clone();
+        if let Some(n) = review.findings.iter().position(|f| f.check == line) {
+            return self.say(format!("finding {} of the review carries this already — :review opens it", n + 1), Tone::Note);
+        }
+        let Some((layer, name)) = docs.get(gap.at).and_then(|d| Some((d.metadata.view.layer()?, d.element(gap.thing)?.display()))) else { return };
+        let says = format!("{name} {}. {}", line.split(" — ").next().and_then(|head| head.split_once(&format!("{name} "))).map_or("does not meet the standard", |(_, lacks)| lacks), entry.says);
+        review.findings.push(crate::model::Finding { says, weight: gap.weight, about: vec![crate::model::Ref { layer, id: gap.thing }], check: line, cites: vec![entry.id.clone()], ..Default::default() });
+        let n = review.findings.len();
+        drop(docs);
+        self.set_review(review);
+        self.say(format!("finding {n} added to the review of {}: {} — :review opens it, and a on the finding accepts it for a time", self.tab_name(), entry.id), Tone::Good);
     }
 
     /// The shapes of a diagram that the workbench's ontology export no longer defines, each
@@ -1890,6 +1946,7 @@ impl App {
             // answered.
             problems::Fix::Update => return self.ask(Confirm::Update { only: row.thing.as_ref().map(|(key, _)| key.clone()), back: at }),
             problems::Fix::UpdateAll => return self.ask(Confirm::Update { only: None, back: at }),
+            problems::Fix::Find => self.find_gap(row),
         }
         self.reopen_problems(at);
     }
@@ -5623,6 +5680,23 @@ impl App {
                 self.say(format!("{first}{}", if schema.len() > 1 { format!(" — and {} more (--check lists them)", schema.len() - 1) } else { String::new() }), Tone::Bad);
                 return;
             }
+            // Then what the workbench's standards ask of the tab's shapes: go to the
+            // first that lacks it, on its layer, and say the line.
+            let asked = {
+                let docs = self.layer_docs();
+                self.gaps_of(self.tab, &docs)
+            };
+            if let Some((gap, _)) = asked.first() {
+                if gap.at != self.tabs[self.tab].layer {
+                    self.switch_layer(gap.at);
+                }
+                self.push_jump();
+                self.set_cursor(gap.thing);
+                self.follow_camera();
+                let more = if asked.len() > 1 { format!(" — and {} more (g! lists them)", asked.len() - 1) } else { String::new() };
+                self.say(format!("{}{more}", gap.line), Tone::Bad);
+                return;
+            }
             // A frame is judged by the rules like any diagram, and that is done. What is
             // left is whether the workbench's layers say what it draws: not a refusal — a
             // frame may be drawn ahead of the model — so it is said here and counted nowhere.
@@ -6849,6 +6923,9 @@ impl App {
         if let Some(d) = &self.titleblock {
             return among(&d.drawn.borrow(), col, row, |hit| matches!(hit, blockdlg::Hit::Go | blockdlg::Hit::New | blockdlg::Hit::Save | blockdlg::Hit::Remove(_)));
         }
+        if let Some(d) = &self.lists {
+            return among(&d.drawn.borrow(), col, row, |hit| matches!(hit, lists::Hit::Press(_)));
+        }
         if let Some(d) = &self.prefs {
             return among(&d.drawn.borrow(), col, row, |hit| hit == prefs::Hit::Save);
         }
@@ -7071,6 +7148,9 @@ impl App {
         if let Some(d) = self.prefs.as_mut() {
             return Some(&mut d.paths[d.sel]);
         }
+        if let Some(d) = self.lists.as_mut() {
+            return d.editing.as_mut().map(|e| &mut e.input);
+        }
         self.insert.as_mut().and_then(|i| i.line.as_mut())
     }
 
@@ -7081,7 +7161,7 @@ impl App {
         let field = self.titleblock.as_ref().is_some_and(|d| d.typing()) || self.export.as_ref().is_some_and(|d| d.editing.is_some()) || self.sheet.as_ref().is_some_and(|d| d.editing.is_some());
         let rows = self.props.as_ref().is_some_and(|d| d.editing.is_some()) || self.layers.as_ref().is_some_and(|d| d.editing.is_some()) || self.workbench.as_ref().is_some_and(|d| !d.blurred && (d.editing.is_some() || d.filtering));
         let rows = rows || self.colour.as_ref().is_some_and(|d| d.editing.is_some()) || self.planesdlg.as_ref().is_some_and(|d| d.typing) || (self.page_has_keys() && self.pages.get(self.page_on).is_some_and(|page| page.typing_command()));
-        let dialog = rows || self.start.is_some() || self.tabpick.is_some() || self.prefs.is_some() || self.cmdline.is_some() || self.help.as_ref().is_some_and(|d| d.searching()) || self.palette.is_some() || self.grep.is_some() || self.tree.is_some();
+        let dialog = rows || self.start.is_some() || self.tabpick.is_some() || self.prefs.is_some() || self.lists.as_ref().is_some_and(|d| d.editing.is_some()) || self.cmdline.is_some() || self.help.as_ref().is_some_and(|d| d.searching()) || self.palette.is_some() || self.grep.is_some() || self.tree.is_some();
         (self.insert.is_some() || field || dialog).then(input::blink_wait)
     }
 
@@ -8122,6 +8202,7 @@ impl App {
             || self.ctx.is_some()
             || self.tabpick.is_some()
             || self.prefs.is_some()
+            || self.lists.is_some()
             || self.about.is_some()
             || self.trace.is_some()
             || self.issues.is_some()
@@ -8164,7 +8245,7 @@ impl App {
     fn off_dialog(&self, m: &MouseEvent) -> bool {
         // Nor under a menu or a dialog that answers for itself: that one is on top, and
         // the click is its own.
-        let under = self.ctx.is_some() || self.relpick.is_some() || self.tabpick.is_some() || self.issues.is_some() || self.prefs.is_some() || self.planesdlg.is_some();
+        let under = self.ctx.is_some() || self.relpick.is_some() || self.tabpick.is_some() || self.issues.is_some() || self.prefs.is_some() || self.lists.is_some() || self.planesdlg.is_some();
         !under
             && self.cmdline.is_none()
             && self.confirm.is_none()
@@ -8492,6 +8573,9 @@ impl App {
             return None;
         }
         if let Some(p) = &self.prefs {
+            return p.hovered(col, row).map(|(r, _)| r);
+        }
+        if let Some(p) = &self.lists {
             return p.hovered(col, row).map(|(r, _)| r);
         }
         if let Some(st) = &self.importdlg {
@@ -9946,6 +10030,26 @@ impl App {
             }
             return;
         }
+        // The lists dialog has the mouse while it is up. A click that is a key — a button,
+        // the second click on a level — is pressed, so the mouse changes a list by the
+        // key's own path; the wheel moves the levels; and a click off the dialog closes
+        // it only while nothing would be lost by that.
+        if let Some(d) = &mut self.lists {
+            match m.kind {
+                MouseEventKind::ScrollDown => d.wheel(true),
+                MouseEventKind::ScrollUp => d.wheel(false),
+                _ if left => {
+                    let off = !d.contains(m.column, m.row) && !d.changed() && d.editing.is_none();
+                    if let Some(code) = d.click(m.column, m.row, clicks) {
+                        self.lists_key(KeyEvent::new(code, KeyModifiers::NONE));
+                    } else if off {
+                        self.lists = None;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         // The workbenches dialog has the mouse while it is up: a click on a field puts the
         // keys there, one on its button sets the two, and a click off it closes it — unless
         // the run cannot go on without them.
@@ -10806,6 +10910,10 @@ impl App {
                 KeyCode::Char('g') => d.scroll_by(isize::MIN, width, room),
                 _ => {}
             }
+            return;
+        }
+        if self.lists.is_some() {
+            self.lists_key(k);
             return;
         }
         if self.prefs.is_some() {
@@ -12297,6 +12405,79 @@ impl App {
         }
     }
 
+    /// Raise the lists dialog on the two lists of the workbench the session is in, as its
+    /// folder has them now — read here, by the reader's own path, and not taken from the
+    /// registry, which is as old as the last reading — each level with how many of the
+    /// workbench's shapes say it.
+    fn open_lists(&mut self) {
+        let Some(root) = self.workbench_root.clone() else {
+            return self.say("open a workbench first — :home, :personal or :workbench <folder>", Tone::Bad);
+        };
+        let scheme = crate::workbench::scheme(&root);
+        // What the registry has each thing say, counted by level: a thing once, however
+        // many diagrams draw it.
+        let used = |list: crate::ontology::Own| {
+            let mut used = std::collections::BTreeMap::new();
+            for entry in self.registry.iter().flat_map(|reg| reg.entries.values()) {
+                let said = entry.key.kind.facts().iter().filter(|f| f.workbench == Some(list)).filter_map(|f| entry.facts.get(f.key));
+                for level in said.filter(|level| !level.is_empty()) {
+                    *used.entry(level.clone()).or_insert(0) += 1;
+                }
+            }
+            used
+        };
+        let lists = crate::ontology::Own::ALL.into_iter().map(|list| (list, scheme.list(list).iter().map(|l| l.to_string()).collect(), used(list))).collect();
+        self.lists = Some(lists::State::new(file_name(&root), lists));
+    }
+
+    /// The lists dialog's keys: the dialog says what a key asks, and saving and closing
+    /// are carried out here.
+    fn lists_key(&mut self, k: KeyEvent) {
+        let Some(d) = &mut self.lists else { return };
+        match d.key(k) {
+            lists::Outcome::Nothing => {}
+            lists::Outcome::Close => self.lists = None,
+            lists::Outcome::Save => self.save_lists(),
+        }
+    }
+
+    /// Write the lists the dialog has changed, each to its file in the workbench's folder,
+    /// and read the workbench again so that the properties, the problems and every tab's
+    /// mark are judged by them at once. The one place the app writes either list.
+    ///
+    /// A shape that says a level no longer on its list is left saying it: the lists are
+    /// advisory like every rule, and the problems list names each such shape.
+    fn save_lists(&mut self) {
+        let (Some(d), Some(root)) = (&mut self.lists, self.workbench_root.clone()) else { return };
+        let changed = match d.ready() {
+            Ok(changed) => changed,
+            Err(why) => return d.error = Some(why),
+        };
+        let mut said: Vec<String> = Vec::new();
+        for (list, levels) in &changed {
+            if let Err(e) = crate::workbench::set_list(&root, *list, levels) {
+                d.error = Some(format!("{} was not written — {e}", list.file()));
+                break;
+            }
+            said.push(match levels.iter().map(String::as_str).eq(list.default().iter().copied()) {
+                true => format!("the {} are the defaults — {} removed", list.title(), list.file()),
+                false => format!("saved the {} to {}", list.title(), list.file()),
+            });
+        }
+        // Up while a file was not written; what was written before it is still read.
+        if self.lists.as_ref().is_some_and(|d| d.error.is_none()) {
+            self.lists = None;
+        }
+        if said.is_empty() {
+            if self.lists.is_none() {
+                self.say("the lists are as they were", Tone::Note);
+            }
+            return;
+        }
+        self.rescan_workbench();
+        self.say(said.join("; "), Tone::Good);
+    }
+
     /// The two paths on the dialog, set — or said, on the dialog, to be no good.
     fn submit_workbenches(&mut self) {
         let Some(p) = &self.prefs else { return };
@@ -13253,6 +13434,7 @@ impl App {
                 None => self.open_props(),
             },
             excmd::Op::Preferences => self.open_prefs(false),
+            excmd::Op::Lists => self.open_lists(),
             excmd::Op::About => self.about = Some(about::State::default()),
             excmd::Op::Upgrade => self.upgrade_asked(bang),
             excmd::Op::Updates => self.updates_asked(arg.trim()),
@@ -13703,12 +13885,16 @@ impl App {
     /// carries the digest back: what the tab has is kept unless this takes a new one.
     fn set_review(&mut self, mut review: crate::model::Review) {
         let was = self.tabs[self.tab].review.clone();
-        (review.of, review.lines) = (was.of.clone(), was.lines.clone());
+        (review.of, review.lines, review.standards) = (was.of.clone(), was.lines.clone(), was.standards.clone());
         let entered = crate::model::Review { enabled: was.enabled, ..review.clone() } != was;
         if review.decision == crate::model::Decision::Pending {
             review.of.clear();
             review.lines.clear();
+            review.standards.clear();
         } else if entered {
+            // And of the workbench's standards as they ask now: a catalogue that asks
+            // something else later is said of the review, and the decision stands.
+            review.standards = self.registry.as_ref().map(|reg| reg.catalogue.revision.clone()).unwrap_or_default();
             review.of = crate::blueprint::digest(self.layer_docs());
             // A summary's lines are the model's and are in no file: what they were when
             // the decision was entered is sealed beside its shapes.
@@ -13777,6 +13963,10 @@ impl App {
                 KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => d.move_by(-1),
                 KeyCode::Char('i') | KeyCode::Enter => d.step_in(),
                 KeyCode::Char('N') => d.renew(),
+                // On a finding: what it found is accepted for a time, or is no longer;
+                // and the entries of the workbench's standards it is about are typed.
+                KeyCode::Char('a') => d.accept(),
+                KeyCode::Char('c') => d.cite(),
                 // A finding or a recommendation taken out: asked first, since nothing
                 // puts it back.
                 KeyCode::Char('d' | 'x') | KeyCode::Delete => {
@@ -14632,9 +14822,10 @@ impl App {
             // A portfolio's review is named for its folder, and its findings are about
             // files: the tab's diagrams are not asked.
             let folder = d.folder.as_ref().map(|(folder, _)| crate::portfolio::name(folder));
+            let catalogue = self.registry.as_ref().map(|reg| &*reg.catalogue).filter(|c| !c.entries.is_empty());
             let dialog = match &folder {
-                Some(folder) => blockdlg::Dialog { state: d, tab: folder, layers: Vec::new() },
-                None => blockdlg::Dialog { state: d, tab: &self.tabs[self.tab].name, layers: self.layer_docs() },
+                Some(folder) => blockdlg::Dialog { state: d, tab: folder, layers: Vec::new(), catalogue },
+                None => blockdlg::Dialog { state: d, tab: &self.tabs[self.tab].name, layers: self.layer_docs(), catalogue },
             };
             f.render_widget(dialog, area);
             self.dialog_area = Some(area);
@@ -14736,6 +14927,11 @@ impl App {
                 chrome::tooltip(f.buffer_mut(), button, about::COPIED);
             }
         }
+        if let Some(d) = &self.lists {
+            // On the whole screen, as the workbenches dialog is: it is the workbench's.
+            let area = chrome::centered(whole, lists::WIDTH, lists::height(d, whole.height));
+            f.render_widget(lists::Dialog { state: d }, area);
+        }
         if let Some(p) = &self.prefs {
             // On the whole screen, not the diagram's part: it is the app's, not a diagram's.
             let area = chrome::centered(whole, prefs::WIDTH, prefs::height(p, whole.height));
@@ -14830,6 +15026,7 @@ impl App {
             (self.planesdlg.is_some(), "planes"),
             (self.tabpick.is_some(), "tabpick"),
             (self.prefs.is_some(), "preferences"),
+            (self.lists.is_some(), "lists"),
             (self.about.is_some(), "about"),
             (self.start.is_some(), "start"),
             (self.confirm.is_some(), "confirm"),
@@ -17741,6 +17938,150 @@ mod tests {
         d
     }
 
+    /// A workbench whose standards ask every database for its backup, and in it a file
+    /// of one infrastructure diagram with a database that says none, open.
+    fn standards_bench(tag: &str) -> (App, Bench, PathBuf) {
+        let mut a = app();
+        let wb = in_bench(&mut a, tag);
+        key(&mut a, KeyCode::Esc);
+        std::fs::write(wb.root.join(crate::standards::PAGES), "standards.md\n").unwrap();
+        std::fs::write(wb.root.join("standards.md"), "#### REL5. Backups are kept apart\n\n- **Standard:** A database has a backup in another account.\n- **Requires:** database says backup\n").unwrap();
+        let mut d = crate::model::Document::on(View::Infrastructure);
+        let db = d.add(Database, "orders-pg", 0.0, 0.0);
+        d.element_mut(db).unwrap().facts.insert("engine".into(), "postgresql".into());
+        let file = wb.root.join("orders.json");
+        persistence::save(&Workspace::single("orders".into(), d), &file).unwrap();
+        a.rescan_workbench();
+        a.workbench_open_diagram(file.clone());
+        (a, wb, file)
+    }
+
+    const BACKUP_GAP: &str = "standard REL5: orders-pg says no backup — Backups are kept apart (asked of database says backup)";
+
+    #[test]
+    fn what_a_standard_of_the_workbench_asks_is_a_problem_of_the_shape_until_it_is_said() {
+        let (mut a, _wb, _) = standards_bench("standardrow");
+        let rows = a.problem_list();
+        assert_eq!(rows.len(), 1, "{:?}", rows.iter().map(|r| &r.who).collect::<Vec<_>>());
+        assert_eq!((rows[0].kind.as_str(), rows[0].who.as_str(), rows[0].title.as_str()), ("standard", BACKUP_GAP, "orders-pg — REL5"));
+        assert_eq!(rows[0].fixes, [problems::Fix::Find]);
+        assert!(rows[0].facts.contains(&("says", "A database has a backup in another account.".to_string())));
+        // Said on the shape, it is no problem.
+        let id = a.doc.elements[0].id;
+        a.doc.element_mut(id).unwrap().facts.insert("backup".into(), "daily, in the backup account".into());
+        assert!(a.problem_list().is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn eyeball_an_accepted_finding() {
+        let (mut a, _wb, _) = standards_bench("eyeball-accept");
+        press(&mut a, "g!");
+        println!("{}", screen(&mut a));
+        press(&mut a, "f");
+        key(&mut a, KeyCode::Esc);
+        a.run_excmd("review".into());
+        while a.titleblock.as_ref().unwrap().field() != blockdlg::Field::Finding(0) {
+            press(&mut a, "j");
+        }
+        press(&mut a, "a");
+        press(&mut a, "2099-06-30");
+        key(&mut a, KeyCode::Enter);
+        press(&mut a, "kkki");
+        press(&mut a, " RE");
+        println!("{}", screen(&mut a));
+    }
+
+    #[test]
+    fn lint_goes_to_the_shape_a_standard_asks_something_of_and_says_the_line() {
+        let (mut a, _wb, _) = standards_bench("lintgap");
+        a.cursor = None;
+        a.run_excmd("lint".into());
+        assert_eq!(a.status.as_ref().map(|s| s.0.as_str()), Some(BACKUP_GAP));
+        assert_eq!(a.cursor, Some(a.doc.elements[0].id));
+    }
+
+    #[test]
+    fn a_gap_is_made_a_finding_from_the_problems_list_and_accepted_in_the_review_and_is_then_no_problem() {
+        let (mut a, _wb, _) = standards_bench("accept");
+        press(&mut a, "g!");
+        assert!(a.issues.is_some(), "the list is up");
+        press(&mut a, "f");
+        let review = a.tabs[a.tab].review.clone();
+        assert_eq!(review.findings.len(), 1);
+        let f = &review.findings[0];
+        assert_eq!((f.check.as_str(), f.cites.as_slice(), f.weight, f.about.len()), (BACKUP_GAP, &["REL5".to_string()][..], crate::model::Weight::Should, 1));
+        assert_eq!(f.says, "orders-pg says no backup. A database has a backup in another account.");
+        // A second f adds nothing: the review carries it.
+        press(&mut a, "f");
+        assert_eq!(a.tabs[a.tab].review.findings.len(), 1);
+        assert_eq!(a.problem_list().len(), 1, "carried, and still a problem: nobody accepted it");
+        key(&mut a, KeyCode::Esc);
+        // In the review: a on the finding accepts it, and asks for the day.
+        a.run_excmd("review".into());
+        while a.titleblock.as_ref().unwrap().field() != blockdlg::Field::Finding(0) {
+            press(&mut a, "j");
+        }
+        press(&mut a, "a");
+        assert_eq!(a.titleblock.as_ref().unwrap().field(), blockdlg::Field::Until(0));
+        assert!(a.titleblock.as_ref().unwrap().typing(), "typing the day");
+        press(&mut a, "2099-06-30");
+        key(&mut a, KeyCode::Enter);
+        press(&mut a, "ji");
+        press(&mut a, "Replaced in the spring.");
+        key(&mut a, KeyCode::Enter);
+        press(&mut a, "kki");
+        press(&mut a, "R. E. Viewer");
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Esc);
+        let accepted = a.tabs[a.tab].review.findings[0].accepted.clone().expect("accepted");
+        assert_eq!((accepted.by.as_str(), accepted.until.as_str(), accepted.why.as_str()), ("R. E. Viewer", "2099-06-30", "Replaced in the spring."));
+        assert!(a.problem_list().is_empty(), "accepted, it is on record and no problem");
+        // a again takes the acceptance off, and it is a problem again.
+        a.run_excmd("review".into());
+        while a.titleblock.as_ref().unwrap().field() != blockdlg::Field::Finding(0) {
+            press(&mut a, "j");
+        }
+        press(&mut a, "a");
+        key(&mut a, KeyCode::Esc);
+        assert!(a.tabs[a.tab].review.findings[0].accepted.is_none());
+        assert_eq!(a.problem_list().len(), 1);
+    }
+
+    #[test]
+    fn c_on_a_finding_types_what_it_cites_and_a_decision_records_the_standards_it_was_entered_against() {
+        let (mut a, _wb, _) = standards_bench("cite");
+        a.run_excmd("review".into());
+        while a.titleblock.as_ref().unwrap().field() != blockdlg::Field::AddFinding {
+            press(&mut a, "j");
+        }
+        press(&mut a, "i");
+        press(&mut a, "The database is the only copy.");
+        key(&mut a, KeyCode::Enter);
+        press(&mut a, "kc");
+        assert_eq!(a.titleblock.as_ref().unwrap().field(), blockdlg::Field::Cites(0));
+        press(&mut a, "REL5, I3");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.tabs[a.tab].review.findings[0].cites, ["REL5", "I3"]);
+        // Emptied, the row is put away and the cursor is the finding's.
+        press(&mut a, "i");
+        for _ in 0..8 {
+            key(&mut a, KeyCode::Backspace);
+        }
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.titleblock.as_ref().unwrap().field(), blockdlg::Field::Finding(0));
+        assert!(a.tabs[a.tab].review.findings[0].cites.is_empty());
+        // A decision is of the drawings and of the standards as they ask now.
+        while a.titleblock.as_ref().unwrap().field() != blockdlg::Field::Decision {
+            press(&mut a, "k");
+        }
+        press(&mut a, "l");
+        key(&mut a, KeyCode::Esc);
+        let revision = a.registry.as_ref().unwrap().catalogue.revision.clone();
+        assert!(!revision.is_empty());
+        assert_eq!(a.tabs[a.tab].review.standards, revision);
+    }
+
     #[test]
     fn an_external_system_at_the_address_and_routes_of_an_api_the_workbench_has_is_that_api() {
         let (mut a, wb) = orders_bench("ownapi");
@@ -17814,6 +18155,84 @@ mod tests {
         assert!(crate::check::run(&other, Some(&wb.root)).unwrap().text().contains("own api: order-svc"));
         let alone = crate::check::run(&other, None).unwrap();
         assert!(alone.clean() && !alone.text().contains("own api"), "{}", alone.text());
+    }
+
+    /// The lists were two files written by hand in the workbench's folder, and nothing in
+    /// the app said so but a page of the manual.
+    #[test]
+    fn the_workbench_s_lists_are_set_in_the_lists_dialog_and_written_to_its_folder() {
+        let mut a = app();
+        // With no workbench there are no lists to set, and it says what to do.
+        a.run_excmd("lists".into());
+        assert!(a.lists.is_none() && matches!(&a.status, Some((m, Tone::Bad)) if m.contains("open a workbench")), "{:?}", a.status);
+        let wb = in_bench(&mut a, "setlists");
+        key(&mut a, KeyCode::Esc);
+        // A diagram in the workbench whose entity says a level: the level's row counts it.
+        let mut doc = crate::model::Document::on(View::Data);
+        let id = doc.add(Entity, "Customer", 0.0, 0.0);
+        doc.element_mut(id).unwrap().set_fact("classification", "internal");
+        persistence::save(&Workspace::single("data".into(), doc), &wb.root.join("data.json")).unwrap();
+        a.rescan_workbench();
+        let (files, tiers) = (wb.root.join("data.classifications"), wb.root.join("application.criticalities"));
+        let screen = |a: &mut App| rows_on_screen(a, 120, 40);
+        let at = |rows: &[String], what: &str| rows.iter().enumerate().find_map(|(y, r)| r.find(what).map(|at| (r[..at].chars().count() as u16 + 1, y as u16))).unwrap_or_else(|| panic!("{what:?} in\n{}", rows.join("\n")));
+        a.run_excmd("lists".into());
+        let rows = screen(&mut a);
+        at(&rows, "DATA CLASSIFICATIONS");
+        assert!(rows.iter().any(|r| r.contains(" 2  internal") && r.contains("1 shape")), "{}", rows.join("\n"));
+        // A level renamed by the keys: the shape still says the old one, and that is said.
+        press(&mut a, "j");
+        key(&mut a, KeyCode::Enter);
+        for _ in 0.."internal".len() {
+            key(&mut a, KeyCode::Backspace);
+        }
+        press(&mut a, "company");
+        key(&mut a, KeyCode::Enter);
+        let rows = screen(&mut a);
+        at(&rows, "not on the list: internal (1 shape)");
+        at(&rows, "changed, not saved");
+        assert!(!files.exists(), "nothing is written until it is saved");
+        // The other list by a click on its tab, and a level deleted by its button.
+        let (col, row) = at(&rows, "CRITICALITY TIERS");
+        click(&mut a, col, row);
+        let rows = screen(&mut a);
+        let (col, row) = at(&rows, " d  Delete ");
+        click(&mut a, col, row);
+        assert_eq!(a.lists.as_ref().map(|d| d.drafts[1].levels.clone()), Some(vec!["tier 2".to_string(), "tier 3".to_string()]));
+        // esc over the changes warns and leaves the dialog up; a click beside it too.
+        key(&mut a, KeyCode::Esc);
+        click(&mut a, 0, 39);
+        assert!(a.lists.is_some());
+        // Saved by its button: each list in its file, and the workbench judged by them.
+        let rows = screen(&mut a);
+        let (col, row) = at(&rows, " s  Save ");
+        click(&mut a, col, row);
+        assert!(a.lists.is_none(), "{:?}", a.status);
+        assert_eq!(std::fs::read_to_string(&files).unwrap(), "# The data classifications of this workbench, one a line, least sensitive first.\n# shapes writes this file: :lists.\npublic\ncompany\nconfidential\nregulated\n");
+        assert!(std::fs::read_to_string(&tiers).unwrap().ends_with("most critical first.\n# shapes writes this file: :lists.\ntier 2\ntier 3\n"));
+        assert_eq!((a.scheme().classifications, a.scheme().criticalities), (&["public", "company", "confidential", "regulated"][..], &["tier 2", "tier 3"][..]));
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.contains("data.classifications") && m.contains("application.criticalities")), "{:?}", a.status);
+        let text = crate::check::run(&wb.root, None).unwrap().text();
+        assert!(text.contains("\"internal\", which is not on the list"), "the diagram is not changed: {text}");
+        // A file written by hand keeps its comments when the dialog saves it.
+        std::fs::write(&files, "# ours\nOpen\nSecret\n").unwrap();
+        a.run_excmd("lists".into());
+        press(&mut a, "aTop");
+        key(&mut a, KeyCode::Enter);
+        press(&mut a, "s");
+        assert_eq!(std::fs::read_to_string(&files).unwrap(), "# ours\nOpen\nTop\nSecret\n");
+        // The defaults put back are a workbench with no file.
+        a.run_excmd("lists".into());
+        press(&mut a, "D");
+        key(&mut a, KeyCode::Tab);
+        press(&mut a, "Ds");
+        assert!(!files.exists() && !tiers.exists() && a.lists.is_none());
+        assert_eq!(a.scheme().criticalities, crate::ontology::CRITICALITY_TIERS);
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.contains("are the defaults")), "{:?}", a.status);
+        // Saved with nothing changed, nothing is written.
+        a.run_excmd("lists".into());
+        press(&mut a, "s");
+        assert!(a.lists.is_none() && !files.exists() && matches!(&a.status, Some((m, Tone::Note)) if m.contains("as they were")), "{:?}", a.status);
     }
 
     #[test]

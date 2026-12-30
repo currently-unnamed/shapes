@@ -49,6 +49,66 @@ reference: hello world web server → terraform-up-and-running (infrastructure) 
 
 The check is of the diagram against the grammar. It does not read the code: a resource left out, or one read wrongly, is a valid diagram of something else. Each shape can carry where it was defined (`rid`: a Terraform address, an ARN, a resource ID), so a reader can go from a shape to its source and back.
 
+### Your own standards
+
+The grammar is the same for everyone. What an organisation holds its designs to on top of it is its own, and is read from the workbench's markdown pages. No standards ship with the app.
+
+**1. Write the entries.** On any markdown page under the workbench, an entry is a heading that starts with an id — capitals, digits, a full stop — and the bullets under it that start with a bold label. The rest of the page is not read.
+
+```
+#### REL5. Backups are kept apart
+
+- **Standard:** A database has a backup in another account.
+- **Level:** Required for tier 1.
+- **Keeps:** I3
+- **Requires:** database says backup when tier is tier 1
+- **Test:** Each database says its backup.
+```
+
+| Label | What it is |
+|---|---|
+| `Statement` or `Standard` | The entry in a sentence. The only label an entry must have. |
+| `Level`, `Binds`, `Test` | Where it applies, who it binds, how it is shown. Your own words. |
+| `Keeps` | The ids of the entries it keeps to: a standard's principles. |
+| `Check` | The names of the checks of `shapes --check` that show it holds. `:help standards` lists them. |
+| `Requires`, `Recommends` | What it asks of a diagram. Several have a semicolon between. |
+| `Applies` | A condition on every requirement of the entry; before a page's first entry, of the page. |
+
+**2. Say what an entry asks,** where a diagram can show it. A requirement names kinds and facts as `shapes --ontology` lists them:
+
+```
+database says backup
+database or storage is in security group
+object type refers to dataset
+ontology application is referred to by process or task
+```
+
+and may end in `when` and conditions, with `and` between: `provider is aws`, `classification is confidential or above`, `tier is tier 1`, `proposed`, `existing`. An entry with no requirement is still one a review can cite.
+
+**3. Name the pages.** In the workbench's folder, write the file `standards.pages`: one page a line, by its path from the folder. Where two pages number their entries alike, give each a prefix.
+
+```
+# The principles and standards of this workbench.
+Framework/Principles.md
+AWS = Framework/Standards - AWS.md
+AZ = Framework/Standards - Azure.md
+```
+
+An entry of the second page is then cited as `AWS/REL5`.
+
+**4. Read it back.** `shapes --standards <folder>` prints every entry as it was read. `shapes --check <folder>` lists, under `standards of <folder>`, what did not read — a page that is not there, an id on two pages, a requirement that names a kind or a fact the ontology does not have — and, under each diagram, every shape that does not have what an entry asks:
+
+```
+standard AWS/REL5: orders-pg says no backup — Backups are kept apart (asked of database
+  says backup when tier is tier 1 and provider is aws)
+```
+
+`--check` exits 1 while a gap is listed. Where a hook or a pipeline runs it, add requirements a few at a time, or accept what stands (below) before the first run.
+
+**5. Review against it.** In the app a gap is a row of the problems list (`g!`) and a mark on the shape. `f` on the row adds it to the tab's review as a finding that cites the entry. In `:review`, `c` on a finding types what it cites and `a` accepts it until a day, with who and why: it stays on record, is not listed as a problem until the day after, and counts as a condition of the approval. A decision records which revision of the standards it was entered against, and the check says when they have changed since.
+
+The pages are the workbench's and are shared with it, as its diagrams are. `:help standards` is the reference.
+
 ### A worked example
 
 [`examples/terraform-two-tier/stage.json`](examples/terraform-two-tier/stage.json) was drawn from the staging web cluster and MySQL database in [terraform-up-and-running-code](https://github.com/brikis98/terraform-up-and-running-code/tree/3rd-edition/code/terraform/03-terraform-state/file-layout-example/stage) — about 150 lines of Terraform in two states — and passes `--check` as written. [`draw.py`](examples/terraform-two-tier/draw.py) beside it is the script that wrote the file, each shape commented with the resource it was read from.

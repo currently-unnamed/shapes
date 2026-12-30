@@ -2203,6 +2203,33 @@ impl Own {
             Own::Criticalities => CRITICALITY_TIERS,
         }
     }
+
+    /// What the list is called where it is managed: its tab of the `:lists` dialog, and
+    /// the first line of its file.
+    pub fn title(self) -> &'static str {
+        match self {
+            Own::Classifications => "data classifications",
+            Own::Criticalities => "criticality tiers",
+        }
+    }
+
+    /// Which end the list starts at. Its order is part of what it says — a picture can
+    /// rank by it — so whoever sets the list is told.
+    pub fn order(self) -> &'static str {
+        match self {
+            Own::Classifications => "least sensitive first",
+            Own::Criticalities => "most critical first",
+        }
+    }
+
+    /// The fact chosen from the list, by its key, and the kinds that carry it: read off
+    /// [`ShapeKind::facts`], so that what is said of a list where it is managed is not a
+    /// second copy of which kinds are tiered.
+    pub fn carried(self) -> (&'static str, Vec<ShapeKind>) {
+        let of = |k: &ShapeKind| k.facts().iter().find(|f| f.workbench == Some(self)).map(|f| f.key);
+        let kinds: Vec<ShapeKind> = ShapeKind::ALL.into_iter().filter(|k| of(k).is_some()).collect();
+        (kinds.first().and_then(of).unwrap_or_default(), kinds)
+    }
 }
 
 impl Fact {
