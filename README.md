@@ -109,6 +109,50 @@ standard AWS/REL5: orders-pg says no backup — Backups are kept apart (asked of
 
 The pages are the workbench's and are shared with it, as its diagrams are. `:help standards` is the reference.
 
+### A review and its sign-off
+
+A review is a tab's: its findings, its recommendations and its decision are kept in the diagram's file. A decision is entered in the app and nowhere else.
+
+**1. See what the check lists.** Open the diagram in its workbench and press `g!`. Each row is a line of `shapes --check`: what the grammar refuses, and every gap against the standards.
+
+**2. Carry each line as a finding.** `f` on a row adds it to the tab's review as a finding, citing the entry where the line is a standard's. `:review` opens the review. Add a finding for what no check lists, on `ADD`: `i`, type it, `enter`.
+
+A first draft can be written into the file instead, by a person or a model handed `shapes --ontology`. `:help review-rules` has the steps. A draft leaves the decision pending.
+
+**3. Weigh every finding.** `h` / `l` on a finding sets its weight.
+
+| Weight | What it asks |
+|---|---|
+| `must` | To be put right before the diagram is approved. |
+| `should` | To be put right, and a condition of the approval until it is. |
+| `note` | An observation, with nothing to be done. |
+
+**4. Answer what is to be put right.** Add a recommendation for every finding that weighs `must` or `should`. `1` to `9` on a recommendation sets the findings it answers.
+
+**5. Accept what stands for now.** `a` on a finding accepts it: type who accepts it, the last day it stands as `2027-06-30`, and why, and cite the standard it deviates from with `c`. Until that day the line is not listed as a problem, and a `must` that is accepted is a condition of the approval. The day after, the line is listed again and the check lists the finding as lapsed: put it right, or accept it again with a later day.
+
+**6. Save the draft.** `s` writes the review with the diagram's file and closes. The tab's name ends in `✎` while a review is in progress. `shapes --check <file> --workbench <folder>` lists, under `review:`, each rule the review does not hold to.
+
+**7. Decide.** Fill in `REVIEWED BY` and `ROLE`, write the `SUMMARY`, and set `DECISION` with `h` / `l`. A blank `REVIEWED ON` is set to today.
+
+| Decision | What the findings are to be |
+|---|---|
+| approved | None weighs `must` or `should`. |
+| approved with conditions | None weighs `must`, but one that is accepted. One weighs `should`, or is a `must` that is accepted: the condition. |
+| not approved | One weighs `must` and is not accepted. |
+
+The decision is saved with a digest of the tab's shapes and lines, and with the revision of the standards it was entered against. Save the file with `:w`.
+
+A diagram that is not approved is out of the workbench's model: its shapes are not in the registry, and the workbench lists it under `not approved`. A diagram with no review, or one in progress, is in the model.
+
+**8. Sign off.** In `:review`, turn `REVIEW SHEET` on. `:export` then writes the review as the last sheet of the tab: the decision, the reviewer, the findings and recommendations in full, the two digests, and a row to sign. The sheet says `CHANGED SINCE THE REVIEW` when the drawings exported are not the drawings reviewed.
+
+**9. Review again.** When the diagram or the standards change, press `N` in `:review`: the review is filed in the history and the next begins, with the reviewer and the role kept. A filed review is not edited.
+
+A folder has a review of its own, of every diagram under it: `R` on the folder in the workbench, or `:portfolioreview <folder>`. It is entered the same way and kept in the folder as `portfolio.review`. Its decision takes no diagram out of the model.
+
+In the workbench, `v` lists the diagrams by where each is in being reviewed: no review, in progress, approved, not approved. `:help review-rules` is the reference.
+
 ### A worked example
 
 [`examples/terraform-two-tier/stage.json`](examples/terraform-two-tier/stage.json) was drawn from the staging web cluster and MySQL database in [terraform-up-and-running-code](https://github.com/brikis98/terraform-up-and-running-code/tree/3rd-edition/code/terraform/03-terraform-state/file-layout-example/stage) — about 150 lines of Terraform in two states — and passes `--check` as written. [`draw.py`](examples/terraform-two-tier/draw.py) beside it is the script that wrote the file, each shape commented with the resource it was read from.
