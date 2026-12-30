@@ -522,9 +522,9 @@ fn build_pages() -> Vec<Page> {
              >                 nothing happens. This is every button: a question's\n\
              >                 answers, a dialog's (OK, Cancel, Export, Close), the\n\
              >                 manual's, the ✕ of a tab, + and the workbench button\n\
-             >  the top row    its buttons — ≡ workbench, ◀ ▶, +, settings, → home\n\
-             >                 or → personal — are tinted under the pointer. ◀ or ▶\n\
-             >                 with nowhere to go is not\n\
+             >  the top row    its buttons — ≡ workbench, ◀ ▶, +, settings, and ▾ with\n\
+             >                 the workbench's name — are tinted under the pointer.\n\
+             >                 ◀ or ▶ with nowhere to go is not\n\
              >  a tab's ✕      turns grey under the pointer, on a diagram's tab and a\n\
              >                 page's; red while pressed. Let go on it to close the tab\n\
              >  ≡ workbench    first on the diagram's top row: show or hide the\n\
@@ -974,13 +974,18 @@ fn build_pages() -> Vec<Page> {
              >               cursor after it: type to replace it.\n\
              >               Every line typed into has the same cursor: a field of\n\
              >               a dialog (the properties, the export, the review, a\n\
-             >               new diagram's name, the two workbenches, the planes'\n\
+             >               new diagram's name, the workbenches, the planes'\n\
              >               file), the command line, a search, a name typed in\n\
              >               the workbench, the drawing layers or the schema, and\n\
              >               a colour's hex. ← → home end move it, option+← →\n\
              >               (or ctrl) a word at a time, delete takes the letter\n\
              >               under it, a click puts it on a letter, a double click\n\
              >               marks a word and a triple click all of it.\n\
+             >               A line longer than its field: turn the wheel sideways\n\
+             >               over it, or up and down with shift held, to move the\n\
+             >               line along — in any field, the cursor in it or not. The\n\
+             >               cursor stays where it is; the next key that moves it or\n\
+             >               types brings it back into view.\n\
              >               In the tree's search ← and → fold the tree: home, end,\n\
              >               delete and the mouse move the cursor there.\n\
              >               On a NOTE or a TEXT the label is edited as text, over\n\
@@ -2458,25 +2463,36 @@ fn build_pages() -> Vec<Page> {
              a folder made outside shapes is not in it until you press + on it.\n\
              Everyone who opens the workbench reads the same list.\n\
              \n\
-             # home and personal\n\
+             # named workbenches\n\
              \n\
-             There are two workbenches. HOME is the shared one: it opens at startup\n\
-             when nothing is named. PERSONAL is for your own work.\n\
+             A workbench has a name. The first is HOME: it opens at startup when\n\
+             nothing is named. Add any others you work in — your own folder, a\n\
+             reference architecture — in :preferences.\n\
              \n\
              >  :home        switch to the home workbench (Home, on the Workbench menu)\n\
-             >  :personal    switch to the personal one (Personal, on the same menu)\n\
-             >  gw           switch to the other of the two: personal from home, home\n\
-             >               from personal. On the diagram and in this panel\n\
-             >  → personal   the button at the diagram's top right corner, named for\n\
-             >  → home       the workbench it switches to: click it, as gw\n\
+             >  :switch <name>\n\
+             >               switch to the workbench of that name\n\
+             >  gw           list the workbenches, home first, ● on the one you are in:\n\
+             >               j k or the arrows choose, enter switches, esc closes. The\n\
+             >               list opens on the workbench you were last in, so gw then\n\
+             >               enter goes back. On the diagram and in this panel; :switch\n\
+             >               with no name is the same list (Switch, on the Workbench menu)\n\
+             >  ▾ name       the button at the diagram's top right corner, named for the\n\
+             >               workbench you are in: click it for the same list, and click\n\
+             >               a row to switch. Shown when two or more are set\n\
              >  E            EXPORT the folder the cursor is in as a portfolio — see |render|\n\
              >  R            REVIEW the portfolio of the folder the cursor is in: every\n\
              >               diagram under it — see |render|\n\
-             >  U            on a row of the personal workbench: PROMOTE it into home —\n\
-             >               the diagram, or the folder and all in it, moved to the same\n\
-             >               place under home's folder. A tab open on it follows it.\n\
-             >               Refused where home has one of that name: promoting never\n\
-             >               writes over a file. (On the row's right-click menu too.)\n\
+             >  U            MOVE the row to another workbench: a list of the other\n\
+             >               named workbenches opens — choose one, then answer Move\n\
+             >               (y) in the dialog. The diagram, or the folder and all in\n\
+             >               it, goes to the same folder under that workbench and\n\
+             >               leaves this one. A tab open on it stays open. Refused\n\
+             >               where that workbench has one of that name: a move never\n\
+             >               writes over a file. Move to workbench on the row's\n\
+             >               right-click menu opens the same list\n\
+             >  :moveto <name>\n\
+             >               the same, with the workbench named: asked first\n\
              \n\
              The tab row shows the tabs of the workbench you are in. Switching\n\
              workbench hides the tabs of the one you leave and shows the tabs of\n\
@@ -2484,32 +2500,60 @@ fn build_pages() -> Vec<Page> {
              A hidden tab stays open: its unsaved work and its undo are kept, :wall\n\
              saves it, and a quit asks about it. The tabs are numbered within the\n\
              workbench; gt, gT, :tab N, :tabs and :tabonly work on those shown. A tab\n\
-             with no workbench file is shown in both. A diagram promoted to home\n\
-             takes its tab with it.\n\
+             with no workbench file is shown in every workbench. A diagram moved to\n\
+             another workbench takes its tab with it.\n\
              \n\
-             The panel's title says which of the two it is on. Switching brings back\n\
-             whatever was left open in the one switched to, as opening a workbench does.\n\
+             The panel's title says the name of the workbench it is on. Switching\n\
+             brings back whatever was left open in the one switched to, as opening a\n\
+             workbench does. A workbench whose folder is not there — a drive not\n\
+             mounted — is not switched to, and its folder is not made.\n\
              \n\
-             Both must be set. A run that finds either missing — not set yet, or its\n\
-             folder not there, a drive not mounted — opens on a dialog that asks for\n\
-             the two and cannot be closed without them:\n\
+             :preferences (Preferences on the File menu) lists the workbenches, a row\n\
+             each: its name and its folder. The first row is home.\n\
              \n\
-             >  type         the folder — ~ is your home folder; one not there is made\n\
-             >  tab          the other of the two\n\
-             >  enter        set them (from the first, on to the second)\n\
-             >  esc          twice quits; a click on Set them is enter\n\
+             >  type         the name, or the folder — ~ is your home folder; a folder\n\
+             >               not there is made when you save. A folder under your\n\
+             >               home folder is shown with ~\n\
+             >  tab          the next field; shift+tab the one before\n\
+             >  ↑ ↓          the row above or below\n\
              \n\
-             Choose two different folders, neither inside the other.\n\
-             :preferences (Preferences on the File\n\
-             menu) is the same dialog later, to move either; there esc leaves them as\n\
-             they were. A file or a folder named on the command line is still what\n\
-             opens, and nothing is asked. They are home_workbench and personal_workbench\n\
-             in the config file.\n\
+             As a folder is typed, the folders that start with what is typed are\n\
+             listed under the field:\n\
              \n\
-             HOME_WORKBENCH and PERSONAL_WORKBENCH in the environment name them too, and\n\
-             come before the config file's: export one in a shell, a launcher or a\n\
-             container and that is the folder used — the dialog says so while it is set.\n\
-             Empty is the same as unset.\n\
+             >  tab ↓        the next folder listed; shift+tab or ↑ the one before\n\
+             >  enter        take the folder the cursor is on: it becomes the path,\n\
+             >               and the folders in it are listed. With none chosen,\n\
+             >               enter saves\n\
+             >  click        take that folder\n\
+             >  esc          close the list\n\
+             \n\
+             >  ctrl+n       ADD a row (the Add button)\n\
+             >  ctrl+d       REMOVE the row the cursor is on from the list (Remove).\n\
+             >               Its folder and its diagrams stay on disk\n\
+             >  ctrl+t       make the row the cursor is on the first: SET AS HOME\n\
+             >  enter        save (the Save button)\n\
+             >  esc          close, and leave them as they were\n\
+             \n\
+             A name is one word of at most 16 characters, and no two are the same.\n\
+             Only the first row may be named home. Choose a different folder for\n\
+             each, none inside another. Nothing is kept until you save.\n\
+             \n\
+             Home must be set. A run that finds it missing — not set yet, or its\n\
+             folder not there — opens on this dialog, with two rows to start from,\n\
+             home and personal: change them or press enter. There esc twice quits.\n\
+             A file or a folder named on the command line is still what opens, and\n\
+             nothing is asked. :workbench <folder> opens a folder that has no name.\n\
+             \n\
+             The config file keeps them under named: each a name and a path, home\n\
+             first. A config file with home_workbench and personal_workbench is read\n\
+             as two workbenches named home and personal.\n\
+             \n\
+             HOME_WORKBENCH in the environment is the home workbench's folder, and\n\
+             PERSONAL_WORKBENCH the folder of the workbench named personal — added,\n\
+             where none has that name. Each comes before the config file's: export\n\
+             one in a shell, a launcher or a container and that is the folder used —\n\
+             the dialog says so while it is set. Empty is the same as unset.\n\
+             \n\
              \n\
              # a row is a file\n\
              \n\

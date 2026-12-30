@@ -89,10 +89,10 @@ pub struct State {
     /// `None` while no folder has been chosen this run: the panel then lists `recents` to
     /// pick one from.
     pub root: Option<PathBuf>,
-    /// Which of the app's two workbenches this folder is — `home` or `personal` — said in
-    /// the title strip. `None` for a folder that is neither. The app's to set: it is the
-    /// one that knows where the two are.
-    pub which: Option<&'static str>,
+    /// What this folder is called, where it is one of the app's named workbenches — said
+    /// in the title strip. `None` for a folder that is none of them. The app's to set: it
+    /// is the one that knows where they are.
+    pub which: Option<String>,
     /// Every folder and diagram on disk under the root, in the portfolio or not.
     pub nodes: Vec<wb::Node>,
     /// Which of those folders are the workbench's, read with them.
@@ -766,9 +766,9 @@ impl Widget for Browser<'_> {
         // use, so it is drawn wherever they are.
         let pin = if s.pinned { " ● " } else { " ○ " };
         let pin_w = Span::raw(pin).width();
-        // Which of the two it is comes before the folder: the path is cut to fit, and the
+        // What the workbench is called comes before the folder: the path is cut to fit, and the
         // word is what says where you are.
-        let which = s.which.map(|w| format!("{w}: ")).unwrap_or_default();
+        let which = s.which.as_ref().map(|w| format!("{w}: ")).unwrap_or_default();
         let title = match &s.root {
             Some(root) => format!("{TITLE}{which}{}", fit_end(&root.display().to_string(), (area.width as usize).saturating_sub(TITLE.chars().count() + which.chars().count() + 1 + pin_w))),
             None => format!("{TITLE}pick one"),

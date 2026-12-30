@@ -251,7 +251,7 @@ The app asks for the newest release at startup, once a day at most, and says whe
    printf '%s\n' '🮠🮡🮢  ┌  ⠿  ▀'
    ```
 
-3. Install Shapes using the [install instructions](#install), then run `shapes`. If prompted, select two different folders for your home and personal workbenches. Inside Shapes, type `:glyphs auto` and press Enter. Type `:glyphs` and press Enter to check the result. In a local Ghostty window, it should report rich mode.
+3. Install Shapes using the [install instructions](#install), then run `shapes`. If prompted, set the folders of your workbenches — home and personal are suggested — and press Enter. Inside Shapes, type `:glyphs auto` and press Enter. Type `:glyphs` and press Enter to check the result. In a local Ghostty window, it should report rich mode.
 4. If you normally use tmux or SSH, repeat the checks in that session. For tmux, also check that you can drag a shape with the mouse.
 
 For other terminals, use UTF-8, 24-bit color, mouse reporting, and a monospace font or built-in support for the characters above.

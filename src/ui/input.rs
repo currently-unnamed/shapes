@@ -19,6 +19,13 @@
 //! The cursor blinks ([`blink`]): on for half a second and off for half, and on again
 //! at once whenever a key or the mouse is used ([`touch`]), so that it is never off
 //! where the hand has just been. The loop is woken for it by `App::caret_wait`.
+//!
+//! A line longer than its field is seen a field's width at a time: the part with the
+//! cursor in it, until the wheel is turned sideways over it ([`wheel`]) — then the part
+//! the wheel went to, with the cursor wherever it was, in sight or not. A key that moves
+//! the cursor or changes the text brings the cursor back into sight. The wheel is the
+//! field's wherever one is painted, the keys in it or not: a field knows where it is
+//! only as it is drawn, so the wheel is left for the next draw to take ([`frame`]).
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::prelude::*;
@@ -55,6 +62,49 @@ pub fn blink() -> bool {
 pub fn blink_wait() -> Duration {
     let into = since_touched().as_millis() % BLINK.as_millis();
     Duration::from_millis((BLINK.as_millis() - into) as u64).max(Duration::from_millis(20))
+}
+
+/// How many characters a notch of the wheel moves a line along its field.
+pub const WHEEL: isize = 3;
+
+thread_local! {
+    /// Every field painted since the frame began that holds more than it shows: where
+    /// it is, and how many cells. What [`wheel`] asks, so that a wheel turned anywhere
+    /// else is still the diagram's or a list's.
+    static LONG: std::cell::RefCell<Vec<(u16, u16, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The wheel turned sideways over a field and not yet taken by it: the cell, how
+    /// far — characters, to the right — and whether a frame has begun since.
+    static TURNED: Cell<Option<(u16, u16, isize, bool)>> = const { Cell::new(None) };
+}
+
+/// A frame is about to be drawn: no field is known to be anywhere until it is painted
+/// again, and a turn of the wheel that the last frame's fields did not take is dropped —
+/// the field it was over is gone, and it is not to move whatever is there next.
+pub fn frame() {
+    LONG.with(|long| long.borrow_mut().clear());
+    TURNED.with(|turned| turned.set(turned.get().filter(|(.., seen)| !seen).map(|(col, row, by, _)| (col, row, by, true))));
+}
+
+/// The wheel turned sideways a notch at a screen cell, to the right or the left. Whether
+/// it was over a field that holds more than it shows: the field moves its line along at
+/// the next draw, and the turn is nobody else's. Several notches before a draw add up.
+pub fn wheel(col: u16, row: u16, right: bool) -> bool {
+    let over = LONG.with(|long| long.borrow().iter().copied().find(|(x, y, width)| row == *y && col >= *x && ((col - x) as usize) < *width));
+    let Some((x, y, _)) = over else { return false };
+    let by = if right { WHEEL } else { -WHEEL };
+    // Kept by the field's own first cell: two notches over different letters of one
+    // field are two notches of that field.
+    TURNED.with(|turned| turned.set(Some((x, y, by + turned.get().filter(|(c, r, ..)| (*c, *r) == (x, y)).map_or(0, |(_, _, by, _)| by), false))));
+    true
+}
+
+/// What the wheel has turned the field painted from (`x`, `y`), taken: once.
+fn turned(x: u16, y: u16) -> Option<isize> {
+    TURNED.with(|turned| {
+        let (_, _, by, _) = turned.get().filter(|(col, row, ..)| (*col, *row) == (x, y))?;
+        turned.set(None);
+        Some(by)
+    })
 }
 
 /// What is marked in text being typed, wherever it is typed: dark on the typing's green.
@@ -111,13 +161,18 @@ pub struct Input {
     /// its first character shown, how many characters before that are off the left, and
     /// how many cells it has. Written by [`Input::paint`], as a dialog's `drawn` is.
     at: Cell<Option<(u16, u16, usize, usize)>>,
+    /// Where the wheel left the line, once it has been turned over the field: how many
+    /// characters are off the left, and whether the cursor may be out of sight — it may
+    /// until a key moves it or changes the text ([`Input::follow`]). `None` in a field
+    /// the wheel has not turned, which shows the part its cursor ends.
+    view: Cell<Option<(usize, bool)>>,
 }
 
 impl Input {
     /// A field stepped into: what it holds, and the cursor after it.
     pub fn new(text: impl Into<String>) -> Input {
         let text = text.into();
-        Input { cur: text.chars().count(), text, mark: None, at: Cell::new(None) }
+        Input { cur: text.chars().count(), text, mark: None, at: Cell::new(None), view: Cell::new(None) }
     }
 
     pub fn as_str(&self) -> &str {
@@ -157,8 +212,22 @@ impl Input {
         true
     }
 
+    /// The cursor has been moved or the text changed: it is to be in sight again, by as
+    /// little of a move of the line as shows it.
+    ///
+    /// A turn of the wheel still waiting for the draw came before this, and is taken
+    /// first: the wheel and a key read in one go were otherwise done in the other
+    /// order, and the key's letter went in out of sight.
+    fn follow(&self) {
+        if let Some((skip, by)) = self.at.get().and_then(|(x, y, skip, _)| Some((skip, turned(x, y)?))) {
+            self.view.set(Some((skip.saturating_add_signed(by), false)));
+        }
+        self.view.set(self.view.get().map(|(skip, _)| (skip, false)));
+    }
+
     /// A character typed: in at the cursor, in place of what is marked.
     pub fn push(&mut self, c: char) {
+        self.follow();
         self.take_marked();
         let at = self.byte(self.cur);
         self.text.insert(at, c);
@@ -173,6 +242,7 @@ impl Input {
 
     /// Backspace: what is marked, or the character before the cursor.
     pub fn pop(&mut self) {
+        self.follow();
         if self.take_marked() || self.cur == 0 {
             return;
         }
@@ -185,10 +255,12 @@ impl Input {
     pub fn clear(&mut self) {
         self.text.clear();
         (self.cur, self.mark) = (0, None);
+        self.view.set(None);
     }
 
     /// The cursor put at a place, and nothing marked.
     pub fn put(&mut self, at: usize) {
+        self.follow();
         self.cur = at.min(self.len());
         self.mark = None;
     }
@@ -208,6 +280,7 @@ impl Input {
             to += 1;
         }
         (self.mark, self.cur) = (Some(from), to);
+        self.follow();
     }
 
     /// A key that moves the cursor or takes a character from under it: the arrows —
@@ -215,6 +288,9 @@ impl Input {
     /// `end` and `delete`. Whether it was one; a letter and backspace are the caller's,
     /// who gives them to [`Input::push`] and [`Input::pop`].
     pub fn key(&mut self, k: KeyEvent) -> bool {
+        if matches!(k.code, KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End | KeyCode::Delete) || by_word(&k).is_some() {
+            self.follow();
+        }
         let word = by_word(&k);
         let to = match k.code {
             _ if word == Some(false) => self.word_before(),
@@ -304,7 +380,25 @@ impl Input {
     fn draw(&self, buf: &mut Buffer, x: u16, y: u16, width: usize, style: Style, live: bool) {
         let chars: Vec<char> = self.text.chars().collect();
         // The cursor's own cell is counted: after the last character it is one more.
-        let skip = (self.cur + 1).saturating_sub(width);
+        // `most` is as far as the line goes along: its end, and that cell, in sight.
+        let most = (self.len() + 1).saturating_sub(width);
+        let mut skip = match self.view.get() {
+            // Never turned by the wheel: the part the cursor ends.
+            None => (self.cur + 1).saturating_sub(width),
+            Some((skip, true)) => skip.min(most),
+            // Turned, and the cursor moved since: where the wheel left it, moved only
+            // as far as puts the cursor in it.
+            Some((skip, false)) => skip.min(most).min(self.cur).max((self.cur + 1).saturating_sub(width)),
+        };
+        if most > 0 {
+            if let Some(by) = turned(x, y) {
+                skip = skip.saturating_add_signed(by).min(most);
+                self.view.set(Some((skip, true)));
+            }
+            LONG.with(|long| long.borrow_mut().push((x, y, width)));
+        }
+        // A line that fits again is all in sight, and has no view to keep.
+        self.view.set(self.view.get().filter(|_| most > 0).map(|(_, loose)| (skip, loose)));
         self.at.set(Some((x, y, skip, width)));
         let marked = self.marked().filter(|_| live);
         let on = blink() && live;
@@ -340,6 +434,7 @@ impl Input {
             return self.put(0);
         }
         (self.mark, self.cur) = (Some(0), self.len());
+        self.follow();
     }
 
     /// A click on the field, the `clicks`-th of a run: the cursor on the letter under it,
@@ -406,6 +501,59 @@ mod tests {
         let mut i = Input::new("");
         text.chars().for_each(|c| i.push(c));
         i
+    }
+
+    #[test]
+    fn the_wheel_turned_sideways_over_a_long_line_moves_it_along_and_a_key_brings_the_cursor_back() {
+        // A field of ten cells from the third, painted as a frame paints it.
+        let row = |i: &Input| {
+            frame();
+            let mut buf = Buffer::empty(Rect::new(0, 0, 20, 2));
+            i.show(&mut buf, 2, 0, 10, Style::new());
+            (2..12).map(|x| buf[(x, 0)].symbol().to_string()).collect::<String>()
+        };
+        let mut i = typed("abcdefghijklmnopqrstuvwxyz");
+        assert_eq!(row(&i), "rstuvwxyz ", "the part the cursor ends, and its own cell after the last");
+        // Off the field — past its last cell, on another row — the wheel is not its.
+        assert!(!wheel(12, 0, false) && !wheel(5, 1, false) && !wheel(1, 0, false));
+        // On it, a notch is three characters, and the cursor stays where it was.
+        assert!(wheel(5, 0, false));
+        assert_eq!((row(&i), i.cursor()), ("opqrstuvwx".to_string(), 26));
+        // Notches before a draw add up, over whichever of its letters; it stops at the start.
+        for col in 2..11 {
+            assert!(wheel(col, 0, false));
+        }
+        assert_eq!(row(&i), "abcdefghij");
+        // A click is on the letter that is shown there now.
+        assert_eq!(i.hit(4, 0), Some(2));
+        // And to the right as far as its end, no further.
+        (0..20).for_each(|_| assert!(wheel(3, 0, true)));
+        assert_eq!(row(&i), "rstuvwxyz ");
+        // The cursor out of sight, a key that moves it brings it back — the line moved
+        // only as far as shows it.
+        (0..2).for_each(|_| assert!(wheel(3, 0, false)));
+        assert_eq!(row(&i), "lmnopqrstu");
+        assert!(i.key(key(KeyCode::Left)));
+        assert_eq!((row(&i), i.cursor()), ("qrstuvwxyz".to_string(), 25));
+        // The cursor put where the wheel went to leaves the line where it is, and what
+        // is typed goes in there.
+        (0..9).for_each(|_| assert!(wheel(3, 0, false)));
+        assert_eq!(row(&i), "abcdefghij");
+        i.put(3);
+        i.push('-');
+        assert_eq!(row(&i), "abc-defghi");
+        // A turn no field took by the next frame is dropped: it moves nothing later.
+        assert!(wheel(3, 0, true));
+        frame();
+        assert_eq!(row(&i), "abc-defghi");
+        // A line that fits has nowhere to go, and the wheel there is not its.
+        let short = typed("short");
+        assert_eq!(row(&short), "short     ");
+        assert!(!wheel(3, 0, true));
+        // Cut back to fit, the long one is all in sight again.
+        i.clear();
+        "abc".chars().for_each(|c| i.push(c));
+        assert_eq!(row(&i), "abc       ");
     }
 
     #[test]

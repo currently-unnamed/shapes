@@ -69,7 +69,8 @@ pub enum Op {
     Preferences,
     Lists,
     Home,
-    Personal,
+    Switch,
+    MoveTo,
 }
 
 /// The menus the app's own menu — a click on its name, top left — files the commands under.
@@ -117,7 +118,7 @@ impl Op {
             Op::Add | Op::Idiom | Op::Sheet | Op::Props | Op::Refer | Op::Trace | Op::Frame | Op::Convert => (Menu::Shapes, true),
             Op::Layout | Op::Lint | Op::Problems | Op::Diagram => (Menu::Diagram, true),
             Op::Title => (Menu::Diagram, false),
-            Op::Workbench | Op::Tree | Op::Home | Op::Personal | Op::Registry | Op::Lists => (Menu::Workbench, true),
+            Op::Workbench | Op::Tree | Op::Home | Op::Switch | Op::MoveTo | Op::Registry | Op::Lists => (Menu::Workbench, true),
             Op::Help | Op::About | Op::Upgrade | Op::Updates => (Menu::Help, true),
         }
     }
@@ -189,7 +190,8 @@ impl Op {
             Op::Preferences => "Preferences",
             Op::Lists => "Lists",
             Op::Home => "Home",
-            Op::Personal => "Personal",
+            Op::Switch => "Switch",
+            Op::MoveTo => "Move to workbench",
         }
     }
 }
@@ -290,10 +292,11 @@ pub static COMMANDS: &[ExCmd] = &[
     ExCmd { name: "props", aliases: &["properties", "params"], op: Op::Props, arg: Arg::None, what: "the property browser on the cursor's object type, interface or action type (P): its rows, typed" },
     ExCmd { name: "workbench", aliases: &["wb"], op: Op::Workbench, arg: Arg::Path, what: "the architecture workbench, docked on the left: a live folder of diagrams — open, new, rename, move, delete; bare, shows or hides it, or offers the folders opened before (W)" },
     ExCmd { name: "tree", aliases: &[], op: Op::Tree, arg: Arg::None, what: "the model tree: what the workbench's Foundry ontology export holds, by type group — fold, search, enter starts a tab from an object type or an action, or from a link with both its ends" },
-    ExCmd { name: "preferences", aliases: &["prefs"], op: Op::Preferences, arg: Arg::None, what: "the settings kept in the config file: the folders of the two workbenches — home, which opens at startup, and personal; the dialog opens at startup until both are set" },
+    ExCmd { name: "preferences", aliases: &["prefs"], op: Op::Preferences, arg: Arg::None, what: "the settings kept in the config file: the workbenches, each a name and a folder — the first is home, which opens at startup; the dialog opens at startup until home is set" },
     ExCmd { name: "lists", aliases: &[], op: Op::Lists, arg: Arg::None, what: "the lists of the workbench the session is in: its data classifications and its criticality tiers — a adds a level, enter renames, K and J move it up and down, d deletes, D puts the defaults back, s saves (|lists|)" },
-    ExCmd { name: "home", aliases: &[], op: Op::Home, arg: Arg::None, what: "switch to the home workbench — it opens at startup, and diagrams are promoted into it" },
-    ExCmd { name: "personal", aliases: &[], op: Op::Personal, arg: Arg::None, what: "switch to the personal workbench — U on a row there promotes it into home" },
+    ExCmd { name: "home", aliases: &[], op: Op::Home, arg: Arg::None, what: "switch to the home workbench — the first in :preferences, which opens at startup" },
+    ExCmd { name: "moveto", aliases: &[], op: Op::MoveTo, arg: Arg::Text, what: "move the diagram or folder the workbench's cursor is on to the workbench of that name (:moveto <name>), to the same folder there — asked first; bare, lists the workbenches to choose from, as U in the workbench" },
+    ExCmd { name: "switch", aliases: &[], op: Op::Switch, arg: Arg::Text, what: "switch to the workbench of that name (:switch <name>) — :preferences names them; bare, lists them to choose from, as gw" },
     ExCmd { name: "stack", aliases: &[], op: Op::Stack, arg: Arg::None, what: "the drawing-layer browser: show, hide, lock, reorder and rename the drawing layers of this diagram, and move things between them" },
 ];
 
@@ -357,7 +360,9 @@ fn paths(partial: &str) -> Vec<String> {
         Some((d, s)) => (format!("{d}/"), s.to_string()),
         None => (String::new(), partial.to_string()),
     };
-    let read_dir = if dir.is_empty() { "." } else { dir.as_str() };
+    // `~/` is the home folder here as it is when the command is run: what is listed is
+    // under it, and what is put on the line keeps the `~` that was typed.
+    let read_dir = if dir.is_empty() { std::path::PathBuf::from(".") } else { crate::workbench::typed_folder(&dir, std::path::Path::new("."), crate::workbench::home()) };
     let Ok(entries) = std::fs::read_dir(read_dir) else { return Vec::new() };
     let mut v: Vec<String> = entries
         .flatten()

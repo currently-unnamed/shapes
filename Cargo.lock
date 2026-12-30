@@ -1424,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "shapes"
-version = "1.27.0"
+version = "1.28.0"
 dependencies = [
  "base64",
  "cap-fs-ext",

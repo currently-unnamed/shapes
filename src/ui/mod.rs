@@ -154,6 +154,9 @@ const UNDO_DEPTH: usize = 200;
 /// What is being asked before something is done that carrying on would not put back. Every
 /// one is asked by the question dialog (`ask`, its state in `App::asking`), never on the
 /// footer: `App::question` is what each says and `App::answered` what each answer does.
+/// What the workbench row's menu calls the menu of workbenches to move the row to.
+const MOVE_TO: &str = "Move to workbench";
+
 #[derive(Clone, Debug, PartialEq)]
 enum Confirm {
     DeleteElement(ElementId),
@@ -185,6 +188,10 @@ enum Confirm {
     /// one at this place out of its list. Nothing puts it back — a review is the tab's,
     /// and is no undo step.
     RemoveFromReview { finding: bool, n: usize },
+    /// `U` in the workbench panel, with a workbench chosen: move the row — a file, or a
+    /// folder and all in it — to the workbench of that name. It leaves this workbench,
+    /// and `u` does not bring it back.
+    MoveToWorkbench { entry: crate::workbench::Entry, name: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -774,7 +781,7 @@ pub struct App {
     /// as `workbench_files`. On unless the config says otherwise. Handed to whichever panel is up before each
     /// draw (`workbench::State.as_files`).
     pub bench_files: bool,
-    /// Where the button that switches between the two workbenches was drawn, at the
+    /// Where the button that drops the menu of the named workbenches was drawn, at the
     /// diagram's top right corner: written by the draw.
     swap_at: std::cell::Cell<Option<Rect>>,
     /// Where the button that raises the diagram settings was drawn: on the diagram's
@@ -853,17 +860,21 @@ pub struct App {
     /// Set by `:upgrade` as it quits: how `main` is to upgrade, once the terminal is the
     /// shell's again ([`App::take_upgrade`]).
     upgrade: Option<crate::update::How>,
-    /// The home workbench, as the config file has it: where the app opens to when it is
-    /// started with nothing named. Kept here so the preferences dialog can mark it without
-    /// reading the file; `App::set_home` is the only thing that changes it, and writes both.
-    home: Option<PathBuf>,
+    /// The workbenches the app works in, each by its name, as the config file has them:
+    /// the first is home, where the app opens to when it is started with nothing named.
+    /// Kept here so the preferences dialog can show them without reading the file;
+    /// `App::set_workbenches` is the only thing that changes them, and writes the file.
+    /// What is used is [`App::named_workbenches`], which lays the environment's over these.
+    benches: Vec<(String, PathBuf)>,
     /// The home workbench the environment names (`HOME_WORKBENCH`), if it names one: read
     /// once, at startup, and what the app opens to over the config file's.
     home_env: Option<PathBuf>,
-    /// The personal workbench, the same two ways: the config file's, and the environment's
-    /// (`PERSONAL_WORKBENCH`).
-    personal: Option<PathBuf>,
+    /// The folder the environment gives the workbench named `personal`
+    /// (`PERSONAL_WORKBENCH`), the same way.
     personal_env: Option<PathBuf>,
+    /// The workbench the session was in before the one it is in: what `gw`'s menu opens
+    /// on, so that going back is `gw` and `enter`.
+    left: Option<PathBuf>,
     trace: Option<trace::State>,
     /// The list of what the rules refuse, while it is up.
     issues: Option<problems::State>,
@@ -888,7 +899,7 @@ pub struct App {
     visited: BTreeMap<PathBuf, Option<PathBuf>>,
     /// The workbenches the session is not in, as they were read: see [`KeptBench`].
     kept: BTreeMap<PathBuf, KeptBench>,
-    /// The other of the two workbenches, being read ahead on a thread of its own
+    /// The workbench `gw` offers first, being read ahead on a thread of its own
     /// (`App::read_ahead`): its folder, and where the reading arrives.
     reading_ahead: Option<(PathBuf, std::sync::mpsc::Receiver<KeptBench>)>,
     /// The workbench the session was in when reading ahead was last considered: asked
@@ -1162,10 +1173,10 @@ impl App {
             update_asked: None,
             latest: None,
             upgrade: None,
-            home: None,
+            benches: Vec::new(),
             home_env: None,
-            personal: None,
             personal_env: None,
+            left: None,
             trace: None,
             issues: None,
             problems_at: Default::default(),
@@ -2761,7 +2772,7 @@ impl App {
     /// rest — their unsaved work, their drafts and their undo are held and asked about at
     /// a quit as any tab's are — and are not shown, numbered, turned to or closed until
     /// the session is back in their workbench. Home's and personal's ran together in one
-    /// row once, and a diagram promoted was open twice in it.
+    /// row once, and a diagram moved to another workbench was open twice in it.
     fn tab_shown(&self, i: usize) -> bool {
         match (&self.workbench_root, self.tabs.get(i).and_then(|t| t.source.as_ref())) {
             (Some(root), Some(source)) => source.starts_with(root),
@@ -6109,7 +6120,8 @@ impl App {
         // The workbench being left is told which of its tabs was in front, to come back to.
         if let Some(leaving) = self.workbench_root.clone().filter(|_| switching) {
             let front = self.tabs[self.tab].source.clone().filter(|s| s.starts_with(&leaving));
-            self.visited.insert(leaving, front);
+            self.visited.insert(leaving.clone(), front);
+            self.left = Some(leaving);
         }
         if switching {
             // The workbench being left is kept as it was read, its watch still looking.
@@ -6215,7 +6227,8 @@ impl App {
         self.front_a_tab_of_the_workbench(was);
     }
 
-    /// Read the other of the two workbenches ahead, on a thread of its own, so that the
+    /// Read the workbench `gw` offers first ([`App::swap_target`]) ahead, on a thread of
+    /// its own, so that the
     /// first switch to it is as quick as the ones after: what is drawn under it, its
     /// export, and a watch on its folder, handed over whole and kept (`App.kept`) until
     /// the session goes there. Asked once a turn of the loop by `watch_tick`, and so
@@ -6240,7 +6253,8 @@ impl App {
             return;
         }
         self.read_ahead_for = self.workbench_root.clone();
-        let other = if self.swaps_to_personal() { self.personal_workbench() } else { self.home_workbench() };
+        let named = self.named_workbenches();
+        let other = self.swap_target(&named).map(|i| named[i].1.clone());
         let Some(root) = other.and_then(|p| p.canonicalize().ok()).filter(|p| p.is_dir()) else { return };
         if self.workbench_root.as_deref() == Some(root.as_path()) || self.kept.contains_key(&root) {
             return;
@@ -6335,7 +6349,7 @@ impl App {
             self.close_workbench();
         } else if let Some(root) = self.workbench_root.clone() {
             self.open_workbench(root);
-        } else if let Some(home) = self.home_workbench().filter(|h| h.is_dir()).map(Path::to_path_buf) {
+        } else if let Some(home) = self.home_workbench().filter(|h| h.is_dir()) {
             // Not in one yet this run: home is where the app works unless told otherwise.
             self.open_workbench(home);
         } else if self.workbenches.is_empty() {
@@ -6927,7 +6941,7 @@ impl App {
             return among(&d.drawn.borrow(), col, row, |hit| matches!(hit, lists::Hit::Press(_)));
         }
         if let Some(d) = &self.prefs {
-            return among(&d.drawn.borrow(), col, row, |hit| hit == prefs::Hit::Save);
+            return among(&d.drawn.borrow(), col, row, prefs::Hit::is_button);
         }
         if let Some(d) = &self.about {
             return d.hovered(col, row).map(|(r, _)| r);
@@ -7146,7 +7160,7 @@ impl App {
             return Some(&mut d.filter);
         }
         if let Some(d) = self.prefs.as_mut() {
-            return Some(&mut d.paths[d.sel]);
+            return Some(d.field());
         }
         if let Some(d) = self.lists.as_mut() {
             return d.editing.as_mut().map(|e| &mut e.input);
@@ -7554,8 +7568,8 @@ impl App {
         self.workbench_move_saying(entry, dest, "moved");
     }
 
-    /// The move itself, and whether it was made — `done` being the word for it, since a
-    /// row promoted into the home workbench is moved by this same path and is not "moved".
+    /// The move itself, and whether it was made — `done` being the words for it, since a
+    /// row moved to another workbench is moved by this same path and says where it went.
     fn workbench_move_saying(&mut self, entry: crate::workbench::Entry, dest: PathBuf, done: &str) -> bool {
         let made = self.workbench_move_unread(&entry, &dest);
         // What `m` took is let go once it is where it was put — or was there already.
@@ -7627,7 +7641,7 @@ impl App {
                         tab.source = moved;
                     }
                 }
-                // A diagram promoted out of this workbench takes its tab with it: if that
+                // A diagram moved out of this workbench to another takes its tab with it: if that
                 // was the one in front, one that is still this workbench's comes forward.
                 if !self.tab_shown(self.tab) {
                     self.front_a_tab_of_the_workbench(None);
@@ -7637,7 +7651,7 @@ impl App {
                     st.picks_moved(&entry.path, &to);
                 }
                 // A folder keeps its place in the portfolio where it has gone: under its
-                // new path here, or — promoted — in the list of the workbench it went to.
+                // new path here, or — moved to another — in the list of the workbench it went to.
                 if entry.kind == crate::workbench::NodeKind::Folder {
                     let was_in = self.workbench_root.as_deref().is_some_and(|root| crate::workbench::Portfolio::load(root).has(&entry.path));
                     self.portfolio_edit(|p| p.moved(&entry.path, &to));
@@ -7686,6 +7700,7 @@ impl App {
     /// being deleted. Each entry is one of the panel's own keys, replayed.
     fn open_bench_ctx(&mut self, at: (u16, u16)) {
         use workbench::RowKind as K;
+        let elsewhere = self.move_entries();
         let Some(st) = &self.workbench else { return };
         if st.root.is_none() {
             return;
@@ -7699,15 +7714,16 @@ impl App {
         let listed: (&str, &'static str, KeyCode) = if row.as_ref().is_some_and(|r| st.portfolio.has(&r.path)) { ("Take out of portfolio", "-", ch('-')) } else { ("Add to portfolio", "+", ch('+')) };
         let rest: (&str, &'static str, KeyCode) = if st.show_all { ("Hide other folders", ".", ch('.')) } else { ("Show other folders", ".", ch('.')) };
         let new: [(&str, &'static str, KeyCode); 4] = [("New diagram here…", "n", ch('n')), ("New frame here…", "F", ch('F')), ("New summary here…", "S", ch('S')), ("New folder here…", "N", ch('N'))];
-        // Only where it can be done: on a row of the personal workbench.
-        let promote: Option<(&str, &'static str, KeyCode)> = (st.which == Some("personal")).then_some(("Promote to home", "U", ch('U')));
+        // Only where it can be done: with another named workbench to move it to. It is
+        // the one entry here that is a menu — of those workbenches — and not a key.
+        let move_to: Option<(&str, &'static str, KeyCode)> = (!elsewhere.is_empty()).then_some((MOVE_TO, "U", ch('U')));
         let (title, wanted): (String, Vec<(&str, &'static str, KeyCode)>) = match row.as_ref().map(|r| (&r.kind, r.name.clone())) {
             Some((K::Diagram, name)) => (
                 name,
-                [("Open", "enter", enter), ("Open in a new tab", "O", ch('O')), ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), (if deprecated { "Unmark deprecated" } else { "Mark deprecated" }, "D", ch('D')), (if experimental { "Unmark experimental" } else { "Mark experimental" }, "X", ch('X')), ("Delete…", "d", ch('d'))].into_iter().chain(promote).chain(new).collect(),
+                [("Open", "enter", enter), ("Open in a new tab", "O", ch('O')), ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), (if deprecated { "Unmark deprecated" } else { "Mark deprecated" }, "D", ch('D')), (if experimental { "Unmark experimental" } else { "Mark experimental" }, "X", ch('X')), ("Delete…", "d", ch('d'))].into_iter().chain(move_to).chain(new).collect(),
             ),
-            Some((K::Page, name)) => (name, [("Open", "enter", enter), ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), ("Delete…", "d", ch('d'))].into_iter().chain(promote).chain(new).collect()),
-            Some((K::Folder { .. }, name)) => (name, new.into_iter().chain([("Export portfolio…", "E", ch('E')), ("Review portfolio…", "R", ch('R')), listed, ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), ("Delete…", "d", ch('d'))]).chain(promote).chain([rest]).collect()),
+            Some((K::Page, name)) => (name, [("Open", "enter", enter), ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), ("Delete…", "d", ch('d'))].into_iter().chain(move_to).chain(new).collect()),
+            Some((K::Folder { .. }, name)) => (name, new.into_iter().chain([("Export portfolio…", "E", ch('E')), ("Review portfolio…", "R", ch('R')), listed, ("Rename…", "r", ch('r')), ("Move: then p on a folder", "m", ch('m')), ("Delete…", "d", ch('d'))]).chain(move_to).chain([rest]).collect()),
             Some((K::Element { key, .. }, name)) => {
                 let listed = st.lists(&workbench::GroupId::Drawn(key.token()));
                 (name, vec![("Open in a tab of its own", "enter", enter), ("Put in the diagram open", "i", ch('i')), (if listed { "Hide its diagrams" } else { "List its diagrams" }, "o", ch('o'))])
@@ -7719,7 +7735,13 @@ impl App {
         // turned to one view by this menu turns back by it, whatever row it is on.
         let mut wanted = wanted;
         wanted.push((if st.as_files { "View by review" } else { "View as files" }, "v", ch('v')));
-        let entries = wanted.into_iter().map(|(label, keys, key)| ctxmenu::Entry { label: label.into(), act: ctxmenu::Act::Bench { keys, key }, avail: Avail::Yes }).collect();
+        let entries = wanted
+            .into_iter()
+            .map(|(label, keys, key)| match label == MOVE_TO {
+                true => ctxmenu::Entry { label: label.into(), act: ctxmenu::Act::Menu(elsewhere.clone()), avail: Avail::Yes },
+                false => ctxmenu::Entry { label: label.into(), act: ctxmenu::Act::Bench { keys, key }, avail: Avail::Yes },
+            })
+            .collect();
         self.ctx = Some(ctxmenu::State::new(title, theme::t().aqua, at, entries));
     }
 
@@ -7847,8 +7869,8 @@ impl App {
             st.pending_g = false;
             match k.code {
                 KeyCode::Char('/') => self.grep = Some(grep::State::new()),
-                // `gw` here as on the diagram: the other of the two workbenches.
-                KeyCode::Char('w') => self.swap_workbench(),
+                // `gw` here as on the diagram: the menu of the workbenches.
+                KeyCode::Char('w') => self.open_workbenches_menu(),
                 _ => {}
             }
             return;
@@ -7964,10 +7986,8 @@ impl App {
                 Some(dir) => self.open_portfolio_review(dir),
                 None => self.say("no folder to review — open a workbench", Tone::Bad),
             },
-            KeyCode::Char('U') => match on_disk {
-                Some(entry) => self.workbench_promote(entry),
-                None => self.say("nothing here to promote — stand on a diagram or a folder", Tone::Bad),
-            },
+            // The workbenches the row can be moved to, to choose one from.
+            KeyCode::Char('U') => self.open_move_menu(),
             // A new diagram is asked for on the new tab's own dialog — its name and its
             // kind — with the folder the cursor is in to put the file in. `F` is the same
             // with the frame selected, and `S` with the summary.
@@ -9679,6 +9699,21 @@ impl App {
 
     fn mouse_event(&mut self, m: MouseEvent) {
         self.pointer = Some((m.column, m.row));
+        // The wheel turned sideways over a line of text longer than its field moves the
+        // line along it, whatever the field is in and whether the keys are in it — and
+        // with shift the wheel turned up or down, for a mouse whose wheel turns one way.
+        // Anywhere else it is whose it was: the diagram's, or nobody's.
+        let shift = m.modifiers.contains(KeyModifiers::SHIFT);
+        let sideways = match m.kind {
+            MouseEventKind::ScrollRight => Some(true),
+            MouseEventKind::ScrollLeft => Some(false),
+            MouseEventKind::ScrollDown if shift => Some(true),
+            MouseEventKind::ScrollUp if shift => Some(false),
+            _ => None,
+        };
+        if sideways.is_some_and(|right| input::wheel(m.column, m.row, right)) {
+            return;
+        }
         // The pointer moving is what asks for a cut string whole; a press puts it away.
         self.tip_quiet = !matches!(m.kind, MouseEventKind::Moved);
         // A press of any button puts the command line away, as esc does: a hand that has
@@ -10051,16 +10086,33 @@ impl App {
             return;
         }
         // The workbenches dialog has the mouse while it is up: a click on a field puts the
-        // keys there, one on its button sets the two, and a click off it closes it — unless
-        // the run cannot go on without them.
+        // keys there, one on a button is that button's key, and a click off it closes it —
+        // unless the run cannot go on without a home.
         if let Some(p) = &mut self.prefs {
             if left {
                 match p.hovered(m.column, m.row) {
                     // The keys go to the field, and the cursor to the letter clicked.
-                    Some((_, prefs::Hit::Field(i))) => {
-                        p.sel = i;
-                        p.paths[i].click(m.column, m.row, clicks);
+                    Some((_, prefs::Hit::Name(i))) => {
+                        p.shut();
+                        (p.sel, p.on_path) = (i, false);
+                        p.rows[i].name.click(m.column, m.row, clicks);
                     }
+                    Some((_, prefs::Hit::Path(i))) => {
+                        // The same field again keeps its list of folders; another's is put away.
+                        if (p.sel, p.on_path) != (i, true) {
+                            p.shut();
+                        }
+                        (p.sel, p.on_path) = (i, true);
+                        p.rows[i].path.click(m.column, m.row, clicks);
+                    }
+                    // A folder offered is taken by the click, and what is in it offered.
+                    Some((_, prefs::Hit::Offer(at))) => {
+                        p.take(at);
+                        self.offer_folders();
+                    }
+                    Some((_, prefs::Hit::Add)) => p.add(),
+                    Some((_, prefs::Hit::Remove)) => p.remove(),
+                    Some((_, prefs::Hit::Home)) => p.make_home(),
                     Some((_, prefs::Hit::Save)) => self.submit_workbenches(),
                     None if !p.required && !p.contains(m.column, m.row) => self.prefs = None,
                     None => {}
@@ -10124,9 +10176,9 @@ impl App {
                 }
                 return;
             }
-            // The button at the diagram's corner switches workbench with the panel up, and
-            // the panel stays up on the other one: it is the panel's own `g` `w`, pressed.
-            // It used to fall through to "a click beside the panel" and hide the panel.
+            // The button at the diagram's corner drops its menu with the panel up, and the
+            // panel stays up: it is the panel's own `g` `w`, pressed. It used to fall
+            // through to "a click beside the panel" and hide the panel.
             if left && self.bench_focused() && self.swap_at.get().is_some_and(|r| r.contains((m.column, m.row).into())) {
                 if !typing && self.confirm.is_none() {
                     self.hover = None;
@@ -11158,7 +11210,7 @@ impl App {
                 }
             }
             (Some(Prefix::G), KeyCode::Char('u')) => self.dissolve_group(),
-            (Some(Prefix::G), KeyCode::Char('w')) => self.swap_workbench(),
+            (Some(Prefix::G), KeyCode::Char('w')) => self.open_workbenches_menu(),
             (Some(Prefix::G), KeyCode::Char(']')) => self.order(Order::Front),
             (Some(Prefix::G), KeyCode::Char('[')) => self.order(Order::Back),
             (_, KeyCode::Char(']')) => self.order(Order::Forward),
@@ -12074,6 +12126,13 @@ impl App {
                 };
                 (title, asks, Some("u does not bring it back.".to_string()), delete(), 1)
             }
+            Confirm::MoveToWorkbench { entry, name } => {
+                let asks = match entry.kind {
+                    crate::workbench::NodeKind::Folder => format!("Move the folder {:?} and everything in it to the {name} workbench?", entry.name),
+                    crate::workbench::NodeKind::Diagram | crate::workbench::NodeKind::Page => format!("Move {:?} to the {name} workbench?", entry.name),
+                };
+                ("move to a workbench", asks, Some("It goes to the same folder there and leaves this workbench. A tab open on it stays open. u does not bring it back.".to_string()), rows(&[('y', "Move"), (ask::NO, "Cancel")]), 1)
+            }
             Confirm::Spread { id, merge, .. } => {
                 let name = self.doc.element(*id).map(|e| e.display()).unwrap_or_default();
                 let files = self.spread_of(*id).map_or(0, |o| o.files.len());
@@ -12164,6 +12223,7 @@ impl App {
             }
             (Confirm::Discard(p), 'y') => self.discard_then(p),
             (Confirm::DeleteWorkbenchEntry(entry), 'y') => self.workbench_delete(entry),
+            (Confirm::MoveToWorkbench { entry, name }, 'y') => self.workbench_move_across(entry, &name),
             (Confirm::Spread { id, back, merge }, 'y') => {
                 self.record_shape(id, merge);
                 self.reopen_problems(back);
@@ -12381,28 +12441,75 @@ impl App {
     }
 
     /// The workbenches dialog's keys: what is typed goes into the field the keys are on,
-    /// tab and the arrows go to the other, and enter sets the two — from the first field
-    /// it goes on to the second, so two paths are two enters. Esc leaves them as they were;
-    /// on the dialog a run started with, which is required, a second esc quits instead.
+    /// tab goes to the next field and the arrows to the row above or below, a letter with
+    /// ctrl is a button's, and enter sets them all. Esc leaves them as they were; on the
+    /// dialog a run started with, which is required, a second esc quits instead.
+    ///
+    /// While folders are offered under a path, tab and the arrows are the list's, enter
+    /// takes the one stood on — with none stood on it still saves — and esc puts the
+    /// list away and nothing else.
     fn prefs_key(&mut self, k: KeyEvent) {
         let Some(p) = &mut self.prefs else { return };
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if !p.offer.is_empty() {
+            match (k.code, p.lit) {
+                (KeyCode::Esc, _) => return p.shut(),
+                (KeyCode::Tab | KeyCode::Down, _) => return p.stand(1),
+                (KeyCode::BackTab | KeyCode::Up, _) => return p.stand(-1),
+                (KeyCode::Enter, Some(at)) => {
+                    p.take(at);
+                    return self.offer_folders();
+                }
+                _ => {}
+            }
+        }
         match k.code {
             KeyCode::Esc if !p.required => self.prefs = None,
             KeyCode::Esc if p.leaving => self.should_quit = true,
             KeyCode::Esc => {
                 p.leaving = true;
-                p.error = Some("both workbenches are required — esc again quits".into());
+                p.error = Some("a home workbench is required — esc again quits".into());
             }
-            KeyCode::Tab | KeyCode::Down => p.move_by(1),
-            KeyCode::BackTab | KeyCode::Up => p.move_by(-1),
-            KeyCode::Enter if p.sel == 0 && p.paths[1].trim().is_empty() => p.move_by(1),
+            KeyCode::Tab => p.move_by(1),
+            KeyCode::BackTab => p.move_by(-1),
+            KeyCode::Down => p.row_by(1),
+            KeyCode::Up => p.row_by(-1),
             KeyCode::Enter => self.submit_workbenches(),
-            // The arrows along the path, home, end and delete are its cursor's.
-            _ if p.paths[p.sel].key(k) => {}
-            KeyCode::Backspace => p.retype(None),
-            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => p.retype(Some(c)),
+            // The buttons' keys: a letter alone is the field's.
+            KeyCode::Char('n') if ctrl => p.add(),
+            KeyCode::Char('d') if ctrl => p.remove(),
+            KeyCode::Char('t') if ctrl => p.make_home(),
+            // The arrows along the field, home, end and delete are its cursor's.
+            _ if p.field().key(k) => {
+                if k.code == KeyCode::Delete {
+                    self.offer_folders();
+                }
+            }
+            KeyCode::Backspace => {
+                p.retype(None);
+                self.offer_folders();
+            }
+            KeyCode::Char(c) if !ctrl => {
+                p.retype(Some(c));
+                self.offer_folders();
+            }
             _ => {}
         }
+    }
+
+    /// The folders the path being typed on the workbenches dialog could go on to, said
+    /// to the dialog to list under it: asked after every change to the path, and of the
+    /// disk as it is now. The reading of what is typed is `workbench::folders_typed`,
+    /// which is `typed_folder`'s — a `~` is the home folder here as it is when the rows
+    /// are saved. Nothing while the keys are in a name, or nothing is typed.
+    fn offer_folders(&mut self) {
+        let Some(p) = &mut self.prefs else { return };
+        let typed = p.field().to_string();
+        let folders = match p.on_path && !typed.trim().is_empty() {
+            true => crate::workbench::folders_typed(typed.trim_start(), &std::env::current_dir().unwrap_or_default(), crate::workbench::home()),
+            false => Vec::new(),
+        };
+        p.offered(folders);
     }
 
     /// Raise the lists dialog on the two lists of the workbench the session is in, as its
@@ -12411,7 +12518,7 @@ impl App {
     /// workbench's shapes say it.
     fn open_lists(&mut self) {
         let Some(root) = self.workbench_root.clone() else {
-            return self.say("open a workbench first — :home, :personal or :workbench <folder>", Tone::Bad);
+            return self.say("open a workbench first — :home, :switch <name> or :workbench <folder>", Tone::Bad);
         };
         let scheme = crate::workbench::scheme(&root);
         // What the registry has each thing say, counted by level: a thing once, however
@@ -12478,11 +12585,11 @@ impl App {
         self.say(said.join("; "), Tone::Good);
     }
 
-    /// The two paths on the dialog, set — or said, on the dialog, to be no good.
+    /// The rows on the dialog, set — or said, on the dialog, to be no good.
     fn submit_workbenches(&mut self) {
         let Some(p) = &self.prefs else { return };
-        let (paths, required) = (p.paths.each_ref().map(|path| path.to_string()), p.required);
-        match self.set_workbenches(&paths[0], &paths[1]) {
+        let (rows, required) = (p.typed(), p.required);
+        match self.set_workbenches(&rows) {
             Ok(()) => {
                 self.prefs = None;
                 // The run that was waiting for them goes where it would have gone.
@@ -12499,76 +12606,93 @@ impl App {
         }
     }
 
-    /// The two workbenches as the config file had them when the app started — home, then
-    /// personal — and as the environment has them (`HOME_WORKBENCH`, `PERSONAL_WORKBENCH`):
-    /// taken as arguments, not read here, so that a test need not set a variable the whole
-    /// process shares. Empty is unset, for all four.
-    pub fn remember_workbench_pair(&mut self, config: [Option<String>; 2], env: [Option<String>; 2]) {
+    /// The workbenches by name as the config file had them when the app started, home
+    /// first, and the two folders the environment may name (`HOME_WORKBENCH`,
+    /// `PERSONAL_WORKBENCH`): taken as arguments, not read here, so that a test need not
+    /// set a variable the whole process shares. An empty folder is unset, for all of them.
+    pub fn remember_named_workbenches(&mut self, config: Vec<crate::config::Named>, env: [Option<String>; 2]) {
         let folder = |s: Option<String>| s.filter(|h| !h.trim().is_empty()).map(PathBuf::from);
-        let ([home, personal], [home_env, personal_env]) = (config.map(folder), env.map(folder));
-        (self.home, self.personal, self.home_env, self.personal_env) = (home, personal, home_env, personal_env);
+        self.benches = config.into_iter().filter(|n| !n.path.trim().is_empty()).map(|n| (n.name, PathBuf::from(n.path))).collect();
+        let [home, personal] = env.map(folder);
+        (self.home_env, self.personal_env) = (home, personal);
     }
 
-    /// Where the home workbench is: the environment's, before the config file's — it is
-    /// the more deliberate of the two, set for this shell.
-    fn home_workbench(&self) -> Option<&Path> {
-        self.home_env.as_deref().or(self.home.as_deref())
-    }
-
-    /// Where the personal workbench is, the same way.
-    fn personal_workbench(&self) -> Option<&Path> {
-        self.personal_env.as_deref().or(self.personal.as_deref())
-    }
-
-    /// Which of the two workbenches a folder is, if it is one of them.
-    fn which_workbench(&self, root: &Path) -> Option<&'static str> {
-        let is = |w: Option<&Path>| w.is_some_and(|w| w == root || w.canonicalize().is_ok_and(|c| c == root));
-        if is(self.home_workbench()) {
-            Some("home")
-        } else if is(self.personal_workbench()) {
-            Some("personal")
-        } else {
-            None
-        }
-    }
-
-    /// What stands between the app and its two workbenches, if anything does: one not set,
-    /// or one whose folder is not there now — a drive not mounted, a checkout moved. Said
-    /// on the dialog that asks for them. (A folder that has gone is not quietly made again
-    /// here: an empty folder conjured where the team's workbench should be would look like
-    /// the work was gone. Typed on the dialog, it is made, because it was asked for.)
-    fn workbenches_wanting(&self) -> Option<String> {
-        for (name, at, var, from_env) in [
-            ("home", self.home_workbench(), crate::config::HOME_WORKBENCH, self.home_env.is_some()),
-            ("personal", self.personal_workbench(), crate::config::PERSONAL_WORKBENCH, self.personal_env.is_some()),
-        ] {
-            match at {
-                None => return Some(format!("select a {name} workbench")),
-                Some(p) if !p.is_dir() && from_env => return Some(format!("{name} workbench folder not found: {} — change {var} in the environment", p.display())),
-                Some(p) if !p.is_dir() => return Some(format!("{name} workbench folder not found: {} — type its path", p.display())),
-                Some(_) => {}
+    /// The workbenches the app works in, each by its name, home first: the config file's,
+    /// with the environment's two folders over them — they are the more deliberate, set
+    /// for this shell. The one place the two are put together: everything that asks where
+    /// a workbench is, or which there are, asks here.
+    fn named_workbenches(&self) -> Vec<(String, PathBuf)> {
+        let mut named = self.benches.clone();
+        if let Some(env) = &self.home_env {
+            match named.first_mut() {
+                Some(home) => home.1 = env.clone(),
+                None => named.push((crate::config::HOME.into(), env.clone())),
             }
         }
-        None
+        // Only beside a home, and never as a second of home's own name: the environment
+        // naming personal alone is still a run with no home.
+        if let Some(env) = self.personal_env.as_ref().filter(|_| named.first().is_some_and(|(home, _)| home != crate::config::PERSONAL)) {
+            match named.iter_mut().find(|(name, _)| name == crate::config::PERSONAL) {
+                Some(personal) => personal.1 = env.clone(),
+                None => named.push((crate::config::PERSONAL.into(), env.clone())),
+            }
+        }
+        named
     }
 
-    /// Started with nothing named: to the home workbench, if both workbenches are set and
-    /// there — past the title screen, its panel up, what was left open in it open again.
-    /// `false` when either is wanting, and nothing is opened.
+    /// Where the home workbench is: the first of the named.
+    fn home_workbench(&self) -> Option<PathBuf> {
+        self.named_workbenches().into_iter().next().map(|(_, at)| at)
+    }
+
+    /// Which of the named workbenches a folder is, at `named`'s own count, if it is one.
+    /// As the folders are kept first — they are kept canonical, and so is the folder the
+    /// session is in — and only then by asking the disk what each one is.
+    fn workbench_at(named: &[(String, PathBuf)], root: &Path) -> Option<usize> {
+        named.iter().position(|(_, at)| at == root).or_else(|| named.iter().position(|(_, at)| at.canonicalize().is_ok_and(|c| c == root)))
+    }
+
+    /// What a folder is called, if it is one of the named workbenches.
+    fn which_workbench(&self, root: &Path) -> Option<String> {
+        let mut named = self.named_workbenches();
+        Self::workbench_at(&named, root).map(|i| named.swap_remove(i).0)
+    }
+
+    /// What stands between the app and its home workbench, if anything does: none set, or
+    /// its folder not there now — a drive not mounted, a checkout moved. Said on the
+    /// dialog that asks for it. (A folder that has gone is not quietly made again here: an
+    /// empty folder conjured where the team's workbench should be would look like the
+    /// work was gone. Typed on the dialog, it is made, because it was asked for.)
+    ///
+    /// Only home is asked for. Both of the two were, while there were two; with any
+    /// number, a reference workbench on a drive not mounted today must not keep the app
+    /// from opening — it is said when it is switched to (`App::go_workbench`).
+    fn workbenches_wanting(&self) -> Option<String> {
+        let Some((name, home)) = self.named_workbenches().into_iter().next() else { return Some("select a home workbench".into()) };
+        match (home.is_dir(), self.home_env.is_some()) {
+            (true, _) => None,
+            (false, true) => Some(format!("{name} workbench folder not found: {} — change {} in the environment", home.display(), crate::config::HOME_WORKBENCH)),
+            (false, false) => Some(format!("{name} workbench folder not found: {} — type its path", home.display())),
+        }
+    }
+
+    /// Started with nothing named: to the home workbench, if it is set and there — past
+    /// the title screen, its panel up, what was left open in it open again. `false` when
+    /// it is wanting, and nothing is opened.
     pub fn open_home(&mut self) -> bool {
         if self.workbenches_wanting().is_some() {
             return false;
         }
-        let Some(home) = self.home_workbench().map(Path::to_path_buf) else { return false };
+        let Some(home) = self.home_workbench() else { return false };
         self.loading = false;
         self.open_workbench(home);
         true
     }
 
     /// What a run started with nothing named does first: open to the home workbench — or,
-    /// while either workbench is wanting, raise the dialog that asks for the two and cannot
-    /// be closed without them. There is no start dialog any more: there is nothing to
-    /// choose before the two workbenches are known, and nothing to ask once they are.
+    /// while it is wanting, raise the dialog that asks for the workbenches and cannot be
+    /// closed without a home. There is no start dialog any more: there is nothing to
+    /// choose before home is known, and nothing to ask once it is.
     pub fn boot(&mut self) {
         if self.open_home() {
             self.offer_drafts();
@@ -12578,49 +12702,84 @@ impl App {
         self.open_prefs(true);
     }
 
-    /// Raise the workbenches dialog on the two paths as the config file has them — or, for
-    /// one not set yet, on somewhere sensible to put it — saying what is wanting.
+    /// Raise the workbenches dialog on the names and paths as the config file has them —
+    /// or, with none set yet, on two to start from: home, and a folder of the reader's
+    /// own — saying what is wanting.
     fn open_prefs(&mut self, required: bool) {
-        let shown = |p: &Option<PathBuf>, suggest: &str| p.as_ref().map_or_else(|| suggest.to_string(), |p| p.display().to_string());
-        let mut st = prefs::State::new([shown(&self.home, "~/shapes/home"), shown(&self.personal, "~/shapes/personal")], required);
-        // A path suggested is not a path set: the keys start on the first one still to say.
-        st.sel = if self.home.is_none() { 0 } else if self.personal.is_none() { 1 } else { 0 };
+        // Each folder as it would be typed: `~` for the home folder.
+        let mut rows: Vec<(String, String)> = self.benches.iter().map(|(name, at)| (name.clone(), crate::workbench::tilde(at, crate::workbench::home()))).collect();
+        if rows.is_empty() {
+            rows = [(crate::config::HOME, "~/shapes/home"), (crate::config::PERSONAL, "~/shapes/personal")].map(|(name, at)| (name.to_string(), at.to_string())).into();
+        }
+        let mut st = prefs::State::new(rows, required);
         st.env = [self.home_env.clone(), self.personal_env.clone()];
         st.error = self.workbenches_wanting();
         self.prefs = Some(st);
     }
 
-    /// Set the two workbenches from two paths as typed: a `~` is the home folder, a folder
-    /// not there is made, and both are kept in the config file as their canonical paths.
-    /// The one place they are changed. Refused, with what to do instead, when one is
-    /// blank, when they are the same folder, or when one is inside the other — the panel
-    /// lists everything under its folder, so a workbench inside a workbench would show
-    /// one's diagrams as the other's.
-    fn set_workbenches(&mut self, home: &str, personal: &str) -> Result<(), String> {
-        let here = std::env::current_dir().unwrap_or_default();
-        let mut made = Vec::new();
-        for (name, typed) in [("home", home), ("personal", personal)] {
-            if typed.trim().is_empty() {
+    /// Set the workbenches from rows as typed, each a name and a folder's path, home
+    /// first: a row with neither is no row, a `~` is the home folder, a folder not there
+    /// is made, and each is kept in the config file by its canonical path. The one place
+    /// they are changed. Refused, with what to do instead, when a name or a path is
+    /// blank, a name is not one word or is another's, two are the same folder, or one is
+    /// inside another — the panel lists everything under its folder, so a workbench
+    /// inside a workbench would show one's diagrams as the other's.
+    ///
+    /// The names are judged before any folder is made: a list refused for a name must
+    /// not leave folders behind it.
+    fn set_workbenches(&mut self, rows: &[(String, String)]) -> Result<(), String> {
+        let rows: Vec<(&str, &str)> = rows.iter().map(|(name, at)| (name.trim(), at.trim())).filter(|(name, at)| !(name.is_empty() && at.is_empty())).collect();
+        if rows.is_empty() {
+            return Err("type a name and a folder path for the home workbench".into());
+        }
+        for (i, (name, typed)) in rows.iter().enumerate() {
+            if name.is_empty() {
+                return Err(format!("type a name for the workbench at {typed}"));
+            }
+            if name.chars().any(char::is_whitespace) {
+                return Err(format!("a name is one word — type \"{name}\" without spaces"));
+            }
+            if name.chars().count() > prefs::NAME_MAX {
+                return Err(format!("{name} is longer than {} characters — type a shorter name", prefs::NAME_MAX));
+            }
+            if rows[..i].iter().any(|(other, _)| other == name) {
+                return Err(format!("two workbenches are named {name} — rename one"));
+            }
+            // `:home` is the first row whatever it is called; a second called home would
+            // be reached by `:switch home` and not by `:home`.
+            if i > 0 && *name == crate::config::HOME {
+                return Err("only the first row may be named home — rename this one, or set it as home".into());
+            }
+            if typed.is_empty() {
                 return Err(format!("type a folder path for the {name} workbench"));
             }
+        }
+        let here = std::env::current_dir().unwrap_or_default();
+        let mut named: Vec<(String, PathBuf)> = Vec::new();
+        for (name, typed) in rows {
             let path = crate::workbench::typed_folder(typed, &here, crate::workbench::home());
             if path.is_file() {
                 return Err(format!("{} is a file — type a folder path for the {name} workbench", path.display()));
             }
             std::fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            made.push(path.canonicalize().unwrap_or(path));
+            named.push((name.to_string(), path.canonicalize().unwrap_or(path)));
         }
-        let (home, personal) = (made.remove(0), made.remove(0));
-        if home == personal {
-            return Err("choose two different folders".into());
+        for (i, (a, at)) in named.iter().enumerate() {
+            for (b, other) in &named[i + 1..] {
+                if at == other {
+                    return Err(format!("{a} and {b} are the same folder — choose different folders"));
+                }
+                if at.starts_with(other) || other.starts_with(at) {
+                    return Err(format!("one of {a} and {b} is inside the other — choose separate folders"));
+                }
+            }
         }
-        if home.starts_with(&personal) || personal.starts_with(&home) {
-            return Err("one folder is inside the other — choose two separate folders".into());
-        }
-        crate::config::set_workbenches(&home, &personal).map_err(|why| format!("not kept: {why}"))?;
-        self.say(format!("workbenches saved — home: {}  personal: {}", home.display(), personal.display()), Tone::Good);
-        (self.home, self.personal) = (Some(home), Some(personal));
-        // The panel that is up says which of the two it is, by where they now are.
+        let kept = named.iter().map(|(name, at)| crate::config::Named { name: name.clone(), path: at.to_string_lossy().to_string() }).collect();
+        crate::config::set_workbenches(kept).map_err(|why| format!("not kept: {why}"))?;
+        let said: Vec<String> = named.iter().map(|(name, at)| format!("{name}: {}", at.display())).collect();
+        self.say(format!("workbenches saved — {}", said.join("  ")), Tone::Good);
+        self.benches = named;
+        // The panel that is up says which of them it is, by where they now are.
         let which = self.workbench_root.clone().and_then(|root| self.which_workbench(&root));
         if let Some(st) = &mut self.workbench {
             st.which = which;
@@ -12628,54 +12787,133 @@ impl App {
         Ok(())
     }
 
-    /// `:home` and `:personal`: switch to that workbench — its panel up, what was left open
-    /// in it open again, as opening any workbench does.
-    fn go_workbench(&mut self, personal: bool) {
-        let (name, at) = if personal { ("personal", self.personal_workbench()) } else { ("home", self.home_workbench()) };
-        match at.map(Path::to_path_buf) {
-            Some(path) => self.open_workbench(path),
-            None => self.say(format!("no {name} workbench is set — select one in :preferences"), Tone::Bad),
-        }
-    }
-
-    /// Which of the two workbenches `gw` switches to, as whether it is the personal one:
-    /// home from personal, and personal from home — or from any other folder, or none,
-    /// home first. The one place that is decided: the key, the panel's chord and the
-    /// button at the diagram's corner, which is labelled by it, all ask here.
-    fn swaps_to_personal(&self) -> bool {
-        self.workbench_root.as_deref().and_then(|root| self.which_workbench(root)) == Some("home")
-    }
-
-    /// `gw`: switch to the other of the two workbenches, by `:home`'s and `:personal`'s path.
-    fn swap_workbench(&mut self) {
-        self.go_workbench(self.swaps_to_personal());
-    }
-
-    /// `U` on a row of the personal workbench: promote it into home — the diagram, or the
-    /// folder and all in it, moved to the same place under home's folder, so that what was
-    /// worked out in private becomes part of the shared model and is no longer in two
-    /// places to drift apart. A tab open on it follows it, as with any move. Refused where
-    /// home already has one of that name: promoting must never write over the model of
-    /// record.
-    fn workbench_promote(&mut self, entry: crate::workbench::Entry) {
-        let (Some(home), Some(personal)) = (self.home_workbench().map(Path::to_path_buf), self.personal_workbench().map(Path::to_path_buf)) else {
-            self.say("select a home and a personal workbench in :preferences before promoting", Tone::Bad);
-            return;
+    /// `:home` and `:switch <name>`: switch to that workbench — home with no name given —
+    /// its panel up, what was left open in it open again, as opening any workbench does.
+    /// The one path every way of switching ends in: the two commands, and so the menu
+    /// `gw` and the button at the diagram's corner drop.
+    ///
+    /// A folder that is not there is said and not made: opening a workbench makes its
+    /// folder, and an empty one where a shared workbench should be would look like the
+    /// work was gone.
+    fn go_workbench(&mut self, name: Option<&str>) {
+        let named = self.named_workbenches();
+        let found = match name {
+            None => named.first(),
+            Some(name) => named.iter().find(|(n, _)| n == name),
         };
-        let root = self.workbench_root.clone().unwrap_or_default();
-        if self.which_workbench(&root) != Some("personal") {
-            self.say("promote from the personal workbench — :personal switches to it", Tone::Bad);
-            return;
+        match (found, name) {
+            (Some((name, at)), _) if !at.is_dir() => self.say(format!("{name} workbench folder not found: {} — set its folder in :preferences", at.display()), Tone::Bad),
+            (Some((_, at)), _) => self.open_workbench(at.clone()),
+            (None, None) => self.say("no home workbench is set — select one in :preferences", Tone::Bad),
+            (None, Some(name)) => self.say(format!("no workbench is named {name} — gw lists them, :preferences sets them"), Tone::Bad),
         }
-        // The same folders under home as it is under here.
-        let personal = personal.canonicalize().unwrap_or(personal);
-        let within = entry.path.parent().and_then(|dir| dir.strip_prefix(&personal).ok()).map(Path::to_path_buf).unwrap_or_default();
-        let dest = home.join(within);
+    }
+
+    /// Which of `named` the menu of workbenches opens on, so that `enter` there goes to
+    /// it: the one the session was last in, or — with none left yet — home, or the first
+    /// that is not the one it is in. The one place that is decided: the menu, and what is
+    /// read ahead, both ask here.
+    fn swap_target(&self, named: &[(String, PathBuf)]) -> Option<usize> {
+        let here = self.workbench_root.as_deref().and_then(|root| Self::workbench_at(named, root));
+        let last = self.left.as_deref().and_then(|left| Self::workbench_at(named, left));
+        last.into_iter().chain(0..named.len()).find(|i| Some(*i) != here)
+    }
+
+    /// `gw`, a bare `:switch`, and the button at the diagram's top right corner: the menu
+    /// of the named workbenches, home first, the one the session is in marked, and under
+    /// them the dialog that sets them. Each is `:switch <name>` by the command's own path,
+    /// as a tab the header has no room for is `:tab N`. It opens on [`App::swap_target`],
+    /// so `gw` and `enter` is there and back between two.
+    ///
+    /// Dropped from the button where it is drawn, and otherwise hung where it would be:
+    /// against the right-hand edge, under the header.
+    fn open_workbenches_menu(&mut self) {
+        let named = self.named_workbenches();
+        if named.is_empty() {
+            return self.say("no workbench is set — select them in :preferences", Tone::Bad);
+        }
+        let here = self.workbench_root.as_deref().and_then(|root| Self::workbench_at(&named, root));
+        let ex = |label: String, line: String| ctxmenu::Entry { label, act: ctxmenu::Act::Ex { shown: format!(":{line}"), line, run: true }, avail: Avail::Yes };
+        let mut entries: Vec<ctxmenu::Entry> = named.iter().enumerate().map(|(i, (name, _))| ex(format!("{}{name}", if Some(i) == here { "● " } else { "" }), format!("switch {name}"))).collect();
+        entries.push(ex("Workbenches…".into(), "preferences".into()));
+        let sel = self.swap_target(&named).unwrap_or(0);
+        let at = self.swap_at.get().map_or((u16::MAX, toolbox::TOP + 2), |button| (button.x, button.y + 1));
+        self.ctx = Some(ctxmenu::State { dropped: true, sel, ..ctxmenu::State::new("workbenches".into(), theme::t().green, at, entries) }.fitted());
+    }
+
+    /// The named workbenches a row of the one the session is in can be moved to: every
+    /// one but that one. The one place that is decided — the key's menu, the row's own
+    /// menu and `:moveto` all ask here.
+    fn move_destinations(&self) -> Vec<(String, PathBuf)> {
+        let named = self.named_workbenches();
+        let here = self.workbench_root.as_deref().and_then(|root| Self::workbench_at(&named, root));
+        named.into_iter().enumerate().filter(|(i, _)| Some(*i) != here).map(|(_, named)| named).collect()
+    }
+
+    /// Those workbenches as a menu's entries: each is `:moveto <name>`, by the command's
+    /// own path.
+    fn move_entries(&self) -> Vec<ctxmenu::Entry> {
+        let ex = |name: String| ctxmenu::Entry { label: name.clone(), act: ctxmenu::Act::Ex { shown: format!(":moveto {name}"), line: format!("moveto {name}"), run: true }, avail: Avail::Yes };
+        self.move_destinations().into_iter().map(|(name, _)| ex(name)).collect()
+    }
+
+    /// The file or folder the workbench panel's cursor is on, if it is on one: what a
+    /// move to another workbench moves.
+    fn row_on_disk(&self) -> Option<crate::workbench::Entry> {
+        self.workbench.as_ref()?.selected(self.registry.as_ref())?.entry()
+    }
+
+    /// `U` in the workbench panel and a bare `:moveto`: the menu of the workbenches the
+    /// cursor's row can be moved to, hung by the panel's top. The row's own menu has the
+    /// same entries under Move to workbench.
+    fn open_move_menu(&mut self) {
+        let Some(entry) = self.row_on_disk() else {
+            return self.say("nothing here to move — stand on a diagram or a folder in the workbench", Tone::Bad);
+        };
+        let entries = self.move_entries();
+        if entries.is_empty() {
+            return self.say("no other workbench to move it to — :preferences names them", Tone::Bad);
+        }
+        let at = self.workbench_area.map_or((0, 2), |panel| (panel.x + 2, panel.y + 1));
+        self.ctx = Some(ctxmenu::State::new(format!("move {} to", entry.name), theme::t().aqua, at, entries).fitted());
+    }
+
+    /// `:moveto <name>`, which is what choosing a workbench from either menu runs: ask
+    /// whether the cursor's row is to be moved there ([`Confirm::MoveToWorkbench`]).
+    /// Nothing is moved here.
+    fn ask_move_to(&mut self, name: &str) {
+        let Some(entry) = self.row_on_disk() else {
+            return self.say("nothing here to move — stand on a diagram or a folder in the workbench", Tone::Bad);
+        };
+        let named = self.named_workbenches();
+        let here = self.workbench_root.as_deref().and_then(|root| Self::workbench_at(&named, root));
+        match named.iter().position(|(n, _)| n == name) {
+            Some(i) if Some(i) == here => self.say(format!("{} is in the {name} workbench — choose another", entry.name), Tone::Bad),
+            Some(i) if !named[i].1.is_dir() => self.say(format!("{name} workbench folder not found: {} — set its folder in :preferences", named[i].1.display()), Tone::Bad),
+            Some(_) => self.ask(Confirm::MoveToWorkbench { entry, name: name.to_string() }),
+            None => self.say(format!("no workbench is named {name} — U lists the ones to move to"), Tone::Bad),
+        }
+    }
+
+    /// The answer to that question: the row moved to the workbench of that name — the
+    /// diagram, or the folder and all in it, to the same place under that workbench's
+    /// folder. A tab open on it follows it, as with any move. Refused where that
+    /// workbench already has one of that name: a move must never write over a file.
+    /// (It was `promote`, into home alone, while there were two workbenches; with any
+    /// number there is no one direction to call up.)
+    fn workbench_move_across(&mut self, entry: crate::workbench::Entry, name: &str) {
+        let Some((_, to)) = self.move_destinations().into_iter().find(|(n, _)| n == name) else {
+            return self.say(format!("no workbench is named {name} — U lists the ones to move to"), Tone::Bad);
+        };
+        // The same folders under there as it is under here.
+        let root = self.workbench_root.clone().unwrap_or_default();
+        let within = entry.path.parent().and_then(|dir| dir.strip_prefix(&root).ok()).map(Path::to_path_buf).unwrap_or_default();
+        let dest = to.join(within);
         if let Err(e) = std::fs::create_dir_all(&dest) {
             self.say(format!("{}: {e}", dest.display()), Tone::Bad);
             return;
         }
-        self.workbench_move_saying(entry, dest, "promoted to home — :home switches to it");
+        self.workbench_move_saying(entry, dest, &format!("moved to {name} — :switch {name} goes to it"));
     }
 
     fn tabpick_key(&mut self, k: KeyEvent) {
@@ -13438,8 +13676,15 @@ impl App {
             excmd::Op::About => self.about = Some(about::State::default()),
             excmd::Op::Upgrade => self.upgrade_asked(bang),
             excmd::Op::Updates => self.updates_asked(arg.trim()),
-            excmd::Op::Home => self.go_workbench(false),
-            excmd::Op::Personal => self.go_workbench(true),
+            excmd::Op::Home => self.go_workbench(None),
+            excmd::Op::MoveTo => match arg.trim() {
+                "" => self.open_move_menu(),
+                name => self.ask_move_to(name),
+            },
+            excmd::Op::Switch => match arg.trim() {
+                "" => self.open_workbenches_menu(),
+                name => self.go_workbench(Some(name)),
+            },
             excmd::Op::Stack => {
                 self.layers = match self.layers.take() {
                     Some(_) => None,
@@ -14238,6 +14483,8 @@ impl App {
     // ─── drawing ────────────────────────────────────────────────────────────
 
     pub fn draw(&mut self, f: &mut Frame) {
+        // Every field of text says where it is as it is painted, for the wheel.
+        input::frame();
         // Not the draw's own writing: what the header's tabs are marked by, asked here
         // once for each tab that may have changed, and not every frame.
         self.mark_tabs();
@@ -14594,13 +14841,15 @@ impl App {
             toolbox::draw_open(f.buffer_mut(), at, self.bar_colour(), self.plus_glow());
             self.tools_open_at.set(Some(at));
         }
-        // At the diagram's top right corner, the other of the two workbenches by name: a
-        // button that switches to it, as `gw` does. Drawn as the palette's `+` is, and only
-        // where both are set and there is room beside that `+`. As far in from the right
-        // edge as the row's first button is from the left.
+        // At the diagram's top right corner, the workbench the session is in by name: a
+        // button that drops the menu of them all, as `gw` does. Drawn as the palette's `+`
+        // is, and only where there is another to switch to and room beside that `+`. As
+        // far in from the right edge as the row's first button is from the left.
         self.swap_at.set(None);
-        if self.home_workbench().is_some() && self.personal_workbench().is_some() && !self.present {
-            let label = if self.swaps_to_personal() { "→ personal" } else { "→ home" };
+        let named = self.named_workbenches();
+        if named.len() > 1 && !self.present {
+            let here = self.workbench_root.as_deref().and_then(|root| self.which_workbench(root));
+            let label = format!("▾ {}", here.as_deref().unwrap_or("workbenches"));
             let wide = label.chars().count() as u16 + 2;
             if body.width > wide + toolbox::BUTTON + toolbox::EDGE && body.height > toolbox::TOP {
                 let at = Rect { x: body.right() - wide - toolbox::EDGE, y: body.y + toolbox::TOP, width: wide, height: 1 };
@@ -20515,80 +20764,106 @@ mod tests {
     }
 
     #[test]
-    fn a_run_with_no_workbenches_set_asks_for_both_and_then_opens_to_home() {
+    fn a_run_with_no_home_workbench_set_asks_for_the_workbenches_and_then_opens_to_home() {
         // The config folder and a place for the two, kept apart from any other test's.
         let wb = bench("boot");
         let (home, personal) = (wb.root.join("team"), wb.root.join("mine"));
         let mut a = App::new();
-        a.remember_workbench_pair([None, None], [None, None]);
+        a.remember_named_workbenches(Vec::new(), [None, None]);
         a.boot();
-        // Not the title screen and not the start dialog: the two workbenches, required.
+        // Not the title screen and not the start dialog: the workbenches, required.
         assert!(!a.loading && a.start.is_none() && a.workbench.is_none());
         let p = a.prefs.as_ref().expect("the dialog that asks for them");
-        assert!(p.required && p.sel == 0 && p.error.as_deref().is_some_and(|e| e.contains("select a home workbench")), "{:?}", p.error);
+        assert!(p.required && (p.sel, p.on_path) == (0, true) && p.error.as_deref().is_some_and(|e| e.contains("select a home workbench")), "{:?}", p.error);
+        // Two rows to start from, each a name and somewhere sensible to put it.
+        assert_eq!(p.typed(), [("home".to_string(), "~/shapes/home".to_string()), ("personal".to_string(), "~/shapes/personal".to_string())]);
         assert!(drawn(&mut a).contains("please select your workbenches"));
-        // It cannot be walked away from: a click beside it, a key that is not a path's.
+        // It cannot be walked away from: a click beside it, a key that is not a field's.
         click(&mut a, 0, 29);
         assert!(a.prefs.is_some());
         key(&mut a, KeyCode::Esc);
         assert!(a.prefs.as_ref().is_some_and(|p| p.leaving) && !a.should_quit, "one esc warns");
-        // Typing is the paths': the suggestion is cleared a character at a time, as text is.
+        // Typing is the field's: the suggestion is cleared a character at a time, as text is.
         let retype = |a: &mut App, text: &str| {
-            let n = a.prefs.as_ref().unwrap().paths[a.prefs.as_ref().unwrap().sel].chars().count();
+            let n = a.prefs.as_mut().unwrap().field().chars().count();
             for _ in 0..n {
                 key(a, KeyCode::Backspace);
             }
             press(a, text);
         };
+        let wrong = |a: &App| a.prefs.as_ref().unwrap().error.clone().unwrap_or_default();
         retype(&mut a, &home.display().to_string());
         assert!(a.prefs.as_ref().is_some_and(|p| !p.leaving), "typing takes the warning back");
-        // The same folder twice is refused, and one inside the other.
+        // The same folder twice is refused, and one inside the other. Tab is the next
+        // field: the second row's name, and then its folder.
         key(&mut a, KeyCode::Tab);
+        key(&mut a, KeyCode::Tab);
+        assert_eq!(a.prefs.as_ref().map(|p| (p.sel, p.on_path)), Some((1, true)));
         retype(&mut a, &home.display().to_string());
         key(&mut a, KeyCode::Enter);
-        assert!(a.prefs.as_ref().unwrap().error.as_deref().is_some_and(|e| e.contains("two different folders")));
+        assert!(wrong(&a).contains("home and personal are the same folder"), "{}", wrong(&a));
         retype(&mut a, &home.join("inner").display().to_string());
         key(&mut a, KeyCode::Enter);
-        assert!(a.prefs.as_ref().unwrap().error.as_deref().is_some_and(|e| e.contains("inside the other")));
-        assert!(crate::config::load().home_workbench.is_none(), "nothing kept until both are good");
-        // Two folders, neither there yet: made, kept, and the app opens to home.
+        assert!(wrong(&a).contains("inside the other"), "{}", wrong(&a));
+        // A name is one word, no two are the same, and only the first is home — said
+        // before any folder is made.
         retype(&mut a, &personal.display().to_string());
+        key(&mut a, KeyCode::BackTab);
+        for (name, why) in [("my own", "a name is one word"), ("home", "two workbenches are named home"), ("", "type a name for the workbench at")] {
+            retype(&mut a, name);
+            key(&mut a, KeyCode::Enter);
+            assert!(wrong(&a).contains(why), "{name:?}: {}", wrong(&a));
+        }
+        assert!(crate::config::load().named_workbenches().is_empty() && !personal.exists(), "nothing kept, and nothing made, until all are good");
+        // Two folders, neither there yet: made, kept, and the app opens to home.
+        retype(&mut a, "personal");
         key(&mut a, KeyCode::Enter);
         assert!(a.prefs.is_none(), "{:?}", a.status);
         let (home, personal) = (home.canonicalize().unwrap(), personal.canonicalize().unwrap());
-        let c = crate::config::load();
-        assert_eq!((c.home_workbench.map(PathBuf::from), c.personal_workbench.map(PathBuf::from)), (Some(home.clone()), Some(personal.clone())));
+        let kept = |name: &str, at: &Path| crate::config::Named { name: name.into(), path: at.display().to_string() };
+        assert_eq!(crate::config::load().named_workbenches(), [kept("home", &home), kept("personal", &personal)]);
         assert_eq!(a.workbench_root.as_deref(), Some(home.as_path()));
-        assert!(drawn(&mut a).contains(" workbench — home: "), "the panel says which of the two it is");
+        assert!(drawn(&mut a).contains(" workbench — home: "), "the panel says which of them it is");
 
         // The next run: straight to home, nothing asked.
         let mut next = App::new();
-        let c = crate::config::load();
-        next.remember_workbench_pair([c.home_workbench, c.personal_workbench], [None, None]);
+        next.remember_named_workbenches(crate::config::load().named_workbenches(), [None, None]);
         next.boot();
         assert!(next.prefs.is_none() && next.start.is_none() && !next.loading);
         assert_eq!(next.workbench_root.as_deref(), Some(home.as_path()));
 
-        // One of the two gone — the folder, here — and the run asks again, saying which.
+        // Another's folder gone does not keep the app from home: it is said when it is
+        // switched to, and not made behind the reader's back.
         std::fs::remove_dir_all(&personal).unwrap();
+        let mut away = App::new();
+        away.remember_named_workbenches(crate::config::load().named_workbenches(), [None, None]);
+        away.boot();
+        assert!(away.prefs.is_none() && away.workbench_root.as_deref() == Some(home.as_path()));
+        away.run_excmd("switch personal".into());
+        assert!(matches!(&away.status, Some((m, Tone::Bad)) if m.contains("personal workbench folder not found") && m.contains(":preferences")), "{:?}", away.status);
+        assert!(away.workbench_root.as_deref() == Some(home.as_path()) && !personal.exists());
+
+        // Home's folder gone, and the run asks again, saying so.
+        let elsewhere = wb.root.join("moved");
+        std::fs::rename(&home, &elsewhere).unwrap();
         let mut lost = App::new();
-        let c = crate::config::load();
-        lost.remember_workbench_pair([c.home_workbench.clone(), c.personal_workbench.clone()], [None, None]);
+        lost.remember_named_workbenches(crate::config::load().named_workbenches(), [None, None]);
         lost.boot();
         let p = lost.prefs.as_ref().expect("asked again");
-        assert!(p.required && p.error.as_deref().is_some_and(|e| e.contains("personal workbench folder not found")), "{:?}", p.error);
-        assert!(lost.workbench.is_none() && !personal.exists(), "and it is not made behind the reader's back");
+        assert!(p.required && p.error.as_deref().is_some_and(|e| e.contains("home workbench folder not found")), "{:?}", p.error);
+        assert!(lost.workbench.is_none() && !home.exists(), "and it is not made behind the reader's back");
         // Two escapes on the required dialog quit.
         key(&mut lost, KeyCode::Esc);
         key(&mut lost, KeyCode::Esc);
         assert!(lost.should_quit);
+        std::fs::rename(&elsewhere, &home).unwrap();
 
         // The environment's come first, and an empty one is as good as unset.
         let other = wb.root.join("env-home");
         std::fs::create_dir_all(&other).unwrap();
         std::fs::create_dir_all(&personal).unwrap();
         let mut env = App::new();
-        env.remember_workbench_pair([c.home_workbench, c.personal_workbench], [Some(other.display().to_string()), Some("  ".into())]);
+        env.remember_named_workbenches(crate::config::load().named_workbenches(), [Some(other.display().to_string()), Some("  ".into())]);
         env.boot();
         assert_eq!(env.workbench_root, Some(other.canonicalize().unwrap()));
         env.run_excmd("preferences".into());
@@ -20596,30 +20871,220 @@ mod tests {
         // From preferences the dialog is not required: esc leaves things as they were.
         key(&mut env, KeyCode::Esc);
         assert!(env.prefs.is_none() && !env.should_quit);
+        // The environment's folder for personal is that workbench's; with none of that
+        // name it is one more, and alone it is no home.
+        let mine = wb.root.join("env-mine");
+        let named = |home: Vec<crate::config::Named>| {
+            let mut a = App::new();
+            a.remember_named_workbenches(home, [None, Some(mine.display().to_string())]);
+            a.named_workbenches()
+        };
+        assert_eq!(named(crate::config::load().named_workbenches()), [("home".to_string(), home.clone()), ("personal".to_string(), mine.clone())]);
+        assert_eq!(named(vec![kept("main", &home)]), [("main".to_string(), home.clone()), ("personal".to_string(), mine.clone())]);
+        assert!(named(Vec::new()).is_empty());
     }
 
     #[test]
-    fn gw_and_the_button_at_the_diagram_s_corner_switch_between_home_and_personal() {
-        let wb = bench("swap");
-        let (home, personal) = (wb.root.join("team"), wb.root.join("mine"));
+    fn the_workbenches_dialog_adds_a_third_takes_one_off_and_sets_another_as_home() {
+        let wb = bench("prefs-list");
+        let [home, personal, reference] = ["team", "mine", "reference"].map(|d| wb.root.join(d));
         let mut a = app();
-        // With the two not set there is no button, and the key says what to do.
+        pair(&mut a, &home, &personal);
+        a.run_excmd("preferences".into());
+        // ctrl+n is a row at the foot with the keys in its name; tab is on to its folder.
+        let ctrl = |a: &mut App, c: char| a.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        ctrl(&mut a, 'n');
+        press(&mut a, "reference");
+        key(&mut a, KeyCode::Tab);
+        press(&mut a, &reference.display().to_string());
+        key(&mut a, KeyCode::Enter);
+        assert!(a.prefs.is_none(), "{:?}", a.status);
+        let names = |a: &App| a.named_workbenches().into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        assert_eq!(names(&a), ["home", "personal", "reference"]);
+        assert!(reference.is_dir(), "a folder not there is made");
+        assert_eq!(crate::config::load().named_workbenches().len(), 3);
+        // Each is switched to by its name, and a name there is none of says what to do.
+        a.run_excmd("switch reference".into());
+        assert_eq!(a.workbench_root, Some(reference.canonicalize().unwrap()));
+        assert!(drawn(&mut a).contains(" workbench — reference: "));
+        a.run_excmd("switch nowhere".into());
+        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("no workbench is named nowhere")), "{:?}", a.status);
+        // The buttons are the same keys, pressed and let go: Set as home puts the row the
+        // keys are on first, and Remove takes it off the list — and nothing off the disk.
+        let button = |a: &mut App, words: &str| {
+            let rows = rows_on_screen(a, 120, 40);
+            let (row, col) = rows.iter().enumerate().find_map(|(y, r)| r.find(words).map(|at| (y as u16, r[..at].chars().count() as u16))).expect("the button is drawn");
+            mouse(a, MouseEventKind::Down(MouseButton::Left), col, row);
+            mouse(a, MouseEventKind::Up(MouseButton::Left), col, row);
+        };
+        a.run_excmd("preferences".into());
+        key(&mut a, KeyCode::Up);
+        assert_eq!(a.prefs.as_ref().map(|p| p.sel), Some(2), "up from the first row is the last");
+        button(&mut a, "Set as home");
+        assert_eq!(a.prefs.as_ref().map(|p| p.typed().into_iter().map(|(name, _)| name).collect::<Vec<_>>()), Some(vec!["reference".to_string(), "home".to_string(), "personal".to_string()]));
+        // A row called home that is not the first is refused: the first is what :home is.
+        button(&mut a, "Save");
+        assert!(a.prefs.as_ref().is_some_and(|p| p.error.as_deref().is_some_and(|e| e.contains("only the first row may be named home"))));
+        key(&mut a, KeyCode::Down);
+        button(&mut a, "Remove");
+        button(&mut a, "Save");
+        assert!(a.prefs.is_none(), "{:?}", a.status);
+        assert_eq!(names(&a), ["reference", "personal"]);
+        assert!(home.is_dir(), "taken off the list, and still on the disk");
+        a.run_excmd("home".into());
+        assert_eq!(a.workbench_root, Some(reference.canonicalize().unwrap()), ":home is the first row, whatever it is called");
+    }
+
+    #[test]
+    fn the_wheel_turned_sideways_over_a_field_moves_a_long_line_along_it_and_is_the_diagram_s_anywhere_else() {
+        let mut a = app();
+        a.doc.add(Service, "CRM", 2.0, 2.0);
+        let long = format!("/team/{}/architecture", "a-folder-of-many-words/".repeat(4));
+        a.prefs = Some(prefs::State::new(vec![("home".into(), long.clone()), ("personal".into(), "/mine".into())], false));
+        // The keys are in the first row's folder; the second row's is only shown.
+        let rows = rows_on_screen(&mut a, 120, 30);
+        let row = rows.iter().position(|r| r.contains("/architecture")).expect("the end of the path is in sight") as u16;
+        let col = rows[row as usize].find("a-folder").map(|at| rows[row as usize][..at].chars().count() as u16).unwrap();
+        assert!(!rows[row as usize].contains("/team/"), "and its start is not");
+        // Turned to the left over it, the line goes along a notch at a time to its start.
+        for _ in 0..40 {
+            mouse(&mut a, MouseEventKind::ScrollLeft, col, row);
+        }
+        let rows = rows_on_screen(&mut a, 120, 30);
+        assert!(rows[row as usize].contains("/team/a-folder") && !rows[row as usize].contains("/architecture"), "{:?}", rows[row as usize]);
+        // With shift, the wheel turned down is the wheel turned to the right.
+        for _ in 0..40 {
+            a.on_mouse(MouseEvent { kind: MouseEventKind::ScrollDown, column: col, row, modifiers: KeyModifiers::SHIFT });
+        }
+        let rows = rows_on_screen(&mut a, 120, 30);
+        assert!(rows[row as usize].contains("/architecture"), "{:?}", rows[row as usize]);
+        // What is typed after is typed where the cursor was, which is brought into sight.
+        mouse(&mut a, MouseEventKind::ScrollLeft, col, row);
+        press(&mut a, "!");
+        assert_eq!(a.prefs.as_ref().map(|p| p.rows[0].path.to_string()), Some(format!("{long}!")));
+        assert!(rows_on_screen(&mut a, 120, 30)[row as usize].contains("/architecture!"));
+        // A field the keys are not in is turned the same way — and one that shows all it
+        // holds is not: the wheel there moves nothing.
+        a.prefs.as_mut().unwrap().row_by(1);
+        let rows = rows_on_screen(&mut a, 120, 30);
+        assert!(rows[row as usize].contains("/architecture!") && !rows[row as usize].contains("/team/"));
+        for _ in 0..40 {
+            mouse(&mut a, MouseEventKind::ScrollLeft, col, row);
+        }
+        assert!(rows_on_screen(&mut a, 120, 30)[row as usize].contains("/team/a-folder"));
+        assert!(!input::wheel(col, row + 1, true), "/mine is all in sight");
+        // With no field under it the wheel is the diagram's, as it was.
+        a.prefs = None;
+        rows_on_screen(&mut a, 120, 30);
+        let was = a.camera;
+        mouse(&mut a, MouseEventKind::ScrollRight, 60, 15);
+        assert_ne!(a.camera, was, "the view moved");
+    }
+
+    #[test]
+    fn a_folder_path_typed_for_a_workbench_is_offered_the_folders_it_could_go_on_to() {
+        let wb = bench("prefs-offer");
+        for dir in ["shapes/main", "shapes/mine", "shared"] {
+            std::fs::create_dir_all(wb.root.join(dir)).unwrap();
+        }
+        let mut a = app();
+        a.run_excmd("preferences".into());
+        // The first row's folder, typed from nothing: with nothing typed nothing is offered.
+        let clear = |a: &mut App| {
+            let n = a.prefs.as_mut().unwrap().field().chars().count();
+            (0..n).for_each(|_| key(a, KeyCode::Backspace));
+        };
+        let offer = |a: &App| a.prefs.as_ref().unwrap().offer.iter().map(|f| f.rsplit('/').nth(1).unwrap_or_default().to_string()).collect::<Vec<_>>();
+        let typed = |a: &mut App| a.prefs.as_mut().unwrap().field().to_string();
+        clear(&mut a);
+        assert!(offer(&a).is_empty());
+        // As it is typed, the folders that start as it does — under the field, on screen.
+        press(&mut a, &format!("{}/sh", wb.root.display()));
+        assert_eq!(offer(&a), ["shapes", "shared"]);
+        let rows = rows_on_screen(&mut a, 140, 40);
+        let field = rows.iter().position(|r| r.contains("/sh") && r.contains("home")).expect("the row typed in");
+        assert!(rows[field + 1].contains("shapes/") && rows[field + 2].contains("shared/"), "{}", rows[field..field + 3].join("\n"));
+        // Tab stands on the first and enter takes it: it is the path, and what is in it is offered.
+        key(&mut a, KeyCode::Tab);
+        assert_eq!(a.prefs.as_ref().map(|p| (p.lit, p.sel, p.on_path)), Some((Some(0), 0, true)), "tab is the list's, not the next field");
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(typed(&mut a), format!("{}/shapes/", wb.root.display()));
+        assert_eq!(offer(&a), ["main", "mine"]);
+        assert!(a.prefs.is_some(), "enter took a folder: nothing is saved yet");
+        // A letter more narrows it; a click on a row takes that one.
+        press(&mut a, "mi");
+        assert_eq!(offer(&a), ["mine"]);
+        key(&mut a, KeyCode::Backspace);
+        rows_on_screen(&mut a, 140, 40);
+        let (at, _) = *a.prefs.as_ref().unwrap().drawn.borrow().iter().find(|(_, h)| *h == prefs::Hit::Offer(1)).expect("the second folder offered");
+        click(&mut a, at.x + 1, at.y);
+        assert_eq!(typed(&mut a), format!("{}/shapes/mine/", wb.root.display()));
+        assert!(offer(&a).is_empty(), "nothing is in it");
+        // Esc puts a list away and leaves the dialog up; with no list it closes the dialog.
+        key(&mut a, KeyCode::Backspace);
+        assert_eq!(offer(&a), ["mine"]);
+        key(&mut a, KeyCode::Esc);
+        assert!(offer(&a).is_empty() && a.prefs.is_some());
+        // With no list the arrows are the rows': down is the second row, taken off here
+        // so that only the folder typed is set.
+        key(&mut a, KeyCode::Down);
+        assert_eq!(a.prefs.as_ref().map(|p| (p.sel, p.on_path)), Some((1, true)));
+        a.on_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(a.prefs.as_ref().map(|p| (p.rows.len(), p.sel)), Some((1, 0)));
+        // Enter with a list up and none stood on saves, as it does with no list.
+        key(&mut a, KeyCode::Backspace);
+        press(&mut a, "e");
+        assert_eq!((offer(&a), a.prefs.as_ref().unwrap().lit), (vec!["mine".to_string()], None));
+        key(&mut a, KeyCode::Enter);
+        assert!(a.prefs.is_none(), "{:?}", a.status);
+        let mine = wb.root.join("shapes/mine").canonicalize().unwrap();
+        assert_eq!(a.named_workbenches(), [("home".to_string(), mine.clone())]);
+        // Opened again, a folder under the home folder is shown as it is typed, with `~`.
+        assert_eq!(crate::workbench::tilde(&mine, Some(wb.root.clone())), "~/shapes/mine");
+    }
+
+    #[test]
+    fn gw_and_the_button_at_the_diagram_s_corner_list_the_workbenches_to_switch_to() {
+        let wb = bench("swap");
+        let [home, personal, reference] = ["team", "mine", "reference"].map(|d| wb.root.join(d));
+        let mut a = app();
+        // With none set there is no button, and the key says what to do.
         rows_on_screen(&mut a, 120, 30);
         assert!(a.swap_at.get().is_none());
         press(&mut a, "gw");
-        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains(":preferences")), "{:?}", a.status);
-        a.set_workbenches(&home.display().to_string(), &personal.display().to_string()).unwrap();
-        let (home, personal) = (home.canonicalize().unwrap(), personal.canonicalize().unwrap());
-        // From neither, gw is home; from home, personal; and back.
+        assert!(a.ctx.is_none() && matches!(&a.status, Some((m, Tone::Bad)) if m.contains(":preferences")), "{:?}", a.status);
+        a.set_workbenches(&[("home", &home), ("personal", &personal), ("reference", &reference)].map(|(name, at)| (name.to_string(), at.display().to_string()))).unwrap();
+        let [home, personal, reference] = [home, personal, reference].map(|d| d.canonicalize().unwrap());
+        let listed = |a: &App| a.ctx.as_ref().expect("the menu").entries.iter().map(|e| format!("{} [{}]", e.label, e.keys())).collect::<Vec<_>>();
+        // From none of them, gw lists them all, home first, and opens on home.
         press(&mut a, "gw");
+        assert_eq!(listed(&a), ["home [:switch home]", "personal [:switch personal]", "reference [:switch reference]", "Workbenches… [:preferences]"]);
+        key(&mut a, KeyCode::Enter);
         assert_eq!(a.workbench_root.as_deref(), Some(home.as_path()));
         // The panel is up and has the keys: the chord is its own there, and does the same.
+        // The one the session is in is marked, and with none left yet it opens on the next.
         assert!(a.workbench.is_some());
         press(&mut a, "gw");
+        assert_eq!(listed(&a)[0], "● home [:switch home]");
+        key(&mut a, KeyCode::Enter);
         assert_eq!(a.workbench_root.as_deref(), Some(personal.as_path()));
+        // From then it opens on the one last left: gw and enter is there and back.
         press(&mut a, "gw");
+        key(&mut a, KeyCode::Enter);
         assert_eq!(a.workbench_root.as_deref(), Some(home.as_path()));
-        // On the diagram, the button at its top right corner names the other one.
+        // Any other is a row down, or its name typed.
+        press(&mut a, "gw");
+        key(&mut a, KeyCode::Down);
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.workbench_root.as_deref(), Some(reference.as_path()));
+        a.run_excmd("switch personal".into());
+        assert_eq!(a.workbench_root.as_deref(), Some(personal.as_path()));
+        // A bare :switch is the same menu, and esc leaves the session where it is.
+        a.run_excmd("switch".into());
+        assert_eq!(listed(&a)[1], "● personal [:switch personal]");
+        key(&mut a, KeyCode::Esc);
+        assert!(a.ctx.is_none() && a.workbench_root.as_deref() == Some(personal.as_path()));
+        // On the diagram, the button at its top right corner names the one the session is in.
         if a.workbench.is_some() {
             press(&mut a, "W");
         }
@@ -20627,20 +21092,32 @@ mod tests {
         let at = a.swap_at.get().expect("drawn");
         // As far in from the right edge as the row's first button is from the left.
         assert_eq!((at.right(), at.y), (120 - toolbox::EDGE, 3));
-        assert!(rows[3].ends_with("▌→ personal▐  "), "{:?}", rows[3]);
-        // A button: held, nothing yet; slid off, nothing; let go on it, the other workbench.
+        assert!(rows[3].ends_with("▌▾ personal▐  "), "{:?}", rows[3]);
+        // A button: held, nothing yet; slid off, nothing; let go on it, the menu — hung
+        // under it, and pulled back inside the screen.
         let (down, up) = (MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left));
         mouse(&mut a, down, at.x + 2, at.y);
         mouse(&mut a, up, at.x + 2, at.y + 5);
-        assert_eq!(a.workbench_root.as_deref(), Some(home.as_path()));
+        assert!(a.ctx.is_none());
         mouse(&mut a, down, at.x + 2, at.y);
         mouse(&mut a, up, at.x + 2, at.y);
-        assert_eq!(a.workbench_root.as_deref(), Some(personal.as_path()));
+        assert_eq!(listed(&a).len(), 4);
+        let menu = a.ctx.as_ref().unwrap().area(Rect::new(0, 0, 120, 30));
+        assert!(menu.y == at.y + 1 && menu.right() <= 120, "{menu:?}");
+        // A click on a row of it is that workbench.
+        let rows = rows_on_screen(&mut a, 120, 30);
+        let (row, col) = rows.iter().enumerate().find_map(|(y, r)| r.find(":switch home").map(|at| (y as u16, r[..at].chars().count() as u16))).expect("home's row");
+        click(&mut a, col, row);
+        assert_eq!(a.workbench_root.as_deref(), Some(home.as_path()));
         if a.workbench.is_some() {
             press(&mut a, "W");
         }
         let rows = rows_on_screen(&mut a, 120, 30);
-        assert!(rows[3].ends_with("▌→ home▐  "), "{:?}", rows[3]);
+        assert!(rows[3].ends_with("▌▾ home▐  "), "{:?}", rows[3]);
+        // With one workbench there is nowhere to switch to, and no button.
+        a.set_workbenches(&[("home".to_string(), home.display().to_string())]).unwrap();
+        rows_on_screen(&mut a, 120, 30);
+        assert!(a.swap_at.get().is_none());
     }
 
     #[test]
@@ -20648,7 +21125,7 @@ mod tests {
         let wb = bench("tabs-apart");
         let (home, personal) = (wb.root.join("team"), wb.root.join("mine"));
         let mut a = app();
-        a.set_workbenches(&home.display().to_string(), &personal.display().to_string()).unwrap();
+        pair(&mut a, &home, &personal);
         let (home, personal) = (home.canonicalize().unwrap(), personal.canonicalize().unwrap());
         for (root, names) in [(&home, ["estate", "network"]), (&personal, ["scratch", "ideas"])] {
             for name in names {
@@ -20665,7 +21142,7 @@ mod tests {
         assert_eq!(named(&a), ["estate", "network"]);
 
         // In personal none of home's is in the row, and with none of its own open nothing is.
-        a.run_excmd("personal".into());
+        a.run_excmd("switch personal".into());
         assert!(a.vacant() && a.tabs_of_the_workbench().len() == 1, "nothing of personal's is open");
         assert!(!tabs(&mut a).contains("estate") && !tabs(&mut a).contains("network"), "{}", tabs(&mut a));
         assert_eq!(a.tabs.len(), 3, "home's two are still open behind it");
@@ -20705,9 +21182,10 @@ mod tests {
         assert_eq!((named(&a), on(&a)), (vec!["estate".to_string(), "network".to_string()], "estate".to_string()));
         assert_eq!(a.doc.elements.len(), 1, "CRM is where it was drawn");
         assert!(!tabs(&mut a).contains("ideas"));
-        // gw is the same switch: personal's one, then home's two again.
+        // gw and enter is the same switch: personal's one, then home's two again.
         key(&mut a, KeyCode::Esc);
         press(&mut a, "gw");
+        key(&mut a, KeyCode::Enter);
         assert_eq!((named(&a), on(&a)), (vec!["ideas".to_string()], "ideas".to_string()));
         // Its last tab closed leaves nothing open here, and home's are still open.
         key(&mut a, KeyCode::Esc);
@@ -20715,6 +21193,7 @@ mod tests {
         assert!(a.vacant() && a.tabs.iter().filter(|t| t.source.is_some()).count() == 2);
         key(&mut a, KeyCode::Esc);
         press(&mut a, "gw");
+        key(&mut a, KeyCode::Enter);
         assert_eq!(named(&a), ["estate", "network"]);
         assert!(a.tabs.iter().all(|t| t.source.is_some()), "the blank tab that stood in is gone");
         // A quit remembers each workbench's own.
@@ -20728,7 +21207,7 @@ mod tests {
         let wb = bench("switch-kept");
         let (home, personal) = (wb.root.join("team"), wb.root.join("mine"));
         let mut a = app();
-        a.set_workbenches(&home.display().to_string(), &personal.display().to_string()).unwrap();
+        pair(&mut a, &home, &personal);
         let (home, personal) = (home.canonicalize().unwrap(), personal.canonicalize().unwrap());
         diagram_of(&home.join("estate.json"), &["Customer"]);
         diagram_of(&personal.join("scratch.json"), &["Idea"]);
@@ -20749,7 +21228,7 @@ mod tests {
         turns(&mut a, &|a| a.kept.contains_key(&personal));
         assert!(a.kept.get(&personal).is_some_and(|k| k.watch.is_some() && k.registry.as_ref().is_some_and(|r| r.entries.values().any(|e| e.name == "Idea"))), "read ahead");
         // The switch takes it up as read, and home is kept in its turn, still watched.
-        a.run_excmd("personal".into());
+        a.run_excmd("switch personal".into());
         assert!(known(&a, "Idea") && !known(&a, "Customer"));
         assert!(a.watch.as_ref().is_some_and(|w| w.root() == personal.as_path()));
         assert!(a.kept.get(&home).is_some_and(|k| k.watch.is_some() && k.panel.is_some()) && !a.kept.contains_key(&personal));
@@ -20765,19 +21244,21 @@ mod tests {
     }
 
     #[test]
-    fn the_personal_workbench_is_switched_to_and_a_diagram_promoted_from_it_into_home() {
+    fn a_row_of_a_workbench_is_moved_to_another_chosen_from_a_menu_and_asked_about_first() {
         let wb = bench("promote");
-        let (home, personal) = (wb.root.join("team"), wb.root.join("mine"));
+        let [home, personal, reference] = ["team", "mine", "reference"].map(|d| wb.root.join(d));
         let mut a = app();
-        a.set_workbenches(&home.display().to_string(), &personal.display().to_string()).unwrap();
-        let (home, personal) = (home.canonicalize().unwrap(), personal.canonicalize().unwrap());
-        // Both are on the Workbench menu, and each is a command.
+        a.set_workbenches(&[("home", &home), ("personal", &personal), ("reference", &reference)].map(|(name, at)| (name.to_string(), at.display().to_string()))).unwrap();
+        let [home, personal, reference] = [home, personal, reference].map(|d| d.canonicalize().unwrap());
+        // Each is on the Workbench menu, and each is a command.
         let menu: Vec<String> = App::app_menu(excmd::Menu::Workbench).iter().map(|e| format!("{} [{}]", e.label, e.keys())).collect();
-        assert!(menu.contains(&"Home [:home]".to_string()) && menu.contains(&"Personal [:personal]".to_string()), "{menu:?}");
-        // W with no workbench yet this run is home; :personal switches, :home comes back.
+        for want in ["Home [:home]", "Switch [:switch]", "Move to workbench [:moveto]"] {
+            assert!(menu.contains(&want.to_string()), "{want} in {menu:?}");
+        }
+        // W with no workbench yet this run is home; :switch personal switches, :home comes back.
         press(&mut a, "W");
         assert_eq!(a.workbench_root.as_deref(), Some(home.as_path()));
-        a.run_excmd("personal".into());
+        a.run_excmd("switch personal".into());
         assert_eq!(a.workbench_root.as_deref(), Some(personal.as_path()));
         assert!(drawn(&mut a).contains(" workbench — personal: "));
         // Something worked on in private, in a folder of its own, and open as a tab.
@@ -20789,35 +21270,75 @@ mod tests {
         if a.workbench.is_none() {
             press(&mut a, "W");
         }
-        // U on its row promotes it: to the same place under home, and gone from here.
         walk_to(&mut a, "drafts");
         if a.workbench.as_ref().unwrap().selected(a.registry.as_ref()).is_some_and(|r| matches!(r.kind, workbench::RowKind::Folder { expanded: false })) {
             key(&mut a, KeyCode::Enter);
         }
         walk_to(&mut a, "billing.json");
+        // U on its row lists the other workbenches — not the one it is in.
+        let listed = |a: &App| a.ctx.as_ref().expect("the menu").entries.iter().map(|e| format!("{} [{}]", e.label, e.keys())).collect::<Vec<_>>();
         press(&mut a, "U");
-        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.contains("promoted to home")), "{:?}", a.status);
+        assert_eq!(listed(&a), ["home [:moveto home]", "reference [:moveto reference]"]);
+        // One chosen, it is asked about first, and nothing has moved. The question opens
+        // on Cancel: enter there leaves the file where it is.
+        key(&mut a, KeyCode::Enter);
+        assert!(matches!(&a.confirm, Some(Confirm::MoveToWorkbench { entry, name }) if entry.name == "billing.json" && name == "home"), "{:?}", a.confirm);
+        let asked = drawn(&mut a);
+        assert!(asked.contains("Move \"billing.json\" to the home workbench?") && asked.contains("Move") && asked.contains("Cancel"), "{asked}");
+        key(&mut a, KeyCode::Enter);
+        assert!(a.confirm.is_none() && personal.join("drafts").join("billing.json").is_file() && !home.join("drafts").exists());
+        // Answered Move, it goes to the same place under that workbench, and is gone from here.
+        press(&mut a, "U");
+        key(&mut a, KeyCode::Enter);
+        press(&mut a, "y");
+        assert!(matches!(&a.status, Some((m, Tone::Good)) if m.contains("moved to home — :switch home goes to it")), "{:?}", a.status);
         assert!(home.join("drafts").join("billing.json").is_file() && !personal.join("drafts").join("billing.json").exists());
         assert!(a.tabs.iter().any(|t| t.source.as_deref() == Some(home.join("drafts").join("billing.json").as_path())), "the tab open on it follows it");
-        // Home already having one of that name is never written over.
+        // A workbench already having one of that name is never written over.
         crate::workbench::new_diagram(&home, "scratch", View::default()).unwrap();
         walk_to(&mut a, "scratch.json");
-        press(&mut a, "U");
+        a.run_excmd("moveto home".into());
+        press(&mut a, "y");
         assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("already has one of that name")), "{:?}", a.status);
         assert!(personal.join("scratch.json").is_file());
-        // It is on the row's menu here, and not in home, where there is nowhere to promote to.
-        let labels = |a: &App| a.ctx.as_ref().expect("the menu").entries.iter().map(|e| e.label.clone()).collect::<Vec<_>>();
+        // On the row's own menu it is a menu of the same workbenches, and one chosen there
+        // is asked about the same way.
         a.open_bench_ctx((0, 0));
-        assert!(labels(&a).contains(&"Promote to home".to_string()), "{:?}", labels(&a));
-        a.ctx = None;
+        let at = a.ctx.as_ref().unwrap().entries.iter().position(|e| e.label == MOVE_TO).expect("on the row's menu");
+        assert!(matches!(&a.ctx.as_ref().unwrap().entries[at].act, ctxmenu::Act::Menu(to) if to.iter().map(|e| e.label.as_str()).eq(["home", "reference"])));
+        a.run_ctx(at);
+        press(&mut a, "j");
+        key(&mut a, KeyCode::Enter);
+        assert!(matches!(&a.confirm, Some(Confirm::MoveToWorkbench { name, .. }) if name == "reference"), "{:?}", a.confirm);
+        press(&mut a, "y");
+        assert!(reference.join("scratch.json").is_file() && !personal.join("scratch.json").exists());
+        // The workbench it is in is no place to move it to, and neither is a name there is none of.
+        crate::workbench::new_diagram(&personal, "ideas", View::default()).unwrap();
+        a.rescan_workbench();
+        walk_to(&mut a, "ideas.json");
+        for (name, why) in [("personal", "is in the personal workbench — choose another"), ("nowhere", "no workbench is named nowhere")] {
+            a.run_excmd(format!("moveto {name}"));
+            assert!(a.confirm.is_none() && matches!(&a.status, Some((m, Tone::Bad)) if m.contains(why)), "{name}: {:?}", a.status);
+        }
+        // From a folder that is none of the named, every named one is somewhere to move to.
+        let loose = wb.root.join("loose");
+        std::fs::create_dir_all(&loose).unwrap();
+        crate::workbench::new_diagram(&loose, "sketch", View::default()).unwrap();
+        a.run_excmd(format!("workbench {}", loose.display()));
+        walk_to(&mut a, "sketch.json");
+        press(&mut a, "U");
+        assert_eq!(listed(&a).len(), 3);
+        key(&mut a, KeyCode::Esc);
+        // With one workbench and the session in it there is nowhere to move to: the row's
+        // menu has no such entry, and the key says what to do.
+        a.set_workbenches(&[("home".to_string(), home.display().to_string())]).unwrap();
         a.run_excmd("home".into());
         walk_to(&mut a, "scratch.json");
         a.open_bench_ctx((0, 0));
-        assert!(!labels(&a).contains(&"Promote to home".to_string()));
+        assert!(a.ctx.as_ref().unwrap().entries.iter().all(|e| e.label != MOVE_TO));
         a.ctx = None;
         press(&mut a, "U");
-        assert!(matches!(&a.status, Some((m, Tone::Bad)) if m.contains("promote from the personal workbench")), "{:?}", a.status);
-        assert!(home.join("scratch.json").is_file());
+        assert!(a.ctx.is_none() && matches!(&a.status, Some((m, Tone::Bad)) if m.contains("no other workbench to move it to")), "{:?}", a.status);
     }
 
     #[test]
@@ -22645,14 +23166,18 @@ mod tests {
         assert!(a.tabpick.is_some(), "a click on the name is the name's, and closes nothing");
         key(&mut a, KeyCode::Esc);
 
-        // The two workbenches: a click on the other field puts the keys there, and the
-        // cursor on the letter clicked.
-        a.prefs = Some(prefs::State::new(["/team/home".into(), "/me/own".into()], false));
+        // The workbenches: a click on another field puts the keys there, and the cursor
+        // on the letter clicked — a folder's, and a name's.
+        a.prefs = Some(prefs::State::new(vec![("home".into(), "/team/home".into()), ("personal".into(), "/me/own".into())], false));
         let rows = rows_on_screen(&mut a, 120, 30);
         let (row, col) = rows.iter().enumerate().find_map(|(y, r)| r.find("/me/own").map(|at| (y as u16, r[..at].chars().count() as u16))).expect("the path is written");
         click(&mut a, col + 4, row);
         press(&mut a, "my-");
-        assert_eq!(a.prefs.as_ref().map(|p| (p.sel, p.paths[1].as_str())), Some((1, "/me/my-own")));
+        assert_eq!(a.prefs.as_ref().map(|p| (p.sel, p.on_path, p.rows[1].path.as_str())), Some((1, true, "/me/my-own")));
+        let (row, col) = rows.iter().enumerate().filter(|(_, r)| r.contains("/team/home")).find_map(|(y, r)| r.find("home").map(|at| (y as u16, r[..at].chars().count() as u16))).expect("the name is written");
+        click(&mut a, col, row);
+        press(&mut a, "at-");
+        assert_eq!(a.prefs.as_ref().map(|p| (p.sel, p.on_path, p.rows[0].name.as_str())), Some((0, false, "at-home")));
         a.prefs = None;
 
         // The palette's search.
@@ -25418,6 +25943,11 @@ mod tests {
         }
     }
 
+    /// The two workbenches most tests want: home, and one named personal beside it.
+    fn pair(a: &mut App, home: &Path, personal: &Path) {
+        a.set_workbenches(&[("home".into(), home.display().to_string()), ("personal".into(), personal.display().to_string())]).unwrap();
+    }
+
     fn bench(tag: &str) -> Bench {
         let _home = config_home();
         let config = std::env::temp_dir().join(format!("shapes-wb-{tag}-config-{}", std::process::id()));
@@ -27239,17 +27769,20 @@ mod tests {
         let wb = bench("beside");
         let (home, personal) = (wb.root.join("team"), wb.root.join("mine"));
         let mut a = app();
-        a.set_workbenches(&home.display().to_string(), &personal.display().to_string()).unwrap();
+        pair(&mut a, &home, &personal);
         let (home, personal) = (home.canonicalize().unwrap(), personal.canonicalize().unwrap());
         a.toolbox = true;
-        press(&mut a, "gw");
+        a.run_excmd("home".into());
         assert!(a.workbench.as_ref().is_some_and(|st| !st.pinned) && a.workbench_root.as_deref() == Some(home.as_path()));
         let (down, up) = (MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left));
-        // The button at the diagram's corner: the other workbench, in the panel still up.
+        // The button at the diagram's corner: its menu, and the workbench chosen from it
+        // in the panel still up.
         rows_on_screen(&mut a, 140, 30);
         let at = a.swap_at.get().expect("drawn");
         mouse(&mut a, down, at.x + 2, at.y);
         mouse(&mut a, up, at.x + 2, at.y);
+        assert!(a.ctx.is_some() && a.workbench.is_some(), "the menu, with the panel left up");
+        key(&mut a, KeyCode::Enter);
         assert_eq!(a.workbench_root.as_deref(), Some(personal.as_path()));
         assert!(a.workbench.is_some(), "the panel is on the other workbench, not hidden");
         // The palette is drawn past the panel, and the diagram has not moved.

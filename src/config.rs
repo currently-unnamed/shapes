@@ -32,13 +32,19 @@ pub struct Config {
     /// the app was started somewhere else.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workbenches: Vec<String>,
-    /// The home workbench: the folder the app opens to when it is started with nothing
-    /// named — its canonical path, as the list above keeps them. One of the two workbenches
-    /// the app works in; both are asked for at startup until they are set (`ui::prefs`).
+    /// The workbenches the app works in, each by a name: the first is the home workbench —
+    /// the folder the app opens to when it is started with nothing named — and the rest
+    /// are switched to by name. Each path canonical,
+    /// as the list above keeps them. Asked for at startup until there is a home (`ui::prefs`).
+    /// Home is the first and not a field of its own: a field could name one not on the list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named: Vec<Named>,
+    /// The home workbench, as it was kept while there were two and only two: read, so that
+    /// a config written then opens as it did ([`Config::named_workbenches`]), and never
+    /// written again once the list above is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_workbench: Option<String>,
-    /// The personal workbench: the reader's own folder, switched to at any time, and where
-    /// a diagram is promoted into home from.
+    /// The personal workbench, kept the same way then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub personal_workbench: Option<String>,
     /// Which diagrams, under a workbench, were still open as tabs the last time the app
@@ -85,6 +91,22 @@ pub struct Config {
     pub update_latest: Option<String>,
 }
 
+/// A workbench the app works in: what it is called, and its folder.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct Named {
+    /// One word, and no two the same: it is typed after `:switch`.
+    pub name: String,
+    pub path: String,
+}
+
+/// What the home workbench is called where nothing has named it: in a config written while
+/// there were two, and where only the environment says where it is.
+pub const HOME: &str = "home";
+
+/// What the personal workbench was called while it was one of two, and the name the
+/// environment's `PERSONAL_WORKBENCH` is the folder of.
+pub const PERSONAL: &str = "personal";
+
 /// What was left open in one workbench, at the last quit.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct WorkbenchSession {
@@ -103,6 +125,21 @@ pub struct WorkbenchSession {
 const MAX_WORKBENCHES: usize = 10;
 
 impl Config {
+    /// The workbenches by name, home first: the list, or — in a config written while there
+    /// were two — those two under the names they had. The one place the old keys are read.
+    pub fn named_workbenches(&self) -> Vec<Named> {
+        if !self.named.is_empty() {
+            return self.named.clone();
+        }
+        let was = |name: &str, path: &Option<String>| path.clone().filter(|p| !p.trim().is_empty()).map(|path| Named { name: name.into(), path });
+        // Personal with no home was half an answer then, and the dialog asked again: it
+        // is still not a home.
+        match was(HOME, &self.home_workbench) {
+            Some(home) => std::iter::once(home).chain(was(PERSONAL, &self.personal_workbench)).collect(),
+            None => Vec::new(),
+        }
+    }
+
     /// Move `path` to the front of the remembered workbenches — once only, and capped so the
     /// list stays a "recent" one rather than growing forever.
     fn touch_workbench(&mut self, path: String) {
@@ -136,20 +173,21 @@ pub fn touch_workbench(path: &Path) -> Result<Vec<String>, String> {
     Ok(now)
 }
 
-/// The environment variable that names the home workbench for one shell, one machine or one
+/// The environment variable that says where the home workbench is for one shell, one machine or one
 /// container, over whatever the config file says: a team's launcher or a dotfile can point
 /// everyone at the same folder without writing to anybody's config. Set and empty is unset.
 pub const HOME_WORKBENCH: &str = "HOME_WORKBENCH";
 
-/// The same for the personal workbench.
+/// The same for the workbench named `personal`: its folder, or — with none of that name —
+/// one more workbench, of that name.
 pub const PERSONAL_WORKBENCH: &str = "PERSONAL_WORKBENCH";
 
-/// Set the two workbenches: home, and personal.
-pub fn set_workbenches(home: &Path, personal: &Path) -> Result<(), String> {
-    let (home, personal) = (home.to_string_lossy().to_string(), personal.to_string_lossy().to_string());
+/// Set the workbenches, home first. The two keys they were kept under while there were
+/// two are taken out: the list says both.
+pub fn set_workbenches(named: Vec<Named>) -> Result<(), String> {
     save(move |c| {
-        c.home_workbench = Some(home);
-        c.personal_workbench = Some(personal);
+        c.named = named;
+        (c.home_workbench, c.personal_workbench) = (None, None);
     })
 }
 
@@ -221,7 +259,7 @@ pub fn save_to(p: &std::path::Path, change: impl FnOnce(&mut Config)) -> Result<
     }
     let text = serde_json::to_string_pretty(&c).map_err(|e| e.to_string())?;
     // Whole or not at all, as a diagram is saved: a config file cut short reads as no config,
-    // and that is both workbenches forgotten.
+    // and that is every workbench forgotten.
     crate::persistence::write_atomic(p, (text + "\n").as_bytes()).map_err(|e| format!("{}: {e}", p.display()))
 }
 
@@ -257,17 +295,41 @@ mod tests {
     }
 
     #[test]
-    fn the_two_workbenches_round_trip_and_unset_is_no_key_at_all() {
+    fn the_named_workbenches_round_trip_home_first_and_unset_is_no_key_at_all() {
         let dir = std::env::temp_dir().join(format!("shapes-config-home-{}", std::process::id()));
         let p = dir.join("shapes").join("config.json");
-        save_to(&p, |c| (c.home_workbench, c.personal_workbench) = (Some("/team".into()), Some("/mine".into()))).unwrap();
-        let c = load_from(&p);
-        assert_eq!((c.home_workbench.as_deref(), c.personal_workbench.as_deref()), (Some("/team"), Some("/mine")));
-        save_to(&p, |c| (c.home_workbench, c.personal_workbench) = (None, None)).unwrap();
-        assert!(!std::fs::read_to_string(&p).unwrap().contains("_workbench"));
-        // A config written before there were any opens as it did: neither is set.
+        let named = |pairs: &[(&str, &str)]| pairs.iter().map(|(name, path)| Named { name: (*name).into(), path: (*path).into() }).collect::<Vec<_>>();
+        let three = named(&[("main", "/team"), ("personal", "/mine"), ("reference", "/reference")]);
+        save_to(&p, |c| c.named = three.clone()).unwrap();
+        assert_eq!(load_from(&p).named_workbenches(), three, "in the order they were set: the first is home");
+        save_to(&p, |c| c.named.clear()).unwrap();
+        assert!(!std::fs::read_to_string(&p).unwrap().contains("named"));
+        // A config written before there were any opens as it did: none is set.
         std::fs::write(&p, r#"{ "workbenches": ["/team"] }"#).unwrap();
-        assert_eq!((load_from(&p).home_workbench, load_from(&p).personal_workbench), (None, None));
+        assert!(load_from(&p).named_workbenches().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_config_written_while_there_were_two_workbenches_opens_as_it_did_and_is_rewritten_as_a_list() {
+        let dir = std::env::temp_dir().join(format!("shapes-config-pair-{}", std::process::id()));
+        let p = dir.join("shapes").join("config.json");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, r#"{ "home_workbench": "/team", "personal_workbench": "/mine", "theme": "light" }"#).unwrap();
+        let two = load_from(&p).named_workbenches();
+        assert_eq!(two, [Named { name: "home".into(), path: "/team".into() }, Named { name: "personal".into(), path: "/mine".into() }]);
+        // Personal alone was never enough to open on, and is not a home now.
+        let alone: Config = serde_json::from_str(r#"{ "personal_workbench": "/mine" }"#).unwrap();
+        assert!(alone.named_workbenches().is_empty());
+        // Set, the list is what is kept: the two keys are gone and nothing else is.
+        save_to(&p, |c| {
+            c.named = two.clone();
+            (c.home_workbench, c.personal_workbench) = (None, None);
+        })
+        .unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(!text.contains("_workbench") && text.contains("\"named\""), "{text}");
+        assert_eq!((load_from(&p).named_workbenches(), load_from(&p).theme.as_deref()), (two, Some("light")));
         std::fs::remove_dir_all(&dir).ok();
     }
 

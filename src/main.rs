@@ -364,6 +364,7 @@ fn main() -> io::Result<()> {
     app.drafts = draft::folder();
     app.watch_every = Some(watch::EVERY);
     app.record_writer = registry::Writer::start();
+    app.remember_named_workbenches(config.named_workbenches(), [std::env::var(config::HOME_WORKBENCH).ok(), std::env::var(config::PERSONAL_WORKBENCH).ok()]);
     app.remember_workbenches(config.workbenches);
     app.config_file = config::path();
     app.remember_bench_width(config.workbench_width);
@@ -377,7 +378,6 @@ fn main() -> io::Result<()> {
     app.reveal = Some(export::open_with_system);
     app.installed = update::How::here();
     app.check_updates(config.check_updates.unwrap_or(true) && std::env::var_os(update::OFF).is_none(), config.update_checked, config.update_latest);
-    app.remember_workbench_pair([config.home_workbench, config.personal_workbench], [std::env::var(config::HOME_WORKBENCH).ok(), std::env::var(config::PERSONAL_WORKBENCH).ok()]);
     if let Some(path) = args.first() {
         // A file on the command line skips the title screen and the start dialog: you asked
         // for the diagram. A folder is a workbench, and comes up with its panel showing.

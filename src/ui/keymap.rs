@@ -1364,7 +1364,7 @@ pub static COMMANDS: &[Cmd] = &[
     Cmd {
         keys: "gw",
         short: "",
-        what: |_| "switch between the two workbenches: from home to personal, from personal to home — as :personal and :home; the button at the diagram's top right corner does the same",
+        what: |_| "the workbenches, listed by name: choose one to switch to it, as :switch <name> — it opens on the one last left, so enter goes back; the button at the diagram's top right corner does the same",
         section: Section::File,
         on: &[Stroke::k('w')],
         prefix: Some(Prefix::G),

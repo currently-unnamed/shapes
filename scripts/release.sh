@@ -6,7 +6,9 @@
 # The same from GitHub, with no checkout: Actions → Cut release → Run workflow
 # (.github/workflows/cut-release.yml).
 set -euo pipefail
-cd "$(dirname "${BASH_SOURCE[0]}")"
+# From the repository's top, wherever this is run from: the script is in scripts/, and
+# Cargo.toml — which it reads and rewrites — is not. As release-local.sh finds it.
+cd "$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 
 branch=$(git rev-parse --abbrev-ref HEAD)
 if [[ "$branch" != "main" ]]; then

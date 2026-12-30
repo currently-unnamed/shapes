@@ -318,7 +318,7 @@ pub const LEGACY_RECORD: &str = "workbench.registry";
 /// The file a folder keeps the review of its portfolio in (`model::PortfolioReview`): of
 /// every diagram under the folder, as one body of work. In the folder it is of, and not
 /// beside the app, so that it is the team's and goes where the folder goes — moved,
-/// renamed or promoted, the review is still in it. Not a `.json`: [`scan`] lists every
+/// renamed or moved to another workbench, the review is still in it. Not a `.json`: [`scan`] lists every
 /// `.json` as a diagram.
 pub const REVIEW: &str = "portfolio.review";
 
@@ -378,6 +378,46 @@ pub fn typed_folder(text: &str, base: &Path, home: Option<PathBuf>) -> PathBuf {
         (Some(rest), Some(home)) => home.join(rest.trim_start_matches(['/', '\\'])),
         _ if Path::new(text).is_absolute() => PathBuf::from(text),
         _ => base.join(text),
+    }
+}
+
+/// The folders a path being typed could go on to, as it would then be typed: what is
+/// after the last `/` is the start of a folder's name, and what is before it the folder
+/// looked in — read as [`typed_folder`] reads it, so `~/sh` looks in the home folder and
+/// a path that is not absolute under `base`. Each ends in `/`, so that taking one and
+/// asking again lists what is in it. Folders only, by name; one whose name starts with
+/// a dot only once the dot is typed. A bare `~` goes on to `~/`.
+///
+/// What was typed is kept as it was typed: `~/shapes/`, not the home folder spelled out.
+pub fn folders_typed(partial: &str, base: &Path, home: Option<PathBuf>) -> Vec<String> {
+    if partial == "~" {
+        return home.map(|_| vec!["~/".to_string()]).unwrap_or_default();
+    }
+    let (dir, stem) = match partial.rsplit_once('/') {
+        Some((dir, stem)) => (format!("{dir}/"), stem),
+        None => (String::new(), partial),
+    };
+    let looked_in = if dir.is_empty() { base.to_path_buf() } else { typed_folder(&dir, base, home) };
+    let Ok(entries) = fs::read_dir(looked_in) else { return Vec::new() };
+    let mut found: Vec<String> = entries
+        .flatten()
+        // A link to a folder is a folder to whoever types its name.
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with(stem) && (!stem.is_empty() || !name.starts_with('.')))
+        .map(|name| format!("{dir}{name}/"))
+        .collect();
+    found.sort();
+    found
+}
+
+/// A path as it is shown where one is typed: `~` for the home folder and what is under
+/// it, as [`typed_folder`] reads back; any other path as it is.
+pub fn tilde(path: &Path, home: Option<PathBuf>) -> String {
+    match home.and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
     }
 }
 
@@ -470,6 +510,35 @@ pub fn delete(entry: &Entry) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_being_typed_goes_on_to_the_folders_that_start_as_it_does_with_the_tilde_kept() {
+        let root = std::env::temp_dir().join(format!("shapes-folders-typed-{}", std::process::id()));
+        fs::remove_dir_all(&root).ok();
+        let (home, base) = (root.join("home"), root.join("here"));
+        for dir in ["home/shapes/main", "home/shapes/mine", "home/shared", "home/.hidden", "here/team"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(home.join("shapes.txt"), "a file is not a folder").unwrap();
+        let typed = |partial: &str| folders_typed(partial, &base, Some(home.clone()));
+        assert_eq!(typed("~"), ["~/"], "a bare tilde goes on to what is in it");
+        assert_eq!(typed("~/"), ["~/shapes/", "~/shared/"], "folders only, by name, and none that starts with a dot");
+        assert_eq!(typed("~/sha"), ["~/shapes/", "~/shared/"]);
+        assert_eq!(typed("~/shap"), ["~/shapes/"], "not the file of that name");
+        assert_eq!(typed("~/shapes/"), ["~/shapes/main/", "~/shapes/mine/"], "one taken, asked again, is what is in it");
+        assert_eq!(typed("~/."), ["~/.hidden/"], "once the dot is typed");
+        // Not a tilde: under where you stand, or as absolute as it says.
+        assert_eq!(typed("te"), ["team/"]);
+        let abs = format!("{}/sh", home.display());
+        assert_eq!(typed(&abs), [format!("{}/shapes/", home.display()), format!("{}/shared/", home.display())]);
+        assert!(typed("~/nothing/like/this/").is_empty() && typed("zz").is_empty());
+        assert!(folders_typed("~", &base, None).is_empty(), "with no home there is nowhere a tilde goes");
+        // And a path is shown the way it is typed.
+        assert_eq!(tilde(&home.join("shapes/main"), Some(home.clone())), "~/shapes/main");
+        assert_eq!((tilde(&home, Some(home.clone())), tilde(&base, Some(home.clone()))), ("~".to_string(), base.display().to_string()));
+        assert_eq!(typed_folder(&tilde(&home.join("shared"), Some(home.clone())), &base, Some(home.clone())), home.join("shared"), "and reads back as the folder it was");
+        fs::remove_dir_all(&root).ok();
+    }
 
     #[test]
     fn a_typed_folder_is_under_where_you_stand_unless_it_says_otherwise() {
