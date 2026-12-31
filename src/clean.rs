@@ -782,7 +782,10 @@ pub fn picture(doc: &Document, o: &Options) -> Picture {
         end(&mut items, a, tail_way, n.tail, color, width, behind(a, tail_way), es);
         for node in Node::ALL {
             if let (Some(text), Some((cx, cy))) = (doc.caption(r, node), doc.label_point_in(&spots, r, node)) {
-                let (cx, cy) = (px(cx), py(cy));
+                // As many rows from its line as the screen writes it (`canvas::line_label_rows`),
+                // counted from where the line is here: on the line where it is on it there.
+                let on = cy - r.offset_at(node).1;
+                let (cx, cy) = (px(cx), py(on + crate::ui::canvas::line_label_rows(on, r.offset_at(node).1)));
                 let t = &r.text;
                 let size = t.size.map_or(CAPTION * s, |n| n as f64 * s * 0.8);
                 // A caption is the small type, unless the line was given a font of its own.
@@ -2067,5 +2070,31 @@ mod tests {
         d.element_mut(account).unwrap().facts.insert("admits".into(), "anything".into());
         d.element_mut(db).unwrap().facts.insert("admits".into(), "anything".into());
         assert_eq!(said(&d).len(), 1);
+    }
+
+    /// The screen rounds a label and its line each to a row; the picture has no rows to
+    /// round to and set a label by its offset alone, so one dragged onto its line on the
+    /// screen was under it here.
+    #[test]
+    fn a_label_dragged_onto_its_line_on_the_screen_is_on_it_in_the_picture() {
+        let o = Options { style: crate::export::Style::Clean, appearance: Appearance::Light, ..Options::default() };
+        let mut d = doc();
+        d.relations[0].label = Some("joined".into());
+        let centre_of = |d: &Document| {
+            let p = picture(d, &o);
+            // Where the line is drawn: its own height on the diagram, from the picture's top.
+            let line = (d.label_point(&d.relations[0], Node::Centre).unwrap().1 - d.relations[0].offset_at(Node::Centre).1 - crate::export::frame_of(d, o.border).1) * CELL_H * o.scale();
+            assert!(p.items.iter().any(|i| matches!(i, Item::Polyline { pts, .. } if pts.iter().all(|q| (q.1 - line).abs() < 1e-9))), "the line is drawn there");
+            let words = p.items.iter().find_map(|i| match i { Item::Text { text, y, size, .. } if text == "joined" => Some(*y + CELL_H * (*size / 16.0) / 2.0), _ => None }).expect("its label");
+            (words - line) / (CELL_H * o.scale())
+        };
+        let on = d.label_point(&d.relations[0], Node::Centre).unwrap().1;
+        // Where it is put with nothing dragged: over the line, by as many rows as on the screen.
+        assert_eq!(centre_of(&d), crate::ui::canvas::line_label_rows(on, 0.0));
+        assert!(centre_of(&d) < 0.0, "over the line");
+        // Dragged down until the screen writes it on the line's own row: on the line.
+        let down = (0..4).map(f64::from).find(|dy| crate::ui::canvas::line_label_rows(on, *dy) == 0.0).expect("some whole number of rows puts it on the line");
+        d.relations[0].offsets[Node::Centre.index()] = (0.0, down);
+        assert!(centre_of(&d).abs() < 1e-9, "on the line: {} rows off", centre_of(&d));
     }
 }

@@ -364,6 +364,7 @@ fn main() -> io::Result<()> {
     app.drafts = draft::folder();
     app.watch_every = Some(watch::EVERY);
     app.record_writer = registry::Writer::start();
+    app.read_behind = true;
     app.remember_named_workbenches(config.named_workbenches(), [std::env::var(config::HOME_WORKBENCH).ok(), std::env::var(config::PERSONAL_WORKBENCH).ok()]);
     app.remember_workbenches(config.workbenches);
     app.config_file = config::path();
@@ -404,6 +405,12 @@ fn main() -> io::Result<()> {
     // A picture still being written when the app was quit: waited for below, once the
     // terminal is the shell's again. A file cut short opens as nothing.
     let job = app.take_job();
+    // A save whose reading of the workbench is still being made: taken here, so that the
+    // record follows what was saved before the writer is waited for — not after a panic,
+    // when what the app holds may be half made.
+    if matches!(result, Ok(Ok(()))) {
+        app.settle_saved();
+    }
     // The registry's record, still being written: waited for below, for the same reason.
     let writer = app.take_record_writer();
     // An upgrade asked for by `:upgrade`: run below, for the same reason.
@@ -470,6 +477,9 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
         // Before the draw, so that a job found ended is said on this frame. While one
         // runs the loop wakes a tick at a time, to draw how far it has got.
         let tick = app.job_tick();
+        // The same for a save into the workbench: its reading of the folder is taken
+        // before the draw, and the footer's mark turns while it is made.
+        let saving = app.save_tick();
         // The same for the workbench's folder: what was found changed on disk is taken
         // before the draw.
         app.watch_tick();
@@ -516,7 +526,7 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> io::
         // And no longer than a cut string under the pointer takes to be written whole.
         // Nor than the `+` that shows the palette takes to come round to its glow.
         // Nor than a cursor being typed at takes to turn on or off.
-        let wait = [draft, tick, app.tip_wait(), app.pulse_wait(), app.caret_wait(), app.copied_wait()].into_iter().flatten().min();
+        let wait = [draft, tick, saving, app.tip_wait(), app.pulse_wait(), app.caret_wait(), app.copied_wait()].into_iter().flatten().min();
         match waited(app, wait)? {
             Waited::Event => {}
             // Something to take: the next turn takes it, and draws it.

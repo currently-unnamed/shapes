@@ -2199,6 +2199,20 @@ fn build_pages() -> Vec<Page> {
              file by file: :w saves the file of the tab on screen and leaves the\n\
              other open files as they were. :wa saves every open file.\n\
              \n\
+             # Saving into a workbench\n\
+             \n\
+             A save into a |workbench| writes the file at once: the status line\n\
+             says saved, and you can keep working. The workbench's folder is then\n\
+             read again and its registry updated in the background. Until that is\n\
+             done the right-hand end of the footer shows a turning mark and the\n\
+             seconds so far:\n\
+             \n\
+             >  updating the registry · 2 s\n\
+             \n\
+             The workbench's shapes, :registry and the problems list show what\n\
+             was saved once the mark is gone. Quit while it is there and shapes\n\
+             closes when the registry is written.\n\
+             \n\
              # questions\n\
              \n\
              *questions*  the dialog before a quit, a close or a delete\n\

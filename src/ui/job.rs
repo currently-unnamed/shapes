@@ -107,11 +107,18 @@ impl Job {
     /// The footer's words for it at `now`: the mark, what is being done, which sheet of
     /// how many where there are several, and the seconds so far.
     pub fn label(&self, now: Instant) -> String {
-        let spent = now.saturating_duration_since(self.started);
-        let mark = TURNING[(spent.as_millis() / TICK.as_millis()) as usize % TURNING.len()];
         let sheet = if self.of > 1 { format!(" — sheet {} of {}", self.on.clamp(1, self.of), self.of) } else { String::new() };
-        format!("{mark} {}{sheet} · {} s", self.what, spent.as_secs())
+        turning(&format!("{}{sheet}", self.what), self.started, now)
     }
+}
+
+/// The footer's words for anything done off the loop's thread since `started`: the mark,
+/// turned a frame a [`TICK`], what is being done, and the seconds so far. The one place
+/// the mark is turned — a job's and a save's reading of the workbench are the same sign.
+pub fn turning(what: &str, started: Instant, now: Instant) -> String {
+    let spent = now.saturating_duration_since(started);
+    let mark = TURNING[(spent.as_millis() / TICK.as_millis()) as usize % TURNING.len()];
+    format!("{mark} {what} · {} s", spent.as_secs())
 }
 
 #[cfg(test)]

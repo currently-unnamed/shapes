@@ -1138,6 +1138,20 @@ pub fn line_label_at(point: Point, width: f64) -> Point {
     (point.0 - width / 2.0, point.1 - 1.5)
 }
 
+/// How many rows from the row its line is drawn on the screen writes a line's label: `on` is
+/// the label's place on the line and `moved` how far down it has been dragged. A picture that
+/// is not made of cells sets the label by this, so that words dragged onto their line on the
+/// screen are on it there too.
+///
+/// The screen writes the words on a whole row and draws the line on a whole row
+/// (`wire`: a point's cell is its nearest), and the two are rounded apart: a line through
+/// the middle of a shape three rows high is drawn half a row low, and its label, undragged,
+/// is two rows over it. The clean picture set a label on the exact point plus what it was
+/// dragged by, and a label dragged two rows down to sit on its line was two rows under it.
+pub fn line_label_rows(on: f64, moved: f64) -> f64 {
+    line_label_at((0.0, on + moved), 0.0).1.round() - on.round()
+}
+
 /// Where words are written so that they stay on screen while their shape does: `at` is
 /// where they are set, `len` how many cells they take, `inside` the cells of the shape they
 /// may be written in and `view` the cells on screen — one axis at a time, each a first cell

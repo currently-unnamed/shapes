@@ -281,6 +281,25 @@ const COMPLETIONS: usize = 8;
 /// under it, its ontology export, its panel as it was left, and the watch that goes on
 /// looking at its folder. Coming back takes these up as they are — nothing is read on
 /// the key that switches — and the watch has whatever changed meanwhile ready.
+/// A save into the workbench whose reading of the folder is still being made, on a thread
+/// (`App::saved_into_workbench`): the files saved since it began, and what the thread
+/// hands back — the folder's listing, its portfolio and what is drawn under it.
+/// What the footer says while a save's reading of the workbench is being made.
+const UPDATING_REGISTRY: &str = "updating the registry";
+
+struct AfterSave {
+    /// The workbench the files were saved into.
+    root: PathBuf,
+    /// The files saved, in the order they were: the record follows each (`record_follows`).
+    files: Vec<PathBuf>,
+    arriving: std::sync::mpsc::Receiver<(Vec<crate::workbench::Node>, crate::workbench::Portfolio, crate::registry::Registry)>,
+    /// When the first of them was saved: what the footer counts from.
+    started: Instant,
+    /// A file was saved after the reading began: it may not be in it, and the folder is
+    /// read once more when this one comes in.
+    again: bool,
+}
+
 struct KeptBench {
     registry: Option<crate::registry::Registry>,
     ontology: Option<crate::foundry_import::Index>,
@@ -849,6 +868,12 @@ pub struct App {
     /// it where it stands: `main` starts one, so an `App` made by a test reads back at
     /// once what it wrote.
     pub record_writer: Option<crate::registry::Writer>,
+    /// Whether the workbench is read again on a thread after a save into it, with the
+    /// footer saying so, in place of on the key that saved (`App::saved_into_workbench`).
+    /// Off unless `main` sets it, so a test's save has read the folder when it returns.
+    pub read_behind: bool,
+    /// The reading a save is waiting on, while there is one.
+    after_save: Option<AfterSave>,
     /// How this copy was installed, which is how `:upgrade` upgrades it. Set by `main`.
     pub installed: crate::update::How,
     /// The asking that goes on while the app runs, started by [`App::check_updates`].
@@ -1168,6 +1193,8 @@ impl App {
             update_ask: None,
             reveal: None,
             record_writer: None,
+            read_behind: false,
+            after_save: None,
             installed: crate::update::How::Other,
             update_check: None,
             update_asked: None,
@@ -6124,6 +6151,9 @@ impl App {
             self.left = Some(leaving);
         }
         if switching {
+            // A save into the workbench being left, its reading still on its way: taken
+            // first, so that its record follows what was saved there.
+            self.settle_saved();
             // The workbench being left is kept as it was read, its watch still looking.
             if let Some(leaving) = self.workbench_root.clone() {
                 let panel = self.workbench.take().or(self.workbench_parked.take());
@@ -6400,6 +6430,9 @@ impl App {
     /// with the panel hidden, and an element just deleted from the last diagram that drew it
     /// has to stop being offered at once, not the next time the panel happens to be raised.
     fn rescan_workbench(&mut self) {
+        // A save's reading still on its way is older than this one: it is not waited for,
+        // and the record follows what was saved from what is read here.
+        let saved = self.after_save.take().filter(|a| Some(&a.root) == self.workbench_root.as_ref()).map(|a| a.files).unwrap_or_default();
         // Said before the reading: one the watch began earlier is older than this.
         if let Some(watch) = &self.watch {
             watch.read_here();
@@ -6411,6 +6444,126 @@ impl App {
         self.keep_record();
         if let Some(st) = &mut self.workbench {
             st.keep_in_range(self.registry.as_ref());
+        }
+        for file in saved {
+            self.record_follows(&file);
+        }
+    }
+
+    // ─── after a save into the workbench ────────────────────────────────────
+
+    /// A file has just been written into the workbench's folder: what is on disk under
+    /// the root is what the registry is compiled from, so the folder is read again and
+    /// the record follows the file (`record_follows`). The one place a save asks for that.
+    ///
+    /// Where `main` says so (`read_behind`) the reading is made on a thread and taken by
+    /// [`Self::save_tick`]: the file is saved when this returns, and the footer turns a
+    /// mark until the registry has caught up. It was read on the key — the folder
+    /// listed, every changed diagram read, the whole registry folded again — and on a
+    /// workbench of many diagrams, or one on a share, the app stood still after every
+    /// `:w` with nothing said. A second save while one reading is on its way joins it,
+    /// and the folder is read once more when that one comes in: `:wa` is two readings,
+    /// not one a file.
+    fn saved_into_workbench(&mut self, file: &Path) {
+        let Some(root) = self.workbench_root.clone().filter(|_| self.read_behind) else {
+            self.rescan_workbench();
+            self.record_follows(file);
+            return;
+        };
+        if let Some(waiting) = self.after_save.as_mut().filter(|a| a.root == root) {
+            waiting.files.push(file.to_path_buf());
+            waiting.again = true;
+            return;
+        }
+        match Self::read_workbench_behind(&root) {
+            Some(arriving) => self.after_save = Some(AfterSave { root, files: vec![file.to_path_buf()], arriving, started: Instant::now(), again: false }),
+            // No thread to read on: read here, as with nothing behind.
+            None => {
+                self.rescan_workbench();
+                self.record_follows(file);
+            }
+        }
+    }
+
+    /// Read `root` on a thread of its own: its listing, its portfolio and what is drawn
+    /// under it, as [`Self::rescan_workbench`] reads them. `None` is the thread not starting.
+    fn read_workbench_behind(root: &Path) -> Option<std::sync::mpsc::Receiver<(Vec<crate::workbench::Node>, crate::workbench::Portfolio, crate::registry::Registry)>> {
+        let (send, arriving) = std::sync::mpsc::channel();
+        let of = root.to_path_buf();
+        // Named as the watch's thread is: a panic on it ends the reading and nothing else.
+        std::thread::Builder::new()
+            .name(crate::watch::THREAD.into())
+            .spawn(move || {
+                let _ = send.send((crate::workbench::scan(&of), crate::workbench::Portfolio::load(&of), crate::registry::build(&of)));
+            })
+            .ok()
+            .map(|_| arriving)
+    }
+
+    /// Hear from a save's reading of the workbench, once a turn of the loop in `main.rs`
+    /// and before the draw: one that has come in is taken ([`Self::take_saved`]). `Some`
+    /// is how long the loop may wait for a key before drawing again, while one is still
+    /// being made — the footer's mark turns.
+    pub fn save_tick(&mut self) -> Option<Duration> {
+        let waiting = self.after_save.as_ref()?;
+        match waiting.arriving.try_recv() {
+            Ok(read) => self.take_saved(Some(read)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            // The thread went without a reading: read here.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.take_saved(None),
+        }
+        self.after_save.as_ref().map(|_| job::TICK)
+    }
+
+    /// Wait for a save's reading of the workbench and take it — what the loop does over
+    /// many turns, for what cannot wait on the loop: a quit (`main`), which must leave
+    /// the record following what was saved; a save into another workbench; and a test.
+    pub fn settle_saved(&mut self) {
+        while let Some(waiting) = &self.after_save {
+            let read = waiting.arriving.recv().ok();
+            self.take_saved(read);
+        }
+    }
+
+    /// A save's reading of the workbench, come in: made the app's as the watch's is
+    /// (`watch_tick`) — the cursor stays on its row — and then the record follows every
+    /// file saved. `None` is no reading to take, and the folder is read here. Where a
+    /// file was saved after the reading began, the folder is read once more first.
+    fn take_saved(&mut self, read: Option<(Vec<crate::workbench::Node>, crate::workbench::Portfolio, crate::registry::Registry)>) {
+        let Some(waiting) = self.after_save.take() else { return };
+        // The session has gone to another workbench: the one left is read when it is
+        // come back to, and its record follows at the next save there.
+        if Some(&waiting.root) != self.workbench_root.as_ref() {
+            return;
+        }
+        if waiting.again
+            && let Some(arriving) = Self::read_workbench_behind(&waiting.root)
+        {
+            self.after_save = Some(AfterSave { arriving, again: false, ..waiting });
+            return;
+        }
+        match read {
+            Some((nodes, portfolio, registry)) => {
+                // Said before it is taken: a reading the watch began earlier is older.
+                if let Some(watch) = &self.watch {
+                    watch.read_here();
+                }
+                let was = self.workbench.as_ref().and_then(|st| st.selected(self.registry.as_ref()));
+                if let Some(st) = self.workbench.as_mut().filter(|st| st.root == self.workbench_root) {
+                    st.nodes = nodes;
+                    st.portfolio = portfolio;
+                }
+                self.take_registry(registry);
+                self.keep_record();
+                if let Some(st) = &mut self.workbench {
+                    st.stay_on(was.as_ref(), self.registry.as_ref());
+                    st.keep_in_range(self.registry.as_ref());
+                }
+            }
+            None => self.rescan_workbench(),
+        }
+        for file in &waiting.files {
+            self.record_follows(file);
         }
     }
 
@@ -14395,8 +14548,7 @@ impl App {
                 // A file written into the workbench's folder is the disk changing under it,
                 // as much as one the panel made: what it draws is the workbench's from now.
                 if self.workbench_root.as_ref().is_some_and(|root| path.canonicalize().is_ok_and(|p| p.starts_with(root))) {
-                    self.rescan_workbench();
-                    self.record_follows(&path);
+                    self.saved_into_workbench(&path);
                 }
                 self.say(format!("saved {}", path.display()), Tone::Good);
                 true
@@ -14468,8 +14620,7 @@ impl App {
                 // What is on disk under the root is what the registry is compiled from: an
                 // element deleted from this file, or added to it, is in or out of the
                 // workbench's elements from now, not from the next time the panel is raised.
-                self.rescan_workbench();
-                self.record_follows(source);
+                self.saved_into_workbench(source);
                 self.say(format!("saved {}", source.display()), Tone::Good);
                 true
             }
@@ -15677,8 +15828,15 @@ impl App {
         // A job that is running, at the right-hand end and over whatever else the footer
         // says: the status line goes at the next key and the hints change with the mode,
         // and this is there until the last sheet is written. Never more than half the row.
-        if let Some(job) = &self.job {
-            let said: String = format!(" {} ", job.label(Instant::now())).chars().take(foot.width as usize / 2).collect();
+        // A save whose reading of the workbench is still being made says so there too,
+        // where no job does: the file is saved, and the registry is catching up.
+        let behind = match (&self.job, &self.after_save) {
+            (Some(job), _) => Some(job.label(Instant::now())),
+            (None, Some(waiting)) => Some(job::turning(UPDATING_REGISTRY, waiting.started, Instant::now())),
+            (None, None) => None,
+        };
+        if let Some(label) = behind {
+            let said: String = format!(" {label} ").chars().take(foot.width as usize / 2).collect();
             let wide = said.chars().count() as u16;
             f.buffer_mut().set_string(foot.right() - wide, foot.y, said, Style::new().fg(theme::t().inverse).bg(theme::t().aqua).bold());
         }
@@ -29564,6 +29722,46 @@ mod tests {
         assert!(a.take_record_writer().unwrap().finish().is_empty());
         let kept = crate::registry::Record::load(&wb.root).unwrap().unwrap();
         assert_eq!(kept.things[0].facts.get("owner").map(String::as_str), Some("payments"));
+    }
+
+    /// The folder was read again on the key that saved, and a workbench of many diagrams
+    /// held the screen after every `:w` with nothing said.
+    #[test]
+    fn a_save_into_a_workbench_is_saved_at_once_and_the_registry_catches_up_behind_it_with_the_footer_saying_so() {
+        let wb = bench("save-behind");
+        let mut d = crate::model::Document::on(View::Application);
+        d.add(ShapeKind::System, "Encore", 0.0, 0.0);
+        let estate = wb.root.join("estate.json");
+        persistence::save(&Workspace::single("estate".into(), d), &estate).unwrap();
+        let thing = |name: &str| crate::registry::Record::load(&wb.root).unwrap().and_then(|r| r.things.into_iter().find(|t| t.name == name));
+
+        let mut a = app();
+        // As `main` has it: the folder is read on a thread after a save.
+        a.read_behind = true;
+        a.run_excmd(format!("workbench {}", wb.root.display()));
+        key(&mut a, KeyCode::Esc);
+        a.workbench_open_diagram(estate.clone());
+        a.run_excmd("add system".into());
+        press(&mut a, "Ledger");
+        key(&mut a, KeyCode::Enter);
+        a.run_excmd("w".into());
+        // The file is written and the tab is clean when the key returns.
+        assert!(std::fs::read_to_string(&estate).unwrap().contains("Ledger"));
+        assert!(!a.dirty());
+        assert!(a.status.as_ref().is_some_and(|(said, tone)| said.starts_with("saved ") && *tone == Tone::Good), "{:?}", a.status);
+        // The registry has not caught up, the footer says it is on its way, and the loop
+        // is asked to come round again for the mark.
+        assert!(thing("Ledger").is_none());
+        assert!(screen(&mut a).contains(UPDATING_REGISTRY), "{}", screen(&mut a));
+        // A second save before the first reading is taken joins it.
+        a.run_excmd("add system".into());
+        press(&mut a, "Billing");
+        key(&mut a, KeyCode::Enter);
+        a.run_excmd("w".into());
+        a.settle_saved();
+        assert!(thing("Ledger").is_some() && thing("Billing").is_some(), "the record follows both saves");
+        assert!(a.registry.as_ref().is_some_and(|r| r.entries.values().any(|e| e.name == "Billing")), "and the registry in hand has what was saved");
+        assert!(a.save_tick().is_none() && !screen(&mut a).contains(UPDATING_REGISTRY), "nothing is on its way, and the footer says nothing");
     }
 
     #[test]
