@@ -374,10 +374,23 @@ pub(crate) fn sanitize(name: &str) -> String {
 pub fn typed_folder(text: &str, base: &Path, home: Option<PathBuf>) -> PathBuf {
     let text = text.trim();
     let rest = text.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with(['/', '\\']));
-    match (rest, home) {
+    native(match (rest, home) {
         (Some(rest), Some(home)) => home.join(rest.trim_start_matches(['/', '\\'])),
         _ if Path::new(text).is_absolute() => PathBuf::from(text),
         _ => base.join(text),
+    })
+}
+
+/// A typed path with the system's own separator between its folders. A path is typed
+/// with `/` on every system, and Windows reads `/` as a separator — but not in a path
+/// that starts `\\?\`, which is what `canonicalize` gives there and so what a saved
+/// workbench's folder is: `\\?\C:\work/sh` named no folder, and nothing was offered under
+/// a workbench's folder being typed. No name on Windows has a `/` in it, so every one is
+/// a separator. Elsewhere the path is as it was typed.
+fn native(path: PathBuf) -> PathBuf {
+    match cfg!(windows) {
+        true => PathBuf::from(path.to_string_lossy().replace('/', "\\")),
+        false => path,
     }
 }
 
@@ -416,7 +429,9 @@ pub fn folders_typed(partial: &str, base: &Path, home: Option<PathBuf>) -> Vec<S
 pub fn tilde(path: &Path, home: Option<PathBuf>) -> String {
     match home.and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
-        Some(rest) => format!("~/{}", rest.display()),
+        // With `/` between its folders, as one is typed and as `folders_typed` offers
+        // them: `rest.display()` would write Windows' own separator after the `~/`.
+        Some(rest) => format!("~/{}", rest.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/")),
         None => path.display().to_string(),
     }
 }
